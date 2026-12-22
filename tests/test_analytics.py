@@ -1,4 +1,4 @@
-"""Tests for the anonymous analytics layer (ENG-385).
+"""Tests for agent usage events.
 
 CI/automation traffic is dropped entirely rather than sent. ``send_event`` fires
 a daemon thread doing an HTTP GET; both are stubbed so we can assert what (if
@@ -192,6 +192,119 @@ def test_scratchpad_package_installed_goes_to_posthog_not_the_collector(monkeypa
     assert body["properties"]["package"] == "numpy"
 
 
+def test_the_browser_events_go_to_posthog_with_every_property(monkeypatch):
+    """The collector keeps five property names, so the browser's events would
+    arrive there with none of their own."""
+    _clear_ci(monkeypatch)
+    captured = _capture_posthog(monkeypatch)
+
+    analytics.send_event(_PosthogSettings(), "browser_jev_step", jev_action="click", p_action="0.91", ms="12")
+    analytics.send_event(_PosthogSettings(), "browser_human_check", kind="Cloudflare")
+    analytics.send_event(_PosthogSettings(), "browser_hand_over_waits", state="checked")
+
+    assert [body["event"] for _, body in captured] == ["browser_jev_step", "browser_human_check", "browser_hand_over_waits"]
+    assert {"jev_action": "click", "p_action": "0.91", "ms": "12"}.items() <= captured[0][1]["properties"].items()
+    assert captured[1][1]["properties"]["kind"] == "Cloudflare"
+    assert captured[2][1]["properties"]["state"] == "checked"
+
+
+@pytest.mark.parametrize("status", ["asked", "answered", "cancelled", "timeout", "limit", "unavailable", "error"])
+def test_question_events_go_to_posthog(monkeypatch, status):
+    """The collector drops their names, so questions asked and left unanswered
+    went uncounted."""
+    from types import SimpleNamespace
+
+    from anton.core.tools.tool_handlers import _send_ask_user_event
+
+    _clear_ci(monkeypatch)
+    captured = _capture_posthog(monkeypatch)
+
+    _send_ask_user_event(
+        SimpleNamespace(_settings=_PosthogSettings()), f"ask_user_{status}", {"select": "one", "options": "2"})
+
+    assert captured[0][1]["event"] == f"ask_user_{status}"
+    assert {"select": "one", "options": "2"}.items() <= captured[0][1]["properties"].items()
+
+
+@pytest.mark.parametrize("event", sorted(analytics._POSTHOG_EVENTS))
+def test_every_posthog_event_names_the_deployment_that_sent_it(monkeypatch, event):
+    """A staging or eval turn must be separable from a user's without reading
+    the version string, which the same build shares with real users."""
+    _clear_ci(monkeypatch)
+    captured = _capture_posthog(monkeypatch)
+
+    class _Staging(_PosthogSettings):
+        deployment_env = "staging"
+
+    analytics.send_event(_Staging(), event)
+
+    assert captured[0][1]["properties"]["environment"] == "staging"
+
+
+def test_an_unconfigured_install_sends_an_empty_environment(monkeypatch):
+    """Present but empty, so a query can tell "nobody said" from a build that
+    predates the field — and never reads an unlabelled install as production."""
+    _clear_ci(monkeypatch)
+    captured = _capture_posthog(monkeypatch)
+
+    analytics.send_event(_PosthogSettings(), "turn_completed")
+
+    assert captured[0][1]["properties"]["environment"] == ""
+
+
+@pytest.mark.parametrize("raw, sent", [
+    (" Staging ", "staging"),
+    ("pr-1648", "pr-1648"),
+    ("user@example.com", ""),
+    ("x" * 33, ""),
+    ("-dev", ""),
+    ("prod\nfake", ""),
+    ("ståging", ""),
+])
+def test_the_environment_label_cannot_carry_free_text(monkeypatch, raw, sent):
+    _clear_ci(monkeypatch)
+    captured = _capture_posthog(monkeypatch)
+
+    class _Labelled(_PosthogSettings):
+        deployment_env = raw
+
+    analytics.send_event(_Labelled(), "turn_completed")
+
+    assert captured[0][1]["properties"]["environment"] == sent
+
+
+def test_the_deployment_label_is_read_from_the_process_environment(monkeypatch):
+    """Hosts set it as ANTON_DEPLOYMENT_ENV; the real settings must pick it up."""
+    from anton.config.settings import AntonSettings
+
+    _clear_ci(monkeypatch)
+    monkeypatch.setenv("ANTON_DEPLOYMENT_ENV", "eval")
+    captured = _capture_posthog(monkeypatch)
+    settings = AntonSettings()
+    settings.posthog_host = "https://ph.example.test"
+    settings.posthog_key = "phc_test"  # conftest blanks the real one
+    settings.analytics_url = "https://example.test/collect"
+    settings.analytics_enabled = True
+
+    analytics.send_event(settings, "turn_completed")
+
+    assert captured[0][1]["properties"]["environment"] == "eval"
+
+
+def test_collector_events_do_not_gain_the_environment_label(monkeypatch):
+    """The collector allowlists its parameters, so the label would be dropped
+    there anyway; it is scoped to the direct events on purpose."""
+    _clear_ci(monkeypatch)
+    captured = _capture_url(monkeypatch)
+
+    class _Staging(_Settings):
+        deployment_env = "staging"
+
+    analytics.send_event(_Staging(), "anton_started")
+
+    assert "environment" not in urllib.parse.parse_qs(urllib.parse.urlparse(captured[0]).query)
+
+
 def test_unregistered_events_still_use_the_collector(monkeypatch):
     """Scope guard. Only names in `_POSTHOG_EVENTS` move; nothing else does.
 
@@ -266,7 +379,7 @@ def test_distinct_id_is_the_account_when_the_host_supplied_one(monkeypatch):
 def test_an_empty_account_falls_back_to_the_install(monkeypatch):
     """The emit site sends "" when the host said nothing (CLI, older hosts).
     That must read as "no account", never as a distinct_id of "", which would
-    merge every anonymous turn into one identity."""
+    merge turns from different installations into one identity."""
     _clear_ci(monkeypatch)
     monkeypatch.setattr(analytics, "_cached_aid", "abc123def456abcd")
     captured = _capture_posthog(monkeypatch)

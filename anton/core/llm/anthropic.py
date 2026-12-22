@@ -7,6 +7,7 @@ from typing import NoReturn
 import anthropic
 
 from .effort import LONGEST_SILENCE_S
+from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
 from .provider import register_provider, safe_parse_tool_input, unregister_provider
 from .provider import (
     ContextOverflowError,
@@ -84,8 +85,9 @@ def _raise_for_status_error(
 
     - 401 → ProviderAuthError (canonical provider-credential refusal).
     - 402/429 with an M3 gate billing code (``wallet_empty`` /
-      ``included_allowance_exhausted`` / ``free_air_daily_spend_fuse_exceeded``,
-      body or X-MindsHub-Reason header) → the matching TokenLimitExceeded
+      ``included_allowance_exhausted`` / ``free_air_daily_spend_fuse_exceeded`` /
+      ``budget_exceeded`` / ``window_allowance_exhausted``, body or X-MindsHub-Reason
+      header), and a 403 ``model_not_in_tier`` → the matching TokenLimitExceeded
       subclass from ``mindshub_billing_stop`` (ENG-1169). Code-exact: BYOK
       402s stay generic.
     - 403 with the gateway's ``model_restricted`` deny detail
@@ -222,6 +224,88 @@ def _build_native_web_tools(
     return entries, beta
 
 
+# Anthropic caches only prefixes that end at a marked block, at most 4 marks
+# per request. Thinking blocks cannot carry a mark.
+_CACHE_CONTROL = {"type": "ephemeral"}
+_UNMARKABLE_BLOCKS = frozenset({"thinking", "redacted_thinking"})
+
+
+def _cached_system(system: str) -> str | list[dict]:
+    """The system prompt as text blocks with cache marks on universal and
+    project-static boundaries.
+
+    Split at `SESSION_CONTEXT_MARKER` (universal cross-project cache) and
+    `VOLATILE_CONTEXT_MARKER` (project-static cross-conversation cache), leaving
+    the volatile per-conversation tail unmarked to stay within Anthropic's
+    4-mark limit.
+    """
+    if not system:
+        return system
+    blocks: list[dict] = []
+    if system.count(SESSION_CONTEXT_MARKER) == 1:
+        static, rest = system.split(SESSION_CONTEXT_MARKER, 1)
+        if rest.count(VOLATILE_CONTEXT_MARKER) == 1:
+            project_part, volatile_part = rest.split(VOLATILE_CONTEXT_MARKER, 1)
+            if static:
+                blocks.append({"type": "text", "text": static, "cache_control": _CACHE_CONTROL})
+            if project_part.strip():
+                blocks.append({
+                    "type": "text",
+                    "text": SESSION_CONTEXT_MARKER + project_part,
+                    "cache_control": _CACHE_CONTROL,
+                })
+                blocks.append({"type": "text", "text": VOLATILE_CONTEXT_MARKER + volatile_part})
+            else:
+                blocks.append({
+                    "type": "text",
+                    "text": SESSION_CONTEXT_MARKER + project_part + VOLATILE_CONTEXT_MARKER + volatile_part,
+                })
+        else:
+            for p in (static, SESSION_CONTEXT_MARKER + rest):
+                if p:
+                    blocks.append({"type": "text", "text": p, "cache_control": _CACHE_CONTROL})
+    elif system.count(VOLATILE_CONTEXT_MARKER) == 1:
+        static, volatile_part = system.split(VOLATILE_CONTEXT_MARKER, 1)
+        if static:
+            blocks.append({"type": "text", "text": static, "cache_control": _CACHE_CONTROL})
+        blocks.append({"type": "text", "text": VOLATILE_CONTEXT_MARKER + volatile_part})
+    else:
+        blocks.append({"type": "text", "text": system, "cache_control": _CACHE_CONTROL})
+    return blocks
+
+
+def _cached_messages(messages: list[dict]) -> list[dict]:
+    """A copy of ``messages`` with a cache mark on the last message.
+
+    The caller's history is not modified: a mark left on an old message would
+    count against the 4-mark limit on every later request.
+    """
+    if not messages:
+        return messages
+    last = messages[-1]
+    content = last.get("content")
+    if isinstance(content, str) and content:
+        blocks = [{"type": "text", "text": content, "cache_control": _CACHE_CONTROL}]
+    elif isinstance(content, list):
+        blocks = list(content)
+        for i in range(len(blocks) - 1, -1, -1):
+            block = blocks[i]
+            if isinstance(block, dict) and block.get("type") not in _UNMARKABLE_BLOCKS:
+                blocks[i] = {**block, "cache_control": _CACHE_CONTROL}
+                break
+        else:
+            return messages
+    else:
+        return messages
+    return [*messages[:-1], {**last, "content": blocks}]
+
+
+def _usage_count(usage: object, field: str) -> int:
+    """A cache token count from usage; 0 when absent (older SDKs) or not a number."""
+    value = getattr(usage, field, 0)
+    return value if isinstance(value, int) else 0
+
+
 # The SDK's own 600 s read timeout would end a call that thinks in silence for
 # longer, before anton's own deadline (`LLMClient._idle_timeout_for`) does.
 _SDK_TIMEOUT = anthropic.Timeout(LONGEST_SILENCE_S, connect=5.0)
@@ -238,6 +322,10 @@ class AnthropicProvider(LLMProvider):
 
     @property
     def accepts_large_output(self) -> bool:
+        return True
+
+    @property
+    def supports_streamed_summarize(self) -> bool:
         return True
 
     def native_web_tools(self) -> set[str]:
@@ -283,7 +371,10 @@ class AnthropicProvider(LLMProvider):
         kwargs: dict = {
             "model": model,
             "max_tokens": max_tokens,
-            "system": system,
+            "system": _cached_system(system),
+            # No mark on the messages: one-off calls (structured output,
+            # compaction) never send the same history again. The planning
+            # loop goes through stream(), which marks them.
             "messages": messages,
         }
         if merged_tools:
@@ -338,15 +429,19 @@ class AnthropicProvider(LLMProvider):
 
 
         input_tokens = response.usage.input_tokens
+        # Anthropic reports cache activity as separate fields and its
+        # input_tokens already excludes them — pass through as-is.
+        cache_read_tokens = _usage_count(response.usage, "cache_read_input_tokens")
+        cache_creation_tokens = _usage_count(response.usage, "cache_creation_input_tokens")
         usage = Usage(
             input_tokens=input_tokens,
             output_tokens=response.usage.output_tokens,
-            context_pressure=compute_context_pressure(model, input_tokens),
-            # Anthropic reports cache activity as separate fields and its
-            # input_tokens already excludes them — pass through as-is.
-            # getattr-guarded: absent on older SDK responses.
-            cache_read_tokens=getattr(response.usage, "cache_read_input_tokens", 0) or 0,
-            cache_creation_tokens=getattr(response.usage, "cache_creation_input_tokens", 0) or 0,
+            # Cached tokens still fill the context window.
+            context_pressure=compute_context_pressure(
+                model, (input_tokens or 0) + cache_read_tokens + cache_creation_tokens
+            ),
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
         )
         self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None))
 
@@ -374,14 +469,26 @@ class AnthropicProvider(LLMProvider):
         native_web_tools: set[str] | None = None,
         reasoning_effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        web_entries, beta_headers = _build_native_web_tools(native_web_tools)
-        merged_tools = list(tools or []) + web_entries
+        from .tracing import get_call_role
 
+        web_entries, beta_headers = _build_native_web_tools(native_web_tools)
+        # Without the flag Anthropic buffers a tool argument until the whole
+        # value is generated, so a large argument (a file body) arrives as one
+        # burst after a long silence. Server tools do not accept it.
+        streamed_tools = [
+            {**tool, "eager_input_streaming": True} if "input_schema" in tool else tool
+            for tool in tools or []
+        ]
+        merged_tools = streamed_tools + web_entries
+
+        # One-off compaction calls (`router` role) never resend the same
+        # transcript, so skip message-level cache breakpoints (matching `complete`).
+        is_router_call = (get_call_role() or self.trace_role) == "router"
         kwargs: dict = {
             "model": model,
             "max_tokens": max_tokens,
-            "system": system,
-            "messages": messages,
+            "system": _cached_system(system),
+            "messages": messages if is_router_call else _cached_messages(messages),
         }
         if merged_tools:
             kwargs["tools"] = merged_tools
@@ -411,7 +518,11 @@ class AnthropicProvider(LLMProvider):
         usage_seen = False
 
         try:
-            async with self._client.messages.stream(**kwargs) as stream:
+            # Raw events, not `messages.stream()`: that helper re-parses the
+            # partial tool JSON on every event and raises on malformed input,
+            # which eager input streaming can produce. The loop below collects
+            # and repairs arguments itself.
+            async with await self._client.messages.create(**kwargs, stream=True) as stream:
                 stream_started = True
                 async for event in stream:
                     if event.type == "message_start":
@@ -420,8 +531,8 @@ class AnthropicProvider(LLMProvider):
                         usage = event.message.usage
                         input_tokens = usage.input_tokens
                         output_tokens = getattr(usage, "output_tokens", 0)
-                        cache_read_tokens = getattr(usage, "cache_read_input_tokens", 0) or 0
-                        cache_creation_tokens = getattr(usage, "cache_creation_input_tokens", 0) or 0
+                        cache_read_tokens = _usage_count(usage, "cache_read_input_tokens")
+                        cache_creation_tokens = _usage_count(usage, "cache_creation_input_tokens")
 
                     elif event.type == "content_block_start":
                         idx = event.index
@@ -519,7 +630,10 @@ class AnthropicProvider(LLMProvider):
             usage = Usage(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                context_pressure=compute_context_pressure(model, input_tokens),
+                # Cached tokens still fill the context window.
+                context_pressure=compute_context_pressure(
+                    model, (input_tokens or 0) + cache_read_tokens + cache_creation_tokens
+                ),
                 cache_read_tokens=cache_read_tokens,
                 cache_creation_tokens=cache_creation_tokens,
             )

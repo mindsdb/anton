@@ -334,6 +334,14 @@ def make_llm_response():
 
 
 @pytest.fixture(autouse=True)
+def _no_shared_memory_pins():
+    """Memory pins live in the process by conversation id, and tests reuse ids."""
+    from anton.core import session
+
+    session._MEMORY_PINS.clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_browser_windows(monkeypatch):
     """No test may pop a real browser window.
 
@@ -565,3 +573,11 @@ def _no_shared_verifier_latches():
     _SHARED_VERIFIER_LATCHES.clear()
     yield
     _SHARED_VERIFIER_LATCHES.clear()
+
+
+@pytest.fixture
+def decline_fast_path(monkeypatch):
+    """For tests of the full page pipeline, which a page takes when the fast path declines."""
+    from anton.core.tools.generate_artifact import fast_static
+
+    monkeypatch.setattr(fast_static, "prepare", AsyncMock(return_value=False))

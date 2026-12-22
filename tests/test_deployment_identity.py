@@ -58,12 +58,26 @@ _DEFAULT_LINES = [
     "- Cowork runs as a desktop app on macOS, Windows and Linux, and in the browser. "
     "Some features exist on only one of those, so never assume a feature you know "
     "about is reachable from where this user is.",
+    "- Unless one of your tools or a service the user connected generates them, you "
+    "cannot make photos, realistic or detailed illustrations, video or audio. When "
+    "asked for one, say so in your first sentence and offer what you can do instead. "
+    "Do not draw a substitute unasked. Charts and diagrams are drawn with code. "
+    "Without an image tool, a request that is itself for a simple drawing, such as "
+    "line art or a coloring page, is made with code too: that is real output. Call a "
+    "drawing what it is, never a photo, an illustration or a video. When a larger piece "
+    "of work, such as slides or a page, asks for pictures, illustrations or photos and "
+    "you have no image tool, draw simple graphics for it with code. Every time your reply "
+    "names them, summary included, call them simple drawn graphics, never illustrations, "
+    "artwork or images, and add one sentence saying that real illustrations or photos "
+    "need image generation, which you do not have here. A request that is itself for a "
+    "simple drawing, or work that asks for no pictures, needs no such sentence.",
 ]
 _DEFAULT_RULE = (
     "- If asked what Cowork is, who makes it, how to install, update or remove it, "
     "which platforms or editions exist, where a setting or feature lives, which models "
-    "it can use (including local models such as Ollama or LM Studio), or what it "
-    "costs, call `recall_skill(\"cowork-product\")` and answer from it. Do not answer "
+    "it can use (including local models such as Ollama or LM Studio), what it costs "
+    "or how much is free, what it can make, or which files and computers it can reach, "
+    "call `recall_skill(\"cowork-product\")` and answer from it. Do not answer "
     "those from general knowledge, and do not guess or web-search for them. If it "
     "does not cover the question, say so plainly and point the user at "
     "https://docs.mindshub.ai — never fill the gap with a guess."
@@ -83,13 +97,14 @@ def test_default_product_lines_are_byte_identical(surface, line):
 
 
 @pytest.mark.parametrize(("surface", "digest"), [
-    (None, "6a80d17f730ce021e9ff08186b0c6059fc4f0fe3e01f8cab110d06dac30aec8c"),
-    ("desktop", "c5970e8f5f627e5556f42233ccc33731e0892e80d140c3df8c67740e6368c28d"),
-    ("web", "787acc61fc6952264a5be0b7ec067becf60e866506868f5d5b84e3186841f04f"),
-    ("cli", "27573fc3156b6b3b9edb8061ec87dc0ea413a18deb82939bd423c15a05f37936"),
+    (None, "776cba9793a514bfb859fdc05091fe20a17c9a1ff2f612799b7380b3e370ef02"),
+    ("desktop", "ee19184f5a5ab52d2d849471f2ac852555e2984324ab51a8d0f075a744b5570f"),
+    ("web", "5afc1caa0ddbf4001a63d8d54cbe080b7f963269a91de7e5b73d45cd98a8c4f7"),
+    ("cli", "e8ccbc123cc40320b3ced0bd04bd96acc6f1dd1d9c7f7ee21cab63eaf6957149"),
 ])
 def test_complete_default_builder_output_is_byte_identical(surface, digest):
-    # Snapshot the current complete default prompt for each surface, including
+    # Snapshot the current complete default prompt for each surface (no host
+    # flags: ENG-4684 inline visuals are off, so these match pre-ENG-4684), including
     # shared geography guidance and session context. Update only after reviewing
     # the full assembled-prompt diff for intentional changes.
     prompt = ChatSystemPromptBuilder().build(
@@ -246,3 +261,43 @@ async def test_identity_remains_authoritative_in_model_call_after_recall(tmp_pat
         assert any(DEPLOYMENT_PRODUCT_SKILL_PREFACE in content for content in results)
     finally:
         await session.close()
+
+
+# A request for an image or a video is not a question about the product, so the
+# skill is never recalled for it: the rule has to ride in the always-on lines,
+# on every surface and in a self-hosted deployment too.
+@pytest.mark.parametrize("identity", [None, deployment()])
+@pytest.mark.parametrize("surface", ["desktop", "web", "cli", None])
+def test_every_prompt_says_what_cannot_be_made(surface, identity):
+    joined = "\n".join(product_lines(surface, identity))
+    assert "cannot make photos, realistic or detailed illustrations, video or audio" in joined
+    assert "say so in your first sentence" in joined
+    # A bare "cannot make images" made the agent refuse a coloring page it can draw.
+    assert "a coloring page" in joined and "that is real output" in joined
+    # Asked for a realistic picture, it offers a drawing rather than making one.
+    assert "Do not draw a substitute unasked" in joined
+    assert "never a photo, an illustration or a video" in joined
+    # Asked for "a pitch deck with nice illustrations" without an image tool,
+    # the agent drew SVGs and called them illustrations.
+    assert "When a larger piece of work, such as slides or a page, asks for pictures" in joined
+    # A coloring page or a chart deck is not asked to carry the disclaimer.
+    assert "A request that is itself for a simple drawing, or work that asks for no pictures, needs no such sentence" in joined
+    assert "summary included, call them simple drawn graphics, never illustrations" in joined
+    assert "real illustrations or photos need image generation" in joined
+
+
+# Where generate_image is offered, its prompt sends illustrations, icons and
+# logos to it and forbids drawing them with code. The always-on line rides in
+# that same prompt, so its draw-with-code sentence must stay conditional on
+# there being no image tool and must not name an icon or a logo.
+def test_draw_with_code_sentence_does_not_contradict_the_image_tool():
+    from anton.core.llm.identity import _CANNOT_MAKE_LINE
+    from anton.core.tools.tool_defs import _IMAGES_PROMPT_HEAD
+
+    drawn = _CANNOT_MAKE_LINE.split("Charts and diagrams are drawn with code.")[1]
+    drawn = drawn.split("Call a drawing what it is")[0]
+    assert drawn.startswith(" Without an image tool,")
+    for word in ("icon", "logo", "illustration"):
+        assert word not in drawn
+    # The image prompt still draws charts and diagrams with code, as this line does.
+    assert "charts/data diagrams still use code" in _IMAGES_PROMPT_HEAD

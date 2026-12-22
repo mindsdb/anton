@@ -37,7 +37,10 @@ from anton.core.llm.provider import (
     EndpointConfigurationError,
     ErrorBodyFields,
     FreeServingPausedError,
+    BudgetExceededError,
+    ModelNotInTierError,
     ModelRestrictedError,
+    ZdrRestrictedError,
     ModelUnavailableError,
     ProviderAuthError,
     ProviderErrorBody,
@@ -45,6 +48,7 @@ from anton.core.llm.provider import (
     TokenLimitExceeded,
     TransientProviderError,
     WalletEmptyError,
+    WindowAllowanceExhaustedError,
     classify_transient,
     mindshub_billing_stop,
     mindshub_model_restriction,
@@ -721,6 +725,10 @@ def test_wallet_denial_code_reads_both_dialects():
         wallet_denial_code({"code": "free_air_daily_spend_fuse_exceeded"})
         == "free_air_daily_spend_fuse_exceeded"
     )
+    assert (
+        wallet_denial_code({"code": "budget_exceeded"})
+        == "budget_exceeded"
+    )
     assert wallet_denial_code({"error": {"code": "rate_limited"}}) is None
     assert wallet_denial_code({"code": 402}) is None
     assert wallet_denial_code(None) is None
@@ -748,6 +756,11 @@ def test_the_error_body_is_split_into_its_two_levels():
     assert both.code == "wallet_empty"
     # Values are kept as sent, not coerced.
     assert ProviderErrorBody.parse({"code": ["wallet_empty"]}).code == ["wallet_empty"]
+    # The plan stops' fields sit at the top level of the wire body, beside `error`.
+    plan = ProviderErrorBody.parse({"window": "5h", "required_tier": "pro", "error": {"window": "7d"}})
+    assert (plan.top.window, plan.top.required_tier, plan.envelope.window) == ("5h", "pro", "7d")
+    balance = ProviderErrorBody.parse({"balance_use": "off", "error": {"balance_use": "on"}})
+    assert (balance.top.balance_use, balance.envelope.balance_use) == ("off", "on")
     # Anything but a dict parses as empty, and so does a non-object `error`.
     for junk in (None, "<html>402</html>", [{"code": "wallet_empty"}], {"error": "denied"}):
         parsed = ProviderErrorBody.parse(junk)
@@ -1151,6 +1164,38 @@ _RESET_AT_NORMALIZED = "2026-09-25T00:00:00+00:00"
 _BILLING_CTA = (
     "Add credits at https://console.mindshub.ai/settings/organization/billing to continue."
 )
+_BUDGET_CTA = (
+    "An organization owner or admin can raise it at "
+    "https://console.mindshub.ai/settings/organization/billing?tab=budgets&from=budget_denial."
+)
+_SCOPED_BUDGET_CTA = (
+    "An administrator can raise it at "
+    "https://console.mindshub.ai/settings/organization/billing?tab=budgets&from=budget_denial."
+)
+
+
+_WINDOW_CTA = (
+    "Add credits at https://console.mindshub.ai/settings/organization/billing "
+    "to continue now, or wait for it to reset."
+)
+_TIER_CTA = (
+    "Upgrade your plan or add credits at "
+    "https://console.mindshub.ai/settings/organization/billing to continue."
+)
+
+
+def _cta(code):
+    """Credits lift every billing stop but a budget, which points at the Budgets tab (no role without a scope).
+
+    A spent plan window also lifts by waiting, and a model outside the plan's tier by upgrading.
+    """
+    return {
+        "budget_exceeded": _SCOPED_BUDGET_CTA,
+        "window_allowance_exhausted": _WINDOW_CTA,
+        "model_not_in_tier": _TIER_CTA,
+    }.get(code, _BILLING_CTA)
+
+
 _BILLING_STOPS = [
     pytest.param("wallet_empty", 402, WalletEmptyError,
                  "your MindsHub credits are used up.", id="wallet_empty"),
@@ -1159,6 +1204,12 @@ _BILLING_STOPS = [
     pytest.param("free_air_daily_spend_fuse_exceeded", 429, FreeServingPausedError,
                  "free MindsHub Air is paused for everyone until the daily budget resets.",
                  id="fuse"),
+    pytest.param("budget_exceeded", 402, BudgetExceededError,
+                 "a MindsHub spending budget is used up.", id="budget"),
+    pytest.param("window_allowance_exhausted", 429, WindowAllowanceExhaustedError,
+                 "your MindsHub plan's allowance is used up.", id="window"),
+    pytest.param("model_not_in_tier", 403, ModelNotInTierError,
+                 "your MindsHub plan does not cover this model.", id="tier"),
 ]
 
 
@@ -1167,7 +1218,7 @@ def _assert_billing_stop(exc, *, code, status, cls, what):
     assert isinstance(exc, TokenLimitExceeded)  # every existing catch still holds
     assert exc.reason == code
     assert exc.status_code == status
-    assert str(exc) == f"Server returned {status}: {what} {_BILLING_CTA}"
+    assert str(exc) == f"Server returned {status}: {what} {_cta(code)}"
 
 
 @pytest.mark.parametrize("code,status,cls,what", _BILLING_STOPS)
@@ -1299,6 +1350,267 @@ def test_the_allowance_copy_never_states_the_window():
         assert word not in text, f"allowance copy names a window: {text}"
 
 
+# The subscription plans' two stops carry a top-level body field each
+# (`window`, `required_tier`) that has no header copy. The OpenAI SDK keeps
+# only the `error` envelope as `exc.body`, so the mapper reads the response.
+
+@pytest.mark.parametrize("window,words", [("5h", "5-hour"), ("7d", "weekly")])
+def test_a_plan_window_stop_carries_its_window(window, words):
+    exc = _sdk_error(
+        429,
+        json_body={"error": {"message": "denied", "type": "rate_limit_error",
+                             "code": "window_allowance_exhausted"},
+                   "reset_at": _RESET_AT, "window": window},
+        headers={"X-MindsHub-Reason": "window_allowance_exhausted",
+                 "X-MindsHub-Reset-At": _RESET_AT, "x-should-retry": "false"},
+    )
+    assert "window" not in exc.body  # the premise: the SDK dropped the top level
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert isinstance(err.value, TokenLimitExceeded)
+    assert err.value.reason == "window_allowance_exhausted"
+    assert err.value.status_code == 429
+    assert err.value.window == window
+    assert err.value.reset_at == _RESET_AT_NORMALIZED
+    assert str(err.value) == (
+        f"Server returned 429: your MindsHub plan's {words} allowance is used up. {_WINDOW_CTA}"
+    )
+
+
+def test_the_anthropic_twin_reads_the_plan_window_too():
+    exc = _anthropic_sdk_error(
+        429,
+        json_body={"type": "error",
+                   "error": {"type": "rate_limit_error", "message": "denied"},
+                   "reset_at": _RESET_AT, "window": "7d"},
+        headers={"X-MindsHub-Reason": "window_allowance_exhausted",
+                 "X-MindsHub-Reset-At": _RESET_AT},
+    )
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_anthropic(exc, model="claude-sonnet")
+    assert err.value.window == "7d"
+    assert err.value.reset_at == _RESET_AT_NORMALIZED
+
+
+@pytest.mark.parametrize("raw", ["30d", "", 5, ["5h"], None])
+def test_a_plan_window_the_copy_cannot_name_is_dropped(raw):
+    body = {"error": {"code": "window_allowance_exhausted"}}
+    if raw is not None:
+        body["window"] = raw
+    exc = _sdk_error(429, json_body=body)
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.window is None
+    assert "your MindsHub plan's allowance is used up." in str(err.value)
+
+
+@pytest.mark.parametrize("status,reason,error_type,field", [
+    (429, "window_allowance_exhausted", WindowAllowanceExhaustedError, "window"),
+    (403, "model_not_in_tier", ModelNotInTierError, "required_tier"),
+])
+def test_a_plan_stop_on_a_body_that_is_not_json_still_raises_its_typed_error(
+    status, reason, error_type, field,
+):
+    """The reason header alone names the stop, and the response's body is not
+    readable as JSON, so the field the body would have carried stays unset."""
+    exc = _sdk_error(
+        status, text_body="<html>upstream gateway page</html>",
+        headers={"X-MindsHub-Reason": reason, "Content-Type": "text/html"},
+    )
+    with pytest.raises(error_type) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.reason == reason
+    assert err.value.status_code == status
+    assert getattr(err.value, field) is None
+
+
+@pytest.mark.parametrize("tier,name", [("plus", "Plus"), ("pro", "Pro")])
+def test_a_model_tier_stop_carries_its_required_tier(tier, name):
+    exc = _sdk_error(
+        403,
+        json_body={"error": {"message": "denied", "type": "permission_error",
+                             "code": "model_not_in_tier", "param": "model"},
+                   "required_tier": tier},
+        headers={"X-MindsHub-Reason": "model_not_in_tier"},
+    )
+    assert "required_tier" not in exc.body  # the premise: the SDK dropped the top level
+    with pytest.raises(ModelNotInTierError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert isinstance(err.value, TokenLimitExceeded)
+    assert err.value.reason == "model_not_in_tier"
+    assert err.value.status_code == 403
+    assert err.value.required_tier == tier
+    assert err.value.reset_at is None
+    assert str(err.value) == (
+        f"Server returned 403: your MindsHub plan does not cover this model; "
+        f"it needs {name}. {_TIER_CTA}"
+    )
+
+
+def test_the_anthropic_twin_reads_the_required_tier_too():
+    exc = _anthropic_sdk_error(
+        403,
+        json_body={"type": "error",
+                   "error": {"type": "permission_error", "message": "denied"},
+                   "required_tier": "pro"},
+        headers={"X-MindsHub-Reason": "model_not_in_tier"},
+    )
+    with pytest.raises(ModelNotInTierError) as err:
+        _raise_anthropic(exc, model="claude-sonnet")
+    assert err.value.required_tier == "pro"
+
+
+def test_a_newer_tier_passes_through_unnamed_in_the_copy():
+    exc = _sdk_error(403, json_body={"error": {"code": "model_not_in_tier"},
+                                     "required_tier": "max"})
+    with pytest.raises(ModelNotInTierError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.required_tier == "max"
+    assert "your MindsHub plan does not cover this model." in str(err.value)
+
+
+@pytest.mark.parametrize("raw", ["Pro!", "", 3, None])
+def test_a_required_tier_that_is_not_an_identifier_is_dropped(raw):
+    body = {"error": {"code": "model_not_in_tier"}}
+    if raw is not None:
+        body["required_tier"] = raw
+    exc = _sdk_error(403, json_body=body)
+    with pytest.raises(ModelNotInTierError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.required_tier is None
+
+
+_WINDOW_BALANCE_USE_CTA = (
+    "Turn on balance use at https://console.mindshub.ai/settings/organization/billing?highlight=balance-use "
+    "(and add credits if empty), or wait for it to reset."
+)
+_TIER_BALANCE_USE_CTA = (
+    "Upgrade, or turn on balance use at "
+    "https://console.mindshub.ai/settings/organization/billing?highlight=balance-use (and add credits if empty)."
+)
+
+
+# With balance use off, the plan stops carry `balance_use` and point at the setting.
+
+def test_a_plan_window_stop_with_balance_use_off_points_at_the_setting():
+    exc = _sdk_error(
+        429,
+        json_body={"error": {"code": "window_allowance_exhausted"},
+                   "window": "5h", "balance_use": "off"},
+    )
+    assert "balance_use" not in exc.body  # the premise: the SDK dropped the top level
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use == "off"
+    assert str(err.value) == (
+        f"Server returned 429: your MindsHub plan's 5-hour allowance is used up. "
+        f"{_WINDOW_BALANCE_USE_CTA}"
+    )
+    # Fits the cloud turn's 300-character cap on error text.
+    assert len(f"{type(err.value).__name__}: {err.value}") <= 300
+
+
+def test_a_model_tier_stop_with_balance_use_off_points_at_the_setting():
+    exc = _sdk_error(
+        403,
+        json_body={"error": {"code": "model_not_in_tier"},
+                   "required_tier": "pro", "balance_use": "off"},
+    )
+    with pytest.raises(ModelNotInTierError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use == "off"
+    assert str(err.value) == (
+        f"Server returned 403: your MindsHub plan does not cover this model; "
+        f"it needs Pro. {_TIER_BALANCE_USE_CTA}"
+    )
+    # Fits the cloud turn's 300-character cap on error text.
+    assert len(f"{type(err.value).__name__}: {err.value}") <= 300
+
+
+def test_balance_use_is_read_inside_the_error_envelope():
+    exc = _sdk_error(429, json_body={"error": {"code": "window_allowance_exhausted",
+                                               "balance_use": "off"}})
+    assert exc.body.get("balance_use") == "off"  # the envelope survives the SDK
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use == "off"
+
+
+def test_the_anthropic_twin_reads_balance_use_too():
+    exc = _anthropic_sdk_error(
+        403,
+        json_body={"type": "error",
+                   "error": {"type": "permission_error", "message": "denied",
+                             "balance_use": "off"}},
+        headers={"X-MindsHub-Reason": "model_not_in_tier"},
+    )
+    with pytest.raises(ModelNotInTierError) as err:
+        _raise_anthropic(exc, model="claude-sonnet")
+    assert err.value.balance_use == "off"
+    assert _TIER_BALANCE_USE_CTA in str(err.value)
+
+
+@pytest.mark.parametrize("raw", ["on", "OFF", "", False, ["off"], None])
+def test_a_balance_use_other_than_off_is_ignored(raw):
+    body = {"error": {"code": "window_allowance_exhausted"}}
+    if raw is not None:
+        body["balance_use"] = raw
+    exc = _sdk_error(429, json_body=body)
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use is None
+    assert str(err.value).endswith(_WINDOW_CTA)
+
+
+def test_balance_use_off_on_another_billing_stop_is_not_carried():
+    exc = _sdk_error(402, json_body={"error": {"code": "wallet_empty"}, "balance_use": "off"})
+    with pytest.raises(WalletEmptyError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert not hasattr(err.value, "balance_use")
+    assert str(err.value).endswith(_BILLING_CTA)
+
+
+@pytest.mark.parametrize("code,status", [
+    ("model_not_in_tier", 429),          # the tier stop rides only a 403
+    ("model_not_in_tier", 402),
+    ("window_allowance_exhausted", 403),  # every other stop rides a 402/429
+    ("wallet_empty", 403),
+])
+def test_a_billing_code_on_a_status_the_gate_never_sends_it_on_is_no_stop(code, status):
+    exc = _sdk_error(status, json_body={"error": {"code": code}},
+                     headers={"X-MindsHub-Reason": code})
+    assert mindshub_billing_stop(exc=exc, body=exc.body, status_code=status) is None
+
+
+def test_a_third_party_model_not_in_tier_is_no_stop():
+    """A BYOK endpoint echoing the code must not get the plan card."""
+
+    def handler(request):
+        return httpx.Response(403, json={"error": {"code": "model_not_in_tier"},
+                                         "required_tier": "pro"})
+
+    client = openai.OpenAI(
+        base_url="https://example.com/v1", api_key="k", max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(openai.APIStatusError) as caught:
+        client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+    exc = caught.value
+    assert mindshub_billing_stop(exc=exc, body=exc.body, status_code=403) is None
+    with pytest.raises(Exception) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert not isinstance(err.value, TokenLimitExceeded)
+
+
+@pytest.mark.parametrize("status,code", [
+    (429, "window_allowance_exhausted"),
+    (403, "model_not_in_tier"),
+])
+def test_the_plan_stops_are_never_transient(status, code):
+    assert classify_transient(status, {"code": code}, provider="X") is None
+    assert classify_transient(status, {"error": {"code": code}}, provider="X") is None
+
+
 def test_the_openai_quota_branch_still_raises_plain_token_limit():
     """OpenAI's own `insufficient_quota` is not a gate billing code, so it may
     not claim to name a MindsHub limit."""
@@ -1392,7 +1704,7 @@ async def test_the_midstream_lanes_raise_the_same_type(lane, code, status, cls, 
     assert err.value.reason == code
     assert err.value.status_code is None
     assert err.value.reset_at is None
-    assert str(err.value) == f"{what[:1].upper()}{what[1:]} {_BILLING_CTA}"
+    assert str(err.value) == f"{what[:1].upper()}{what[1:]} {_cta(code)}"
 
 
 @pytest.mark.parametrize("lane", ["chat", "responses"])
@@ -1608,6 +1920,25 @@ def test_the_anthropic_twin_raises_the_same_restriction(carrier):
     _assert_restricted(exc=err.value)
 
 
+@pytest.mark.parametrize("door", ["openai", "anthropic"])
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_a_zdr_refusal_raises_its_own_type(carrier, door):
+    """Zero data retention's 403 names the model and ZDR, never an admin, on both mappers."""
+    denial = _restricted_403(carrier=carrier)
+    error = {**denial.error, "deny_detail": "zdr_restricted"} if "deny_detail" in denial.error else denial.error
+    headers = {**denial.headers, "X-MindsHub-Deny-Detail": "zdr_restricted"} if carrier == "header" else denial.headers
+    with pytest.raises(ZdrRestrictedError) as err:
+        if door == "openai":
+            _raise_for_status_error(_sdk_error(403, json_body={"error": error}, headers=headers), "opus")
+        else:
+            exc = _anthropic_sdk_error(403, json_body={"type": "error", "error": error}, headers=headers)
+            _raise_anthropic(exc, model="opus")
+    assert isinstance(err.value, ModelUnavailableError)
+    assert err.value.code == "zdr_restricted"
+    assert err.value.model == "opus"
+    assert "Zero data retention" in str(err.value) and "admin" not in str(err.value)
+
+
 @pytest.mark.parametrize("host", ["api.mindshub.ai", "mindshub.ai", "api.mdb.ai"])
 def test_every_real_gateway_host_gets_the_restriction(host):
     denial = _restricted_403(carrier="header")
@@ -1697,3 +2028,137 @@ def test_the_anthropic_twin_gives_a_third_party_no_restriction(carrier):
         _raise_anthropic(exc, model="opus")
     assert type(err.value) is ConnectionError
     assert "admin" not in str(err.value).lower()
+
+
+def test_the_budget_stop_sends_the_user_to_budgets_not_to_buy_credits():
+    """Credits do not lift a budget, so its copy never asks for them."""
+    exc = _sdk_error(402, json_body={"error": {"code": "budget_exceeded"}})
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert "Add credits" not in str(err.value)
+    assert "tab=budgets" in str(err.value)
+    assert err.value.reset_at is None
+
+
+_BUDGET_SCOPE_WHAT = [
+    ("org", "your organization's MindsHub spending budget is used up.", _BUDGET_CTA),
+    ("workspace", "this workspace's MindsHub spending budget is used up.", _SCOPED_BUDGET_CTA),
+    ("api_key", "this API key's MindsHub spending budget is used up.", _SCOPED_BUDGET_CTA),
+]
+
+
+@pytest.mark.parametrize("scope,what,cta", _BUDGET_SCOPE_WHAT)
+@pytest.mark.parametrize("carrier", ["header", "envelope"])
+def test_a_budget_stop_names_the_scope_the_gateway_sent(scope, what, cta, carrier):
+    """The scope rides the X-MindsHub-Budget-Scope header and `error.budget_scope`; either is enough."""
+    error = {"code": "budget_exceeded"}
+    if carrier == "envelope":
+        error["budget_scope"] = scope
+    headers = {"X-MindsHub-Budget-Scope": scope} if carrier == "header" else None
+    exc = _sdk_error(402, json_body={"error": error}, headers=headers)
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.budget_scope == scope
+    assert str(err.value) == f"Server returned 402: {what} {cta}"
+
+
+def test_a_budget_stop_reads_the_scope_in_the_anthropic_dialect():
+    exc = _anthropic_sdk_error(
+        402, json_body={"type": "error", "error": {"code": "budget_exceeded", "budget_scope": "workspace"}},
+    )
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_anthropic(exc, model="claude-sonnet")
+    assert err.value.budget_scope == "workspace"
+    assert "this workspace's MindsHub spending budget" in str(err.value)
+
+
+@pytest.mark.parametrize("scope,owner", [
+    ("team", "your team's"), ("user", "your"), ("all_members", "your"),
+])
+def test_team_and_member_budgets_are_named_with_their_period(scope, owner):
+    exc = _sdk_error(402, json_body={"error": {"code": "budget_exceeded"}},
+                     headers={"X-MindsHub-Budget-Scope": scope, "X-MindsHub-Budget-Period": "month"})
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.budget_scope == scope
+    assert err.value.budget_period == "month"
+    assert str(err.value) == f"Server returned 402: {owner} monthly MindsHub spending budget is used up. {_SCOPED_BUDGET_CTA}"
+
+
+@pytest.mark.parametrize("period,adjective", [("day", "daily"), ("month", "monthly"), ("year", "yearly")])
+@pytest.mark.parametrize("carrier", ["header", "envelope"])
+def test_a_budget_stop_names_the_period_the_gateway_sent(period, adjective, carrier):
+    error = {"code": "budget_exceeded", "budget_scope": "org"}
+    if carrier == "envelope":
+        error["budget_period"] = period
+    headers = {"X-MindsHub-Budget-Period": period} if carrier == "header" else None
+    exc = _sdk_error(402, json_body={"error": error}, headers=headers)
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.budget_period == period
+    assert str(err.value) == (
+        f"Server returned 402: your organization's {adjective} MindsHub spending budget is used up. {_BUDGET_CTA}"
+    )
+
+
+@pytest.mark.parametrize("period", ["week", "Day", "", 3])
+def test_an_unknown_budget_period_is_dropped(period):
+    exc = _sdk_error(402, json_body={"error": {"code": "budget_exceeded", "budget_period": period}})
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.budget_period is None
+    assert "a MindsHub spending budget is used up." in str(err.value)
+
+
+@pytest.mark.parametrize("carrier", ["header", "envelope"])
+def test_a_per_model_budget_stop_names_its_model(carrier):
+    error = {"code": "budget_exceeded", "budget_scope": "workspace", "budget_period": "day"}
+    body = {"error": error}
+    if carrier == "envelope":
+        error["budget_model"] = "haiku-4-5"
+    headers = {"X-MindsHub-Budget-Model": "haiku-4-5"} if carrier == "header" else None
+    exc = _sdk_error(402, json_body=body, headers=headers)
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_for_status_error(exc, "haiku")
+    assert err.value.budget_model == "haiku-4-5"
+    assert str(err.value) == (
+        "Server returned 402: this workspace's daily MindsHub spending budget for haiku-4-5 is used up. "
+        f"{_SCOPED_BUDGET_CTA}"
+    )
+
+
+@pytest.mark.parametrize("model", ["bad model", "", 3, "x" * 129])
+def test_a_malformed_budget_model_is_dropped(model):
+    exc = _sdk_error(402, json_body={"error": {"code": "budget_exceeded", "budget_model": model}})
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.budget_model is None
+    assert "a MindsHub spending budget is used up." in str(err.value)
+
+
+def test_an_unnamed_scope_still_names_the_period():
+    exc = _sdk_error(402, json_body={"error": {"code": "budget_exceeded"}},
+                     headers={"X-MindsHub-Budget-Period": "day"})
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert "a daily MindsHub spending budget is used up." in str(err.value)
+    assert _SCOPED_BUDGET_CTA in str(err.value)
+
+
+@pytest.mark.parametrize("scope", ["guild", "project"])
+def test_a_newer_budget_scope_is_kept_but_worded_neutrally(scope):
+    exc = _sdk_error(402, json_body={"error": {"code": "budget_exceeded"}},
+                     headers={"X-MindsHub-Budget-Scope": scope})
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.budget_scope == scope
+    assert "a MindsHub spending budget is used up." in str(err.value)
+
+
+@pytest.mark.parametrize("scope", ["Workspace", "x" * 33, "work space", "<b>"])
+def test_a_budget_scope_that_is_not_a_short_identifier_is_dropped(scope):
+    exc = _sdk_error(402, json_body={"error": {"code": "budget_exceeded", "budget_scope": scope}})
+    with pytest.raises(BudgetExceededError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.budget_scope is None
+    assert "a MindsHub spending budget is used up." in str(err.value)

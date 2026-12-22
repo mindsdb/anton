@@ -4,6 +4,7 @@ from pathlib import Path
 
 from pydantic import PrivateAttr, ValidationInfo, field_validator, model_validator
 
+from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.settings import CoreSettings
 
 
@@ -92,6 +93,14 @@ class AntonSettings(CoreSettings):
     router_provider: str | None = None
     router_model: str | None = None
 
+    # Image role (ENG-4024) — the model the `generate_image` tool and the
+    # scratchpad's `generate_image()` ask for (ANTON_IMAGE_MODEL). It has no
+    # provider of its own: images go to the OpenAI images API on the endpoint
+    # and key of a role already on MindsHub or OpenAI. Unset resolves per call:
+    # on MindsHub, the alias its catalogue marks `default_for: ["image"]`; else
+    # `anton.core.llm.images.DEFAULT_IMAGE_MODEL`.
+    image_model: str | None = None
+
     max_tokens: int = 8192  # max output tokens per LLM call
 
     anthropic_api_key: str | None = None
@@ -106,6 +115,9 @@ class AntonSettings(CoreSettings):
     # (Exa or Brave) or Keenable, which works without a key; web_fetch always falls back to stdlib HTTP.
     web_search_enabled: bool = True
     web_fetch_enabled: bool = True
+    # False: the agent answers from the connected data only — see
+    # ChatSessionConfig.internet_research_enabled.
+    internet_research_enabled: bool = True
 
     # Case 3 fallback — only consulted when the LLM provider lacks native web
     # search and the user is on a generic OpenAI-compatible endpoint.
@@ -156,16 +168,25 @@ class AntonSettings(CoreSettings):
     # inline instead of stopping to ask. False = cautious ask-first discipline.
     act_first: bool = True
 
+    # Proactive mode (ENG-5349): after real work, end with one short offer of
+    # the obvious next step, and steer a new person toward making something.
+    # Off here (standalone anton, benchmarks); cowork-server turns it on.
+    proactive_mode: bool = False
+
     # False drops the DIRECT REPORTS path from the prompts and tool texts, so
     # every web artifact goes through `generate_artifact`.
     direct_reports: bool = True
+
+    # True sends the lean system prompt and short tool descriptions: general
+    # guidance cut to a short header, the artifact sections and every tool kept.
+    lean_prompt: bool = False
 
     disable_autoupdates: bool = False
 
     terms_consent: bool = False
     first_run_done: bool = False
 
-    # Analytics — anonymous usage events (set ANTON_ANALYTICS_ENABLED=false to opt out)
+    # Set ANTON_ANALYTICS_ENABLED=false to stop the agent's usage events.
     analytics_enabled: bool = True
     analytics_url: str = "https://x6nik28qi6.execute-api.us-east-2.amazonaws.com/default/zoomInfoCollector"
 
@@ -187,6 +208,11 @@ class AntonSettings(CoreSettings):
     # "" to disable the direct sink.
     posthog_host: str = "https://us.i.posthog.com"
     posthog_key: str = "phc_ypFMKbvAwRsLuDCToox2AkEg5wx6ReBfkyi3kX2zw6VK"
+
+    # Names the deployment that sent an event (`prod`, `staging`, `dev`, ...).
+    # Set by the host that knows it; empty wherever none does, such as the CLI,
+    # so empty means "unknown", never "prod".
+    deployment_env: str = ""
 
     # Minds datasource integration
     minds_api_key: str | None = None
@@ -216,7 +242,21 @@ class AntonSettings(CoreSettings):
         return v
 
     def model_post_init(self, __context) -> None:
-        """Derive openai vars from minds credentials when appropriate."""
+        """Derive openai vars from minds credentials when appropriate, move MindsHub URLs to https, then the decisions model."""
+        self._derive_openai_from_minds()
+        # Both URLs move together, because _resolve_openai_compatible_flavor
+        # (anton/core/llm/client.py) compares openai_base_url with minds_url,
+        # scheme included.
+        if self.minds_url:
+            self.minds_url = mindshub_url_over_https(url=self.minds_url)
+        if self.openai_base_url:
+            self.openai_base_url = mindshub_url_over_https(url=self.openai_base_url)
+        if self.decisions_model is None:
+            from anton.core.llm.jev import default_decisions_model
+
+            self.decisions_model = default_decisions_model(self)
+
+    def _derive_openai_from_minds(self) -> None:
         if (
             self.minds_api_key
             and not self.openai_api_key

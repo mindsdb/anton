@@ -80,6 +80,7 @@ from anton.utils.prompt import (
 from anton.minds_client import (
     normalize_minds_url,
     describe_minds_connection_error,
+    describe_minds_request_failure,
     list_minds,
     list_datasources,
     resolve_and_probe,
@@ -507,6 +508,7 @@ async def _handle_publish(
         ArtifactOwnedByOtherUserError,
         ArtifactShareOrgRequiredError,
         publish,
+        published_artifact_name,
     )
 
     console.print()
@@ -722,6 +724,7 @@ async def _handle_publish(
 
     # 3. Resolve where .published.json lives (unified convention) + read prev.
     _t, published_dir, published_key, _fs = resolve_publish_target(target, [artifacts_root])
+    link_title = published_artifact_name(published_dir, published_key, [artifacts_root])
     published_json = published_dir / ".published.json"
     published_map = {}
     try:
@@ -789,6 +792,8 @@ async def _handle_publish(
                 pwd_version=pwd_version,
                 access_version=access_version,
                 previous_access=prev,
+                title=link_title,
+                multi_file=getattr(settings, "multi_file_artifacts", False) is True,
             )
         except Exception as e:
             import urllib.error
@@ -802,6 +807,8 @@ async def _handle_publish(
             elif isinstance(e, ArtifactShareOrgRequiredError):
                 console.print(f"  [anton.error]Publish failed: {escape(e.reason)}[/]")
             elif isinstance(e, urllib.error.HTTPError) and e.code == 401:
+                failure = describe_minds_request_failure(e) or str(e)
+                console.print(f"  [anton.error]Publish failed: {escape(failure)}[/]")
                 rejected = settings.minds_api_key
                 settings.minds_api_key = None
                 # Clear it where it is WRITTEN — but only if the global vault is
@@ -832,7 +839,8 @@ async def _handle_publish(
                         "ANTON_MINDS_API_KEY.[/]"
                     )
             else:
-                console.print(f"  [anton.error]Publish failed: {escape(str(e))}[/]")
+                failure = describe_minds_request_failure(e) or str(e)
+                console.print(f"  [anton.error]Publish failed: {escape(failure)}[/]")
             console.print()
             return
 
@@ -920,7 +928,8 @@ async def _handle_unpublish(
                 ssl_verify=settings.minds_ssl_verify,
             )
         except Exception as e:
-            console.print(f"  [anton.error]Failed to list reports: {e}[/]")
+            failure = describe_minds_request_failure(e) or str(e)
+            console.print(f"  [anton.error]Failed to list reports: {escape(failure)}[/]")
             console.print()
             return
 
@@ -992,7 +1001,8 @@ async def _handle_unpublish(
                 ssl_verify=settings.minds_ssl_verify,
             )
         except Exception as e:
-            console.print(f"  [anton.error]Failed to remove: {e}[/]")
+            failure = describe_minds_request_failure(e) or str(e)
+            console.print(f"  [anton.error]Failed to remove: {escape(failure)}[/]")
             console.print()
             return
 
@@ -1565,7 +1575,7 @@ async def _chat_loop(
 
     session = ChatSession(ChatSessionConfig(
         llm_client=state["llm_client"],
-        runtime_factory=get_runtime_factory(settings, cancel_ends_turn=False),
+        runtime_factory=get_runtime_factory(settings, cancel_ends_turn=False, inherit_server_env=True),
         settings=settings,
         self_awareness=self_awareness,
         cortex=cortex,
@@ -1594,10 +1604,12 @@ async def _chat_loop(
         tool_messages=True,
         proactive_dashboards=settings.proactive_dashboards,
         act_first=settings.act_first,
+        proactive_mode=settings.proactive_mode,
         output_dir=settings.artifacts_dir,
         tools=list(DEFAULT_SESSION_TOOLS),
         web_search_enabled=settings.web_search_enabled,
         web_fetch_enabled=settings.web_fetch_enabled,
+        internet_research_enabled=settings.internet_research_enabled,
     ))
 
     # Handle --resume flag at startup

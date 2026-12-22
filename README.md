@@ -204,19 +204,18 @@ We really enjoyed the show *Silicon Valley*. Gilfoyle's AI — Son of Anton — 
 ---
 
 ## Analytics
-Anton collects anonymous usage events (e.g. session started, first query) to help us understand how the product is used. No personal data or query content is sent.
 
-To disable analytics, set the environment variable:
+Anton sends usage events with an installation ID. When you're signed in to MindsHub Cowork, completed turns also carry your account and organization IDs, so MindsDB can tie them to your account. Agent events omit messages and file contents. Browser events omit page text and visited URLs. Datasource and model names are sent as supplied, so an address or file path used as a name can appear in an event.
+
+To turn off CLI usage events, run this in your shell before starting Anton:
 
 ```bash
 export ANTON_ANALYTICS_ENABLED=false
 ```
 
-Or add it to your workspace config (`.anton/.env`):
+If you use a config file, the CLI reads `.anton/.env` from the directory where you launch it, even with `--folder`. Global files can override it at startup. See the [configuration order](docs/docs/configure/env-vars.md#the-env-loading-chain).
 
-```
-ANTON_ANALYTICS_ENABLED=false
-```
+In Cowork desktop, turn off agent usage events in Settings and restart the app. The desktop app continues sending its own analytics.
 
 ---
 
@@ -243,9 +242,24 @@ The same host supplies `learned_memory_scope` as `personal`, `shared`, `off` or 
 
 These are in-process session inputs. The cloud-turn wire does not transport deployment identity or learned-memory scope.
 
+## The shared browser
+
+A host gives a session the `browser` tool by passing `ChatSessionConfig.browser`, a `BrowserConfig` from `anton.core.browser.config`. Nothing else turns it on: no setting, environment variable or `.env` line gives a session a browser. It takes one of two forms:
+
+- **A browser router**, for cloud turns: an `https` base URL with no credential. The cloud turn reads it from the turn request's `params.browser` block (`{base_url, profile, project?}`), and the tool calls the router with the turn's own key.
+- **The Cowork desktop app's own browser**: exactly `http://127.0.0.1:<port>` and the app's per-launch key, built by the host in its own process. It never travels in a turn request, and its client ignores system proxies.
+
+The tool reads pages as numbered elements and acts on them by number. The person shares the browser: they hand it back after a hand-over with Done in the browser, or, when the hand-over names what it waits for (`wait_for`: one checkbox, toggle or text field, or the page changing after a human check), a host that watches for it and says so in its answer (`watching`) hands it back by itself once that's done. A step that commits something (submit, buy, send, delete, grant access) waits for the person's Approve on a card. On the router, the browser itself holds those steps and anton shows the card when it answers `approval_required`; a click by position runs at once there unless it lands on a commit control, which holds as that control's click. On the desktop, anton shows the card before it sends the step, and a click by position first shows an "Allow clicks by position on this page" card, once per page address, which then covers every click by position on that page, except on an OAuth authorization or consent page, where every click waits for Approve as a commit step on both hosts. The desktop app's own browser runs on the person's machine, so it needs no browser server; it picks its steps the same way as the router's.
+
+A decision model picks the browser's steps: Jev on the session's MindsHub connection, for either form, or a decision model of the host's own, which wins. A host running the turn in its own process passes it as `BrowserConfig.decisions` (a `DecisionsTarget`: the endpoint's full URL, its key and its model name); like the launch key, it stays in the host's process and never travels in a turn request. For a turn it hands to a cloud pod, the host passes `BrowserConfig.decisions_proxy` instead (a `DecisionsProxy`: the full URL of a route of the host's own and the model name, no key), which the turn request carries: the tool posts each decision there with the session's MindsHub credential, the turn key, and the host forwards it to its decision model with the key it keeps. Without any, the model picks every step.
+
+`tests/fixtures/browser_contract/` pins the HTTP contract both hosts serve, including the commit list both read; each host's tests keep a copy. Its README explains the format.
+
 ## Shared live-app slots
 
 Hosts that enable live apps can set `ANTON_LIVE_APPS_PER_PERSON` from zero through their configured slot count. Empty uses the slot count; zero refuses launches and leaves running apps alone. At the cap, or when every slot is full, the person chooses one of their own apps to replace. Cancel, Skip and unanswered cards leave the apps running.
+
+A launch sends a connection's `DS_*` values only when the slot would take them, and names every connection it leaves out, with the reason and never a value. A slot refuses the whole launch for a name that isn't `DS_<ENGINE>_<NAME>__<FIELD>` in A-Z, 0-9 and `_`, a value over 16 KiB or holding a NUL or a lone surrogate, a `name=value` of 128 KiB or more, an env over 128 names or 1 MiB, or more than 32 connections. anton checks each connection against those limits in declared order, in time linear in the names' length, so a connection that would break one is left out and the others still go. It also leaves out a connection whose `DS_*` names share a namespace with an earlier one's, so two connections' values never mix. That covers one prefix, such as `postgres/prod_db` after `postgres/prod-db`, and one prefix inside another's namespace, such as `postgres/prod--db` (`DS_POSTGRES_PROD__DB`) after `postgres/prod`. A connection declared twice is sent or named once.
 
 `LiveAppHost` must implement a deployment-wide `launch_lock`, plus `slots_full` and `slots_available` hooks for durable notices. The lock must coordinate every server worker. Approval cards wait outside it; final ownership checks, slot changes and launch recording happen inside it. A notice invites refused people to try again and reserves no capacity.
 
@@ -259,6 +273,12 @@ export ANTON_MODEL_CALL_IDLE_TIMEOUT_S=600
 ```
 
 While a model call is silent, hosts can show that the turn is still working. `ChatSession.model_calls` is `None` before the first turn. Its `snapshot()` returns the oldest call waiting on the model, or `None` when nothing is waiting, a question is open, or the turn has ended. The cloud turn entrypoint uses it: when a call is waiting and nothing else has gone out for 20 seconds, it writes a progress line with phase `model_wait`, such as "Waiting for the model (2m 40s)". A hung tool or cell reports no wait, so it still goes quiet and the host's idle limits still end it.
+
+## Artifacts a turn touched
+
+`ChatSession.artifacts_touched` names the artifact folders the current turn created or updated through its artifact tools, or edited from a scratchpad cell. Anton finds a cell's edits by reading every artifact folder's files just before and just after the cell, on a worker thread, so a slow mount does not hold up the turn. A process a cell starts that writes into an artifact after the cell returns goes unlisted. An entry in the artifacts folder that one of those reads cannot stat is skipped, so the cell still runs, and `ChatSession.artifacts_touched_complete` turns false for the rest of the turn. When the artifacts folder itself cannot be read, that read counts as empty: the cell still runs, without lint, live-app relaunch or edit tracking for that cell, and `ChatSession.artifacts_touched_complete` turns false. An artifact is named by its folder, even when its `metadata.json` holds an older `slug`, so every write goes back to the folder it was read from.
+
+The cloud turn entrypoint sends the list as `artifacts_touched` on `turn_completed`. It leaves the key out when the record is incomplete or would name more than 1,000 folders, and the host then reads the whole artifacts folder. `anton/cloud_turn/contract.py` holds the key and the cap.
 
 ## Cloud turn skills
 
@@ -281,6 +301,41 @@ Each turn writes its skills into a fresh folder in the system temp dir, outside 
 | `ALWAYS_ON_OMITTED_MAX_NAMES` | 20 names on the closing line | The rest are counted as "and N more". |
 
 A request with no `skills` block at all stages no skills, with one rollout fallback. On a pod whose controller mounts the organization's whole skills tree and names it in `ANTON_CLOUD_SKILLS_ROOT`, such a request reads that mount instead, and the pod logs a warning. The mount holds every member's skills, so a request that carries a block never reads it.
+
+## Write-check card budget
+
+The write check asks the person to approve a cell before it changes a database, a listed endpoint or an existing file. A card on a cell that writes nothing costs a click, or an unattended answer the whole card timeout, so the check is measured both ways: what it catches and what it asks about for no reason.
+
+With write approval enabled under `all`, a chat cell that runs code the check can't read gets the "This step can't be checked" card. The check can read an eligible Python script that the same step saves or binds from a literal and runs. The check reads its text, and a local pad runs only that text (`CellWrites.run_code`). A Python subprocess runs the file through a prelude, which stops the run unless the file holds that text, in a folder the check read, and the script's own folder is the one it read. Unlike a file run, `__file__` and `__cached__` are unset, `__loader__` is `BuiltinImporter`, a traceback starts with a `<string>` frame, and `sys.path[0]` is the script's own folder, as in a file run. A direct, one-argument `runpy.run_path(path)` on a supported saved Python file runs the checked text in a fresh module namespace inside the pad and returns its globals. An eligible print-only script runs without a card.
+
+The step stays unchecked when:
+
+- the text isn't one literal the step saved or bound before the run;
+- an earlier step ran unread code, or a script as written;
+- a cell rebinds what the run calls, such as `subprocess.run`, `sys` or `exec`, or sets `PATH` for a bare `python`;
+- the run passes more words, `env=` or `shell=`;
+- the path lies in a temp folder or is picked at run time, or it or `cwd=` is a link;
+- the step runs or reads a saved file, and a cell calls `os.chdir` or sets a start-up setting such as `PYTHONPATH`;
+- the script defines a class, names `chdir`, writes to its own file, writes a path the check can't place, imports `multiprocessing` or `concurrent.futures`, or uses a dynamic import the check can't resolve;
+- `exec()` gets a namespace other than `globals()` or a dict literal with string keys.
+
+A shell file such as `bash run.sh` stays unchecked because the checker cannot read its contents. A direct call or callback can also stay unchecked when an earlier unread `exec` could have replaced the function. The check retains its usual limits for dynamic Python behavior. Under `write_approval_unchecked: all`, an unchecked step runs as written on Approve.
+
+With write approval on (`ANTON_WRITE_APPROVAL`, off by default), the page builder (`generate_artifact`) never shows a write card. Its cells go through the same check, but where the check would show a card, the builder's cell doesn't run: the builder gets a "Not run:" result, and no card appears. A builder cell the check lets run still runs, as a chat cell would: one that `write_approval_unchecked` frees, and a change the check doesn't hold, such as an append or a new file. The builder works from the data it could read and the data the chat already has, and its result names each step it skipped. Whatever the setting, the builder never resets or removes a scratchpad: it works in the chat's scratchpads, and a reset would clear the chat's variables and the earlier cells the check reads. A cell the chat agent runs keeps its card.
+
+`scripts/write_check_replay.py` replays `tests/fixtures/write_check_replay_corpus.yaml` through one anton tree's write check, cell by cell with each chat's earlier cells. The corpus holds about 130 synthetic analysis chats. They mix pandas, SQL reads, helper modules, restarts between turns, page builds and real writes, and each cell is labeled by hand. Each must-hold cell is paired with must-stay-free cells that share its `pair` id. The replay prints cards per 100 cells and per 100 questions by kind, real writes carded, cards on cells that write nothing, each pair's result, and the causes the cards name. It takes a few seconds:
+
+```bash
+uv run python -I scripts/write_check_replay.py                         # this tree
+uv run python -I scripts/write_check_replay.py --tree /path/to/other/anton --commit <sha> --out other.json
+uv run python -I scripts/write_check_replay.py --tree . --compare other.json   # exit 1 on a lost hold or more noise
+```
+
+It runs any anton commit's write check, the older `earlier_code=` form included. It exits 2 when it refuses to score: Python imported the check from anywhere but `--tree`, it can't import one there, or `--compare` got a scorecard of another corpus. A failed `--compare` exits 1. `--accept <yaml>` maps cells that write nothing and may newly ask to the reason each must, under `no_write_cards`; `--compare` doesn't count those cards against the base. A lost real-write card can't be accepted. A check that raises counts as a card, as it does in a session. `--code-root` passes the project folder as a local pad's `code_root` on a tree that takes it. A tree whose check takes `swaps` gets it, as a local pad runs the code the check hands it.
+
+Every cell has an `id`, its key in scorecards and the budget: the chat's code and a number. A new cell takes its chat's next free number, so no other key moves.
+
+`tests/test_write_check_replay.py` holds this tree to `tests/fixtures/write_check_replay_budget.yaml`. Its lists are exact: the real writes carded on a rule of their own, those carded only by the "can't be checked" card, the known misses, the cells that write nothing but get a card, and the broken pairs. The test fails when the scorecard differs from any list in either direction, and names the cells. So a change that frees five cells and cards five others fails too. A change that frees cells or starts catching a write updates the lists. A change that adds cards says in its PR which cells gained one and why each must ask, and a change that narrows the "can't be checked" card says what holds each write it frees.
 
 ---
 
@@ -415,7 +470,18 @@ Every push to `staging` publishes a **release candidate** through [`.github/work
 
 ### Running the test suite
 
-CI runs four unit-test shards on separate runners while stub E2E runs alongside them. Each shard collects the full unit suite, then selects whole files using a stable hash of their repository-relative paths. Separate checkouts keep the shared scratchpad workspaces isolated. The `run-tests` check requires every shard, stub E2E and the Windows installer tests to succeed; failed or skipped jobs cannot pass the gate. Test durations are printed for the slowest 20 cases.
+Two jobs run the cases that the Linux shards skip, and a skipped case fails either job. The `native-browser` job runs on macOS: it runs the HTML lint tests with a pinned Electron binary, the launcher's refusal on a host without Landlock, and the cases that need a file system that ignores letter case. The `sandbox-packages` job installs the `scratchpad` and `app-backend` dependency groups and LibreOffice, then runs the tests that need them.
+
+Three test files call live providers, and each skips its cases when its key is missing:
+
+- `tests/test_verifier_verdict_live.py` and `tests/test_finish_authorization_live.py` run in the [verifier eval workflow](.github/workflows/verifier-eval.yml) with the repository's `MINDSHUB_API_KEY`. They run on pull requests that change the verifier, the finish-authorization check, or either eval.
+- `tests/test_web_tools_live.py` runs by hand. CI holds no Anthropic, Exa, or Brave key. Its one OpenAI key, `ANTON_OPENAI_API_KEY`, goes only to the release workflow's live E2E run. That run gates publishing, so a web-search outage there would block a release, and a pull-request workflow would hand the key to code from pull requests. Run the file with `uv run --locked --group dev pytest tests/test_web_tools_live.py -v -rs` before you change a provider's web-tool wire format. Each class runs when its key is set in the environment or the repository-root `.env`: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `EXA_API_KEY`, or `BRAVE_API_KEY`. `TestMindsPassthroughLive` stays skipped until the mdb.ai passthrough agent translates web tools, as its skip mark says. `TestWebFetchLive` needs no key and runs in the unit shards.
+
+CI runs four unit-test shards on separate runners while stub E2E runs alongside them. Each shard collects the full unit suite, then selects whole files using a stable hash of their repository-relative paths. Separate checkouts keep the shared scratchpad workspaces isolated. The `run-tests` check requires every shard, stub E2E, the `sandbox-packages` job, the `native-browser` job, and the Windows installer tests to succeed; failed or skipped jobs cannot pass the gate. Test durations are printed for the slowest 20 cases.
+
+The [PR workflow](.github/workflows/pr-tests.yml) starts a fresh suite when a PR into `staging` or `main` opens, reopens, or receives a commit. A new revision cancels older PR tests. The older commit then shows failed `run-tests` checks whose errors name the cancellation. Dependency labels and scratchpad image builds use their own workflows.
+
+On a same-repository `staging` to `main` promotion, the check can link to the complete passing [staging suite](.github/workflows/publish-staging.yml) for the same Git tree and runner classes. CI waits up to six minutes while a matching staging test group is queued or running. A group that is still incomplete after six minutes falls back to a fresh run against the PR merge commit. The fresh run starts at once if no staging run matches, if a selected staging test job failed or was canceled, if the merge tree changed, or if the PR comes from a fork. It also starts two minutes into the wait if the matching staging run has created no jobs yet, because an earlier staging run still holds the queue. The PR also runs fresh tests when the staging tests started more than seven days ago. A release, publish, or image job that fails or is canceled after the selected staging tests passed does not void them. Each selected test job must still pass.
 
 Without shard options, pytest still runs the full selected suite. To reproduce one CI shard:
 
@@ -427,11 +493,11 @@ Run indices 0 through 3 in separate checkouts to reproduce all shards concurrent
 
 ### Editing CI / workflows
 
-Anything under [`.github/`](.github/) is owned by `@mindsdb/devops` via [CODEOWNERS](.github/CODEOWNERS). PRs touching workflows, actions, or release configuration require their review before merge.
+Anything under [`.github/`](.github/) is owned by `@mindsdb/infrastructure` through an organization ruleset. PRs touching workflows, actions, or release configuration require their review before merge.
 
 ### Hotfixes / out-of-band releases
 
-If you genuinely need to release outside the normal flow (e.g. an admin hotfix), coordinate with `@mindsdb/devops` to bypass the tag ruleset. The e2e workflow's version-match guard will still verify the release tag matches `anton.__version__` and fail loudly on mismatch.
+If you genuinely need to release outside the normal flow (e.g. an admin hotfix), coordinate with `@mindsdb/infrastructure` to bypass the tag ruleset. The e2e workflow's version-match guard will still verify the release tag matches `anton.__version__` and fail loudly on mismatch.
 
 ## Diagnostics
 

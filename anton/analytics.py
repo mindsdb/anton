@@ -1,9 +1,9 @@
 """Fire-and-forget analytics events.
 
-Every call spawns a daemon thread that issues a single GET request to the
-configured analytics URL.  The request carries the action name, a timestamp,
-an anonymous machine fingerprint, and whatever the caller passes as
-``extra`` query parameters.  No conversation content, ever.
+Each event carries its name, a timestamp, an installation ID, and any
+action-specific measurements supplied by the caller. Events omit message
+text, tool output, and file contents. Browser events omit page text and
+visited URLs.
 
 Where these events actually land
 ================================
@@ -34,36 +34,26 @@ Consequences worth knowing before adding a caller:
 * **Choose the sink deliberately.**  A new event left on the collector path
   arrives with its properties stripped unless they are the five above, and
   does not arrive at all unless its name carries one of the two prefixes.
-* **``distinct_id`` is the ``aid`` fingerprint on both paths, so these events
-  are per-INSTALL, not per-user** — with one exception.  A PostHog-routed
-  event that carries a non-empty ``user_id`` (today only ``turn_completed``,
-  when the host supplied the account; ENG-2121) is keyed on that instead: the
-  Keycloak ``sub`` that the console, the desktop renderer's PostHog client and
-  the billing mirror all key on, so the turn joins the person who signed up
-  and paid.  Every other event, and a turn whose host did not say who the user
-  is, stays per-install and needs the ``conversation_id`` -> Langfuse -> user
-  hop for per-user questions.
-* PostHog additionally enriches server-side with IP and GeoIP.
+* The desktop app includes the agent's installation ID (``aid``) in its own
+  identified events. MindsDB can therefore link events with the same
+  installation ID to the signed-in account.
+* IP and GeoIP enrichment depend on PostHog's server-side settings.
 
 Identifier policy
 =================
 
-Events were originally fingerprint-only.  ``turn_completed`` (the per-turn
-cost event) also sends an opaque **join key** — ``conversation_id``, the same
-value emitted as ``Langfuse-Session-Id`` — so a turn's cost can be tied to
-its trace when investigating a runaway.  The id carries no personal data on
-its own; resolving it to a person requires Langfuse access, and Langfuse
-already holds the full conversation content for the same session, so this
-adds no disclosure that path doesn't already have.
+A ``turn_completed`` event carries the conversation ID also used as the
+``Langfuse-Session-Id`` trace header, which links the turn to its trace.
+When the host supplies them, the event also carries the user's account ID
+(``user_id``, the Keycloak ``sub``) and active ``organization_id``.
+``_posthog_body`` uses a valid account ID as the event's ``distinct_id``,
+linking it to the account's existing PostHog person record. Otherwise the
+installation ID supplies the ``distinct_id``.
 
-``turn_completed`` also carries the **account key** when the host knows it
-(ENG-2121): ``user_id`` (the Keycloak ``sub``) and ``organization_id``, both
-opaque UUIDs, validated as such before they get here.  They add no disclosure
-PostHog lacks: the same ``sub`` is already the ``distinct_id`` of every
-identified event in project 424726.
-
-Still never sent, by any caller: message text, prompts, tool output, file
-paths, credentials, hostnames, or email addresses.
+Datasource and model names are sent as supplied. An unrecognized response
+to the CLI's "Connect to" prompt becomes the datasource engine on the
+connection-attempt event, even if it is a URL. A model name can likewise
+contain a local file path.
 
 Guarantees:
   • Never blocks the caller.
@@ -75,23 +65,13 @@ Guarantees:
 Machine fingerprint
 ===================
 
-Each event includes an ``aid`` (Anton Installation ID) — a deterministic
-SHA-256 hash of the machine's MAC address (``uuid.getnode()``).  This is:
+``get_installation_id`` normally computes ``aid`` from the machine's MAC
+address (``uuid.getnode()``) using unsalted SHA-256 truncated to 16 hex
+characters. The raw MAC stays on the device. The installation ID stays
+stable while the adapter address stays the same.
 
-  • **Anonymous**: the hash is one-way; the raw MAC never leaves the
-    device.  No hostname, no platform, no PII.
-  • **Stateless**: no file on normal machines — computed from the MAC.
-  • **Stable**: changes only if the primary network adapter changes.
-
-Fallback for Docker / containers: if Python can't find a real MAC
-(detected via the multicast bit), a random UUID is persisted to
-``~/.anton/.installation_id`` so it stays stable across restarts.
-File I/O only happens in this edge case — normal desktops never
-touch disk.
-
-The ``aid`` is truncated to 16 hex characters (~64 bits of entropy) —
-enough to be collision-free across millions of installations, short
-enough to be a readable query parameter.
+If Python returns a generated node ID, Anton saves a random 16-character
+ID to ``~/.anton/.installation_id`` and reuses it across restarts.
 """
 
 from __future__ import annotations
@@ -170,17 +150,17 @@ _pending_lock = threading.Lock()
 #
 #   turn_completed   ended_by, verification_skipped ("true" when the turn
 #                    completed without a verifier verdict — denied, latched,
-#                    or skipped for a page out of repair cells,
+#                    skipped for a page out of repair cells, or ended on the
+#                    single-action fast path,
 #                    ENG-1632 — so honest-stop denominators can exclude it),
 #                    tokens_total, input_tokens, output_tokens,
 #                    cache_read_tokens, cache_creation_tokens, llm_calls,
 #                    rounds, continuations, peak_context_tokens, duration_ms,
 #                    {planning,coding,router}_{model,tokens,calls},
 #                    unknown_{tokens,calls}, llm_provider, endpoint_class,
-#                    error_type, grace_granted + grace_tokens ("", "round",
-#                    "ceiling", or "ceiling,round" — the one-time round-cap /
-#                    spend-ceiling extensions granted this turn, and the
-#                    ceiling one's size), limit_continues (times the user
+#                    error_type, grace_granted + grace_tokens ("" or "ceiling":
+#                    the one-time spend-ceiling extension granted this turn,
+#                    and its size), limit_continues (times the user
 #                    answered "Keep going" at the spend ceiling or round
 #                    cap), limit_message_continues (times the turn's own
 #                    message carried it past one of those limits without
@@ -190,7 +170,8 @@ _pending_lock = threading.Lock()
 #                    latched_{hard,truncated,denied,mixed} for a turn that made
 #                    no call because an earlier one latched, out_of_repairs
 #                    for a turn that skipped it for a page out of repair
-#                    cells, plus the
+#                    cells, fast_path_single_action_round for a clean turn of
+#                    one substantive round that skipped it, plus the
 #                    content-free exception type; "" on verified turns; ENG-1858),
 #                    harness, surface (desktop / web / cli — WHERE
 #                    the user was, "" when the host did not say; ENG-1945),
@@ -268,6 +249,33 @@ _pending_lock = threading.Lock()
 #                    value as a pre-ENG-2243 build, never as "no parent".
 #                    (anton/core/session.py::_emit_tool_completed)
 #
+#   browser_jev_step jev_action, p_action, ms: one step Jev took in `run`
+#                    when browser_jev is "on". Not `action`: send_event's own
+#                    parameter has that name
+#                    (anton/core/browser/tool.py::_do_run)
+#
+#   browser_human_check kind ("Cloudflare", "reCAPTCHA", "hCaptcha" or "a
+#                    security check"): the tool handed a human check to the
+#                    user (anton/core/browser/tool.py::_unless_human_check)
+#
+#   browser_hand_over_waits state ("checked" or "filled"): the model handed
+#                    the browser to the user with wait_for naming one element,
+#                    a checkbox or toggle to be checked or a field to be
+#                    filled (anton/core/browser/tool.py::_do_hand_to_user)
+#
+#   ask_user_asked   select ("one"/"many"), options (how many): a question card
+#                    went to the user, from `ask_user` or the page builder. One
+#                    of these follows it, with the same properties:
+#                    ask_user_answered, ask_user_cancelled (skipped),
+#                    ask_user_timeout, ask_user_limit and ask_user_unavailable
+#                    (never shown), ask_user_error. Never the question or the
+#                    answer (anton/core/tools/tool_handlers.py::_send_ask_user_event)
+#
+# Every event listed here also carries `environment`: the deployment that sent
+# it, from ANTON_DEPLOYMENT_ENV (`prod`, `staging`, `dev`, ...). It is "" wherever
+# no host set it, such as the CLI, so "" means unknown, not production. Absent
+# on builds that predate it.
+#
 # An event NOT listed here keeps the collector path, so moving one is an
 # explicit decision rather than something that happens by default.
 _POSTHOG_EVENTS = frozenset(
@@ -276,6 +284,16 @@ _POSTHOG_EVENTS = frozenset(
         "rule_retrieval",
         "scratchpad_package_installed",
         "tool_completed",
+        "browser_jev_step",
+        "browser_human_check",
+        "browser_hand_over_waits",
+        "ask_user_asked",
+        "ask_user_answered",
+        "ask_user_cancelled",
+        "ask_user_timeout",
+        "ask_user_limit",
+        "ask_user_unavailable",
+        "ask_user_error",
     }
 )
 
@@ -296,12 +314,9 @@ _CACHE_BUSTER_KEY = "_"
 # a process, so computing it once is sufficient.
 _cached_aid: str | None = None
 
-# Cached CI detection. Env-derived (no PII), consistent with this module's
-# anonymous design. CI/automation traffic is dropped entirely (see send_event)
-# rather than tagged, so it can't pollute the product funnel. Driven by an
-# explicit Anton-owned signal (ANTON_IS_CI) with known provider markers as a
-# convenience fallback; the bare ``CI`` var is intentionally not consulted —
-# it's frequently set to "false" or leaks into local dev shells (ENG-385).
+# Cache CI detection so send_event can exclude automation traffic from
+# usage measurements. Check ANTON_IS_CI and known CI provider markers.
+# The bare CI variable is frequently set to "false" or leaks into dev shells.
 _cached_is_ci: bool | None = None
 
 
@@ -326,7 +341,7 @@ def _is_ci() -> bool:
 
 
 def get_installation_id() -> str:
-    """Return a deterministic, anonymous machine fingerprint.
+    """Return the stable installation ID used by agent usage events.
 
     The fingerprint is a truncated SHA-256 of the MAC address on normal
     machines. If no real MAC is available (Docker containers with stripped
@@ -401,6 +416,19 @@ def get_installation_id() -> str:
     return _cached_aid
 
 
+def _deployment_env(value: object) -> str:
+    """The operator's environment label, or "" when unset or not a short slug.
+
+    Bounded so an environment variable cannot carry free text into an event.
+    """
+    label = str(value or "").strip().lower()
+    if 0 < len(label) <= 32 and label[0].isalnum() and all(
+        ch.isascii() and (ch.isalnum() or ch in "-_") for ch in label
+    ):
+        return label
+    return ""
+
+
 def _account_id(value: str | None) -> str | None:
     """A UUID-shaped account id in canonical form, or None for anything else."""
     if not value:
@@ -414,9 +442,8 @@ def _account_id(value: str | None) -> str | None:
 def _posthog_body(key: str, action: str, params: dict[str, str]) -> bytes:
     """Build the PostHog Capture API payload for one event.
 
-    ``aid`` becomes ``distinct_id`` and is kept as a property too, so a query
-    can group on the install without touching person data.  A non-empty
-    ``user_id`` wins over it (ENG-2121): that is the Keycloak ``sub`` every
+    ``aid`` stays on the event as an installation ID. A valid ``user_id``
+    takes precedence as the ``distinct_id``. It is the Keycloak ``sub`` every
     identified emitter in this project keys on, so the event lands on the
     existing Person.  ``$process_person_profile`` stays False either way, and
     PostHog attaches a personless event to a Person that already exists for
@@ -603,8 +630,8 @@ def send_event(settings: "AntonSettings", action: str, **extra: str) -> None:
         action: Event name, e.g. ``"anton_started"``.
         **extra: Additional key=value pairs appended as query parameters.
 
-    CI/automation traffic (ANTON_IS_CI, or a known CI provider) is dropped
-    rather than sent, so it can't pollute the product funnel (no PII either way).
+    CI detection (ANTON_IS_CI or a known provider) skips the send so
+    automated runs stay out of usage measurements.
     """
     try:
         if not settings.analytics_enabled:
@@ -645,6 +672,10 @@ def send_event(settings: "AntonSettings", action: str, **extra: str) -> None:
             host = (getattr(settings, "posthog_host", "") or "").rstrip("/")
             if not key or not host:
                 return
+            # Always present, "" included, so a query can tell a build that
+            # carries the field from one that predates it.
+            params["environment"] = _deployment_env(
+                getattr(settings, "deployment_env", ""))
             _spawn(_fire_posthog,
                    f"{host}/capture/", _posthog_body(key, action, params))
         else:

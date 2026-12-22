@@ -24,6 +24,7 @@ def _unsandboxed_session() -> AsyncMock:
     """A mock session whose scratchpads carry no sandbox policy, as on the desktop."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     return session
 
 def _state(tmp_path, **kw):
@@ -94,7 +95,7 @@ def test_which_mode_ran_is_recorded_for_every_outcome(tmp_path: Path):
     assert st_without.trace[0].detail != st_with.trace[0].detail
 
 
-async def test_generate_loads_the_prd_before_running_the_fsm(tmp_path: Path, monkeypatch):
+async def test_generate_loads_the_prd_before_running_the_fsm(tmp_path: Path, monkeypatch, decline_fast_path):
     """Wired into the public entry point, not just callable: the FSM must
     never see a state whose PRD has not been loaded yet."""
     _write_prd(tmp_path, "## Goal\nShow the orders table.")
@@ -120,7 +121,7 @@ async def test_generate_loads_the_prd_before_running_the_fsm(tmp_path: Path, mon
     assert "Show the orders table." in seen["prd"]
 
 
-async def test_a_resumed_generation_reads_the_api_contract_back(tmp_path: Path, monkeypatch):
+async def test_a_resumed_generation_reads_the_api_contract_back(tmp_path: Path, monkeypatch, decline_fast_path):
     """`resume_generate` skips `_make_api_spec`, and nothing else set
     `state.api_spec`: both generators got `{}` as the contract, `_probe_app`
     probed nothing and the contract check saw no contract (I-48)."""
@@ -152,7 +153,7 @@ async def test_a_resumed_generation_reads_the_api_contract_back(tmp_path: Path, 
     assert API_SPEC_FILENAME in seen["internal"]
 
 
-async def test_a_resumed_spec_phase_does_not_read_a_contract_it_will_rewrite(tmp_path: Path, monkeypatch):
+async def test_a_resumed_spec_phase_does_not_read_a_contract_it_will_rewrite(tmp_path: Path, monkeypatch, decline_fast_path):
     """At `resume_spec` the contract is regenerated; a file on disk (a stale
     one `_invalidate_specs` has not reached yet) must not pre-seed the state."""
     from anton.core.artifacts.internal_files import API_SPEC_FILENAME
@@ -386,7 +387,9 @@ async def test_write_prd_settles_the_type_the_gathering_chose(tmp_path: Path, mo
 
     assert prd_state.artifact_type == "fullstack-stateful-app"
     assert prd_state.is_fullstack is True
-    store.update.assert_called_once_with("s", type="fullstack-stateful-app")
+    # The page moves to static/index.html: a primary left at the page's
+    # "index.html" names nothing, and the host's edits answer "source not found".
+    store.update.assert_called_once_with("s", type="fullstack-stateful-app", primary="static/index.html")
 
 
 async def test_a_restored_run_does_not_re_enter_the_data_loop(tmp_path: Path):

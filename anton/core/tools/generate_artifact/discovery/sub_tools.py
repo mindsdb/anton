@@ -1,9 +1,11 @@
 """Sub-tools exposed to the pipeline's shared-prefix region (phases A-D).
 
-Four tools are always offered: `scratchpad`, `web_search`, `web_fetch` (thin
+Four tools are offered: `scratchpad`, `web_search`, `web_fetch` (thin
 schema copies of the existing top-level tools — dispatch reuses their real
 handlers, see engine.py) and `finish_gathering` (the control tool the model
 calls once the artifact type is clear and enough data has been gathered).
+The web tools are offered only where the session offers them (internet
+research on and the session's web tools).
 
 `ask_user` is offered conditionally (see `tool_schemas`'s `include_ask_user`)
 and, unlike every other sub-tool here, is NOT dispatched through the existing
@@ -162,14 +164,18 @@ FINISH_GATHERING_SCHEMA: dict = {
 }
 
 
-def _scratchpad_schema() -> dict:
+def _scratchpad_schema(
+    *, internet_research: bool = True, classify: bool = True, web_search: bool = True
+) -> dict:
     # Reuse the exact schema the main agent sees, so the gathering loop
     # drives scratchpads with the same contract. Imported lazily to avoid a
     # tool_defs <-> discovery import cycle (mirrors generate_artifact's
     # own sub_tools.py).
-    from anton.core.tools.tool_defs import SCRATCHPAD_TOOL
+    from anton.core.tools.tool_defs import scratchpad_tool
 
-    return tool_schema(SCRATCHPAD_TOOL)
+    return tool_schema(scratchpad_tool(
+        internet_research=internet_research, classify=classify, web_search=web_search
+    ))
 
 
 def _web_search_schema() -> dict:
@@ -440,7 +446,7 @@ async def dispatch_ask_user(session: "ChatSession", tc_input: dict) -> dict:
         }
     if answer.status == "timeout":
         # The user is away, so nobody will confirm a brief built on a guess.
-        # The run stops at the brief instead (see `PrdState.question_unanswered`).
+        # The run stops at the brief instead (see `PrdState.unanswered_question`).
         return {
             "tool_result": (
                 "The user has not answered. Do not assume an answer: call "
@@ -523,14 +529,22 @@ _STEP_TASK = {
 }
 
 
-def pipeline_tool_schemas(types: tuple[str, ...] = GENERATOR_ARTIFACT_TYPES_ORDERED) -> list[dict]:
+def pipeline_tool_schemas(
+    types: tuple[str, ...] = GENERATOR_ARTIFACT_TYPES_ORDERED, *, internet_research: bool = True,
+    classify: bool = True, web_search: bool = True, web_tools: frozenset[str] | None = None,
+) -> list[dict]:
     """The ONE tool array used by every call in phases A-D.
 
     Fixed contents, fixed order, built the same way every time: it is part of
     the cached prefix, and a reordered array is a changed prefix. Availability
     per step is decided by `rejection_for`, never by dropping entries here.
     ``types`` are the ones `finish_gathering` may settle on
-    (`GenState.buildable_types`).
+    (`GenState.buildable_types`). ``internet_research`` False
+    (`GenState.internet_research`, fixed for the session) leaves out the two
+    web tools and the scratchpad's web_search(). ``classify`` False leaves the
+    scratchpad's classify() out of its description, and ``web_search`` False
+    its web_search(). ``web_tools`` (`GenState.web_tools`, fixed for the
+    session) leaves out a web tool the session does not offer.
     """
     finish = FINISH_GATHERING_SCHEMA
     if types != GENERATOR_ARTIFACT_TYPES_ORDERED:
@@ -545,10 +559,13 @@ def pipeline_tool_schemas(types: tuple[str, ...] = GENERATOR_ARTIFACT_TYPES_ORDE
                 },
             },
         }
+    web = [
+        build() for name, build in (("web_search", _web_search_schema), ("web_fetch", _web_fetch_schema))
+        if internet_research and (web_tools is None or name in web_tools)
+    ]
     return [
-        _scratchpad_schema(),
-        _web_search_schema(),
-        _web_fetch_schema(),
+        _scratchpad_schema(internet_research=internet_research, classify=classify, web_search=web_search),
+        *web,
         _ask_user_schema(),
         finish,
     ]

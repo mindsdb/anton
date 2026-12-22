@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from anton.memory.history_store import HistoryStore
+from anton.memory.history_store import HistoryStore, format_local_time
 
 
 @pytest.fixture
@@ -146,7 +148,9 @@ def test_list_sessions_date_format(store: HistoryStore) -> None:
     ])
 
     sessions = store.list_sessions()
-    assert sessions[0]["date"] == "2026-03-01 14:30"
+    # The id is UTC; the listing shows local time.
+    expected = format_local_time(datetime(2026, 3, 1, 14, 30, 52, tzinfo=timezone.utc))
+    assert sessions[0]["date"] == expected
 
 
 def test_list_sessions_multimodal_preview(store: HistoryStore) -> None:
@@ -187,3 +191,164 @@ class TestWorkspaceIsolation:
         sessions_a = store_a.list_sessions()
         assert len(sessions_a) == 1
         assert sessions_a[0]["preview"] == "project A session"
+
+
+def test_get_session_describes_one_session(store: HistoryStore, episodes_dir: Path) -> None:
+    store.save("20260301_143052", [
+        {"role": "user", "content": "  first\n  question  "},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "second"},
+    ])
+    os.utime(episodes_dir / "20260301_143052_history.json", (1_772_400_000, 1_772_400_000))
+
+    info = store.get_session("20260301_143052")
+
+    assert info is not None
+    assert info["session_id"] == "20260301_143052"
+    assert info["date"] == format_local_time(datetime(2026, 3, 1, 14, 30, 52, tzinfo=timezone.utc))
+    assert info["last_at"] == datetime.fromtimestamp(1_772_400_000, tz=timezone.utc)
+    assert info["turns"] == 2
+    assert info["first_message"] == "first question"
+
+
+def test_get_session_missing_or_without_turns(store: HistoryStore) -> None:
+    store.save("20260301_100000", [{"role": "assistant", "content": "only reply"}])
+    assert store.get_session("20260301_100000") is None
+    assert store.get_session("20990101_000000") is None
+
+
+@pytest.mark.parametrize("session_id", ["../20260301_100000", "a/b", "", "x.json"])
+def test_get_session_rejects_ids_that_are_not_plain_tokens(
+    store: HistoryStore, session_id: str
+) -> None:
+    store.save("20260301_100000", [{"role": "user", "content": "hi"}])
+    assert store.get_session(session_id) is None
+
+
+def test_count_sessions(store: HistoryStore, tmp_path: Path) -> None:
+    assert HistoryStore(tmp_path / "nonexistent").count_sessions() == 0
+    for i in range(3):
+        store.save(f"20260301_10000{i}", [{"role": "user", "content": "hi"}])
+    assert store.count_sessions() == 3
+
+
+def test_first_message_drops_the_send_time_stamp(store: HistoryStore) -> None:
+    store.save("20260301_100000", [
+        {"role": "user", "content": "[2026-03-01 10:00] load sales.csv"},
+        {"role": "assistant", "content": "ok"},
+    ])
+
+    assert store.get_session("20260301_100000")["first_message"] == "load sales.csv"
+    assert store.list_sessions()[0]["preview"] == "load sales.csv"
+
+
+def _log_user_inputs(episodes_dir: Path, session_id: str, inputs: list[str]) -> None:
+    from dataclasses import asdict
+
+    from anton.core.memory.episodes import Episode
+
+    lines = []
+    for turn, text in enumerate(inputs, 1):
+        for role, content in (("user", text), ("tool_result", "rows: 10")):
+            episode = Episode(ts="2026-03-01T10:00:00+00:00", session=session_id,
+                              turn=turn, role=role, content=content)
+            lines.append(json.dumps(asdict(episode), ensure_ascii=False))
+    (episodes_dir / f"{session_id}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_compacted_session_takes_task_and_turns_from_the_episodic_log(
+    store: HistoryStore, episodes_dir: Path
+) -> None:
+    # After compaction the history starts with a summary, and completion-check
+    # notes are stored as user messages; neither is something the person typed.
+    store.save("20260301_100000", [
+        {"role": "user", "content": "[COMPACTED CONTEXT — REFERENCE ONLY]\nCompacted record"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "[2026-03-01 11:00] now chart it"},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": "[Automatic completion check, not written by the user] go on"},
+    ])
+    _log_user_inputs(episodes_dir, "20260301_100000",
+                     ["load sales.csv", "clean it", "now chart it"])
+
+    info = store.get_session("20260301_100000")
+
+    assert info["first_message"] == "load sales.csv"
+    assert info["turns"] == 3
+
+
+def test_without_an_episodic_log_the_history_is_used(store: HistoryStore) -> None:
+    store.save("20260301_100000", [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "q2"},
+    ])
+
+    info = store.get_session("20260301_100000")
+
+    assert info["first_message"] == "q1"
+    assert info["turns"] == 2
+
+
+def test_pasted_image_first_takes_the_text_from_the_history(
+    store: HistoryStore, episodes_dir: Path
+) -> None:
+    # Clipboard input puts the image block first; its repr in the log is cut
+    # at 2000 characters, long before the text block.
+    blocks = [
+        {"type": "image", "source": {"type": "base64", "data": "A" * 3000}},
+        {"type": "text", "text": "what is on this chart?"},
+    ]
+    store.save("20260301_100000", [{"role": "user", "content": blocks}])
+    _log_user_inputs(episodes_dir, "20260301_100000", [str(blocks)[:2000], "next"])
+
+    info = store.get_session("20260301_100000")
+
+    assert info["first_message"] == "what is on this chart?"
+    assert info["turns"] == 2
+
+
+def test_compacted_session_that_started_with_an_image_has_no_task(
+    store: HistoryStore, episodes_dir: Path
+) -> None:
+    blocks = [{"type": "image", "source": {"data": "A" * 3000}}, {"type": "text", "text": "x"}]
+    store.save("20260301_100000", [
+        {"role": "user", "content": "[COMPACTED CONTEXT — REFERENCE ONLY]\nCompacted record"},
+    ])
+    _log_user_inputs(episodes_dir, "20260301_100000", [str(blocks)[:2000]])
+
+    assert store.get_session("20260301_100000")["first_message"] == ""
+
+
+def test_typed_json_array_stays_text(store: HistoryStore, episodes_dir: Path) -> None:
+    typed = '[{"id": 1, "name": "a"}]'
+    store.save("20260301_100000", [{"role": "user", "content": f"[2026-03-01 10:00] {typed}"}])
+    _log_user_inputs(episodes_dir, "20260301_100000", [typed])
+
+    assert store.get_session("20260301_100000")["first_message"] == typed
+
+
+def test_torn_episodic_log_falls_back_to_the_history(
+    store: HistoryStore, episodes_dir: Path
+) -> None:
+    store.save("20260301_100000", [{"role": "user", "content": "q1"}])
+    _log_user_inputs(episodes_dir, "20260301_100000", ["q1", "q2"])
+    log = episodes_dir / "20260301_100000.jsonl"
+    # A write killed mid-character leaves invalid UTF-8; a stray non-object line.
+    log.write_bytes(log.read_bytes() + b'[1]\n{"role": "user", "content": "\xd0')
+
+    sessions = store.list_sessions()
+
+    assert sessions[0]["first_message"] == "q1"
+    assert sessions[0]["turns"] == 1
+
+
+def test_list_sessions_orders_by_last_activity(store: HistoryStore, episodes_dir: Path) -> None:
+    store.save("20260301_100000", [{"role": "user", "content": "old, resumed today"}])
+    store.save("20260302_100000", [{"role": "user", "content": "newer start"}])
+    os.utime(episodes_dir / "20260301_100000_history.json", (2_000_000_000, 2_000_000_000))
+    os.utime(episodes_dir / "20260302_100000_history.json", (1_900_000_000, 1_900_000_000))
+
+    ids = [s["session_id"] for s in store.list_sessions()]
+
+    assert ids == ["20260301_100000", "20260302_100000"]

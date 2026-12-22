@@ -449,7 +449,7 @@ class TestProvidersSurfaceServedModel:
         ]
         with patch("anton.core.llm.anthropic.anthropic") as mock_anthropic:
             client = AsyncMock()
-            client.messages.stream = MagicMock(return_value=_FakeAnthropicStream(events_in))
+            client.messages.create = AsyncMock(return_value=_FakeAnthropicStream(events_in))
             mock_anthropic.AsyncAnthropic.return_value = client
             provider = AnthropicProvider(api_key="k")
             events = [e async for e in provider.stream(
@@ -578,3 +578,14 @@ class TestDocsFallback:
         joined = "\n".join(product_lines("web"))
         assert "https://docs.mindshub.ai" in joined
         assert "never fill the gap with a guess" in joined
+
+
+class TestRouterIdentity:
+    """ENG-5543: a router's last served model isn't this turn's."""
+
+    def test_a_router_names_itself_not_the_last_model_it_picked(self):
+        lines = serving_model_lines(requested="auto", served="claude-sonnet-5-5")
+        assert lines == serving_model_lines(requested="latest:auto", served=None)
+        assert "Auto Router" in lines[0]
+        assert "claude-sonnet-5-5" not in " ".join(lines)
+

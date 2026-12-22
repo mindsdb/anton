@@ -180,6 +180,81 @@ def _bare_session(**overrides) -> ChatSession:
     return s
 
 
+class TestServedModels:
+    """Which model answered each call, kept on the turn's books (ENG-5543)."""
+
+    def test_a_repeat_moves_to_the_end(self):
+        tc = TurnCost()
+        tc.record_served("planning", "auto", "sonnet-5-5")
+        tc.record_served("coding", "auto", "haiku-5-5")
+        tc.record_served("planning", "auto", "sonnet-5-5")
+        assert tc.served_calls == [("coding", "auto", "haiku-5-5"), ("planning", "auto", "sonnet-5-5")]
+
+    @pytest.mark.asyncio
+    async def test_the_client_books_the_model_each_response_names(self):
+        provider = AsyncMock()
+
+        async def _stream(**kwargs):
+            yield StreamComplete(response=LLMResponse(content="hi", usage=_usage(), model="opus-5-5"))
+
+        provider.stream = MagicMock(side_effect=lambda **kw: _stream(**kw))
+        provider.complete.return_value = LLMResponse(content="ok", usage=_usage(), model="haiku-5-5")
+        client = LLMClient(planning_provider=provider, planning_model="auto",
+                           coding_provider=provider, coding_model="auto")
+        tc = TurnCost()
+        client.usage_listener = tc.add
+        client.served_listener = tc.record_served
+
+        await client.code(system="s", messages=[])
+        async for _ in client.plan_stream(system="s", messages=[]):
+            pass
+
+        assert tc.served_calls == [("coding", "auto", "haiku-5-5"), ("planning", "auto", "opus-5-5")]
+
+    @pytest.mark.asyncio
+    async def test_a_wrapped_usage_listener_still_books_the_served_model(self):
+        provider = AsyncMock()
+        provider.complete.return_value = LLMResponse(content="ok", usage=_usage(), model="haiku-5-5")
+        client = LLMClient(planning_provider=provider, planning_model="auto",
+                           coding_provider=provider, coding_model="auto")
+        tc = TurnCost()
+        client.usage_listener = lambda role, model, usage: tc.add(role, model, usage)
+        client.served_listener = tc.record_served
+
+        await client.code(system="s", messages=[])
+
+        assert tc.llm_calls == 1
+        assert tc.served_calls == [("coding", "auto", "haiku-5-5")]
+
+    @pytest.mark.asyncio
+    async def test_a_response_without_a_model_books_nothing(self):
+        provider = AsyncMock()
+        provider.complete.return_value = LLMResponse(content="ok", usage=_usage())
+        client = LLMClient(planning_provider=provider, planning_model="auto",
+                           coding_provider=provider, coding_model="auto")
+        tc = TurnCost()
+        client.usage_listener = tc.add
+        client.served_listener = tc.record_served
+
+        await client.code(system="s", messages=[])
+
+        assert tc.llm_calls == 1
+        assert tc.served_calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_plain_listener_still_gets_its_usage(self):
+        provider = AsyncMock()
+        provider.complete.return_value = LLMResponse(content="ok", usage=_usage(), model="haiku-5-5")
+        client = LLMClient(planning_provider=provider, planning_model="auto",
+                           coding_provider=provider, coding_model="auto")
+        seen = []
+        client.usage_listener = lambda role, model, usage: seen.append((role, model))
+
+        await client.code(system="s", messages=[])
+
+        assert seen == [("coding", "auto")]
+
+
 class TestEmitTurnCost:
     def test_emits_log_and_event_with_join_keys(self, caplog):
         s = _bare_session()
@@ -647,9 +722,9 @@ class TestScriptTrafficIsNotReported:
     per-turn median to ZERO, which is impossible for a completed turn. ENG-1286's
     spend ceiling would have been derived from it.
 
-    The four cases below are the 2x2 that made the discriminator measurable, and
-    they exist to stop the conjunction being "simplified" to one condition later:
-    each half alone deletes real data.
+    The cases below, plus the ordinary turn in TestEmitTurnCost, are the 2x2 that
+    made the discriminator measurable, and they exist to stop the conjunction
+    being "simplified" to one condition later: each half alone deletes real data.
     """
 
     def test_no_session_and_no_llm_call_is_dropped(self):
@@ -696,13 +771,6 @@ class TestScriptTrafficIsNotReported:
             s._emit_turn_cost()
         assert send.called
         assert send.call_args.kwargs["ended_by"] == "error"
-
-    def test_an_ordinary_turn_still_emits(self):
-        s = _bare_session()
-        s._turn_cost.add("planning", "planner", _usage(100, 10, 0, 0))
-        with patch("anton.analytics.send_event") as send:
-            s._emit_turn_cost()
-        assert send.called
 
     def test_a_dropped_turn_still_closes_its_books(self):
         """Position matters: the guard must sit BELOW the books-closing block.

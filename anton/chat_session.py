@@ -26,7 +26,12 @@ if TYPE_CHECKING:
 __all__ = ["build_runtime_context", "get_runtime_factory", "rebuild_session"]
 
 
-def get_runtime_factory(settings: AntonSettings, *, cancel_ends_turn: bool = True):
+def get_runtime_factory(
+    settings: AntonSettings,
+    *,
+    cancel_ends_turn: bool = True,
+    inherit_server_env: bool = False,
+):
     """Return the appropriate scratchpad runtime factory based on settings.
 
     If backend is set to "remote" (and minds_api_key available),
@@ -34,6 +39,8 @@ def get_runtime_factory(settings: AntonSettings, *, cancel_ends_turn: bool = Tru
 
     The CLI opts out of ending a turn when Ctrl+C kills its local cell.
     Other hosts propagate cancellation so Stop ends the whole turn.
+    The CLI also passes ``inherit_server_env=True``: its local cells keep the
+    person's own shell environment instead of the allowlisted one.
     """
     if settings.backend == "remote":
         from functools import partial
@@ -46,11 +53,15 @@ def get_runtime_factory(settings: AntonSettings, *, cancel_ends_turn: bool = Tru
         )
 
     from anton.core.backends.local import local_scratchpad_runtime_factory
-    if cancel_ends_turn:
+    if cancel_ends_turn and not inherit_server_env:
         return local_scratchpad_runtime_factory
     from functools import partial
 
-    return partial(local_scratchpad_runtime_factory, cancel_ends_turn=False)
+    return partial(
+        local_scratchpad_runtime_factory,
+        cancel_ends_turn=cancel_ends_turn,
+        inherit_server_env=inherit_server_env,
+    )
 
 
 async def rebuild_session(
@@ -91,7 +102,7 @@ async def rebuild_session(
     runtime_context = build_runtime_context(settings)
     return ChatSession(ChatSessionConfig(
         llm_client=state["llm_client"],
-        runtime_factory=get_runtime_factory(settings, cancel_ends_turn=False),
+        runtime_factory=get_runtime_factory(settings, cancel_ends_turn=False, inherit_server_env=True),
         settings=settings,
         self_awareness=self_awareness,
         cortex=cortex,
@@ -120,6 +131,7 @@ async def rebuild_session(
         tool_messages=True,
         proactive_dashboards=settings.proactive_dashboards,
         act_first=settings.act_first,
+        proactive_mode=settings.proactive_mode,
         output_dir=settings.artifacts_dir,
         # ENG-1166: without this, resumed / post-settings-change sessions
         # register only core tools and silently lose publish_or_preview +
@@ -127,4 +139,5 @@ async def rebuild_session(
         tools=list(DEFAULT_SESSION_TOOLS),
         web_search_enabled=settings.web_search_enabled,
         web_fetch_enabled=settings.web_fetch_enabled,
+        internet_research_enabled=settings.internet_research_enabled,
     ))

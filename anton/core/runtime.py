@@ -68,6 +68,8 @@ async def build_chat_session(
 
     Replicates the same wiring the Anton CLI uses: settings → workspace → LLM client →
     memory (cortex + episodes + history) → data vault env injection → ChatSession.
+    Unlike the CLI, its cells get the allowlisted environment, so a workspace
+    ``.env`` name off the allowlist does not reach them.
 
     Parameters
     ----------
@@ -200,6 +202,7 @@ async def build_chat_session(
         harness=harness,
         proactive_dashboards=settings.proactive_dashboards,
         act_first=settings.act_first,
+        proactive_mode=settings.proactive_mode,
         tools=list(extra_tools) if extra_tools else [],
     )
     return ChatSession(config)

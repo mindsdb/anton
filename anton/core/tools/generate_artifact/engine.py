@@ -20,14 +20,14 @@ import asyncio
 import functools
 import json
 import logging
-import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from anton.core.artifacts.internal_files import API_SPEC_FILENAME, PRD_FILENAME
 from anton.core.artifacts.models import GENERATOR_ARTIFACT_TYPES
-from anton.core.backends.sandbox import cell_sandbox_of
+from anton.core.artifacts.staging import owned_artifact_roots
+from anton.core.backends.sandbox import read_policy_of
 from anton.utils.datasources import scrub_credentials
 from anton.core.llm.client import asked_model, routed_model
 from anton.core.llm.effort import WRITE_BUDGET_BY_EFFORT, client_stream_budget
@@ -37,7 +37,10 @@ from anton.core.utils.scratchpad import CELL_NOT_RUN_REASONS, scratchpad_action
 from . import sub_tools
 from .debug_trace import NullTrace
 from .spend import WIND_DOWN_ROUNDS
-from .state import GEN_WRITE_MAX_TOKENS, SPEC_MAX_TOKENS, SPEC_MAX_TOKENS_RETRY, BrowserCheckFailed
+from .state import (
+    GEN_WRITE_MAX_TOKENS, SPEC_MAX_TOKENS, SPEC_MAX_TOKENS_RETRY, BrowserCheckFailed, SkippedStep,
+    scratchpad_switches,
+)
 from .streaming import _call_with_stream_retry, _drain_stream
 from .verifiers import normalise_api_path
 from .prompts import (
@@ -59,6 +62,7 @@ if TYPE_CHECKING:
 
     from anton.chat_session import ChatSession
     from anton.core.tools.tool_handlers import PageKey
+    from anton.core.artifacts.style_reference import StyleReference
 
 logger = logging.getLogger(__name__)
 
@@ -71,52 +75,60 @@ logger = logging.getLogger(__name__)
 MAX_ROUNDS = 20
 
 
-# Rejections specific to the file-body protocol (see sub_tools.extract_file_body).
-# Every one of them says "nothing was written": the model's next move depends on
+# A `write_file` that wrote nothing says so: the model's next move depends on
 # whether the file moved, and leaving that to inference is how `mode="a"`
 # duplicates content.
-#
-# The truncation wording lives in `extract_file_body` instead of here, because
-# only the parser knows whether the end marker is missing because the reply was
-# cut off or because the model forgot the line — and those need opposite
-# instructions (re-send smaller vs. add one line).
-
-_BODY_WITHOUT_CALL_MSG = (
-    "Your reply contained a file body but no `write_file` call, so nothing was "
-    "written. Both halves are required: the body as text between the markers, "
-    "and the call naming the path. The body you just produced is still in the "
-    "conversation above — do NOT repeat it. Just make the `write_file` call "
-    "for it now."
+_WRITE_CUT_OFF_MSG = (
+    "Error: your reply was cut off inside this `write_file` call, so its "
+    "`content` is incomplete and nothing was written.\n\n"
+    "In your NEXT REPLY send a SHORTER part: one `write_file` call "
+    "whose `content` holds that part. Append the remainder with "
+    "`mode=\"a\"` in the reply after that.\n\n"
+    "Do NOT announce the part instead of sending it: a reply without the "
+    "`write_file` call writes nothing, however it is introduced."
+)
+_WRITE_MALFORMED_MSG = (
+    "Error: the arguments of this `write_file` call are not valid JSON, so "
+    "nothing was written. Re-send the call with the same `path` and the "
+    "complete `content`."
+)
+_WRITE_NO_CONTENT_MSG = (
+    "Error: this `write_file` call has no `content`, so nothing was written. "
+    "Put the file text in the `content` argument."
+)
+_WRITE_SKIPPED_AFTER_FAILED_MSG = (
+    "Not written: an earlier `write_file` in this reply wrote nothing, and "
+    "this part would land after the gap. Re-send the failed part first, then "
+    "this one, in order."
+)
+_FINISH_REFUSED_WRITE_FAILED_MSG = (
+    "Not accepted: a `write_file` in this reply wrote nothing, so the file "
+    "is not complete on disk. Fix that call first, then call `finish`."
 )
 
-# Answers the OTHER tool calls of a reply that carried a body but no
-# `write_file`: every `tool_use` in the history needs its `tool_result`, or the
-# next request is rejected by the provider (Anthropic: orphan tool_use; OpenAI:
-# assistant tool_calls without the tool messages). `finish` in particular is
-# refused rather than accepted — see the branch that uses these.
-_NOT_RUN_BODY_UNWRITTEN_MSG = (
-    "Not executed: this reply carried a file body without a `write_file` "
-    "call, so nothing was written and no other call ran. Make the "
-    "`write_file` call for that body first."
-)
-_FINISH_REFUSED_BODY_UNWRITTEN_MSG = (
-    "Not accepted: this reply carried a file body without a `write_file` "
-    "call, so the file is not on disk yet. Make the `write_file` call for "
-    "that body, then call `finish`."
-)
 
-_ONE_WRITE_PER_REPLY_MSG = (
-    "Error: more than one `write_file` in this reply, and a reply carries only "
-    "one file body, so nothing was written. Write one file (or one appended "
-    "part) per reply."
-)
+def _write_file_problem(tc, *, truncated: bool) -> str | None:
+    """Why a `write_file` call must write nothing, or None when it can run.
 
-_CONTENT_ARG_MSG = (
-    "Error: `write_file` takes no `content` argument, so nothing was written. "
-    f"Put the file content in your reply as text between "
-    f"`{sub_tools.FILE_BEGIN_MARKER}` and `{sub_tools.FILE_END_MARKER}`, and "
-    "call `write_file` with the path only."
-)
+    `repaired` means the arguments ended mid-value and the repair pass closed
+    them: the dict parses, but its `content` is the cut-off part of a file,
+    and writing it would put a truncated file on disk with nothing saying so.
+    It is itself the sign of a cut, so it gets the shorter-part advice even
+    from a provider that reports no usage or finish reason. A truncated
+    reply whose call has no usable `content` was cut before the first
+    argument fragment, so it gets the same advice rather than "no content".
+
+    A failed write inside `sub_tools.write_file` (path outside the artifact,
+    bad `mode`) is not covered here, as before.
+    """
+    if tc.repaired:
+        return _WRITE_CUT_OFF_MSG
+    if tc.parse_error:
+        return _WRITE_CUT_OFF_MSG if truncated else _WRITE_MALFORMED_MSG
+    content = (tc.input or {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        return _WRITE_CUT_OFF_MSG if truncated else _WRITE_NO_CONTENT_MSG
+    return None
 
 
 def _scratchpads_context(session) -> str:
@@ -178,7 +190,7 @@ def _output_token_cap(session) -> int | None:
 
 _WIND_DOWN_MSG = (
     "This turn is out of budget. Close the file you are writing NOW: if a final "
-    "part is still needed, send it as one more body plus its `write_file` call, "
+    "part is still needed, send it as one more `write_file` call, "
     "then call `finish`. Do not start anything new and do not verify what you "
     "wrote."
 )
@@ -339,12 +351,14 @@ def _load_prd(state) -> None:
     modes ran is recorded, so a wrong-looking artifact can be traced back to
     the requirements it was actually built from.
     """
-    path = state.artifact_path / PRD_FILENAME
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
     try:
-        if not path.is_file():
+        text = read_artifact_text(state.artifact_path, PRD_FILENAME, getattr(state.session, "_scratchpads", None))
+        if text is None:
             state.record("read_prd", "skipped", f"no {PRD_FILENAME} in the artifact folder")
             return
-        body = path.read_text(encoding="utf-8").strip()
+        body = text.strip()
     except OSError as exc:
         state.record("read_prd", "error", f"{PRD_FILENAME} could not be read: {exc}")
         return
@@ -366,12 +380,14 @@ def _load_api_spec(state) -> None:
     recorded and the run goes on with what it has — the file's absence at
     this entry is itself the thing worth seeing in the trace.
     """
-    path = state.artifact_path / API_SPEC_FILENAME
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
     try:
-        if not path.is_file():
+        text = read_artifact_text(state.artifact_path, API_SPEC_FILENAME, getattr(state.session, "_scratchpads", None))
+        if text is None:
             state.record("read_api_spec", "skipped", f"no {API_SPEC_FILENAME} in the artifact folder")
             return
-        body = path.read_text(encoding="utf-8").strip()
+        body = text.strip()
     except OSError as exc:
         state.record("read_api_spec", "error", f"{API_SPEC_FILENAME} could not be read: {exc}")
         return
@@ -403,6 +419,8 @@ async def generate(
     primary: str | None = None,
     progress: "asyncio.Queue[str | None] | None" = None,
     attachments: "list[str] | tuple[str, ...]" = (),
+    style_reference: "StyleReference | None" = None,
+    catalog_style: str = "",
     previous_page: "tuple[PageKey, str] | None" = None,
     page_lock: "threading.Lock | None" = None,
     abandoned: "threading.Event | None" = None,
@@ -427,6 +445,13 @@ async def generate(
     ``attachments`` are absolute paths of files the user attached to the
     conversation (S-01); see `attachments.py` for what happens to each kind.
 
+    ``style_reference`` is the look of a site the user pointed at
+    (`capture_site_style`, ENG-5524): its files go into the artifact and its
+    CSS and screenshot to the builder.
+
+    ``catalog_style`` is the catalog style the user chose (ENG-5738, a slug
+    from `artifacts.styles`); "" lets the build choose (`design.settle`).
+
     ``previous_page`` is the artifact's main page as the turn found it, which
     each build's browser check is compared with. ``page_lock`` and
     ``abandoned`` are shared with the tool handler, which puts the page back
@@ -434,7 +459,9 @@ async def generate(
     """
     from .attachments import KIND_DATA, resolve_attachments
     from .discovery import checkpoint as cp
-    from .orchestrator import _artifact_skills, _datasource_catalog, _project_rules, run
+    from .orchestrator import (
+        _artifact_skills, _datasource_catalog, _project_rules, _skipped_steps_list, run, with_skipped_steps,
+    )
     from .spend import SpendGuard
     from .state import GenState
     from .debug_trace import make_trace
@@ -484,19 +511,24 @@ async def generate(
     # supposed to be inside of; a session without one (bench, some tests)
     # gets the strict reading, not a permissive one.
     ws_base = getattr(getattr(session, "_workspace", None), "base", None)
+    # The artifacts root and the staging folder are anton's own, so an image
+    # `generate_image` saved in either can go into the page.
     kept, dropped = resolve_attachments(
         attachments,
         workspace=ws_base if isinstance(ws_base, Path) else None,
-        policy=cell_sandbox_of(getattr(session, "_scratchpads", None)),
+        policy=read_policy_of(getattr(session, "_scratchpads", None)),
+        owned_roots=owned_artifact_roots(session),
     )
     state.attachments = kept
+    state.style_reference = style_reference
+    state.catalog_style_requested = catalog_style
     if kept or dropped:
         state.record(
             "attachments", "done" if kept else "skipped",
             "; ".join([*(f"{a.name} ({a.kind})" for a in kept), *dropped]),
         )
 
-    stored = cp.load(artifact_path)
+    stored = cp.load(artifact_path, policy=read_policy_of(getattr(session, "_scratchpads", None)))
     entry = cp.decide_entry(
         stored, request_fp=cp.request_fingerprint(user_request)
     )
@@ -514,16 +546,21 @@ async def generate(
     # draining the progress queue, so the two have to be told about each
     # other; the channel is the only thing they share.
     session._artifact_progress = progress
+    result = None
     try:
         from . import fast_static
 
-        if (os.environ.get("ANTON_STATIC_FAST_PATH") == "direct" and state.act_first
+        if (state.act_first
                 and all(attachment.kind == KIND_DATA for attachment in state.attachments)
                 and fast_static.fits(state) and await fast_static.prepare(state)):
             result = await fast_static.run(state)
             if result is None:
                 fast_static.reset_discovery(state)
                 result = await run(state, entry=entry)
+        elif state.unanswered_question:
+            # Asked by `prepare`, before anything was written: the repeat call
+            # carrying the answer starts over.
+            result = {"status": "question_unanswered", "unanswered_question": state.unanswered_question}
         else:
             result = await run(state, entry=entry)
     except BaseException as exc:
@@ -532,9 +569,23 @@ async def generate(
         # tell a crash apart from a session that was killed — which is the
         # one distinction you need when a run ends unexpectedly.
         trace.run_result(ok=False, error=f"{type(exc).__name__}: {exc}")
+        if isinstance(exc, Exception) and state.skipped_steps:
+            # The handler quotes a crash with its notes, so this one names
+            # the steps the page builder skipped before it.
+            exc.add_note(_skipped_steps_list(state=state))
         raise
     finally:
         session._artifact_progress = None
+        # The site's files and the brand logo the page does not keep
+        # (ENG-5524, ENG-5738): copies of the embedded ones, or every one
+        # when the run built no page.
+        from . import design, style
+
+        failed = not isinstance(result, (dict, BrowserCheckFailed))
+        style.cleanup(state, failed=failed)
+        design.cleanup(state, failed=failed)
+    # The one place every ending of the run passes, so none drops a skipped step.
+    result = with_skipped_steps(state=state, result=result)
     if isinstance(result, str):
         trace.run_result(ok=False, error=result)
     elif isinstance(result, BrowserCheckFailed):
@@ -581,7 +632,7 @@ def _record_page_check(session, *, state, result: "dict | str | BrowserCheckFail
         if turn_pages is not None:
             turn_pages.record({key: result.comparison} if result.comparison is not None else {}, edited={key})
         return
-    if isinstance(result, dict) and result.get("status") in ("cancelled", "needs_confirmation"):
+    if isinstance(result, dict) and result.get("status") in ("cancelled", "needs_confirmation", "question_unanswered"):
         return
     wrote_page = any(name.endswith(".html") for name in state.files_written)
     if state.browser_status is None and not wrote_page:
@@ -621,9 +672,14 @@ def _restore(state, stored, *, entry: str = "") -> None:
     reused verbatim. An optimization, never a confirmation signal.
 
     `entry` decides whether a call without `known_data` inherits the saved
-    copy: only a call that continues the same run does.
+    copy: only a call that continues the same run does. Only such a call
+    inherits the steps the page builder skipped, too: it builds on the notes
+    those steps left gaps in, and a new iteration gathers again.
     """
     from .discovery import checkpoint as cp
+
+    if entry in (cp.ENTRY_CONFIRM, cp.ENTRY_SPEC, cp.ENTRY_GENERATE):
+        state.skipped_steps = _saved_skipped_steps(records=stored.skipped_steps)
 
     state.brief = stored.brief_markdown
     state.data_notes = stored.data_notes
@@ -664,6 +720,18 @@ def _restore(state, stored, *, entry: str = "") -> None:
         state.agent_understanding, state.known_data, state.user_preferences,
         state.user_language,
     )
+
+
+def _saved_skipped_steps(*, records: list) -> list[SkippedStep]:
+    """The skipped steps a checkpoint saved, leaving out a record that isn't
+    one, as `checkpoint.load` leaves out a file it can't use."""
+    steps: list[SkippedStep] = []
+    for record in records:
+        try:
+            steps.append(SkippedStep.model_validate(record))
+        except ValueError:
+            continue
+    return steps
 
 
 # ---------------------------------------------------------------------------
@@ -913,6 +981,7 @@ async def _run_loop(
     require_files: bool = True,
     spend=None,
     on_text=None,
+    skipped_steps: list[SkippedStep],
 ) -> dict | str:
     """Run one bounded sub-agent tool-call loop.
 
@@ -923,6 +992,10 @@ async def _run_loop(
 
     Returns a result dict ``{files_written, rounds_used, summary,
     scratchpad_execs}`` on success, or a plain error string on failure.
+    ``skipped_steps`` is the caller's list: the loop appends each step the
+    write gate refused because the page builder only reads
+    (`sub_tools.skipped_step`) as the refusal comes back, so a loop that
+    ends in an error string has still recorded its refusals.
     ``scratchpad_execs`` records every scratchpad ``exec`` the loop ran —
     ``{name, code, output, ok}`` per call (``ok`` False for a cell the
     runtime reported as failed), leaving out a cell that never ran
@@ -950,7 +1023,7 @@ async def _run_loop(
     drop, so this happens at most once per loop; a second refusal raises.
     """
     trace = trace or NullTrace()
-    tools = sub_tools.tool_schemas()
+    tools = sub_tools.tool_schemas(**scratchpad_switches(session))
     default_cap = _output_token_cap(session)
     messages: list[dict] = [{"role": "user", "content": kickoff}]
 
@@ -960,10 +1033,6 @@ async def _run_loop(
     injected: set[str] = set()
     closing_rounds_left = WIND_DOWN_ROUNDS
     wind_down_announced = False
-    # A body generated in a reply that forgot its `write_file`. Kept so the
-    # retry only has to produce the call: re-generating 20 KB of markup to
-    # recover a missing tool call would pay twice for the same file.
-    pending_body: str | None = None
 
     for round_idx in range(MAX_ROUNDS):
         if spend is not None and spend.should_wind_down():
@@ -984,20 +1053,11 @@ async def _run_loop(
         # Subsequent rounds (retries, reads to keep writing) use the coding model.
         first_round = round_idx == 0
         llm_call = session._llm.plan_stream if first_round else session._llm.code_stream
-        # Every round gets the raised budget, round 0 included.
-        #
-        # It used to be withheld from round 0: that round runs on the slower
-        # planning model, and while the file body rode in a tool argument a long
-        # generation meant a silent connection (4 dropped connections out of 4
-        # at this budget, measured 2026-08-28). The default 8192 turned that
-        # drop into a mere truncation, which the loop survives.
-        #
-        # The body is streamed text now, so there is no silence to survive, and
-        # the low cap only did harm: measured 2026-09-15, round 0 hit exactly
-        # 8192 output tokens mid-body and cost a round to nothing. The planning
-        # model is also less token-efficient on this content (1.57 characters
-        # per token against the coding model's 2.62), so 8192 bought it barely
-        # 12 800 characters — less than an average artifact.
+        # Every round gets the raised budget, round 0 included. It used to be
+        # withheld from round 0 because a file body in a tool argument meant a
+        # silent connection, and the low cap turned a dropped stream into a mere
+        # truncation. Tool arguments stream now, so the low cap only cut files:
+        # measured 2026-09-15, round 0 hit exactly 8192 output tokens mid-body.
         budget = _budget_for_effort(
             session, GEN_WRITE_MAX_TOKENS, "planning" if first_round else "coding",
             by_effort=WRITE_BUDGET_BY_EFFORT,
@@ -1054,64 +1114,19 @@ async def _run_loop(
             model=asked_model(session._llm, "planning" if first_round else "coding"),
         )
 
-        # The file body rides in the reply's TEXT now, so it is parsed once per
-        # round and every `write_file` in the round reads the same result.
-        # Truncation is judged here too: a body cut off by the output cap has no
-        # end marker, which is a fact rather than the estimate
-        # `looks_truncated` makes from `stop_reason` and the budget.
-        attempted_body = sub_tools.FILE_BEGIN_MARKER in (response.content or "")
-        body, body_error, notes = sub_tools.extract_file_body(
-            response.content or "",
-            looks_truncated=looks_truncated(response, cap or 0),
-        )
-        for kind in notes:
-            trace.protocol_note(node=node_label, kind=kind)
-        if body is None and not attempted_body and pending_body is not None:
-            # The previous round produced a body and forgot the call; this is
-            # the retry that supplies the call.
-            body, body_error = pending_body, None
-
-        # The turn goes into the history BEFORE any early exit below. A retry
-        # has to see the body the model already produced, otherwise telling it
-        # "do not repeat it" asks for something it cannot do.
+        # The turn goes into the history before any early exit below: every
+        # tool_use in it needs its tool_result in the next message.
         messages.append(
             {"role": "assistant", "content": sub_tools.assistant_blocks(response)}
         )
 
-        write_calls = [tc for tc in response.tool_calls if tc.name == "write_file"]
-
-        if attempted_body and not write_calls:
-            # A body with nothing to write it. Ask for the missing half instead
-            # of dropping what was generated — and skip the dispatch below,
-            # which would otherwise accept a `finish` in this same reply.
-            #
-            # That is not a hypothetical: "final chunk plus finish in one reply"
-            # is how the model normally ends. With files already written by
-            # earlier rounds, `require_files` at the bottom would pass, and the
-            # artifact would ship missing its last section, reported as success.
-            pending_body = body
-            advice = _BODY_WITHOUT_CALL_MSG if body is not None else body_error
-            # The assistant turn above already holds this reply's `tool_use`
-            # blocks (`finish`, `read_text_file`, ...). Each needs a `tool_result`
-            # in the very next message or the provider rejects the following
-            # request; without this the run died as "generator crashed" on
-            # the normal "final chunk plus finish" ending whenever the model
-            # forgot the call.
-            answers: list[dict] = []
-            for tc in response.tool_calls:
-                if tc.parse_error:
-                    answers.append(sub_tools.malformed_input_result(tc))
-                    continue
-                refusal = (
-                    _FINISH_REFUSED_BODY_UNWRITTEN_MSG if tc.name == "finish"
-                    else _NOT_RUN_BODY_UNWRITTEN_MSG
-                )
-                answers.append(sub_tools.tool_result(tc.id, refusal))
-            messages.append({
-                "role": "user",
-                "content": answers + [{"type": "text", "text": advice}] if answers else advice,
-            })
-            continue
+        truncated = looks_truncated(response, cap or 0)
+        write_problems = {
+            tc.id: problem
+            for tc in response.tool_calls
+            if tc.name == "write_file"
+            and (problem := _write_file_problem(tc, truncated=truncated)) is not None
+        }
 
         if not response.tool_calls:
             tail = (response.content or "").strip()
@@ -1132,7 +1147,18 @@ async def _run_loop(
             )
 
         result_blocks: list[dict] = []
+        # Set once a `write_file` in this reply wrote nothing. A later write
+        # (an append above all) would land after the gap and the retry of the
+        # failed part after that, leaving the sections out of order.
+        write_failed = False
         for tc in response.tool_calls:
+            if tc.id in write_problems:
+                write_failed = True
+                result_blocks.append(sub_tools.tool_result(tc.id, write_problems[tc.id]))
+                continue
+            if write_failed and tc.name == "write_file":
+                result_blocks.append(sub_tools.tool_result(tc.id, _WRITE_SKIPPED_AFTER_FAILED_MSG))
+                continue
             if tc.parse_error:
                 result_blocks.append(sub_tools.malformed_input_result(tc))
                 continue
@@ -1141,30 +1167,27 @@ async def _run_loop(
             inp = tc.input or {}
 
             if name == "finish":
+                if write_problems or write_failed:
+                    # A finish next to a write that wrote nothing would end the
+                    # run with the file incomplete, and `require_files` passes
+                    # once an earlier part is on disk.
+                    result_blocks.append(sub_tools.tool_result(tc.id, _FINISH_REFUSED_WRITE_FAILED_MSG))
+                    continue
                 summary = str(inp.get("summary") or "").strip()
                 finished_summary = summary or "(no summary)"
                 result_blocks.append(sub_tools.tool_result(tc.id, "ok"))
             elif name == "write_file":
-                if len(write_calls) > 1:
-                    # One reply carries one body, so a second call has nothing
-                    # to write. Refuse both rather than guess which one meant it.
-                    result_blocks.append(sub_tools.tool_result(tc.id, _ONE_WRITE_PER_REPLY_MSG))
-                    continue
-                if "content" in inp:
-                    result_blocks.append(sub_tools.tool_result(tc.id, _CONTENT_ARG_MSG))
-                    continue
-                if body is None:
-                    result_blocks.append(sub_tools.tool_result(tc.id, body_error))
-                    continue
                 res = sub_tools.write_file(
                     artifact_path,
                     inp.get("path", ""),
-                    body,
+                    inp["content"],
                     mode=inp.get("mode", "w"),
+                    policy=read_policy_of(getattr(session, "_scratchpads", None)),
                 )
                 msg = res["message"]
+                if not res.get("ok"):
+                    write_failed = True
                 if res.get("ok"):
-                    pending_body = None
                     written = res["written"]
                     if written not in files_written:
                         files_written.append(written)
@@ -1180,12 +1203,18 @@ async def _run_loop(
                 # saved secret in a read file reaches the builder as its marker.
                 result_blocks.append(sub_tools.tool_result(tc.id, scrub_credentials(outcome.content)))
             elif name == "scratchpad":
-                # Full scratchpad access: the sub-generator pulls or rebuilds
-                # the data described in the brief's `## Data` section. Lazy
-                # import avoids a tool_handlers <-> generate_artifact cycle.
+                # The sub-generator pulls or rebuilds the data described in
+                # the brief's `## Data` section. With write approval on, the
+                # write gate refuses, with no card, a cell that would need one,
+                # and the loop records it in the caller's list of skipped
+                # steps. Lazy import avoids a tool_handlers <->
+                # generate_artifact cycle.
                 from anton.core.tools.tool_handlers import handle_scratchpad
 
-                outcome = await handle_scratchpad(session, inp)
+                outcome = await handle_scratchpad(session, inp, origin="page_builder")
+                skipped = sub_tools.skipped_step(outcome=outcome, inp=inp)
+                if skipped is not None:
+                    skipped_steps.append(skipped)
                 content = sub_tools.unwrap_outcome(outcome)
                 # A cell that never ran, such as a write the user didn't
                 # approve, is no data-access code for later steps to reuse.

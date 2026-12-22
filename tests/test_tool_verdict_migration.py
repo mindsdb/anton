@@ -343,6 +343,64 @@ def test_read_image_success_is_the_same_content_blocks_plus_a_verdict(tmp_path):
     assert outcome.content[1]["text"].startswith("Loaded shot.png (")
 
 
+def test_read_image_refuses_a_file_over_its_read_limit(tmp_path, monkeypatch):
+    from anton.core.tools import tool_handlers
+
+    monkeypatch.setattr(tool_handlers, "_READ_IMAGE_MAX_FILE_BYTES", 64)
+    (tmp_path / "big.png").write_bytes(_PNG_1X1 + b"\0" * 64)
+    outcome = _read_image(tmp_path, file_path="big.png")
+
+    assert outcome.ok is False
+    assert outcome.reason == "image_too_large"
+
+
+def _cloud_read_image(workspace, **args):
+    import asyncio
+
+    from anton.core.tools.tool_handlers import handle_read_image
+
+    session = SimpleNamespace(
+        _workspace=SimpleNamespace(base=workspace), _tool_allowlist=frozenset({"read_image"}),
+    )
+    return asyncio.run(handle_read_image(session, args))
+
+
+def test_a_restricted_host_refuses_an_image_outside_the_workspace(tmp_path):
+    workspace, elsewhere = tmp_path / "ws", tmp_path / "elsewhere"
+    workspace.mkdir()
+    elsewhere.mkdir()
+    (elsewhere / "x.png").write_bytes(_PNG_1X1)
+    (workspace / "link.png").symlink_to(elsewhere / "x.png")
+
+    for path in (str(elsewhere / "x.png"), "../elsewhere/x.png", "link.png"):
+        outcome = _cloud_read_image(workspace, file_path=path)
+        assert (outcome.ok, outcome.reason) == (False, "access_denied"), path
+
+
+def test_a_restricted_host_reports_a_symlink_loop_as_a_bad_path(tmp_path):
+    (tmp_path / "a.png").symlink_to(tmp_path / "b.png")
+    (tmp_path / "b.png").symlink_to(tmp_path / "a.png")
+
+    outcome = _cloud_read_image(tmp_path, file_path="a.png")
+
+    assert (outcome.ok, outcome.reason) == (False, "invalid_type")
+
+
+def test_a_restricted_host_reads_an_image_in_the_workspace(tmp_path):
+    (tmp_path / "shot.png").write_bytes(_PNG_1X1)
+
+    assert _cloud_read_image(tmp_path, file_path="shot.png").ok is True
+
+
+def test_the_desktop_still_reads_an_image_outside_the_workspace(tmp_path):
+    workspace, elsewhere = tmp_path / "ws", tmp_path / "elsewhere"
+    workspace.mkdir()
+    elsewhere.mkdir()
+    (elsewhere / "x.png").write_bytes(_PNG_1X1)
+
+    assert _read_image(workspace, file_path=str(elsewhere / "x.png")).ok is True
+
+
 def test_read_image_never_pairs_a_list_with_a_failure_verdict():
     """The seam that keeps two documented gaps unreachable.
 
@@ -428,9 +486,13 @@ def test_create_skill_draft_with_no_store_is_an_accepted_wall(tmp_path):
 #: both ways (a new handler; a migrated one regressing to bare returns).
 _ALL_HANDLERS = frozenset({
     "handle_ask_user",
+    "handle_capture_site_style",
     "handle_create_artifact",
     "handle_create_skill_draft",
+    "handle_edit_artifact",
     "handle_generate_artifact",
+    "handle_generate_image",
+    "handle_inspect_artifact",
     "handle_launch_backend",
     "handle_list_artifacts",
     "handle_memorize",
@@ -438,8 +500,10 @@ _ALL_HANDLERS = frozenset({
     "handle_read_text_file",
     "handle_recall",
     "handle_recall_skill",
+    "handle_run_command",
     "handle_scratchpad",
     "handle_select_path",
+    "handle_show_style_options",
     "handle_update_artifact_metadata",
     "handle_web_fetch_fallback",
     "handle_web_search_fallback",
@@ -451,18 +515,37 @@ _VERDICT_DECLARING_HANDLERS = frozenset({
     # Tier 1 on a question that timed out or was skipped: the tool worked, and
     # its reason ends the turn. Every other result stays a bare return.
     "handle_ask_user",
+    # ENG-5524: tier 1 when the site was read and registered, tier 2 when it
+    # could not be (`capture_failed`, `site_is_js_shell`, `capture_crashed`)
+    # or the address is missing.
+    "handle_capture_site_style",
     "handle_create_skill_draft",
     # Streaming handler: it YIELDS its verdicts rather than returning them.
     # Tier 1 on success (every listed file was statically verified by the
     # pipeline), tier 2 on a pipeline failure — `ok=False, reason="pipeline"`,
     # deliberately mapped to `unclassified` in root_cause.py because the string
     # the FSM returns names the node it stopped at, not the cause.
+    # Streaming, like generate_artifact: tier 1 when the edit landed (or the
+    # editor answered without editing), tier 2 when it put every file back
+    # (`edit_not_applied` / `edit_check_failed`) or its arguments were wrong.
+    "handle_edit_artifact",
     "handle_generate_artifact",
+    # ENG-4024, streaming: tier 1 when the image is saved, tier 2 on every
+    # failure, each with a reason tiered in root_cause.py (a safety refusal
+    # self-inflicted, a rate limit transient, no credits a wall).
+    "handle_generate_image",
+    "handle_inspect_artifact",
     "handle_list_artifacts",
     "handle_memorize",
     "handle_read_image",
     "handle_read_text_file",
     "handle_recall_skill",
+    # ENG-5738: tier 1 when the cards are shown or need not be (the user
+    # turned them off, the org has a house style); tier 2 with no store.
+    "handle_show_style_options",
+    # Tier 2 on bad arguments; a command that runs returns the scratchpad
+    # exec's own verdict, and a non-zero exit code is not a tool failure.
+    "handle_run_command",
     "handle_scratchpad",          # partially migrated before this ticket
     "handle_web_fetch_fallback",  # ENG-2677: 2xx only; non-2xx stays tier 3
     "handle_web_search_fallback", # ENG-2677: hits only; no-results stays tier 3

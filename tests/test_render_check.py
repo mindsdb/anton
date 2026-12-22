@@ -1088,7 +1088,6 @@ class _GeneratorModel:
 
     async def _reply(self, n: int, *, images: int):
         from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall, Usage
-        from anton.core.tools.generate_artifact.sub_tools import FILE_BEGIN_MARKER, FILE_END_MARKER
 
         if n > _REQUEST_CAP:
             raise _RequestCapExceeded(f"request {n}: more than {_REQUEST_CAP}")
@@ -1096,9 +1095,9 @@ class _GeneratorModel:
             raise _ImagePart400("Invalid content type. image_url is only supported by certain models.")
         finish = [ToolCall(id=f"f{n}", name="finish", input={"summary": "wrote the page"})]
         yield StreamComplete(response=LLMResponse(
-            content=f"{FILE_BEGIN_MARKER}\n{_PAGE}\n{FILE_END_MARKER}",
+            content="",
             tool_calls=[
-                ToolCall(id=f"w{n}", name="write_file", input={"path": "index.html"}),
+                ToolCall(id=f"w{n}", name="write_file", input={"path": "index.html", "content": _PAGE}),
                 *(finish if self.finishes(n, images) else []),
             ],
             usage=Usage(input_tokens=1, output_tokens=1),
@@ -1193,7 +1192,7 @@ async def test_a_text_kickoff_refused_over_an_image_is_not_resent(tmp_path):
     with pytest.raises(_ImagePart400):
         await engine._run_loop(
             session=session, system="s", kickoff="write the page", artifact_path=tmp_path,
-            node_label="generate_frontend",
+            node_label="generate_frontend", skipped_steps=[],
         )
 
     assert model.images == [0]
@@ -1768,7 +1767,11 @@ def test_a_cell_that_changes_only_a_file_the_page_loads_checks_the_page(service,
     lint = tool_handlers.lint_changed_artifact_files(store, before)
     tool_handlers.record_page_checks(session, checks=lint.page_checks)
 
-    assert [r["body"]["html"] for r in service.requests] == [(store.root / slug / "index.html").read_text()]
+    page = (store.root / slug / "index.html").read_text()
+    if cell == "rewrite":
+        # A file in the page's bundle goes to the service inlined (ENG-5509).
+        page = page.replace('<script src="dashboard_data.js"></script>', "<script>window.DATA = [4, 5, 6, 7];</script>")
+    assert [r["body"]["html"] for r in service.requests] == [page]
     assert lint.page_checks == {(slug, "index.html"): "failed"}
     assert lint.messages == [
         f"{slug}/index.html — separate_file (desktop): dashboard_data.js",

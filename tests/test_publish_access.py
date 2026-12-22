@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 
 from anton import publisher
+from anton.publish_access import WEBSITE_MODE
 from anton.publisher import (
     ArtifactOwnedByOtherUserError,
     ArtifactShareOrgRequiredError,
@@ -56,6 +57,40 @@ def test_restricted_mode_defaults():
     assert out == {"mode": "restricted", "allowed_emails": [], "org_allowed": False, "access_version": 1}
 
 
+def test_website_mode():
+    assert build_access_payload({"mode": WEBSITE_MODE}) == {"mode": "website"}
+
+
+def test_website_mode_passes_the_owner_confirmation_through():
+    out = build_access_payload({"mode": WEBSITE_MODE, "confirmed_by_owner": True})
+    assert out == {"mode": "website", "confirmed_by_owner": True}
+
+
+@pytest.mark.parametrize("extra", [
+    {"password": "hunter2"},
+    {"emails": ["a@x.com"], "org_allowed": True, "owner_only": True},
+    {"confirmed_by_owner": False},
+    {"confirmed_by_owner": "true"},
+])
+def test_website_mode_sends_no_other_field(extra):
+    previous = {"mode": "password", "requires_password": True, "access_password": "hunter2"}
+    out = build_access_payload(
+        {"mode": WEBSITE_MODE, **extra}, pwd_version=5, access_version=7, previous=previous,
+    )
+    assert out == {"mode": "website"}
+
+
+def test_website_mode_never_takes_the_owner_confirmation_from_previous():
+    """cowork-server passes the pod-writable `.published.json` entry as
+    `previous`, so the flag must come from the caller's access only."""
+    out = build_access_payload(
+        {"mode": WEBSITE_MODE},
+        pwd_version=1, access_version=1,
+        previous={"mode": "website", "confirmed_by_owner": True},
+    )
+    assert out == {"mode": "website"}
+
+
 # ---------------------------------------------------------------------------
 # publish() wiring
 # ---------------------------------------------------------------------------
@@ -64,16 +99,16 @@ def test_restricted_mode_defaults():
 def _publish_with(tmp_path: Path, fake_request, **publish_kwargs) -> dict:
     f = tmp_path / "index.html"
     f.write_text("<html>hi</html>", encoding="utf-8")
-    with mock.patch.object(publisher, "minds_request", fake_request):
+    with mock.patch.object(publisher, "minds_request_with_status", fake_request):
         return publish(f, api_key="k", **publish_kwargs)
 
 
 def _accepting_request(captured: dict):
     def fake_request(url, api_key, *, method="POST", payload=None, verify=True, timeout=30):
         captured["payload"] = json.loads(payload.decode())
-        return json.dumps(
+        return 200, json.dumps(
             {"user_prefix": "u", "report_id": "r", "md5": "m", "view_url": "url", "version": 1, "files": []}
-        )
+        ).encode()
     return fake_request
 
 
@@ -232,6 +267,16 @@ def test_publish_returns_no_hash_outside_password_mode(tmp_path: Path):
         access={"mode": "restricted", "emails": ["a@x.com"], "org_allowed": False},
     )
     assert "password_hash" not in result
+
+
+def test_publish_sends_website_access(tmp_path: Path):
+    payload = _capture_publish(tmp_path, access={"mode": WEBSITE_MODE, "confirmed_by_owner": True})
+    assert payload["access"] == {"mode": "website", "confirmed_by_owner": True}
+
+
+def test_publish_sends_a_kept_website_without_confirmation(tmp_path: Path):
+    payload = _capture_publish(tmp_path, access={"mode": WEBSITE_MODE})
+    assert payload["access"] == {"mode": "website"}
 
 
 # ---------------------------------------------------------------------------

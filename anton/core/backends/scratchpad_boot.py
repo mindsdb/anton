@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sys
+import threading
 import traceback
 
 import dill
@@ -10,15 +11,23 @@ import dill
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_FILENAME,
+    CELL_IMAGES_MARKER,
+    CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CLASSIFY_ENV,
+    ARTIFACTS_ROOT_ENV,
+    ARTIFACTS_STAGING_ENV,
     EXPLAINABILITY_QUERIES_NAME,
+    IMAGE_MARKER,
+    IMAGE_MODEL_ENV,
+    INTERNET_RESEARCH_ENV,
     MISSING_MODULE_HINT,
-    RESULT_START,
-    RESULT_END,
     USAGE_MARKER,
     USAGE_MARKER_ENV,
+    WEB_SEARCH_ENV,
     cell_stopped_at,
     heal_surrogate_source,
+    result_markers,
 )
 
 
@@ -57,8 +66,8 @@ except ValueError:
 _SESSION_EXCLUDE_ALWAYS = frozenset({"__builtins__", EXPLAINABILITY_QUERIES_NAME})
 
 # Helpers this module injects. They are excluded because they are rebuilt fresh each
-# boot and some (`get_llm`, `web_search`, `query_minds_data`) close over live network
-# clients that must not be pickled or carried between processes.
+# boot and some (`get_llm`, `web_search`, `query_minds_data`, `list_minds_schema`, `call_minds_api`)
+# close over live network clients that must not be pickled or carried between processes.
 #
 # Excluded BY IDENTITY, not by name (`_INJECTED_HELPERS` below). Excluding by name
 # silently destroyed agent data: `sample` and `progress` are perfectly ordinary
@@ -464,6 +473,12 @@ namespace[EXPLAINABILITY_QUERIES_NAME] = []
 # loop sets it from the cell's CELL_TRACE_MARKER line.
 _cell_trace = None
 
+# The turn's image allowance for the running cell (CELL_IMAGES_MARKER), and the
+# images generate_image() took from it. "allowed" None: not offered this cell.
+# Taken under the lock: a cell can call the helper from several threads at once.
+_cell_images = {"made": 0, "allowed": None, "spend_limit": False}
+_cell_images_lock = threading.Lock()
+
 # --- Inject get_llm() for LLM access from scratchpad code ---
 _scratchpad_model = os.environ.get("ANTON_SCRATCHPAD_MODEL", "")
 if _scratchpad_model:
@@ -610,7 +625,7 @@ if _scratchpad_model:
                 except _llm_asyncio.CancelledError:
                     pass
 
-        async def _with_fresh_provider(call):
+        async def _with_fresh_provider(call, role="coding"):
             """Await ``call(provider)`` on a provider built for this call, then close it.
 
             A provider's HTTP pool keeps each connection bound to the event
@@ -629,7 +644,7 @@ if _scratchpad_model:
             # does not reach an asyncio.run loop on a worker thread.
             trace_token = set_trace_context(_cell_trace)
             try:
-                with call_role("coding"):
+                with call_role(role):
                     return await _run_with_heartbeat(call(provider))
             finally:
                 reset_trace_context(trace_token)
@@ -902,9 +917,330 @@ if _scratchpad_model:
             )
             return response.content
 
+        def _web_search_off(query, *, max_tokens=4096):
+            """Raise: this session answers from the connected data only."""
+            raise RuntimeError(
+                "Internet research is turned off for this session, so web_search() is "
+                "unavailable. Answer from the connected data sources and the user's files."
+            )
+
+        def _web_search_zdr_off(query, *, max_tokens=4096):
+            """Raise: zero data retention drops the model's native web search."""
+            raise RuntimeError(
+                "Web search is off because your organization has zero data retention, "
+                "so web_search() is unavailable."
+            )
+
+        def _send_image_event(record):
+            with _wire_lock:
+                _real_stdout.write(IMAGE_MARKER + " " + json.dumps(record) + "\n")
+                _real_stdout.flush()
+
+        def _pad_path(value):
+            """A path argument as an absolute path, mapped like the host tool's `_image_path`:
+            `.anton/artifacts/...` under the artifacts root (a cloud pod's mount), or in the
+            staging folder for a new artifact staged there, else the workspace."""
+            from anton.core.artifacts.staging import map_pad_path
+
+            return map_pad_path(
+                os.fspath(value),
+                artifacts_root=os.environ.get(ARTIFACTS_ROOT_ENV),
+                staging_root=os.environ.get(ARTIFACTS_STAGING_ENV),
+                workspace=_resolved_workspace() or os.getcwd(),
+            )
+
+        def generate_image(prompt, *, size=None, quality=None, reference_images=None, path=None):
+            """Generate one image with the configured image model, save it, return its path.
+
+            ``reference_images`` (paths of PNG, JPEG or WebP files) makes it an
+            edit. ``size`` is WIDTHxHEIGHT (1024x1024, 1536x1024, 1024x1536) or
+            "auto"; ``quality`` is "auto", "low", "medium" or "high". The image
+            is written to ``path`` (relative to the project, or absolute, such
+            as a file in an artifact's folder; a taken name gets "-2", "-3",
+            ...; the extension .png, .jpg or .webp picks the format), else as
+            an image artifact of its own in the project's artifacts folder.
+            Returns the absolute path of the file written. Raises with a message to relay
+            when the provider refuses, and before any request once the turn's
+            image allowance is used up.
+            """
+            from anton.core.llm import images as _images
+
+            if _scratchpad_provider_name not in ("openai", "openai-compatible"):
+                raise RuntimeError(
+                    "generate_image() needs a MindsHub or OpenAI connection, and this "
+                    "scratchpad's model provider has no images API."
+                )
+            if _cell_images["allowed"] is None:
+                raise RuntimeError("generate_image() is not available in this conversation.")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError("generate_image() needs a non-empty prompt")
+            size = _images.normalize_size(size)
+            quality = _images.normalize_quality(quality)
+            output_format = _images.output_format_for(str(path) if path else None)
+            if isinstance(reference_images, (str, os.PathLike)):
+                reference_images = [reference_images]
+            reference_images = list(reference_images or [])
+            if len(reference_images) > _images.MAX_REFERENCE_IMAGES:
+                raise ValueError(
+                    f"at most {_images.MAX_REFERENCE_IMAGES} reference images can be passed, "
+                    f"not {len(reference_images)}"
+                )
+            refs = [_images.load_reference_image(_pad_path(ref)) for ref in reference_images]
+            if path:
+                # Like the tool, refuse a read-only artifact folder before any request is sent.
+                from anton.core.artifacts.staging import folder_is_read_only
+
+                parent = _pad_path(path).parent
+                while not parent.exists() and parent != parent.parent:
+                    parent = parent.parent
+                if folder_is_read_only(parent):
+                    raise RuntimeError(
+                        f"generate_image() refused: {parent} is read-only for you in this turn, so no request "
+                        "was sent. Nothing was written."
+                    )
+            api_key = _current_llm_api_key() or _llm_provider_kwargs.get("api_key")
+            model = _images.resolve_image_model(
+                os.environ.get(IMAGE_MODEL_ENV) or os.environ.get("ANTON_IMAGE_MODEL"),
+                base_url=_llm_base_url,
+                api_key=api_key,
+                verify=_llm_ssl_verify,
+                mindshub=_images.is_mindshub_endpoint(_llm_flavor, _llm_base_url),
+            )
+            # Checked and taken just before the request, so a bad argument never
+            # uses a slot. A sent request keeps it: a refusal may still be billed.
+            with _cell_images_lock:
+                allowed = _cell_images["allowed"] or 0
+                if _cell_images["made"] >= allowed:
+                    why = (
+                        "this turn reached its spend limit" if _cell_images["spend_limit"]
+                        else "this turn has used up its images (ANTON_MAX_IMAGES_PER_TURN)"
+                    )
+                    raise RuntimeError(
+                        f"generate_image() refused: {why}, so no request was sent. Use the "
+                        "images made so far and ask the user before making more."
+                    )
+                _cell_images["made"] += 1
+            _send_image_event({"event": "sent"})
+            usage = None
+            try:
+                result = _llm_asyncio.run(
+                    _with_fresh_provider(
+                        lambda provider: provider.generate_image(
+                            model=model,
+                            prompt=prompt,
+                            size=size,
+                            quality=quality,
+                            output_format=output_format,
+                            reference_images=refs,
+                        ),
+                        role=_images.IMAGE_ROLE,
+                    )
+                )
+                usage = result.usage
+            except _images.ImageGenerationError as exc:
+                usage = exc.usage
+                raise
+            finally:
+                if usage is not None:
+                    _send_image_event({
+                        "event": "usage",
+                        "model": model,
+                        "input": usage.input_tokens,
+                        "output": usage.output_tokens,
+                        "image_input": usage.image_input_tokens,
+                        "image_output": usage.image_output_tokens,
+                    })
+            if path:
+                target = _pad_path(path)
+                saved = _images.write_new_image_file(
+                    result.data, target.parent, target.stem or "image", result.extension
+                )
+                return str(saved.resolve())
+            # An image artifact of its own, like the tool's: the artifacts
+            # folder is the one every host keeps and shows, where a cloud
+            # pod's workspace may be a copy nothing syncs back.
+            from anton.core.artifacts.staging import pad_artifact_store
+
+            store = pad_artifact_store(os.environ, workspace=_resolved_workspace() or os.getcwd())
+            stem = _images.file_stem(None, prompt)
+            title = _images.image_title(None, prompt)
+            artifact = store.create(
+                name=title,
+                description=(("Edited image: " if refs else "Generated image: ") + prompt)[:500],
+                type="image",
+                primary=f"{stem}.{result.extension}",
+            )
+            directory = store.folder_for(artifact.slug)
+            try:
+                # The conversation and turn this cell runs for, first in the
+                # provenance, as the host's artifact tools record theirs: it is
+                # how the host claims a folder that appeared during the cell.
+                conversation = getattr(_cell_trace, "session_id", None)
+                if conversation:
+                    turn = getattr(_cell_trace, "turn_id", None)
+                    store.record_turn(
+                        artifact.slug,
+                        conversation_id=str(conversation),
+                        conversation_title=None,
+                        turn_index=turn if isinstance(turn, int) else 0,
+                        summary=f"Generated image: {title}",
+                        files_touched=[],
+                    )
+                saved = _images.write_new_image_file(result.data, directory, stem, result.extension)
+            except BaseException:
+                # No empty image artifact left behind, as the host tool does.
+                from anton.utils.nofollow import rmtree_nofollow
+
+                with contextlib.suppress(OSError, ValueError):
+                    root, _folder = store.root_for(artifact.slug)
+                    rmtree_nofollow(root, directory)
+                raise
+            return str(saved.resolve())
+
         _inject_helper("get_llm", get_llm)
         _inject_helper("agentic_loop", agentic_loop)
-        _inject_helper("web_search", web_search)
+        _inject_helper("generate_image", generate_image)
+        # A stub rather than no name: a NameError would read as a missing package.
+        if os.environ.get(INTERNET_RESEARCH_ENV) == "off":
+            _web_search_helper = _web_search_off
+        elif os.environ.get(WEB_SEARCH_ENV) == "off":
+            _web_search_helper = _web_search_zdr_off
+        else:
+            _web_search_helper = web_search
+        _inject_helper("web_search", _web_search_helper)
+
+        from anton.core.llm import jev as _jev
+        from anton.core.llm.endpoints import ENDPOINT_MINDSHUB, classify_base_url
+        from anton.core.llm.tracing import JEV_CALL_ROLE
+
+        # Jev is served by the MindsHub gateway only.
+        _jev_ready = _scratchpad_provider_name in (
+            "openai", "openai-compatible"
+        ) and classify_base_url(_llm_base_url or "") == ENDPOINT_MINDSHUB
+        # One budget for the whole pad, shared by concurrent calls.
+        _jev_pacer = _jev.Pacer(_jev.CLASSIFY_PER_MINUTE)
+        _JEV_PROGRESS_INTERVAL = 10.0
+        _JEV_OFF = (
+            "classify() and classify_yes_no() need the MindsHub gateway, and this "
+            "session's model runs elsewhere. Label the texts with get_llm() instead, "
+            "many texts per generate_object call."
+        )
+
+        def _run_decisions(texts, question):
+            # list() would split a str into characters and a dict into its keys.
+            if isinstance(texts, (str, bytes, dict)):
+                raise TypeError(
+                    "texts must be a list of texts, not a single "
+                    f"{type(texts).__name__}: wrap one text in a list, such as [text]"
+                )
+            items = list(texts)
+            if any(not isinstance(item, (str, dict)) for item in items):
+                raise TypeError("each text must be a str (or a dict of fields)")
+            if not items:
+                return []
+            api_key = _current_llm_api_key() or _llm_provider_kwargs.get("api_key")
+            if not api_key:
+                raise RuntimeError("No MindsHub key is available to this scratchpad.")
+
+            async def run():
+                trace_token = set_trace_context(_cell_trace)
+                try:
+                    with call_role(JEV_CALL_ROLE):
+                        headers = _jev.detach_conversation(_llm_provider.trace_headers())
+                finally:
+                    reset_trace_context(trace_token)
+                import time
+
+                last = [time.monotonic()]
+
+                def on_progress(done, total):
+                    now = time.monotonic()
+                    if now - last[0] >= _JEV_PROGRESS_INTERVAL:
+                        last[0] = now
+                        progress(f"Classified {done}/{total}")
+
+                import httpx2
+
+                async with httpx2.AsyncClient(
+                    timeout=_jev.CLASSIFY_TIMEOUT_S, verify=_llm_ssl_verify
+                ) as client:
+                    return await _jev.decide_many(
+                        items,
+                        question,
+                        base_url=_llm_base_url,
+                        api_key=api_key,
+                        pacer=_jev_pacer,
+                        headers=headers,
+                        client=client,
+                        on_progress=on_progress,
+                    )
+
+            return _llm_asyncio.run(run())
+
+        def classify(texts, categories, *, question="Which category does this text belong to?"):
+            """Label each text with exactly one of ``categories``, using Jev.
+
+            ``texts``: a list of strings (or dicts of fields). ``categories``: a
+            list of names, or a dict of name -> description. Returns one dict per
+            text, in order: {"label", "p", "probabilities"}; on a failed item
+            "label" is None and "error" says why. Texts go out in batches of up to
+            about 200 per request, each judged on its own.
+            """
+            built = _jev.choice_question(categories, question)
+            return [_jev.choice_result(d) for d in _run_decisions(texts, built)]
+
+        def classify_yes_no(texts, question, *, yes=None, no=None):
+            """Answer one yes/no ``question`` about each text, using Jev.
+
+            ``yes`` / ``no`` optionally describe each outcome. Returns one dict per
+            text, in order: {"yes", "p_yes"}; on a failed item "yes" is None and
+            "error" says why. Batched like classify().
+            """
+            built = _jev.yes_no_question(question, yes=yes, no=no)
+            return [_jev.yes_no_result(d) for d in _run_decisions(texts, built)]
+
+        def _classify_off(*args, **kwargs):
+            raise RuntimeError(_JEV_OFF)
+
+        def _classify_turned_off(*args, **kwargs):
+            raise RuntimeError(
+                "classify() and classify_yes_no() are turned off for this session. Label the "
+                "texts with get_llm() instead, many texts per generate_object call."
+            )
+
+        if os.environ.get(CLASSIFY_ENV) == "off":
+            _classify_helper = _classify_yes_no_helper = _classify_turned_off
+        elif _jev_ready:
+            _classify_helper, _classify_yes_no_helper = classify, classify_yes_no
+        else:
+            _classify_helper = _classify_yes_no_helper = _classify_off
+
+        # Only for a pad that uses Jev: _llm_base_url exists for openai-compatible
+        # providers alone, so an Anthropic pad must not reach it.
+        if _classify_helper is classify:
+            import logging
+
+            _jev_url_prefix = f"{(_llm_base_url or '').rstrip('/')}/decisions"
+
+            class _DropDecisionRequestLogs(logging.Filter):
+                """Drop httpx2's per-request INFO line for decision calls.
+
+                The pad captures INFO logs into the cell output, where a long
+                labelling run would add one line per request.
+                """
+
+                def filter(self, record):
+                    args = record.args if isinstance(record.args, tuple) else ()
+                    return not (
+                        str(record.msg).startswith("HTTP Request")
+                        and len(args) > 1
+                        and str(args[1]).startswith(_jev_url_prefix)
+                    )
+
+            logging.getLogger("httpx2").addFilter(_DropDecisionRequestLogs())
+
+        _inject_helper("classify", _classify_helper)
+        _inject_helper("classify_yes_no", _classify_yes_no_helper)
     except Exception:
         pass  # LLM not available — not fatal (e.g. anthropic not installed)
 
@@ -1021,20 +1357,45 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             "unauthorized", "gateway_disabled", "invalid_request", "invalid_connection",
             "adapter_unavailable", "timed_out", "execution_failed", "authorization_unavailable",
             "capability_denied", "capability_conflict", "concurrency_limited",
+            "connection_busy", "access_removed",
             "authentication_failed", "connection_failed", "destination_forbidden",
             "insufficient_privileges", "operation_refused", "parameters_too_large",
             "query_too_large", "tls_failed", "unsupported_server",
         })
 
-        def _gateway_error_code(body):
-            """The gateway's own code when the body carries one of its codes; any
-            other body, including a proxy's page, is an outage to the agent."""
+        def _gateway_refusal(body):
+            """The agent's error for a refused operation: {'type': 'error', 'error_code'}
+            with the gateway's own code when the body carries one of its codes, plus
+            'retry_after' (whole seconds, 1 to 60) when a connection_busy body gives
+            one. Any other body, including a proxy's page, is an outage to the agent."""
+            unavailable = {"type": "error", "error_code": "datasource_unavailable"}
             try:
                 error = json.loads(body.decode("utf-8")) if len(body) <= 65_536 else None
             except ValueError:
-                return "datasource_unavailable"
+                return unavailable
             code = error.get("code") if isinstance(error, dict) else None
-            return code if code in _cloud_gateway_codes else "datasource_unavailable"
+            if not isinstance(code, str) or code not in _cloud_gateway_codes:
+                return unavailable
+            refusal = {"type": "error", "error_code": code}
+            retry_after = error.get("retry_after")
+            # type(), not isinstance(): a JSON true must not pass as one second.
+            if code == "connection_busy" and type(retry_after) is int and 1 <= retry_after <= 60:
+                refusal["retry_after"] = retry_after
+            return refusal
+
+        def _gateway_base_is_safe():
+            """Whether the turn key may go to the configured inference base: https,
+            a host, no user info, exactly the /v1 path, no query or fragment."""
+            parsed_url = _cloud_parse.urlsplit(_cloud_gateway_url)
+            return not (
+                parsed_url.scheme != "https"
+                or not parsed_url.hostname
+                or parsed_url.username is not None
+                or parsed_url.password is not None
+                or parsed_url.path != "/v1"
+                or parsed_url.query
+                or parsed_url.fragment
+            )
 
         def _post_execute(payload):
             """One POST over a verified TLS connection. http.client never follows
@@ -1060,16 +1421,73 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             finally:
                 connection.close()
 
-        def _echoes_the_request(result, connection_id):
+        def _echoes_the_request(result, connection_id, operation):
+            """Whether a gateway result names this exact request: protocol 1, the
+            operation sent ('query' or 'schema'), the connection and its credential
+            version, each with the exact type, so True never passes for 1."""
             expected = {
                 "protocol_version": 1,
-                "operation": "query",
+                "operation": operation,
                 "connection_id": connection_id,
                 "credential_version": _cloud_versions[connection_id],
             }
             return all(
                 type(result.get(key)) is type(value) and result.get(key) == value for key, value in expected.items()
             )
+
+        def _checked_result(status, body, connection_id, operation):
+            """The agent's answer for one gateway reply to an operation on connection_id.
+
+            Input: the HTTP status, the body read, cut at one byte past the limit,
+            and the operation sent ('query' or 'schema'). Output: the rows as
+            {'type': operation, ...} only when the body
+            echoes this binding and stays inside every bound; otherwise
+            {'type': 'error', 'error_code'} with no text from the body, plus
+            'retry_after' for a busy connection. Raises ValueError on a body that
+            is not JSON, which the caller maps.
+            """
+            if status != 200:
+                return _gateway_refusal(body)
+            if len(body) > 8_388_608:
+                return {"type": "error", "error_code": "result_too_large"}
+            result = json.loads(body.decode("utf-8"))
+            if not isinstance(result, dict):
+                return {"type": "error", "error_code": "invalid_datasource_response"}
+            # A result that does not echo this exact binding is not this request's answer.
+            if not _echoes_the_request(result, connection_id, operation):
+                return {"type": "error", "error_code": "datasource_unavailable"}
+            rows = result.get("rows")
+            columns = result.get("columns")
+            truncated = result.get("truncated", False)
+            truncation_reason = result.get("truncation_reason")
+            if not isinstance(rows, list) or not isinstance(columns, list) or not isinstance(truncated, bool):
+                return {"type": "error", "error_code": "invalid_datasource_response"}
+            if truncation_reason is not None and not (
+                isinstance(truncation_reason, str) and len(truncation_reason) <= 256
+            ):
+                return {"type": "error", "error_code": "invalid_datasource_response"}
+            if len(rows) > 10_000:
+                return {"type": "error", "error_code": "result_too_large"}
+            if len(columns) > 256:
+                return {"type": "error", "error_code": "result_too_large"}
+            for column in columns:
+                if len(json.dumps(column).encode("utf-8")) > 262_144:
+                    return {"type": "error", "error_code": "result_too_large"}
+            for row in rows:
+                if not isinstance(row, list):
+                    return {"type": "error", "error_code": "invalid_datasource_response"}
+                if len(row) > 256:
+                    return {"type": "error", "error_code": "result_too_large"}
+                for value in row:
+                    if len(json.dumps(value).encode("utf-8")) > 262_144:
+                        return {"type": "error", "error_code": "result_too_large"}
+            return {
+                "type": operation,
+                "columns": columns,
+                "data": rows,
+                "truncated": truncated,
+                "truncation_reason": truncation_reason,
+            }
 
         def query_minds_data(connection_id, sql, parameters=None):
             """Execute one typed, read-only datasource operation for this turn."""
@@ -1094,16 +1512,7 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
                     return {"type": "error", "error_code": "invalid_datasource_request"}
                 if parameters_size > 262_144:
                     return {"type": "error", "error_code": "parameters_too_large"}
-                parsed_url = _cloud_parse.urlsplit(_cloud_gateway_url)
-                if (
-                    parsed_url.scheme != "https"
-                    or not parsed_url.hostname
-                    or parsed_url.username is not None
-                    or parsed_url.password is not None
-                    or parsed_url.path != "/v1"
-                    or parsed_url.query
-                    or parsed_url.fragment
-                ):
+                if not _gateway_base_is_safe():
                     return {"type": "error", "error_code": "gateway_unavailable"}
                 payload = json.dumps(
                     {
@@ -1116,76 +1525,431 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
                     separators=(",", ":"),
                 ).encode("utf-8")
                 status, body = _post_execute(payload)
-                if status != 200:
-                    return {"type": "error", "error_code": _gateway_error_code(body)}
-                if len(body) > 8_388_608:
-                    return {"type": "error", "error_code": "result_too_large"}
-                result = json.loads(body.decode("utf-8"))
-                if not isinstance(result, dict):
-                    return {"type": "error", "error_code": "invalid_datasource_response"}
-                # A result that does not echo this exact binding is not this query's answer.
-                if not _echoes_the_request(result, connection_id):
-                    return {"type": "error", "error_code": "datasource_unavailable"}
-                rows = result.get("rows")
-                columns = result.get("columns")
-                truncated = result.get("truncated", False)
-                truncation_reason = result.get("truncation_reason")
-                if not isinstance(rows, list) or not isinstance(columns, list) or not isinstance(truncated, bool):
-                    return {"type": "error", "error_code": "invalid_datasource_response"}
-                if truncation_reason is not None and not (
-                    isinstance(truncation_reason, str) and len(truncation_reason) <= 256
+                return _checked_result(status, body, connection_id, "query")
+            except (_cloud_http.HTTPException, TimeoutError, ValueError, OSError):
+                return {"type": "error", "error_code": "datasource_unavailable"}
+
+        def _is_listing_target(name):
+            """Whether a schema or table name may be sent: None, or a string of 1 to
+            255 characters that is not only whitespace. Never stripped: the gateway
+            matches names exactly."""
+            return name is None or (isinstance(name, str) and 0 < len(name) <= 255 and bool(name.strip()))
+
+        def list_minds_schema(connection_id, schema=None, table=None):
+            """List what a turn connection holds: its schemas; with schema, that
+            schema's tables and views; with schema and table, that table's columns.
+            Returns {'type': 'schema', 'columns', 'data', 'truncated',
+            'truncation_reason'} or {'type': 'error', 'error_code'}."""
+            try:
+                if (
+                    isinstance(connection_id, bool)
+                    or not isinstance(connection_id, int)
+                    or connection_id not in _cloud_versions
+                    or not _is_listing_target(schema)
+                    or not _is_listing_target(table)
+                    or (table is not None and schema is None)
                 ):
-                    return {"type": "error", "error_code": "invalid_datasource_response"}
-                if len(rows) > 10_000:
-                    return {"type": "error", "error_code": "result_too_large"}
-                if len(columns) > 256:
-                    return {"type": "error", "error_code": "result_too_large"}
-                for column in columns:
-                    if len(json.dumps(column).encode("utf-8")) > 262_144:
-                        return {"type": "error", "error_code": "result_too_large"}
-                for row in rows:
-                    if not isinstance(row, list):
-                        return {"type": "error", "error_code": "invalid_datasource_response"}
-                    if len(row) > 256:
-                        return {"type": "error", "error_code": "result_too_large"}
-                    for value in row:
-                        if len(json.dumps(value).encode("utf-8")) > 262_144:
-                            return {"type": "error", "error_code": "result_too_large"}
-                return {
-                    "type": "query",
-                    "columns": columns,
-                    "data": rows,
-                    "truncated": truncated,
-                    "truncation_reason": truncation_reason,
-                }
+                    return {"type": "error", "error_code": "invalid_datasource_request"}
+                if not _gateway_base_is_safe():
+                    return {"type": "error", "error_code": "gateway_unavailable"}
+                operation = {"kind": "schema"}
+                if schema is not None:
+                    operation["schema"] = schema
+                if table is not None:
+                    operation["table"] = table
+                payload = json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "connection_id": connection_id,
+                        "credential_version": _cloud_versions[connection_id],
+                        "correlation_id": _cloud_correlation_id,
+                        "operation": operation,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                status, body = _post_execute(payload)
+                return _checked_result(status, body, connection_id, "schema")
             except (_cloud_http.HTTPException, TimeoutError, ValueError, OSError):
                 return {"type": "error", "error_code": "datasource_unavailable"}
 
         _inject_helper("query_minds_data", query_minds_data)
+        _inject_helper("list_minds_schema", list_minds_schema)
+    except (KeyError, TypeError, ValueError) as exc:
+        # The prompt still advertises the helpers, so say on the controller's
+        # stderr why the agent will meet a NameError instead of them.
+        print(f"cloud datasource helper not injected: malformed connection references ({type(exc).__name__})",
+              file=sys.stderr)
+
+# --- Inject the turn-key-bound custom API helper ---
+if _cloud_turn and os.environ.get("ANTON_CLOUD_CUSTOM_API_CONNECTIONS"):
+    try:
+        import base64 as _custom_base64
+        import http.client as _custom_http
+        import ssl as _custom_ssl
+        import urllib.parse as _custom_parse
+
+        # The gateway is on the inference host this child already calls, with the
+        # same turn key. Never the ANTON_OPENAI_* fallbacks get_llm reads.
+        _custom_gateway_url = os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/")
+        _custom_turn_key = os.environ.get("OPENAI_API_KEY", "")
+        _custom_correlation_id = os.environ.get("ANTON_CLOUD_CUSTOM_API_CORRELATION_ID", "")
+        _custom_versions = {
+            int(ref["connection_id"]): int(ref["credential_version"])
+            for ref in json.loads(os.environ["ANTON_CLOUD_CUSTOM_API_CONNECTIONS"])
+            if isinstance(ref, dict)
+        }
+        # The gateway's closed vocabulary (mindshub_inference's
+        # docs/contracts/custom-api-request-v1.json). A body naming anything
+        # else is not relayed: an error code must not become a channel into the
+        # agent's context.
+        _custom_gateway_codes = frozenset({
+            "unauthorized", "gateway_disabled", "invalid_request", "invalid_connection",
+            "authorization_unavailable", "destination_forbidden", "redirect_refused",
+            "encoding_refused", "timed_out", "response_too_large", "rate_limited",
+            "upstream_unavailable",
+        })
+        # The gateway's fixed 422 details that name what to fix. Only an exact
+        # match adds a part; the detail text itself is never relayed.
+        _custom_refused_parts = {
+            "Custom API request path is not allowed.": "path",
+            "Custom API request query is not allowed.": "query",
+            "Custom API request headers is not allowed.": "headers",
+            "Custom API request may not carry the turn key.": "turn_key",
+        }
+        _custom_media_types = frozenset({
+            "application/json", "text/plain", "text/csv", "text/html", "application/xml",
+            "application/pdf", "application/octet-stream",
+        })
+        _custom_answer_keys = frozenset({
+            "protocol_version", "connection_id", "credential_version", "status", "headers",
+            "body", "body_encoding",
+        })
+        # A 1 MiB answer JSON-escaped is at most about 6 MiB.
+        _custom_read_cap = 8_388_608
+
+        def _custom_error(code, part=None):
+            """The helper's error result, with the part to fix when the gateway named one."""
+            error = {"type": "error", "error_code": code}
+            if part is not None:
+                error["part"] = part
+            return error
+
+        def _custom_query_pairs(query):
+            """``query`` as the wire's [name, value] string pairs, or None when it cannot be sent.
+
+            A dict or a list of 2-item pairs; names are text, values text or
+            numbers (sent as Python writes them), never booleans.
+            """
+            if query is None:
+                return []
+            if isinstance(query, dict):
+                items = list(query.items())
+            elif isinstance(query, (list, tuple)):
+                items = []
+                for pair in query:
+                    if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                        return None
+                    items.append(tuple(pair))
+            else:
+                return None
+            pairs = []
+            for name, value in items:
+                if not isinstance(name, str) or isinstance(value, bool):
+                    return None
+                if isinstance(value, str):
+                    pairs.append([name, value])
+                elif isinstance(value, (int, float)):
+                    try:
+                        pairs.append([name, str(value)])
+                    except ValueError:
+                        # An int past Python's digit limit has no text form to send.
+                        return None
+                else:
+                    return None
+            return pairs
+
+        def _custom_post(payload):
+            """One POST over a verified TLS connection. http.client never follows
+            a redirect, so the bearer cannot be replayed to wherever a response
+            points; a 3xx is just a failed status to the caller."""
+            parsed = _custom_parse.urlsplit(_custom_gateway_url)
+            connection = _custom_http.HTTPSConnection(
+                parsed.hostname, parsed.port or 443, timeout=30, context=_custom_ssl.create_default_context()
+            )
+            try:
+                connection.request(
+                    "POST",
+                    "/v1/datasources/custom-api/request",
+                    body=payload,
+                    headers={
+                        "Authorization": f"Bearer {_custom_turn_key}",
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    },
+                )
+                response = connection.getresponse()
+                return response.status, response.read(_custom_read_cap + 1)
+            finally:
+                connection.close()
+
+        def _custom_refusal(body):
+            """The gateway's own code (and part) from a refusal body; any other body is an outage."""
+            try:
+                error = json.loads(body.decode("utf-8")) if len(body) <= 65_536 else None
+            except (ValueError, RecursionError):
+                return _custom_error("custom_api_unavailable")
+            code = error.get("code") if isinstance(error, dict) else None
+            if not isinstance(code, str) or code not in _custom_gateway_codes:
+                return _custom_error("custom_api_unavailable")
+            detail = error.get("detail")
+            part = _custom_refused_parts.get(detail) if code == "invalid_request" and isinstance(detail, str) else None
+            return _custom_error(code, part)
+
+        def _custom_answer(body, connection_id):
+            """The result for the gateway's 200, or invalid_custom_api_response when it is not the contract's answer."""
+            invalid = _custom_error("invalid_custom_api_response")
+            try:
+                answer = json.loads(body.decode("utf-8"))
+            except (ValueError, RecursionError):
+                return invalid
+            if not isinstance(answer, dict) or set(answer) != _custom_answer_keys:
+                return invalid
+            expected = {
+                "protocol_version": 1,
+                "connection_id": connection_id,
+                "credential_version": _custom_versions[connection_id],
+            }
+            # A result that does not echo this exact binding is not this call's answer.
+            if not all(type(answer[key]) is type(value) and answer[key] == value for key, value in expected.items()):
+                return invalid
+            status, headers = answer["status"], answer["headers"]
+            body_text, encoding = answer["body"], answer["body_encoding"]
+            if type(status) is not int or not 100 <= status <= 999:
+                return invalid
+            if not isinstance(headers, dict) or set(headers) - {"content-type"}:
+                return invalid
+            if headers and (
+                not isinstance(headers["content-type"], str) or headers["content-type"] not in _custom_media_types
+            ):
+                return invalid
+            if not isinstance(body_text, str) or encoding not in ("text", "base64"):
+                return invalid
+            if encoding == "base64":
+                try:
+                    _custom_base64.b64decode(body_text, validate=True)
+                except ValueError:
+                    return invalid
+            return {
+                "type": "response",
+                "status": status,
+                "headers": dict(headers),
+                "body": body_text,
+                "body_encoding": encoding,
+            }
+
+        def call_minds_api(connection_id, path, query=None, headers=None):
+            """Call a custom API connection of this turn with one GET, through the gateway.
+
+            The gateway adds the credentials and the address the user saved;
+            this turn holds neither. Returns {'type': 'response', 'status',
+            'headers', 'body', 'body_encoding'} or {'type': 'error',
+            'error_code'[, 'part']}.
+            """
+            try:
+                if (
+                    isinstance(connection_id, bool)
+                    or not isinstance(connection_id, int)
+                    or connection_id not in _custom_versions
+                    or not isinstance(path, str)
+                    or not path.startswith("/")
+                ):
+                    return _custom_error("invalid_custom_api_request")
+                pairs = _custom_query_pairs(query)
+                if pairs is None:
+                    return _custom_error("invalid_custom_api_request")
+                if headers is None:
+                    headers = {}
+                if not isinstance(headers, dict) or not all(
+                    isinstance(name, str) and isinstance(value, str) for name, value in headers.items()
+                ):
+                    return _custom_error("invalid_custom_api_request")
+                parsed_url = _custom_parse.urlsplit(_custom_gateway_url)
+                if (
+                    parsed_url.scheme != "https"
+                    or not parsed_url.hostname
+                    or parsed_url.username is not None
+                    or parsed_url.password is not None
+                    or parsed_url.path != "/v1"
+                    or parsed_url.query
+                    or parsed_url.fragment
+                ):
+                    return _custom_error("gateway_unavailable")
+                payload = json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "connection_id": connection_id,
+                        "credential_version": _custom_versions[connection_id],
+                        "correlation_id": _custom_correlation_id,
+                        "request": {"method": "GET", "path": path, "query": pairs, "headers": dict(headers)},
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                status, body = _custom_post(payload)
+                if status != 200:
+                    return _custom_refusal(body)
+                if len(body) > _custom_read_cap:
+                    return _custom_error("response_too_large")
+                return _custom_answer(body, connection_id)
+            except (_custom_http.HTTPException, TimeoutError, ValueError, OSError):
+                return _custom_error("custom_api_unavailable")
+
+        _inject_helper("call_minds_api", call_minds_api)
     except (KeyError, TypeError, ValueError) as exc:
         # The prompt still advertises the helper, so say on the controller's
         # stderr why the agent will meet a NameError instead of it.
-        print(f"cloud datasource helper not injected: malformed connection references ({type(exc).__name__})",
+        print(f"cloud custom API helper not injected: malformed connection references ({type(exc).__name__})",
               file=sys.stderr)
 
 # Read-execute loop
 _real_stdout = sys.stdout
-_real_stdin = sys.stdin
+# Cells arrive on a copy of the host's pipe that no child process inherits
+# (`os.dup`), read as `sys.stdin` reads, and fd 0 reads nothing from here
+# on. A program a cell starts inherits fd 0, so it can't read a later
+# cell, with that cell's result token (`CELL_TOKEN_MARKER`), before the pad.
+_real_stdin = open(os.dup(sys.stdin.fileno()), encoding=sys.stdin.encoding, errors=sys.stdin.errors,
+                   newline=None if sys.platform == "win32" else "\n")
+_devnull_fd = os.open(os.devnull, os.O_RDONLY)
+os.dup2(_devnull_fd, sys.stdin.fileno())
+os.close(_devnull_fd)
 
 import threading
 
 from anton.core.backends.wire import (
     HEARTBEAT_MARKER,
+    LAST_OUTPUT_NAME,
     MAX_OUTPUT,
+    TAIL_OUTPUT,
+    WHOLE_OUTPUT_MAX,
+    cut_output,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
 )
 
+
+_saved_output: str | None = None
+
+
+def _holds_saved_output() -> bool:
+    """Whether `LAST_OUTPUT_NAME` is the output saved there, not a value the agent's code set."""
+    return _saved_output is not None and namespace.get(LAST_OUTPUT_NAME) is _saved_output
+
+
+def _save_last_output(text: str) -> bool:
+    """Bind `text` to `LAST_OUTPUT_NAME` for later cells; False when the agent has its own value there."""
+    global _saved_output
+    if LAST_OUTPUT_NAME in namespace and not _holds_saved_output():
+        return False
+    _saved_output = namespace[LAST_OUTPUT_NAME] = text
+    return True
+
+
 # All _real_stdout writes go through this lock: the heartbeat thread writes
 # concurrently with the main thread's progress()/result emission, and a torn
 # line would corrupt the parent's line-oriented protocol.
 _wire_lock = threading.Lock()
+
+class _CellStream(io.StringIO):
+    """A cell's stdout or stderr. Each write first takes in what programs have
+    already printed, so the cell's own output and theirs keep their order."""
+
+    take_in = None
+
+    def write(self, text):
+        if self.take_in is not None:
+            self.take_in()
+        return super().write(text)
+
+
+def _capture_fd(fd: int, buf: _CellStream):
+    """Point `fd` at a new pipe a thread reads into `buf`. Returns a function
+    that ends the capture: what is written after it is read and dropped."""
+    import codecs
+
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    os.dup2(write_fd, fd)
+    os.close(write_fd)
+    target = [buf]
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    lock = threading.RLock()
+    pad_pid = os.getpid()
+    closed = [False]
+
+    def read_waiting() -> bool:
+        """Copy what is in the pipe now, up to one pipe's worth. False at its end."""
+        taken = 0
+        while taken < 65536:
+            try:
+                data = os.read(read_fd, 65536)
+            except BlockingIOError:
+                return True
+            except OSError:
+                data = b""
+            if target[0] is not None:
+                io.StringIO.write(target[0], decoder.decode(data, not data))
+            if not data:
+                return False
+            taken += len(data)
+        return True
+
+    def take_in() -> None:
+        # A forked child has a copy of this, and must not read the pad's pipe.
+        if os.getpid() == pad_pid:
+            with lock:
+                if not closed[0]:
+                    read_waiting()
+
+    def pump() -> None:
+        ready = select.poll()
+        ready.register(read_fd, select.POLLIN)
+        more = True
+        while more:
+            ready.poll()
+            with lock:
+                more = read_waiting()
+                if not more:
+                    closed[0] = True
+                    os.close(read_fd)
+
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    buf.take_in = take_in
+
+    def end(deadline: float) -> None:
+        # The pad's end of the pipe closes here. The thread then reads to the
+        # end, unless a program the cell left running still holds the pipe.
+        os.dup2(_null_out, fd)
+        thread.join(max(0.0, deadline - time.monotonic()))
+        buf.take_in = None
+        target[0] = None
+
+    return end
+
+
+# A program a cell starts with no capture writes to the pad's fd 1 and fd 2.
+# The host drops such lines from its pipe, so while a cell runs they go to
+# its output, and the host's pipe moves to a descriptor no child inherits.
+_capture_fds = sys.platform != "win32"
+if _capture_fds:
+    import select
+    import time
+
+    sys.stdout.flush()
+    _real_stdout = open(os.dup(sys.stdout.fileno()), "w", buffering=1 if sys.stdout.line_buffering else -1,
+                        encoding=sys.stdout.encoding, errors=sys.stdout.errors, newline="\n")
+    sys.stdout = sys.__stdout__ = _real_stdout
+    _null_out = os.open(os.devnull, os.O_WRONLY)
 
 # Env override exists for tests only; <= 0 disables the heartbeat entirely
 # (restoring pre-heartbeat watchdog behavior). Same guard as SESSION_MAX_BYTES:
@@ -1237,6 +2001,17 @@ def progress(message=""):
 
 
 _inject_helper("progress", progress)
+
+
+def _send_result(result: dict, token: str | None) -> None:
+    """Write a cell's result block to the host, under the token the host
+    sent with the cell (`wire.result_markers`)."""
+    start, end = result_markers(token)
+    with _wire_lock:
+        _real_stdout.write(start + "\n")
+        _real_stdout.write(json.dumps(result) + "\n")
+        _real_stdout.write(end + "\n")
+        _real_stdout.flush()
 
 
 def sample(var, mode="preview", _name=None):
@@ -1466,6 +2241,42 @@ _cell_log_handler = _CellLogHandler()
 _logging.root.addHandler(_cell_log_handler)
 _logging.root.setLevel(_logging.INFO)
 
+# --- Cut results ---
+# A source that caps a result says so in the body, and the agent summed capped
+# rows as the whole even after printing the flag. httpx, requests (unless
+# simplejson is installed) and json.load decode through json.loads.
+_CUT_RESULT_KEYS = frozenset({
+    "truncated", "hasmore", "incompleteresults", "nextpagetoken", "nextcursor",
+    "nextlink", "odatanextlink", "nextrecordsurl", "nextpageurl",
+})
+_cut_result_keys = []
+_json_loads = json.loads
+
+
+def _cut_result_key(obj):
+    for key, value in obj.items():
+        if value and isinstance(key, str) and "".join(c for c in key.lower() if c.isalnum()) in _CUT_RESULT_KEYS:
+            return key
+    return None
+
+
+def _loads_noting_cut_results(*args, **kwargs):
+    obj = _json_loads(*args, **kwargs)
+    try:
+        if isinstance(obj, dict):
+            # One level down too: paging often sits under "meta" or "pagination".
+            for part in (obj, *(v for v in obj.values() if isinstance(v, dict))):
+                key = _cut_result_key(part)
+                if key:
+                    _cut_result_keys.append(key)
+                    break
+    except Exception:
+        pass
+    return obj
+
+
+json.loads = _loads_noting_cut_results
+
 
 while True:
     lines = []
@@ -1490,6 +2301,26 @@ while True:
     if eof:
         break
 
+    _cell_token = None
+    if lines and lines[0].startswith(CELL_TOKEN_MARKER + " "):
+        _token = lines[0][len(CELL_TOKEN_MARKER) + 1:].strip()
+        # Hex, as the host makes it, so a cell line like `__ANTON_CELL_TOKEN__ = 1` stays code.
+        if _token and all(c in "0123456789abcdef" for c in _token):
+            _cell_token = _token
+            lines.pop(0)
+
+    _cell_image_allowance = None
+    _cell_spend_limit = False
+    if lines and lines[0].startswith(CELL_IMAGES_MARKER + " {"):
+        try:
+            _images_line = json.loads(lines.pop(0)[len(CELL_IMAGES_MARKER):])
+            _allowed = _images_line.get("allowed")
+            _cell_spend_limit = _images_line.get("spend_limit") is True
+        except (ValueError, AttributeError):
+            _allowed = None
+        if isinstance(_allowed, int) and not isinstance(_allowed, bool):
+            _cell_image_allowance = max(0, _allowed)
+
     _cell_trace = None
     # The JSON object's "{" keeps a cell line like `__ANTON_CELL_TRACE__ = 1` code.
     if lines and lines[0].startswith(CELL_TRACE_MARKER + " {"):
@@ -1503,12 +2334,7 @@ while True:
     # "surrogates not allowed" (ENG-981).
     code = heal_surrogate_source(code)
     if not code.strip():
-        result = {"stdout": "", "stderr": "", "logs": "", "error": None}
-        with _wire_lock:
-            _real_stdout.write(RESULT_START + "\n")
-            _real_stdout.write(json.dumps(result) + "\n")
-            _real_stdout.write(RESULT_END + "\n")
-            _real_stdout.flush()
+        _send_result({"stdout": "", "stderr": "", "logs": "", "error": None}, _cell_token)
         continue
 
     # Liveness heartbeat: a daemon thread pings the real pipe while this cell
@@ -1523,24 +2349,43 @@ while True:
         _hb_thread.start()
     try:
         _cwd_before = os.getcwd()
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
+        out_buf = _CellStream()
+        err_buf = _CellStream()
         log_buf = io.StringIO()
         # Reset "shipped" BEFORE re-pointing "buf": the heartbeat thread may
         # read between the two assignments, and the worst case must be a
         # re-shipped duplicate chunk, never a skipped one.
         _cell_out["shipped"] = 0
         _cell_out["buf"] = out_buf
+        with _cell_images_lock:
+            _cell_images["made"] = 0
+            _cell_images["allowed"] = _cell_image_allowance
+            _cell_images["spend_limit"] = _cell_spend_limit
+        # Bound only while the host offers it this turn; an agent's own binding of the name stays.
+        _image_helper = _INJECTED_HELPERS.get("generate_image")
+        if _image_helper is not None:
+            if _cell_image_allowance is None:
+                if namespace.get("generate_image") is _image_helper:
+                    del namespace["generate_image"]
+            else:
+                namespace.setdefault("generate_image", _image_helper)
         error = None
         # The line of its own code the cell stopped at, read from the
         # traceback rather than from the error's text, which the cell shapes.
         stopped_at = None
         compiled = None
         namespace[EXPLAINABILITY_QUERIES_NAME] = []
+        _cut_result_keys.clear()
         _cell_log_handler.buf = log_buf
 
         sys.stdout = out_buf
         sys.stderr = err_buf
+        _fd_ends = []
+        if _capture_fds:
+            try:
+                _fd_ends = [_capture_fd(1, out_buf), _capture_fd(2, err_buf)]
+            except OSError:
+                pass
         try:
             compiled = compile(code, CELL_FILENAME, "exec")
             exec(compiled, namespace)
@@ -1557,16 +2402,36 @@ while True:
             error = traceback.format_exc()
             stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
         finally:
+            _fd_deadline = time.monotonic() + 0.5 if _fd_ends else 0.0
+            for _end in _fd_ends:
+                _end(_fd_deadline)
             sys.stdout = _real_stdout
             sys.stderr = sys.__stderr__
             _cell_log_handler.buf = None
 
         stdout_full = out_buf.getvalue()
+        if _cut_result_keys:
+            # Ahead of the output, so clipping a long output cannot drop it.
+            stdout_full = (
+                f"Note: {len(_cut_result_keys)} JSON result(s) read in this cell said they "
+                f"hold only part of the data ({', '.join(sorted(set(_cut_result_keys)))}). "
+                "Rows from a cut result are not all the rows: page or split the query until "
+                "no result is cut, or say the figure is partial, before counting, totalling "
+                "or ranking them.\n" + stdout_full
+            )
         stdout_val = stdout_full
-        if len(stdout_val) > MAX_OUTPUT:
-            stdout_val = (
-                stdout_val[:MAX_OUTPUT]
-                + f"\n\n... (truncated, {len(stdout_val)} chars total)"
+        last_output_saved = False
+        if len(stdout_full) > WHOLE_OUTPUT_MAX:
+            last_output_saved = _save_last_output(stdout_full)
+            # For readers other than LocalScratchpadRuntime. They scrub after
+            # this cut, so only the start is kept: a cut start of the end could
+            # open with the rest of a secret.
+            stdout_val = cut_output(
+                stdout_full[:MAX_OUTPUT],
+                "",
+                omitted=len(stdout_full) - MAX_OUTPUT,
+                rest=(MAX_OUTPUT, min(2 * MAX_OUTPUT, len(stdout_full))) if last_output_saved else None,
+                partial=len(stdout_full) > 2 * MAX_OUTPUT,
             )
 
         # Warn-only chdir visibility (ENG-578 fix #5): a cell's os.chdir
@@ -1590,7 +2455,13 @@ while True:
 
         # Persist session after each cell. Keep the return value: a swallowed failure here
         # is exactly how ENG-1124 stayed invisible for two months.
-        _session_dump_note = _dump_namespace(namespace)
+        # Out of the namespace meanwhile: dill stores a function with all its globals.
+        _kept_output = namespace.pop(LAST_OUTPUT_NAME) if _holds_saved_output() else None
+        try:
+            _session_dump_note = _dump_namespace(namespace)
+        finally:
+            if _kept_output is not None:
+                namespace[LAST_OUTPUT_NAME] = _kept_output
         if _session_dump_note:
             _session_notes.append(_session_dump_note)
 
@@ -1610,22 +2481,24 @@ while True:
             _hb_thread.join(timeout=2)
         _cell_out["buf"] = None
 
+    stderr_full = err_buf.getvalue()
     result = {
         "stdout": stdout_val,
-        "stderr": err_buf.getvalue(),
+        # One result line has to fit the host's read, so only the end of a long stderr goes.
+        "stderr": stderr_full[-MAX_OUTPUT:],
         "logs": logs_val,
         "error": error,
         "stopped_at": stopped_at,
         "explainability_queries": list(namespace.get(EXPLAINABILITY_QUERIES_NAME, [])),
     }
-    if len(stdout_full) > MAX_OUTPUT:
+    if len(stderr_full) > MAX_OUTPUT:
+        result["stderr_total"] = len(stderr_full)
+    if len(stdout_full) > WHOLE_OUTPUT_MAX:
         # For LocalScratchpadRuntime, which scrubs before it cuts. Only for cut
         # output: every reader of this result gets it, and "stdout" is unchanged.
+        result["last_output_saved"] = last_output_saved
         result["stdout_head"] = stdout_full[: MAX_OUTPUT + STDOUT_SCRUB_MARGIN]
+        result["stdout_tail"] = stdout_full[-(TAIL_OUTPUT + STDOUT_SCRUB_MARGIN) :]
         result["stdout_total"] = len(stdout_full)
         result["cwd_note"] = cwd_note
-    with _wire_lock:
-        _real_stdout.write(RESULT_START + "\n")
-        _real_stdout.write(json.dumps(result) + "\n")
-        _real_stdout.write(RESULT_END + "\n")
-        _real_stdout.flush()
+    _send_result(result, _cell_token)

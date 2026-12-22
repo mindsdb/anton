@@ -12,6 +12,8 @@ because two fields describing one thing drift apart silently.
 
 from __future__ import annotations
 
+from anton.core.llm.tracing import in_subpipeline
+
 from . import checkpoint as cp
 from . import engine
 from .brief import announce_brief, classify_feedback, draft_brief, redraw_brief, show_and_confirm
@@ -40,6 +42,9 @@ def _elicit_available(session) -> bool:
     correction is conditioned on it so that an environment without a user
     never enters a confirm/return cycle.
 
+    The confirm question is a "choice" question, so an elicitor that takes
+    only approval cards (`APPROVAL_KIND`) or only paths reads as no channel.
+
     A heuristic, and knowingly so: a host can hold an elicitor that never
     renders the question. Being wrong here is safe in the direction
     that matters — the question comes back `unavailable`, the run returns
@@ -47,7 +52,8 @@ def _elicit_available(session) -> bool:
     `awaiting_confirmation`. The path still converges; it just spends one
     extra call getting there.
     """
-    return getattr(session, "elicitor", None) is not None
+    elicitor = getattr(session, "elicitor", None)
+    return elicitor is not None and "choice" in elicitor.supported_kinds
 
 
 # Not the primary stopping mechanism — the shared question budget is (every
@@ -76,7 +82,7 @@ async def _confirm_loop(state: PrdState) -> str:
             state.record("brief", "stopped_over_budget", "revise loop stopped")
             await write_prd(state)
             return cp.STAGE_AWAITING_CONFIRMATION
-        if state.question_unanswered:
+        if state.unanswered_question:
             state.record("brief", "unconfirmed", "a question went unanswered")
             await write_prd(state)
             return cp.STAGE_AWAITING_CONFIRMATION
@@ -121,7 +127,7 @@ async def _announce_and_write(state: PrdState) -> str:
         return cp.STAGE_AWAITING_CONFIRMATION
     # Acting first only skips confirming assumptions; an unanswered question
     # still blocks the build.
-    if state.question_unanswered:
+    if state.unanswered_question:
         state.record("brief", "unconfirmed", "a question went unanswered")
         await write_prd(state)
         return cp.STAGE_AWAITING_CONFIRMATION
@@ -162,6 +168,7 @@ async def _run_act_first(state: PrdState, *, entry: str) -> str:
     )
 
 
+@in_subpipeline("artifact_discovery")
 async def run_discovery(state: PrdState, *, entry: str) -> str:
     """Phases A-C. Returns the pipeline stage reached, or `CANCELLED`.
 

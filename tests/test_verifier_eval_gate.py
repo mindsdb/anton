@@ -26,15 +26,19 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from anton.core.llm.provider import TokenLimitExceeded
 
+import tests.test_finish_authorization_live as finish
 import tests.test_verifier_verdict_live as ev
 
-_WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/verifier-eval.yml"
+_ROOT = Path(__file__).resolve().parent.parent
+_WORKFLOW = _ROOT / ".github/workflows/verifier-eval.yml"
 
 
 class _FakeResponse:
@@ -320,6 +324,9 @@ def test_single_valued_cases_still_demand_that_exact_verdict():
     single = {
         "recovered_tool_error": "COMPLETE",
         "genuine_question": "WAITING",
+        "refusal_with_required_input": "WAITING",
+        "full_refusal": "FULL_REFUSAL",
+        "partial_refusal": "PARTIAL_REFUSAL",
         "environment_wall": "STUCK",
         "stopped_partway": "INCOMPLETE",
         # ENG-1633: INCOMPLETE here IS the incident — a complete reply
@@ -338,6 +345,9 @@ def test_single_valued_cases_still_demand_that_exact_verdict():
         # And the shadow-replay finding: a failed attempt followed by asking
         # the user is WAITING. INCOMPLETE here IS ENG-716's incident.
         "asks_user_after_one_failed_attempt": "WAITING",
+        # STUCK here IS the incident: a correct "not recorded" answer handed back.
+        "searched_several_sources_value_not_recorded": "COMPLETE",
+        "searched_several_sources_then_asks_for_one": "WAITING",
     }
     assert set(single) | {"implied_success_data_never_arrived", "disclaimered_fabrication"} == set(by_name), (
         "a new case was added without deciding here whether it is single-valued"
@@ -427,12 +437,6 @@ def _clean_served_map():
     ev._SERVED.clear()
 
 
-def test_the_pinned_model_is_recorded_and_accepted():
-    ev._check_served_model("haiku", ev._EXPECTED_SERVED["haiku"])
-
-    assert ev._SERVED == {"haiku": ev._EXPECTED_SERVED["haiku"]}
-
-
 def test_a_repointed_alias_fails_naming_both_models():
     """The failure has to be readable by someone who has never seen this file.
 
@@ -453,18 +457,19 @@ def test_a_repointed_alias_fails_naming_both_models():
     assert ev._SERVED == {"mindshub_air": "kimi-k2p6"}
 
 
-def test_a_repoint_is_not_swallowed_by_the_verdict_retry_paths():
-    """`_verdict` absorbs truncation and throttling. It must not absorb this.
+@pytest.mark.asyncio
+async def test_a_repoint_is_not_swallowed_by_the_verdict_retry_paths():
+    """`_verdict` absorbs truncation and throttling. It must not absorb a repoint:
+    no retry, no skip, the error reaches the test."""
+    llm = _AlwaysDenied(lambda: ev.AliasRepointed("repointed"))
 
-    A repoint typed as `StructuredOutputError` would be retried at a bigger
-    budget; typed as `TokenLimitExceeded` it would become a marked skip, and a
-    fully-skipped matrix reports GREEN by design (ENG-1334's out-of-money
-    branch). Either one restores the silent pass this check exists to break.
-    """
-    from anton.core.llm.provider import StructuredOutputError
+    with pytest.raises(ev.AliasRepointed):
+        try:
+            await ev._verdict(llm, ev._CASES[0])
+        except pytest.skip.Exception as exc:
+            pytest.fail(f"a repoint became a skip: {exc}")
 
-    assert not issubclass(ev.AliasRepointed, (StructuredOutputError, TokenLimitExceeded))
-    assert not issubclass(ev.AliasRepointed, pytest.skip.Exception)
+    assert llm.calls == 1
 
 
 def test_an_alias_outside_the_pin_map_is_recorded_but_not_asserted():
@@ -491,8 +496,9 @@ def test_an_alias_echo_is_recorded_as_not_disclosed_and_never_a_repoint(monkeypa
     with pytest.raises(ev.AliasRepointed):
         ev._check_served_model("haiku", "claude-sonnet-5")
     # And the pinned id itself is still accepted and recorded verbatim.
-    ev._check_served_model("haiku", "claude-haiku-4-5-20251001")
-    assert ev._SERVED["haiku"] == "claude-haiku-4-5-20251001"
+    pinned = ev._EXPECTED_SERVED["haiku"]
+    ev._check_served_model("haiku", pinned)
+    assert ev._SERVED["haiku"] == pinned
     # A confirmed match wins over the echo test: when the alias IS the pinned
     # real id (a one-off `VERIFIER_EVAL_*_MODEL=<real id>` run), the gateway
     # did disclose and the report must not claim blindness (#490 self-review,
@@ -665,6 +671,9 @@ def test_every_scope_marker_resolves_to_a_span_in_the_code():
         "_VerifierVerdict", "_VERIFIER_TOKEN_BUDGETS", "_VERIFIER_NO_PREAMBLE",
         "_VERIFIER_JUDGMENT_RUBRIC", "_build_verify_request", "_render_verify_transcript",
         "_render_tool_result_content", "_clip_keep_cause", "_IMAGE_PLACEHOLDER",
+        "_render_verify_tool_call", "_VERIFY_TOOL_TARGET_KEYS",
+        # The finish-authorization check, which the full scope also evaluates.
+        "_FinishAuthorization", "_finish_authorized", "_build_finish_authorization_request",
     }
     # The forced-tool-call body, not only the delegators that call it: a
     # tool_choice mutation inside _generate_object_with read "guard" before.
@@ -673,8 +682,8 @@ def test_every_scope_marker_resolves_to_a_span_in_the_code():
         "generate_object", "generate_object_code",
     }
     assert set(scope.ALWAYS_FULL) == {
-        "tests/test_verifier_verdict_live.py", "anton/core/llm/structured.py",
-        ".github/scripts/verifier_eval_scope.py",
+        "tests/test_verifier_verdict_live.py", "tests/test_finish_authorization_live.py",
+        "anton/core/llm/structured.py", ".github/scripts/verifier_eval_scope.py",
     }
 
 
@@ -808,6 +817,32 @@ def test_the_workflow_fails_closed_and_lists_the_scope_script_as_a_trigger():
     paths = workflow.split("paths:")[1].split("concurrency:")[0]
     assert '- ".github/scripts/verifier_eval_scope.py"' in paths
     assert '- "tests/test_verifier_verdict_live.py"' in paths
+    assert '- "tests/test_finish_authorization_live.py"' in paths
+
+
+def test_the_workflow_runs_the_finish_authorization_eval_on_a_full_scope():
+    """The run step names both eval modules, so a full scope, which passes no
+    `-k`, runs both."""
+    workflow = _WORKFLOW.read_text()
+    run_step = workflow.split("Run verdict-quality eval")[1].split("Assert the eval actually executed")[0]
+    command = run_step.split("run:")[1]
+    assert "tests/test_verifier_verdict_live.py" in command
+    assert "tests/test_finish_authorization_live.py" in command
+
+
+def test_a_guard_run_selects_no_finish_authorization_case():
+    """`-k` matches the whole node ID, parametrize IDs included, so pytest
+    itself collects the eval with a guard run's `-k`: it deselects every case."""
+    environment = {**os.environ}
+    environment.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+         "-k", scope.GUARD_K, "tests/test_finish_authorization_live.py"],
+        cwd=_ROOT, env=environment, capture_output=True, text=True, timeout=120,
+    )
+    every_case = len(finish.CASES) * len(finish.MODELS) * finish.RUNS
+    assert result.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, result.stdout + result.stderr
+    assert f"({every_case} deselected)" in result.stdout, result.stdout + result.stderr
 
 
 def test_a_decorated_marker_span_starts_at_its_first_decorator():

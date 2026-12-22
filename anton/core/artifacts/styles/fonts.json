@@ -1,0 +1,1114 @@
+{
+ "note": "The web fonts an artifact page may load (ENG-5738): Fontsource packages on jsDelivr at exact versions, latin subset, one stylesheet per weight, each file with its sha384 SRI hash, all under the SIL Open Font License. Only the weights the style catalog loads are kept (scripts/build_style_catalog.py). cowork-self-hosted's render-check lock (render-check/npm-packages.lock.json) mirrors these packages and versions: change both together. scripts/check_web_fonts.py re-fetches every URL and checks its hash.",
+ "families": [
+  {
+   "family": "IBM Plex Mono",
+   "package": "@fontsource/ibm-plex-mono",
+   "version": "5.3.2",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.2/latin-400.css",
+     "css_sri": "sha384-gmcmgZJ3SePhkdTXTGuZ/8KFvswox1OAZgOI2fPRjJYwxwqZbjQbzM5Htb673EGZ",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.2/files/ibm-plex-mono-latin-400-normal.woff2",
+     "woff2_sri": "sha384-GJkL3EUhOkAtUCvjIYI9Ef7JXdM0MYba+RCBA0Isj2QXl2ljtn58xeJwuc4GkN5X",
+     "woff2_bytes": 14648
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.2/latin-600.css",
+     "css_sri": "sha384-A75I9qmmE5fTE5MC2L6Oc2qBdwETTaGdNYGQBYESl3XDopSOVzAjn4RoQXbd6hl3",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.2/files/ibm-plex-mono-latin-600-normal.woff2",
+     "woff2_sri": "sha384-0KiZf5afy9w3Pl7ZRlMgZwVhcyebEfBkmbH1NZtGaaJ/gwCU/X0EuQG5lmhgYmPK",
+     "woff2_bytes": 15588
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.2/latin-700.css",
+     "css_sri": "sha384-OYs6nmp6wkLlGPO11Igx1VEU9ClbqLf13rwRjNoj0i65caAbbRbJEn1hn4xdpVoX",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.3.2/files/ibm-plex-mono-latin-700-normal.woff2",
+     "woff2_sri": "sha384-3oafb10AM9eL/JjAiMAH2qDa6s0VsX6haZBLTss7GrApGFlvPcpJOl1J895IJzLu",
+     "woff2_bytes": 14884
+    }
+   ]
+  },
+  {
+   "family": "IBM Plex Sans",
+   "package": "@fontsource/ibm-plex-sans",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans@5.3.1/latin-400.css",
+     "css_sri": "sha384-KAoV+iN2OQM4nX8cLQwXAmxUpLLXBew80mRTAMwu9s6Qc2HHFDByndI1icVmJ9Mb",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans@5.3.1/files/ibm-plex-sans-latin-400-normal.woff2",
+     "woff2_sri": "sha384-uyaHkKeULpfVW46F7eUkZGPNUxm+BseEt3CcmX6oGqGKmwqTZ10DMrLIbooBMJ9L",
+     "woff2_bytes": 22588
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans@5.3.1/latin-600.css",
+     "css_sri": "sha384-JyLG9ggsH+KTlK4Vm1MJQ3ImRVsZr00dz86Xq3GWAYPdswFE0QQzcZXLCbmgyRdg",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans@5.3.1/files/ibm-plex-sans-latin-600-normal.woff2",
+     "woff2_sri": "sha384-+28tYNwCw/oHSFtOZghU2lmIbpQWxj5OyjfsJWWFfsyeI9uf1f6SLNgYFR7KJuiW",
+     "woff2_bytes": 24252
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans@5.3.1/latin-700.css",
+     "css_sri": "sha384-QY4Rb8q7h64DA1CJ9JDtcSfibv5lUCQpnskK/2ulLqqogyY6qlDds4NNu8tMmqGX",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans@5.3.1/files/ibm-plex-sans-latin-700-normal.woff2",
+     "woff2_sri": "sha384-lpjJoqpHVQz/5PKo+n70B5dFg+UP83qphHWXahqJuoiykMljr404Kskt2hji/8aS",
+     "woff2_bytes": 22832
+    }
+   ]
+  },
+  {
+   "family": "IBM Plex Sans Condensed",
+   "package": "@fontsource/ibm-plex-sans-condensed",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans-condensed@5.3.1/latin-400.css",
+     "css_sri": "sha384-NlmIlo+McVWqAjC8au77fv+GaEpZD4Dt1gn3pf2shjAamXkhd6LADlaFyLcDGErH",
+     "css_bytes": 326,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans-condensed@5.3.1/files/ibm-plex-sans-condensed-latin-400-normal.woff2",
+     "woff2_sri": "sha384-8Md6tBoyD1dwNet7jti+nEPdvqTuqbdsSPd8hKuQJ295webjS7nHEmsAOYi6Gqay",
+     "woff2_bytes": 19796
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans-condensed@5.3.1/latin-600.css",
+     "css_sri": "sha384-+BePZpt0W1ZlXWb/QP7b9khuLKCni78wulCx1NTfUZjUTeFVcSeVX8/VkrAOdUM+",
+     "css_bytes": 326,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans-condensed@5.3.1/files/ibm-plex-sans-condensed-latin-600-normal.woff2",
+     "woff2_sri": "sha384-DoSn6aXA0Q8MTMc5dwyM7UNt1rCcpuN37QE4b2XGIxhRsmnagJAGMZwJ2QD3lU4M",
+     "woff2_bytes": 19816
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans-condensed@5.3.1/latin-700.css",
+     "css_sri": "sha384-KWGxpH8nhDlSpHmoutzEyGsUDEGxid6MB2i4QeW2fIBvmroExGRUt16dN7BQ0nMD",
+     "css_bytes": 326,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-sans-condensed@5.3.1/files/ibm-plex-sans-condensed-latin-700-normal.woff2",
+     "woff2_sri": "sha384-8raPd4kcKCxQREczQWFpoyfC1D7Y9RDbRJlfkPNGv4RKGoqlGQBss/xyl2/T7Hv0",
+     "woff2_bytes": 19352
+    }
+   ]
+  },
+  {
+   "family": "Barlow Condensed",
+   "package": "@fontsource/barlow-condensed",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/barlow-condensed@5.3.1/latin-400.css",
+     "css_sri": "sha384-4Knuo0lsaLrIgVDgW6FAoD2qTKDnC5/WpE2NpWG0VGrVCJiFd+tUOtyMYxpC03sH",
+     "css_bytes": 298,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/barlow-condensed@5.3.1/files/barlow-condensed-latin-400-normal.woff2",
+     "woff2_sri": "sha384-+sVjctU0J+mE/zRMCCrDKycD/c18b7mXUlPiMz9VprmzTUi1xwRDnAVhwzDI5e4k",
+     "woff2_bytes": 21164
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/barlow-condensed@5.3.1/latin-600.css",
+     "css_sri": "sha384-a21LKxXWjQQvqfX2sV0R9bbPggd77vjWf1S37jIWuz+94BawHwKWbJQt6l0rA6u+",
+     "css_bytes": 298,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/barlow-condensed@5.3.1/files/barlow-condensed-latin-600-normal.woff2",
+     "woff2_sri": "sha384-WxwMESDblQd661Uj1of4h0uARR5hfyFrJFa3F7sYHZTM3w7KSMdwJLflUoibIufU",
+     "woff2_bytes": 22308
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/barlow-condensed@5.3.1/latin-700.css",
+     "css_sri": "sha384-t809vBtiHp+zfw/koT7yxWEBTDxFiAL1uro8Mk9XN8L39gvqxuFSQ1PUVlGjlM1k",
+     "css_bytes": 298,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/barlow-condensed@5.3.1/files/barlow-condensed-latin-700-normal.woff2",
+     "woff2_sri": "sha384-RP6AYjYUI9x6VaysIKYNsUG25KtBsuaouxQwHrfNsKtQuRuIeI8t8O9YM1WIAtcH",
+     "woff2_bytes": 22444
+    }
+   ]
+  },
+  {
+   "family": "Barlow",
+   "package": "@fontsource/barlow",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/barlow@5.3.1/latin-400.css",
+     "css_sri": "sha384-XI1X8cp51IjPkSJqfqPW9hropOTtRoi490PYux26NY4093s8X2H4z/+aMJctM1+j",
+     "css_bytes": 258,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/barlow@5.3.1/files/barlow-latin-400-normal.woff2",
+     "woff2_sri": "sha384-koj/cMvDyHH4cN0XIhbyrDJdKvo7q2fkmvKOJA8bBgvuhhrfZcKxq4f1ybJwXjcT",
+     "woff2_bytes": 22196
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/barlow@5.3.1/latin-600.css",
+     "css_sri": "sha384-LvovnBkiBBHyHT1r8i0cnnJc/lGih6LAmoq4YkCPtwoi5I6tvTVFilHgR01ow3ZA",
+     "css_bytes": 258,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/barlow@5.3.1/files/barlow-latin-600-normal.woff2",
+     "woff2_sri": "sha384-tbuCC3XUJ7SyW+erhTeUuQPV/HSE0gg4arKSId7Tqa0oNDT15sUn1NfhnbY1Z174",
+     "woff2_bytes": 22772
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/barlow@5.3.1/latin-700.css",
+     "css_sri": "sha384-g6JFi8Pq8F7StTx9zitCAwvQaKF/H0tlcXucLfNhOqtPFbrYfCv5Bz2XJ/8D817K",
+     "css_bytes": 258,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/barlow@5.3.1/files/barlow-latin-700-normal.woff2",
+     "woff2_sri": "sha384-YDYpD9jztOy+SdXuMugGZJaHTLTornjE5Hi9ZzQRsNQ8H7Re/5JMNfXAT7iYeOGO",
+     "woff2_bytes": 22788
+    }
+   ]
+  },
+  {
+   "family": "Arimo",
+   "package": "@fontsource/arimo",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/arimo@5.3.1/latin-400.css",
+     "css_sri": "sha384-gJJLMWRZpfhRVxi/dtdsLcoS1CXoa7utm4A/MBIeyAfWjf16JS3NiyWyk/BDlNo2",
+     "css_bytes": 254,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/arimo@5.3.1/files/arimo-latin-400-normal.woff2",
+     "woff2_sri": "sha384-uoUa2721gpd3gbmFosvJ0K6fgxNRJhOSVOHW/ATcC+NF/bIuugCS/SbBTQJjjY+d",
+     "woff2_bytes": 11456
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/arimo@5.3.1/latin-600.css",
+     "css_sri": "sha384-RYVkvZAY+vez/F2gG8qFugb4aO3StZGuNwvPoTUTzVqWlAe9/zfwL80RhuiXEc5D",
+     "css_bytes": 254,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/arimo@5.3.1/files/arimo-latin-600-normal.woff2",
+     "woff2_sri": "sha384-BiwGFHc4U1LUbf58KEj7WXIext/69b3DFdaPTBhKVB94O6rZO86NM4qdjOWtuXik",
+     "woff2_bytes": 11788
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/arimo@5.3.1/latin-700.css",
+     "css_sri": "sha384-ArTaF4Kcm2BVTsfPcif0tQ6asJ/n4v0p8U0OBplWot4ppH4FxJ5jyvMmeMHrJ5yQ",
+     "css_bytes": 254,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/arimo@5.3.1/files/arimo-latin-700-normal.woff2",
+     "woff2_sri": "sha384-M0CnROalYRTu3CmK6E7dbl/7hwJ6s0OEu3vvaNilhkgHiThEfZqc3pVthY5AUPkO",
+     "woff2_bytes": 11484
+    }
+   ]
+  },
+  {
+   "family": "Space Grotesk",
+   "package": "@fontsource/space-grotesk",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/space-grotesk@5.3.1/latin-400.css",
+     "css_sri": "sha384-jnBK/6zFKWiNOBtDZnD/nv2iEwKbgj6n0zk9XeZ/ZcdgealMmpHcHY4H5lSzOnNe",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/space-grotesk@5.3.1/files/space-grotesk-latin-400-normal.woff2",
+     "woff2_sri": "sha384-LN9HSpXtfJY+J/HQtn1ux4LTp3GzWE5bXPvrP3x2ydU9Fj4Ie3RJ8RUqZX8c834d",
+     "woff2_bytes": 13388
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/space-grotesk@5.3.1/latin-600.css",
+     "css_sri": "sha384-ZH7G2ohOEeMdOCUfkPPi1PFDN1SjiAk6jHMWjqcJDe/J45cBSvWibVLAbkVY6Ob4",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/space-grotesk@5.3.1/files/space-grotesk-latin-600-normal.woff2",
+     "woff2_sri": "sha384-UglM4y3uagIx+6rBW+5RRW5QEstMHpJATYPvjywetDYAySJDZkmPFZMMbhamYkPe",
+     "woff2_bytes": 13284
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/space-grotesk@5.3.1/latin-700.css",
+     "css_sri": "sha384-7bIxeYnQWJ96FVGfcR1opuGvvWhyk6oxbjQiG6Dnr7JhZ3oCrhXijXv11LHqkUyi",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/space-grotesk@5.3.1/files/space-grotesk-latin-700-normal.woff2",
+     "woff2_sri": "sha384-dzNBpK7RDu9924/vftG9SLd0DYqA0R0++LY8OV8n2QiTkmPXhBEeVd9d1ARQGnmX",
+     "woff2_bytes": 12840
+    }
+   ]
+  },
+  {
+   "family": "DM Sans",
+   "package": "@fontsource/dm-sans",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/dm-sans@5.3.1/latin-400.css",
+     "css_sri": "sha384-dvheuEJXl2+XZJL961iSoeorV5OCtNku2xyOxUrW+KrD8geLb5K1gofI+47cJgof",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/dm-sans@5.3.1/files/dm-sans-latin-400-normal.woff2",
+     "woff2_sri": "sha384-ZdBBucdtQA81cDAiMrRzG0sKtablpH7avbTQ8sL/bLTJaRLqKw3iRRIk7BlZXmBL",
+     "woff2_bytes": 14200
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/dm-sans@5.3.1/latin-600.css",
+     "css_sri": "sha384-Q8Dq9fGbmpjFLCs1itjldUQVxHWR3I5DaKcI0p+tR/3md1fb1ZKMlWj2fAh3Fzsb",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/dm-sans@5.3.1/files/dm-sans-latin-600-normal.woff2",
+     "woff2_sri": "sha384-1xwTUzf6H6rAkAv1lPKmrAOJMYm0nffzyjH6V1CarCGZapVxdfTt6+kdNNqt/ykL",
+     "woff2_bytes": 14144
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/dm-sans@5.3.1/latin-700.css",
+     "css_sri": "sha384-9DdJ4jXxmE9QRO734x/jsEvPCJhfxxNlhjLg0o1ONEewk/SnqBK3Cbg65LzdqTLp",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/dm-sans@5.3.1/files/dm-sans-latin-700-normal.woff2",
+     "woff2_sri": "sha384-ZIiNTpEaXYCuJ3YTmg+L1mYn1ZccgswJcqRbdi92AUEInFkPv3L8RjognUKwtIs3",
+     "woff2_bytes": 14348
+    }
+   ]
+  },
+  {
+   "family": "Source Sans 3",
+   "package": "@fontsource/source-sans-3",
+   "version": "5.3.2",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/source-sans-3@5.3.2/latin-400.css",
+     "css_sri": "sha384-tL2w84d9NAz4Darbu0yZEDnqMs8tveMJkhtlhe4T1bJdLb7j2V0i7jr3XcZWCqqt",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/source-sans-3@5.3.2/files/source-sans-3-latin-400-normal.woff2",
+     "woff2_sri": "sha384-YbPa4/38CWQVCsfXlRcOJywm27n3RERUyzIuomA7HNoa7hcXwEy5uL9nHMyXj8Hb",
+     "woff2_bytes": 15696
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/source-sans-3@5.3.2/latin-600.css",
+     "css_sri": "sha384-HCHSBmEoFlS3TX12ajDe+t0kuoaadFLdM/+Qqr6JqNGqRLXXrZoJZIG6Yl22kyiZ",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/source-sans-3@5.3.2/files/source-sans-3-latin-600-normal.woff2",
+     "woff2_sri": "sha384-KtLJuWVHMZi5TpNJBlji1CdTT0Zq4m1n6HJkorXePuaKG0nOwvm8qz9rr+ygLhxT",
+     "woff2_bytes": 15668
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/source-sans-3@5.3.2/latin-700.css",
+     "css_sri": "sha384-iaMPB4ifXMoxMLSGBrHz8qYtqVaATY5xubrtk4V0ETi6G4KX0lfkf0hvW/HAAhpn",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/source-sans-3@5.3.2/files/source-sans-3-latin-700-normal.woff2",
+     "woff2_sri": "sha384-jmlBCCbvjWIYdsu1pYcd95k9HIwaVe+CtF6uGVWk6QVH9jX7EKo0jnL3TH47XAur",
+     "woff2_bytes": 15596
+    }
+   ]
+  },
+  {
+   "family": "Inter",
+   "package": "@fontsource/inter",
+   "version": "5.3.2",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.2/latin-400.css",
+     "css_sri": "sha384-zc+mzApNgdFM05uzzG/c/4wVZ4LHLa0ZrZyeZYh4tq7GukSAQ2T6xYGTgE+mssl6",
+     "css_bytes": 254,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.2/files/inter-latin-400-normal.woff2",
+     "woff2_sri": "sha384-tqh0FAOjwwo8QcrfmptsbU/OH9394dupGj2d2zJQ7lFJdE5ouzRr13+2JlwV7vrE",
+     "woff2_bytes": 23664
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.2/latin-600.css",
+     "css_sri": "sha384-sIxfdbMxNyRS8ALLKQtuDA2c/167yRmp3egSBaxjFVG167V3b1JFy7HPQdrxziBJ",
+     "css_bytes": 254,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.2/files/inter-latin-600-normal.woff2",
+     "woff2_sri": "sha384-PgPe7nbXjfWJ+EXT7W6+yMgP76I2DtUpq/Nz+F/CJWQulrcJf6dhnYpmHoPgh0CQ",
+     "woff2_bytes": 24452
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.2/latin-700.css",
+     "css_sri": "sha384-qIiEwfeovj0ewBGH8n6bkz0WIS8pOCQ8xV0byBksQD0KeXY0dmQr3eXjhcSqFhbH",
+     "css_bytes": 254,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.2/files/inter-latin-700-normal.woff2",
+     "woff2_sri": "sha384-NGcYd/FCvDHllHDMcTSfVMPboX0S7euHIaQdNCSO2Bz/MkHMbUyYg7dtiwvrEX1E",
+     "woff2_bytes": 24356
+    }
+   ]
+  },
+  {
+   "family": "Manrope",
+   "package": "@fontsource/manrope",
+   "version": "5.3.2",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/manrope@5.3.2/latin-400.css",
+     "css_sri": "sha384-9g0RF3BFTSHfAIbtTP4zfvGlC3RWNom+fXoOQ0Od9JpkHMSAJIBKkDPWaXAVjj24",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/manrope@5.3.2/files/manrope-latin-400-normal.woff2",
+     "woff2_sri": "sha384-ywzJm5m40NUuk2Q8PjLYh3UkbCzGA+eIgjMswZhpF8eM0XdkzrOcmVe6P0MGX6KN",
+     "woff2_bytes": 14404
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/manrope@5.3.2/latin-600.css",
+     "css_sri": "sha384-393zo5APDT2LkrdKBSd2F12Z/u49UBY7ALGfijRkLeUtJY2VfhIAoLZ+zPZMJzmN",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/manrope@5.3.2/files/manrope-latin-600-normal.woff2",
+     "woff2_sri": "sha384-9DPxS1e+DF6uc06r274oZ28PLuhM0wydgbhmFlkRvpA74A5zuCTe3fGCHQcn7QlZ",
+     "woff2_bytes": 14352
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/manrope@5.3.2/latin-700.css",
+     "css_sri": "sha384-iOZZFJeaUTBI+Z1yI47AgO08s3urFHn9jYYo7Kb655WQog970lUaDT8lqq7+pgo9",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/manrope@5.3.2/files/manrope-latin-700-normal.woff2",
+     "woff2_sri": "sha384-Pfp6O0htiEBHOImjgQfSz2G+BurRJrJvWabBDVx4qLFBwAWHyg2ytxz+T6n9Lrlj",
+     "woff2_bytes": 14456
+    }
+   ]
+  },
+  {
+   "family": "Public Sans",
+   "package": "@fontsource/public-sans",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/public-sans@5.3.1/latin-400.css",
+     "css_sri": "sha384-67QzXcxmaRwYkdL5IWlycdgTN86wGpVV6tl4nuLDWNQwHfnJ8gkkf3svBg8hNb2W",
+     "css_bytes": 278,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/public-sans@5.3.1/files/public-sans-latin-400-normal.woff2",
+     "woff2_sri": "sha384-4Z7NMM8TZOzaiJLwQRABaKL9sl9WdsKR3BNYuqpbrvoaxGDGqNqy9eQr2UoKnAGm",
+     "woff2_bytes": 14632
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/public-sans@5.3.1/latin-600.css",
+     "css_sri": "sha384-/CNKsLc2hV3IF/G126HFmjs0etgoICnoGw0WwuuABYptzZHPODOj1CRUMR3EBVk6",
+     "css_bytes": 278,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/public-sans@5.3.1/files/public-sans-latin-600-normal.woff2",
+     "woff2_sri": "sha384-ZYjGvU4seTcPpxAXDOjFhIRBfQawZD74XA/KNFuSBPZShnCn9UKd1m4B35FwloNy",
+     "woff2_bytes": 14592
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/public-sans@5.3.1/latin-700.css",
+     "css_sri": "sha384-syUAGZz/9gyawVIS53Z/s93qSI6HRznbxUnti0myavAfQJMXJ2johpEzvJvaWak1",
+     "css_bytes": 278,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/public-sans@5.3.1/files/public-sans-latin-700-normal.woff2",
+     "woff2_sri": "sha384-7WmC9PfaZORaP6lGlLh+n8UWh2O0z2s/a2LvzCys3YfMV0D3IdU5IYJpXl4NvVdv",
+     "woff2_bytes": 14600
+    }
+   ]
+  },
+  {
+   "family": "Space Mono",
+   "package": "@fontsource/space-mono",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/space-mono@5.3.1/latin-400.css",
+     "css_sri": "sha384-4saq1/m1EV4YgQQNDTUWEBkW2Ydye8SzaDB5NgIHYOqSu34abetx/fcruT4IuKHZ",
+     "css_bytes": 274,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/space-mono@5.3.1/files/space-mono-latin-400-normal.woff2",
+     "woff2_sri": "sha384-can5HUE7rC0X9oOVLtqWVp+b441owXpyWZhWLdnm27xGcAcAj4p4FzaCqXOFkGlr",
+     "woff2_bytes": 16520
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/space-mono@5.3.1/latin-700.css",
+     "css_sri": "sha384-MBJKN84CvyuiYoVXseeDlwO4FjZVYcf/r6hODYT3ZPJfF5FFZjBh2b+3Mj7sZ3H3",
+     "css_bytes": 274,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/space-mono@5.3.1/files/space-mono-latin-700-normal.woff2",
+     "woff2_sri": "sha384-WU9tsEFwACEKof/fUfswbZe74GcFTauuwwvuQTC5RylxZcsiwY5JCJx4oDnG3Q05",
+     "woff2_bytes": 16724
+    }
+   ]
+  },
+  {
+   "family": "Archivo Black",
+   "package": "@fontsource/archivo-black",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/archivo-black@5.3.1/latin-400.css",
+     "css_sri": "sha384-8FhBEG/VSDc3Ri9PiPy2+vd+mGz27u4jA/q9pctmkk/l8vpWqf3N1y9oj4ts+2vv",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/archivo-black@5.3.1/files/archivo-black-latin-400-normal.woff2",
+     "woff2_sri": "sha384-HPBDd3bLb0Xnp+qwZ85sveLxZTnibCb/z5To9vCfNXds86Gj1V46t6kxZ3WByzkA",
+     "woff2_bytes": 18604
+    }
+   ]
+  },
+  {
+   "family": "Archivo",
+   "package": "@fontsource/archivo",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/archivo@5.3.1/latin-700.css",
+     "css_sri": "sha384-V0G0/BqDppkKafETpCYl70D1JpVSvZaK+fq3aXT/ajL/x3LJRCrfQ0DjXQ5jpRF1",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/archivo@5.3.1/files/archivo-latin-700-normal.woff2",
+     "woff2_sri": "sha384-uGOAbshJrpl1kyGyaAFxEpJHnejXSGEv7oZ2SZRmL/yf6ZaJNHrtfSY4la6smw8P",
+     "woff2_bytes": 14508
+    }
+   ]
+  },
+  {
+   "family": "Nunito Sans",
+   "package": "@fontsource/nunito-sans",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/nunito-sans@5.3.1/latin-400.css",
+     "css_sri": "sha384-R3lXUfGyaafnIjyV4fyVWQ8nItEB6DWY9xlEAhNzN8436VODb3fMujyPAqfpzZut",
+     "css_bytes": 278,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/nunito-sans@5.3.1/files/nunito-sans-latin-400-normal.woff2",
+     "woff2_sri": "sha384-S1YmfcyMhUGDA7v5SDK6iYa1Z5beGI5ja0ISehNZBSEw9NIL9X/bEE+61I4QBbzx",
+     "woff2_bytes": 13892
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/nunito-sans@5.3.1/latin-600.css",
+     "css_sri": "sha384-Wa+Iwy+b4RZfTRplaR/lFDZJUBpaKqv+ndDPLFd991UQ6FZD4srjNAhRZ8QpLiuI",
+     "css_bytes": 278,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/nunito-sans@5.3.1/files/nunito-sans-latin-600-normal.woff2",
+     "woff2_sri": "sha384-6N1c8gOGUlq7OOzAXSdVeIpEGtnQp/k8A+WiSdNJDKJQWizAmC02OFYaPVfkRnXP",
+     "woff2_bytes": 14008
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/nunito-sans@5.3.1/latin-700.css",
+     "css_sri": "sha384-KF3SGsgpriOmU9RWUdABrPfOYgYWHO4HoqFx0ZTwY9jsFjESdIVE7kIisfEcDAFX",
+     "css_bytes": 278,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/nunito-sans@5.3.1/files/nunito-sans-latin-700-normal.woff2",
+     "woff2_sri": "sha384-PgsIxotKQqwTY92NFTquXzfnX83yBLKgCoQqmBpvG/VYFBcvJPbhXr7Hiiz1XLIu",
+     "woff2_bytes": 13836
+    }
+   ]
+  },
+  {
+   "family": "Alegreya",
+   "package": "@fontsource/alegreya",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/alegreya@5.3.1/latin-700.css",
+     "css_sri": "sha384-lYD7nkB1hxEKJJmw29834Dmmde0X7Dw1phphpSxB3o1S6qY/8eJs+XLm7vnj3uZ9",
+     "css_bytes": 266,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/alegreya@5.3.1/files/alegreya-latin-700-normal.woff2",
+     "woff2_sri": "sha384-bgS5JPsYYwcWCbnunby6vP+kdTeaof8hR9fz6+jLl8iEa8Hnt00S+LSEpwzlF6RK",
+     "woff2_bytes": 24352
+    }
+   ]
+  },
+  {
+   "family": "Alegreya Sans",
+   "package": "@fontsource/alegreya-sans",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/alegreya-sans@5.3.1/latin-400.css",
+     "css_sri": "sha384-RV4jiF8cBeKZT43RoNJ4hR+FZqPjWTF6onw3Wrvli2qCZoLL3Ym3W79d+Tghgt3z",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/alegreya-sans@5.3.1/files/alegreya-sans-latin-400-normal.woff2",
+     "woff2_sri": "sha384-PAL+NLng/wiX5uAwgzIBvXflZgvWMhu3T+50/my0nQ6J2cqU/Eu5cNLcOqTCD55f",
+     "woff2_bytes": 23708
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/alegreya-sans@5.3.1/latin-700.css",
+     "css_sri": "sha384-dtmGB1boc15Bpkr5X6J0kvdRC4Rb43YFUb5QPFICxWMTGMMP+pK+UEnzJnaZj6DW",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/alegreya-sans@5.3.1/files/alegreya-sans-latin-700-normal.woff2",
+     "woff2_sri": "sha384-GeYdqmKjz4UvWf6v0TPeNMovTP6tvvRKU0T+w31kYRXoD/DgKN4NSfMyJaz814yR",
+     "woff2_bytes": 23976
+    }
+   ]
+  },
+  {
+   "family": "Share Tech Mono",
+   "package": "@fontsource/share-tech-mono",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/share-tech-mono@5.3.1/latin-400.css",
+     "css_sri": "sha384-1Z5j6lDqZYbWWeLr5HRxqvw/e29Yo9P1JSa3mqFSNWoOqF3KSi7tFr+8ONF7RMzi",
+     "css_bytes": 294,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/share-tech-mono@5.3.1/files/share-tech-mono-latin-400-normal.woff2",
+     "woff2_sri": "sha384-zVpTbg2+tzxNc885bN54adqx5WjGB7AqGX32gALFBnOg/OLUImRDa3YDv/tVs0NL",
+     "woff2_bytes": 13500
+    }
+   ]
+  },
+  {
+   "family": "Rajdhani",
+   "package": "@fontsource/rajdhani",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/rajdhani@5.3.1/latin-400.css",
+     "css_sri": "sha384-DINkhj6CjKX8MMdRQ5xKdcQjLc4DuQ7GdHLZ74rKAocdql6hyFLi2uaE3SG6fFE+",
+     "css_bytes": 266,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/rajdhani@5.3.1/files/rajdhani-latin-400-normal.woff2",
+     "woff2_sri": "sha384-SEFh90siYZNFfzXq5BBZd0H0oPP82dw7274YPDU7Ruqq1KfuoJr5Rw0Lw65IvkdX",
+     "woff2_bytes": 14976
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/rajdhani@5.3.1/latin-600.css",
+     "css_sri": "sha384-g8X1RvFiFrbzlMoTEqo/mByvN0m2k0Ioewg7+ui6KJv1xgj/xedh4f38w3fpPwQC",
+     "css_bytes": 266,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/rajdhani@5.3.1/files/rajdhani-latin-600-normal.woff2",
+     "woff2_sri": "sha384-TyVM8XTKhKtN0p8BGJbrq2vGNHErCschC1Mp7kJcVlW52sTFQ/7ZIxOLlmnGOJ8g",
+     "woff2_bytes": 15732
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/rajdhani@5.3.1/latin-700.css",
+     "css_sri": "sha384-+Y/LYGWzL0LLpcEIZr1NnI/5nWhGJBqpLz4My6k6BikaHiJkIs3Z5p1LkU22u/oI",
+     "css_bytes": 266,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/rajdhani@5.3.1/files/rajdhani-latin-700-normal.woff2",
+     "woff2_sri": "sha384-r1R61xRi5hlKkJ5uAfQ0O9YGoJpmboZ8dSGbBgade1FmXfX1/M8WfHqcOZb68wOA",
+     "woff2_bytes": 15688
+    }
+   ]
+  },
+  {
+   "family": "Unbounded",
+   "package": "@fontsource/unbounded",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/unbounded@5.3.1/latin-700.css",
+     "css_sri": "sha384-6RkZLWI2ygRM/YopaOz3rs4WaNLPRmuX17ycOstYes+9qGr4eKejXgN0JNV5vJjV",
+     "css_bytes": 270,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/unbounded@5.3.1/files/unbounded-latin-700-normal.woff2",
+     "woff2_sri": "sha384-TIDKeU1Q1QG/MHttFbSi5PRZwpi7pGzeEunqKzQat8O62+qbGMpWbE5BCV3qcOV0",
+     "woff2_bytes": 21092
+    }
+   ]
+  },
+  {
+   "family": "Roboto",
+   "package": "@fontsource/roboto",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/roboto@5.3.1/latin-400.css",
+     "css_sri": "sha384-PD1suwqU3uRAdjtf2uU7xLqFrAlKnev1il3ZXubKemhqyVRIaT7PVXNBAYeGu3+S",
+     "css_bytes": 258,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/roboto@5.3.1/files/roboto-latin-400-normal.woff2",
+     "woff2_sri": "sha384-cL8xRHWIL6DOapsGZvH0PmgY8FHJfx1/oZFwZsJdZtGrbgWNFiUSs6P2RQldUJuZ",
+     "woff2_bytes": 21884
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/roboto@5.3.1/latin-600.css",
+     "css_sri": "sha384-dog8g7ESh5EpDV9ohg+2ApVuh/J4YZlLrgCa4QtDeazFdhztIH9W5cL2muOPzZjL",
+     "css_bytes": 258,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/roboto@5.3.1/files/roboto-latin-600-normal.woff2",
+     "woff2_sri": "sha384-DN/ml04zzZoaVL7lf3StWkSgkQ8e3UcStXVTSB+v4oTr9hezdrSooM2Gz42mrTkR",
+     "woff2_bytes": 22240
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/roboto@5.3.1/latin-700.css",
+     "css_sri": "sha384-C3a4//Qmer1umX7TCPDnkFGQXDRi4tfufFF+VyE0UpefaIrdKAFqsq2p57Bsy1r4",
+     "css_bytes": 258,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/roboto@5.3.1/files/roboto-latin-700-normal.woff2",
+     "woff2_sri": "sha384-bTDppfV4VAOcuUxn3201O1rULlQ09l6ckN17Lx4Sk0VyswIMrx9r88zaQxsUffUp",
+     "woff2_bytes": 22240
+    }
+   ]
+  },
+  {
+   "family": "Literata",
+   "package": "@fontsource/literata",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/literata@5.3.1/latin-700.css",
+     "css_sri": "sha384-gwQusnamqGFq93U80+P2vxsalP4pBUzxBZx/kh8FwZ2DP8OYt+BJzQFxd2XFglAG",
+     "css_bytes": 266,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/literata@5.3.1/files/literata-latin-700-normal.woff2",
+     "woff2_sri": "sha384-kbmsx5/FtC8Mj7isYYDyg/ZyvOFhR1Dj8aViaENuipWOLGRWsS9nsmhWhtBUW5Q6",
+     "woff2_bytes": 22004
+    }
+   ]
+  },
+  {
+   "family": "Geist",
+   "package": "@fontsource/geist",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/geist@5.3.1/latin-400.css",
+     "css_sri": "sha384-OIzNN6fKGgZBl82Q6Lh9lELfCKKoRddqQAG/N7ppbI0YyjFMB/KgjAKc9Wsjf+c3",
+     "css_bytes": 254,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/geist@5.3.1/files/geist-latin-400-normal.woff2",
+     "woff2_sri": "sha384-uc3s6uG0khEMWge66YWpY/GdBOC8vDbY9Bnbg7etmcAKzqkkY+fU5cbTikq8Ya9L",
+     "woff2_bytes": 12956
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/geist@5.3.1/latin-600.css",
+     "css_sri": "sha384-9m9/FLkot53SsQCbVJFlx9TJBs0PFcE2LIbeF6cHVZzHmfTTPrarhLZmI1E9LHaA",
+     "css_bytes": 254,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/geist@5.3.1/files/geist-latin-600-normal.woff2",
+     "woff2_sri": "sha384-0mWZZhIKltUkp64k21QxvRgryNxpracQr5bqMq713FKtarRPM4OrwUjY46z5ZQLO",
+     "woff2_bytes": 13372
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/geist@5.3.1/latin-700.css",
+     "css_sri": "sha384-4lRU/uFnYLN+2tWyY9Tw4WGDikIMeh08/Gz/V6QzJ2Ek981mxs0KD/nfdmUP5XOK",
+     "css_bytes": 254,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/geist@5.3.1/files/geist-latin-700-normal.woff2",
+     "woff2_sri": "sha384-eYGyGyN5NYM7bfsiqaTTrrMHAw9bvbNghKODRKHS60zjyIw2GaQrb64LGfL2FRku",
+     "woff2_bytes": 13364
+    }
+   ]
+  },
+  {
+   "family": "VT323",
+   "package": "@fontsource/vt323",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/vt323@5.3.1/latin-400.css",
+     "css_sri": "sha384-NcO2nNXJaRo6AkcFHygGb8zKHO80sMXxHbs9DJJuWDqR8gUT5OUCYAaQKq9PeGDc",
+     "css_bytes": 254,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/vt323@5.3.1/files/vt323-latin-400-normal.woff2",
+     "woff2_sri": "sha384-QJLvofbGdhBPL6ITttGSyiYZXfA3tOmIyRlsd0l0hWuY9sVMU1aNCMYgs95btLjw",
+     "woff2_bytes": 17936
+    }
+   ]
+  },
+  {
+   "family": "Newsreader",
+   "package": "@fontsource/newsreader",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/newsreader@5.3.1/latin-700.css",
+     "css_sri": "sha384-vZwgQYJPt704MVw+HgqVTeLjIyeU4wGUo4BKhhFAV5EbWYqvuS0YbSMW9d3EP2+D",
+     "css_bytes": 274,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/newsreader@5.3.1/files/newsreader-latin-700-normal.woff2",
+     "woff2_sri": "sha384-cAcYFP5cZam350Rk6J0rBueWkR70nMHSFSJfz1JwmSH+dguKWPdh8m2TDdCulDRm",
+     "woff2_bytes": 23796
+    }
+   ]
+  },
+  {
+   "family": "Source Serif 4",
+   "package": "@fontsource/source-serif-4",
+   "version": "5.3.2",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/source-serif-4@5.3.2/latin-700.css",
+     "css_sri": "sha384-cDIigMi+qIrJ9lZodeX8m/bxGSB6CGe2kzztQzlJmOPV1eAj9NAkvzBroQ4u0l+L",
+     "css_bytes": 290,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/source-serif-4@5.3.2/files/source-serif-4-latin-700-normal.woff2",
+     "woff2_sri": "sha384-cewfVyws9oXz58vEMcKjWN3BavuSqIRYVbaN4L2e7VaIQiniGDLsw5kwXsU74wh3",
+     "woff2_bytes": 21716
+    }
+   ]
+  },
+  {
+   "family": "Libre Baskerville",
+   "package": "@fontsource/libre-baskerville",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/libre-baskerville@5.3.1/latin-400.css",
+     "css_sri": "sha384-MdQ13iRj8hx5WYqvHuwLtezx8NMZNk8gMP16ZmeYk3uNCZ7G49OIDeEVc77Imwbq",
+     "css_bytes": 302,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/libre-baskerville@5.3.1/files/libre-baskerville-latin-400-normal.woff2",
+     "woff2_sri": "sha384-uRckE2OjWTlzltjCXxrZffS/bXnLA6oEECyxYUb3eix/O1iaEoOdEnkaHoB2R36J",
+     "woff2_bytes": 20108
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/libre-baskerville@5.3.1/latin-600.css",
+     "css_sri": "sha384-kZhu8vlIsKs43HHH7ptCJZri4wwWR8HZjtCNVADIWbL3Nlx6tUIYcLI2KfL1bbum",
+     "css_bytes": 302,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/libre-baskerville@5.3.1/files/libre-baskerville-latin-600-normal.woff2",
+     "woff2_sri": "sha384-CDX6ZMkvq/JbrEtkLwvtJnUAxIu9vwqu1BRVp8rq34BBNkTiPqj2bsmdLiCh+ALb",
+     "woff2_bytes": 21112
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/libre-baskerville@5.3.1/latin-700.css",
+     "css_sri": "sha384-TV1sImZo1stpfqtb5XiQ9Bfas5j/ffMtcE2F2c4AwSzuFCkaU6SmaPDAyG4Auko7",
+     "css_bytes": 302,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/libre-baskerville@5.3.1/files/libre-baskerville-latin-700-normal.woff2",
+     "woff2_sri": "sha384-W1GyTmtbXT3BJ+bj11ZXNc4s93mcT+oLSAoZg/v5aAd7wwCbBpNZLbsLVr4Vot5X",
+     "woff2_bytes": 20436
+    }
+   ]
+  },
+  {
+   "family": "Nunito",
+   "package": "@fontsource/nunito",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/nunito@5.3.1/latin-400.css",
+     "css_sri": "sha384-jreD+rEyhWKSlZIOowvLj1tmy6gxhsvP3aXq5KHxykIr5hdfIYy9Sd0sy+h7uM14",
+     "css_bytes": 258,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/nunito@5.3.1/files/nunito-latin-400-normal.woff2",
+     "woff2_sri": "sha384-/Q+nUswFTZOi6aXONHIluy9SKfcuGoXESMYZkW//IgytrlO29H5JEwZ7KyeFzHJf",
+     "woff2_bytes": 16316
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/nunito@5.3.1/latin-600.css",
+     "css_sri": "sha384-Ct3n6pnJ3KbHOWLFMrVnBQCKPSukd5Mac1am4Ju+2/N2wK339uGtvPHIMJNrfyVz",
+     "css_bytes": 258,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/nunito@5.3.1/files/nunito-latin-600-normal.woff2",
+     "woff2_sri": "sha384-NXJbRIk4fGiKBNTOZkwVhsHp2rnKF3ba43XVa47e1XFUFoUpGgsx8syeFbWS4ihO",
+     "woff2_bytes": 16556
+    }
+   ]
+  },
+  {
+   "family": "Fredoka",
+   "package": "@fontsource/fredoka",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/fredoka@5.3.1/latin-700.css",
+     "css_sri": "sha384-bbvTLSqjBPJbuOu7NSrUEvxgLpOijVSGhNbJedaz/ZphIKxZRIJZzDMCKZRqeTPb",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/fredoka@5.3.1/files/fredoka-latin-700-normal.woff2",
+     "woff2_sri": "sha384-TOPDtEOJfZUCwEGept13vbiX/jnn5HcxL6RekbKCnN8eZOJ9xRbH/dIsS5RdxnbS",
+     "woff2_bytes": 15900
+    }
+   ]
+  },
+  {
+   "family": "Plus Jakarta Sans",
+   "package": "@fontsource/plus-jakarta-sans",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/plus-jakarta-sans@5.3.1/latin-700.css",
+     "css_sri": "sha384-/CWpATYEXCI7bzhsHea9uO2foj1KdI4VOJdvc5bhrQ3bYkm7rzI1vlVdtRD+Lf5f",
+     "css_bytes": 302,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/plus-jakarta-sans@5.3.1/files/plus-jakarta-sans-latin-700-normal.woff2",
+     "woff2_sri": "sha384-nVfx9z3F9zsw+yd+iN3irBW9F1zBZRst99sFQfjFU8AB71NjsQH5FsCmT+qGcvPJ",
+     "woff2_bytes": 12244
+    }
+   ]
+  },
+  {
+   "family": "Oxanium",
+   "package": "@fontsource/oxanium",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/oxanium@5.3.1/latin-700.css",
+     "css_sri": "sha384-LuVs+5uf3I/9fhdRi1hcD4Bppm9QA1TrSz8AK+4RoePpLJ6JGeKOYU6yBvXfu5V5",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/oxanium@5.3.1/files/oxanium-latin-700-normal.woff2",
+     "woff2_sri": "sha384-TVlQnL2fkA9pTTSu+y0CIWIUVHImuWMm6ujFpuKMLnEHxmQ0nKcdBwpeQ2/i7Y21",
+     "woff2_bytes": 8776
+    }
+   ]
+  },
+  {
+   "family": "Jost",
+   "package": "@fontsource/jost",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/jost@5.3.1/latin-400.css",
+     "css_sri": "sha384-nnGfQxQaVdFq2E9VXjT+TAJGfnYUmnU9Vcyujmdv07HKoUlr5xnm60R7TbygQfBA",
+     "css_bytes": 250,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/jost@5.3.1/files/jost-latin-400-normal.woff2",
+     "woff2_sri": "sha384-2e6s3fZ3McpfSqcqse5LkFBV/rhkJmAvhciv5CC3ycT3g/7gv9vKyZyEthZB7nRz",
+     "woff2_bytes": 9404
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/jost@5.3.1/latin-600.css",
+     "css_sri": "sha384-KZ+zCw0Ucb+TRrH5lGA8lM2BI1Z8WI+M3P/yyXFRra/qgTIVYIOUz4LOUJo8XJd/",
+     "css_bytes": 250,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/jost@5.3.1/files/jost-latin-600-normal.woff2",
+     "woff2_sri": "sha384-ZuXf8cdQjczcbsLnfzqp8Sfk3SbCChhWq3bcM67xOtxzpkbI0PgcxgiLIT0sb0jZ",
+     "woff2_bytes": 10480
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/jost@5.3.1/latin-700.css",
+     "css_sri": "sha384-YVPL7jqSB5ChbGMVygNNOI8nv4UCFuuqW0rJgpVCbd5UGmJnKtxV/5QF+22cGYAC",
+     "css_bytes": 250,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/jost@5.3.1/files/jost-latin-700-normal.woff2",
+     "woff2_sri": "sha384-zm4/BJx47ayVzkyefsVqb2MAUoKED4ffYWneGCTgPcr0O01vOKQ3A5TwCKIhNbmu",
+     "woff2_bytes": 10520
+    }
+   ]
+  },
+  {
+   "family": "Lato",
+   "package": "@fontsource/lato",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/lato@5.3.1/latin-400.css",
+     "css_sri": "sha384-EaujSazvWAx+u1yLfcczolJEwfFibbIaUkuF4Bc9WgtVVtSIjTDTdyCHSh33Ld32",
+     "css_bytes": 250,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/lato@5.3.1/files/lato-latin-400-normal.woff2",
+     "woff2_sri": "sha384-+chn3xqCWRPSXDBtVEFQn+0J9Gb0SYR2FO1WrXo+L/arnyr8lXLVX2p0BqZIUemc",
+     "woff2_bytes": 23580
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/lato@5.3.1/latin-700.css",
+     "css_sri": "sha384-LiO4ka88Z0/5dvuFGaDYviATzARaBcekjRhb0XIqdU2uOXMwo9BFs33m6bVWfxtZ",
+     "css_bytes": 250,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/lato@5.3.1/files/lato-latin-700-normal.woff2",
+     "woff2_sri": "sha384-VMhSnqoWTuTbzD+C/VKMAuMX6GpE7X2E+BiHN4Swi68wjoKZnNf8k07Z2L+ZYHcS",
+     "woff2_bytes": 23040
+    }
+   ]
+  },
+  {
+   "family": "Libre Caslon Text",
+   "package": "@fontsource/libre-caslon-text",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/libre-caslon-text@5.3.1/latin-400.css",
+     "css_sri": "sha384-v1mALAhSBnvJysOtptBp/uZbo0pVQVyj0fAk+jGwsbCIbLHZTFs+upK8p//liiqH",
+     "css_bytes": 302,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/libre-caslon-text@5.3.1/files/libre-caslon-text-latin-400-normal.woff2",
+     "woff2_sri": "sha384-IqEMS1GmCTKtQUVGt6/cBOPUCNqBb/1gI9Z24KzBSwFytHM3uisl1dJhFk9Pk7XL",
+     "woff2_bytes": 24972
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/libre-caslon-text@5.3.1/latin-700.css",
+     "css_sri": "sha384-vAxQtEnZRdnDEPZd9EiTqIvQtmQe8yJ8Ora4YIFc3EH+6l6RaTvIwPd5aHEZNst9",
+     "css_bytes": 302,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/libre-caslon-text@5.3.1/files/libre-caslon-text-latin-700-normal.woff2",
+     "woff2_sri": "sha384-GKMmY4DvqaDwGjg2vVycOAPyjxiUDmDYzOLMgAHjEhlg/6gg39S7NGCmDtjwXng7",
+     "woff2_bytes": 25260
+    }
+   ]
+  },
+  {
+   "family": "Bodoni Moda",
+   "package": "@fontsource/bodoni-moda",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/bodoni-moda@5.3.1/latin-700.css",
+     "css_sri": "sha384-RRrEftfbq1gL8mwJ5Q/x1puoSrzESc+i2KFHt1OaStIVaMb1+MwPpI1BzyghV5AS",
+     "css_bytes": 278,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/bodoni-moda@5.3.1/files/bodoni-moda-latin-700-normal.woff2",
+     "woff2_sri": "sha384-v9II6/mkeukjyxbs8TDZz0V7FrWmI6/LuOPJMm43+uqXVpQB6nWPU2HJojhay7bH",
+     "woff2_bytes": 14988
+    }
+   ]
+  },
+  {
+   "family": "Figtree",
+   "package": "@fontsource/figtree",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/figtree@5.3.1/latin-400.css",
+     "css_sri": "sha384-OTTzWjN4JKvMyfc73ECaxWAXOdXz0lq8jDb4IxxVYbpYDZA4qoIplDN8qIPi8k7l",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/figtree@5.3.1/files/figtree-latin-400-normal.woff2",
+     "woff2_sri": "sha384-C3hEkPIMja8zotmN8HmBTfxznRkGrGFYXyR7QEaH1+J62JNbtsCrkjwlDFvyzB+d",
+     "woff2_bytes": 11384
+    },
+    {
+     "weight": 600,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/figtree@5.3.1/latin-600.css",
+     "css_sri": "sha384-adHpd4nuST37VuYwHFfx/2FjHgzSfr1SavmgHI54RWXh1F7Gi+eSFZm4BldIUm6K",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/figtree@5.3.1/files/figtree-latin-600-normal.woff2",
+     "woff2_sri": "sha384-ncZJLtB6Oe6DaseGlUmarXrf1ecEDGxKQaWaq9pYGU/JJNcBNe2cw6RSbpvkjVqR",
+     "woff2_bytes": 11544
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/figtree@5.3.1/latin-700.css",
+     "css_sri": "sha384-kO2SwYP/TGnz5zLIxzon47BpdiJdHt1W+kl5PM6MA7jP4ZbYevybb9C/rXi3JZYW",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/figtree@5.3.1/files/figtree-latin-700-normal.woff2",
+     "woff2_sri": "sha384-zqUV1/VU8sk6nUZvDaMPdsvQ2ws/OAlMO1BYRvLd1R+OyLThI5CaNjCle1wCCVUy",
+     "woff2_bytes": 11376
+    }
+   ]
+  },
+  {
+   "family": "Silkscreen",
+   "package": "@fontsource/silkscreen",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/silkscreen@5.3.1/latin-700.css",
+     "css_sri": "sha384-W9o0l6KGb2grktUXJImnnxW+TWNMR3P/sqIEgj1a+ywJv2jgdFAZUwoGHqSr1+71",
+     "css_bytes": 274,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/silkscreen@5.3.1/files/silkscreen-latin-700-normal.woff2",
+     "woff2_sri": "sha384-p96Lki0L+QV4BhchGxdexgOUV0lI0Uu1UCINnWqGQv3iJNCRaemOkBKsV6xPDIAu",
+     "woff2_bytes": 7524
+    }
+   ]
+  },
+  {
+   "family": "Atkinson Hyperlegible",
+   "package": "@fontsource/atkinson-hyperlegible",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/atkinson-hyperlegible@5.3.1/latin-400.css",
+     "css_sri": "sha384-Ei2x8tgKthFzCuN8L3IlV60Sot/I55256hmDF4VLg1tCx0l13Y/AAV4Rw8SMZ4av",
+     "css_bytes": 318,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/atkinson-hyperlegible@5.3.1/files/atkinson-hyperlegible-latin-400-normal.woff2",
+     "woff2_sri": "sha384-idlpjMgZTjOmx6zrv5Ae+oGIwhOzri+uCqMmDHcHbeZSD83FdoJ3vrtowWb6+kH2",
+     "woff2_bytes": 17208
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/atkinson-hyperlegible@5.3.1/latin-700.css",
+     "css_sri": "sha384-jeMLFIxf7YL3VO4aXH3CaHS51s9yrvdeZxu6LfiQjCxEDOggWDDYWgFzeg17Wdd4",
+     "css_bytes": 318,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/atkinson-hyperlegible@5.3.1/files/atkinson-hyperlegible-latin-700-normal.woff2",
+     "woff2_sri": "sha384-nQ0Z7JQYR9+re+CEt4QFS/80lVM63lK+vHYQhrfJ4nQWibIMndxkRAdPQ3UA6pUw",
+     "woff2_bytes": 17524
+    }
+   ]
+  },
+  {
+   "family": "STIX Two Text",
+   "package": "@fontsource/stix-two-text",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/stix-two-text@5.3.1/latin-700.css",
+     "css_sri": "sha384-nn+TAGlKNJ6/i2rY6DLar7RosH4muY1CvtR/axk8EhprmbJfpfGko4ofKVoHzS0b",
+     "css_bytes": 286,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/stix-two-text@5.3.1/files/stix-two-text-latin-700-normal.woff2",
+     "woff2_sri": "sha384-7lynwdi6MYLZJSGuTkzqvzQ9AwASNJfJP40vBTUnvhbY7tG7h3QZt83IITsQWEhT",
+     "woff2_bytes": 16768
+    }
+   ]
+  },
+  {
+   "family": "Lora",
+   "package": "@fontsource/lora",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/lora@5.3.1/latin-700.css",
+     "css_sri": "sha384-bdt4sEIqgm5N133SpqBAe5Bv1tIMl1Lh5Awns0aD614R6SCSouXdpI4Kf7clfNcB",
+     "css_bytes": 250,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/lora@5.3.1/files/lora-latin-700-normal.woff2",
+     "woff2_sri": "sha384-hWbaQqpxASlrBhyZxsRkZIv3KrvXk3N7rTYszUm5gIi1C7QSLlM7Q+kKuLkOQ/1r",
+     "woff2_bytes": 21044
+    }
+   ]
+  },
+  {
+   "family": "Cormorant Garamond",
+   "package": "@fontsource/cormorant-garamond",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/cormorant-garamond@5.3.1/latin-700.css",
+     "css_sri": "sha384-q+3zdrb5PTuvZjOORmkjJ0b/m3RMaAIoNM562erkXAcC/aAOHTwP/pR+8WFjxiy/",
+     "css_bytes": 306,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/cormorant-garamond@5.3.1/files/cormorant-garamond-latin-700-normal.woff2",
+     "woff2_sri": "sha384-LODbKOg4F5nLQ0+pv1BxftLnGKQk1Er74lxmqaLdYDqg9Jq1ete7tydcLqB9CDgE",
+     "woff2_bytes": 22340
+    }
+   ]
+  },
+  {
+   "family": "Cousine",
+   "package": "@fontsource/cousine",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/cousine@5.3.1/latin-400.css",
+     "css_sri": "sha384-crHswLQRdfcWj8DIWHiUdhLLDKghskAjKW+Iy1cQ6O1C9x52Ek5WaFhC7VLUvOJ7",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/cousine@5.3.1/files/cousine-latin-400-normal.woff2",
+     "woff2_sri": "sha384-2+b4/QkdWmaK8k61dwleiI94Iizt4nxiO3JAIDqw9vSpKoHKSaMqdgVPN/Utj3L2",
+     "woff2_bytes": 15228
+    },
+    {
+     "weight": 700,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/cousine@5.3.1/latin-700.css",
+     "css_sri": "sha384-tG8CFTdtq5ewtuFenkTbbpYrkh/J3DyeAY/aVlbUY6lJKjMIMcOVdCRrn+YjmHF6",
+     "css_bytes": 262,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/cousine@5.3.1/files/cousine-latin-700-normal.woff2",
+     "woff2_sri": "sha384-Xe+EtT3vTg7YvcJh/nuk462czscj4/QpXW5gkML3aOKoB6dQwf1nWh0QGjGFU+9v",
+     "woff2_bytes": 15452
+    }
+   ]
+  },
+  {
+   "family": "Michroma",
+   "package": "@fontsource/michroma",
+   "version": "5.3.1",
+   "weights": [
+    {
+     "weight": 400,
+     "css": "https://cdn.jsdelivr.net/npm/@fontsource/michroma@5.3.1/latin-400.css",
+     "css_sri": "sha384-OxeabPnZYgG6cfpQ0THyn/XP/5lt4+Zu1lIsY3TJ96TgZd8DNOevRVQ+G6kpwQDc",
+     "css_bytes": 266,
+     "woff2": "https://cdn.jsdelivr.net/npm/@fontsource/michroma@5.3.1/files/michroma-latin-400-normal.woff2",
+     "woff2_sri": "sha384-1hL6AB2qzKqubK5sQWLD4l8EHNZtem+i6xqK0WOOHEsKTqOFI36GHWB71HxMJmGv",
+     "woff2_bytes": 17908
+    }
+   ]
+  }
+ ]
+}

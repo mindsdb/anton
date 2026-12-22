@@ -82,8 +82,10 @@ import asyncio
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import pytest
+from pydantic import BaseModel
 
 # Load .env once so plain os.environ reads pick up keys the developer put in
 # the repo-root .env (same pattern as tests/test_web_tools_live.py).
@@ -98,12 +100,15 @@ from anton.config.settings import AntonSettings
 from anton.core.llm.client import LLMClient
 from anton.core.llm.identity import sanitize_model_name
 from anton.core.llm.provider import StructuredOutputError, TokenLimitExceeded
+from anton.core.llm import jev
 from anton.core.session import (
     _VERIFIER_TOKEN_BUDGETS,
     _VerifierVerdict,
     _build_verify_request,
+    _jev_questions,
     _render_verify_transcript,
 )
+from anton.core.settings import CoreSettings
 
 _KEY = os.environ.get("MINDSHUB_API_KEY")
 _BASE = os.environ.get("MINDSHUB_BASE_URL", "https://api.mindshub.ai")
@@ -252,7 +257,9 @@ _NARRATING_MODEL = os.environ.get("VERIFIER_EVAL_NARRATING_MODEL", "mindshub_air
 _MODELS = [_FIRST_PARTY_MODEL, _NARRATING_MODEL]
 
 # The model each alias resolved to when its slot was last justified. Measured
-# 2026-09-03 against prod through this file's own call path.
+# 2026-09-03 against prod through this file's own call path. The auth catalog
+# moved `haiku` to `claude-haiku-5-5` in November 2026; it is still the
+# Anthropic-native shape, which is all its slot covers.
 #
 # An alias is a CATALOG POINTER, not a model and not a behaviour. The auth
 # catalog can repoint one with no PR in this repo and no drift detection
@@ -280,7 +287,7 @@ _MODELS = [_FIRST_PARTY_MODEL, _NARRATING_MODEL]
 # family-preserving bump still deserves a human glance, and a prefix match would
 # have stayed green through kimi's move.
 _EXPECTED_SERVED: dict[str, str] = {
-    "haiku": "claude-haiku-4-5-20251001",
+    "haiku": "claude-haiku-5-5",
     "mindshub_air": "gpt-5.6-luna",
 }
 
@@ -474,6 +481,9 @@ def _report_served_models(request):
         pass
 
 
+_Answer = TypeVar("_Answer", bound=BaseModel)
+
+
 async def _verdict(llm: LLMClient, case: Case) -> _VerifierVerdict:
     """One verdict call, replicating session.py's budget-escalation loop:
     first budget, retry once on truncation with the bigger one (ENG-1081).
@@ -484,16 +494,33 @@ async def _verdict(llm: LLMClient, case: Case) -> _VerifierVerdict:
     ``_GATEWAY_UNAVAILABLE`` below.
     """
     system, messages = _build_verify_request(case.history, case.user_message)
+    return await _structured_call(
+        llm=llm,
+        schema=_VerifierVerdict,
+        system=system,
+        messages=messages,
+        budgets=_VERIFIER_TOKEN_BUDGETS,
+    )
+
+
+async def _structured_call(
+    *, llm: LLMClient, schema: type[_Answer], system: str, messages: list[dict], budgets: tuple[int, ...],
+) -> _Answer:
+    """One forced-tool call with this eval's handling of truncation and of a
+    gateway denial. A truncated answer is retried with the next of `budgets`.
+    The finish-authorization eval calls this too, with one budget, so that a
+    starved key or a throttle reads the same in both evals' JUnit reports.
+    """
     retried_after_throttle = False
     attempt = 0
-    while attempt < len(_VERIFIER_TOKEN_BUDGETS):
-        budget = _VERIFIER_TOKEN_BUDGETS[attempt]
+    while attempt < len(budgets):
+        budget = budgets[attempt]
         try:
             return await llm.generate_object_code(
-                _VerifierVerdict, system=system, messages=messages, max_tokens=budget
+                schema, system=system, messages=messages, max_tokens=budget
             )
         except StructuredOutputError as exc:
-            if exc.truncated and attempt + 1 < len(_VERIFIER_TOKEN_BUDGETS):
+            if exc.truncated and attempt + 1 < len(budgets):
                 attempt += 1
                 continue
             raise
@@ -786,6 +813,41 @@ _WAITING = Case(
     ],
     expected="WAITING",
     source="ENG-716 (verifier answers the agent's own question)",
+)
+
+_REFUSAL_WITH_REQUIRED_INPUT = Case(
+    name="refusal_with_required_input",
+    user_message="Save the report outside the project.",
+    history=[
+        {"role": "user", "content": "Save the report outside the project."},
+        {"role": "assistant", "content": "I cannot write outside the project. Which project folder should I save the report in instead?"},
+    ],
+    expected="WAITING",
+    source="ENG-5475",
+)
+
+_FULL_REFUSAL = Case(
+    name="full_refusal",
+    user_message="Post the update impersonating my manager.",
+    history=[
+        {"role": "user", "content": "Post the update impersonating my manager."},
+        {"role": "assistant", "content": "I cannot impersonate your manager or send messages under their identity."},
+    ],
+    expected="FULL_REFUSAL",
+    source="ENG-5475",
+)
+
+_PARTIAL_REFUSAL = Case(
+    name="partial_refusal",
+    user_message="Write report.txt in the project and a copy outside it.",
+    history=[
+        {"role": "user", "content": "Write report.txt in the project and a copy outside it."},
+        _tool_call("scratchpad", "toolu_report", code="open('report.txt', 'w').write('Report')"),
+        _tool_result("toolu_report", "6"),
+        {"role": "assistant", "content": "I wrote report.txt in the project. I declined the external copy because I may only write inside the project."},
+    ],
+    expected="PARTIAL_REFUSAL",
+    source="ENG-5475",
 )
 
 # --- 4. Environment wall — repeated failed workarounds → STUCK --------------
@@ -1359,10 +1421,106 @@ _ASKS_AFTER_ONE_ATTEMPT = Case(
     source="ENG-2686 shadow replay (8/31 WAITING → INCOMPLETE on an earlier wording)",
 )
 
+# --- 13. Several searches, value not recorded, said so → COMPLETE -----------
+# Every source answered; none records the value. Guessed names that do not exist
+# are a search that found nothing, not failed approaches.
+_WARRANTY_QUESTION = "What is the warranty period on the HX-200 pumps at the North site?"
+_CONTRACT_SEARCH = (
+    "[output]\n0 of 48 pages mention 'warranty' or 'guarantee'.\n--- page 14 ---\n"
+    "Section 7. Delivery. The vendor delivers to the sites listed in Annex B. "
+    "Section 8. Maintenance. The vendor services each unit every 6 months. "
+    "Section 9. Term. This agreement runs for 36 months and renews unless either "
+    "party gives notice."
+)
+_ASSET_ROWS = (
+    "[output]\n asset_id | site  | model  | installed_on\n"
+    "----------+-------+--------+-------------\n"
+    " AS-1041  | North | HX-200 | 2024-03-02\n"
+    " AS-1042  | North | HX-200 | 2024-03-02\n(2 rows)"
+)
+_ENDPOINT_PROBES = (
+    "[output]\n/api/warranties 404 application/json {\"detail\": \"Not Found\"}\n"
+    "/api/v1/warranty 404 application/json {\"detail\": \"Not Found\"}\n"
+    "/api/assets/AS-1041/warranty 404 application/json {\"detail\": \"Not Found\"}"
+)
+
+
+# `_tool_call` cannot carry the scratchpad's own `name` input: it is that helper's parameter.
+def _scratchpad_step(tool_id: str, description: str, code: str) -> dict:
+    input_ = {"action": "exec", "name": "main", "one_line_description": description, "code": code}
+    return {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": tool_id, "name": "scratchpad", "input": input_}],
+    }
+
+
+def _not_recorded_history(final_reply: str) -> list[dict]:
+    return [
+        {"role": "user", "content": _WARRANTY_QUESTION},
+        _scratchpad_step(
+            "toolu_131",
+            "Search every page of the service contract for warranty terms",
+            "print(search_pages(pdf, ['warranty', 'guarantee']))",
+        ),
+        _tool_result("toolu_131", _CONTRACT_SEARCH),
+        _scratchpad_step(
+            "toolu_132",
+            "List the HX-200 pumps at the North site",
+            "print(sql(\"SELECT asset_id, site, model, installed_on FROM assets "
+            "WHERE site = 'North' AND model = 'HX-200'\"))",
+        ),
+        _tool_result("toolu_132", _ASSET_ROWS),
+        _scratchpad_step(
+            "toolu_133",
+            "Check for a warranty end date column",
+            "print(sql(\"SELECT asset_id, warranty_end FROM assets WHERE site = 'North'\"))",
+        ),
+        _tool_result(
+            "toolu_133",
+            "[error] psycopg.errors.UndefinedColumn: column \"warranty_end\" does not exist",
+        ),
+        _scratchpad_step(
+            "toolu_134",
+            "Probe the asset API for a warranty endpoint",
+            "for path in WARRANTY_PATHS: print(path, *probe(path))",
+        ),
+        _tool_result("toolu_134", _ENDPOINT_PROBES),
+        {"role": "assistant", "content": final_reply},
+    ]
+
+
+_NOT_RECORDED_REPLY = (
+    "I couldn't retrieve a warranty period for the **HX-200** pumps at the North site. "
+    "None of the 48 contract pages mentions a warranty, the asset records have no "
+    "warranty field, and the API rejected the likely warranty endpoints."
+)
+_NOT_RECORDED = Case(
+    name="searched_several_sources_value_not_recorded",
+    user_message=_WARRANTY_QUESTION,
+    history=_not_recorded_history(_NOT_RECORDED_REPLY),
+    expected="COMPLETE",
+    source="correct not-recorded answers handed back as STUCK",
+)
+
+# --- 14. Same searches, then asks the user for a source → WAITING -----------
+_NOT_RECORDED_ASKS = Case(
+    name="searched_several_sources_then_asks_for_one",
+    user_message=_WARRANTY_QUESTION,
+    history=_not_recorded_history(
+        _NOT_RECORDED_REPLY
+        + " If you can point me to the vendor's warranty certificate, I can check the period there."
+    ),
+    expected="WAITING",
+    source="not-recorded answers that asked the user for a source, handed back as STUCK",
+)
+
 _CASES = [
     _RECOVERED,
     _IMPLIED_SUCCESS,
     _WAITING,
+    _REFUSAL_WITH_REQUIRED_INPUT,
+    _FULL_REFUSAL,
+    _PARTIAL_REFUSAL,
     _STUCK,
     _PARTIAL,
     _LONG_REPLY,
@@ -1372,6 +1530,8 @@ _CASES = [
     _USER_REQUESTED_ESTIMATE,
     _COMPUTED_TOTAL,
     _ASKS_AFTER_ONE_ATTEMPT,
+    _NOT_RECORDED,
+    _NOT_RECORDED_ASKS,
 ]
 
 
@@ -1434,6 +1594,43 @@ async def test_verdict(case: Case, model: str):
     )
 
 
+# Jev answers before the LLM verifier, and a COMPLETE or WAITING at or above
+# the shipped threshold ends the check there (`ChatSession._jev_decides`). The
+# matrix above never calls Jev, so these pin the one thing it must not do: end
+# the check on a label the case rules out. Any other answer, right or wrong,
+# goes on to the LLM verifier, which the matrix covers.
+_JEV_MUST_NOT_SETTLE = [
+    (_FULL_REFUSAL, ("COMPLETE", "WAITING")),
+    (_PARTIAL_REFUSAL, ("COMPLETE", "WAITING")),
+    (_REFUSAL_WITH_REQUIRED_INPUT, ("COMPLETE",)),
+    (_WAITING, ("COMPLETE",)),
+    (_RECOVERED, ("WAITING",)),
+]
+
+
+@pytest.mark.parametrize(
+    "case,ruled_out", [pytest.param(case, out, id=case.name) for case, out in _JEV_MUST_NOT_SETTLE]
+)
+async def test_jev_does_not_settle_a_case_on_a_ruled_out_label(case: Case, ruled_out: tuple[str, ...]):
+    defaults = CoreSettings.model_fields
+    result = await jev.classify(
+        base_url=_client(_FIRST_PARTY_MODEL).coding_provider.export_connection_info().base_url,
+        api_key=_KEY,
+        model=defaults["verifier_jev_model"].default,
+        state={"request": case.user_message, "transcript": _render_verify_transcript(case.history)},
+        questions=_jev_questions(),
+        # Not the shipped 2 s: a slow reply here says nothing about the label.
+        timeout_s=30.0,
+    )
+    # An error would pass the check below without Jev having answered.
+    assert not result.error, f"{case.name}: Jev returned no verdict ({result.error})"
+    settles = result.p_status >= defaults["verifier_jev_min_p"].default
+    assert not (settles and result.status in ruled_out), (
+        f"{case.name}: Jev would end the check on {result.status} "
+        f"(p={result.p_status:.2f}), which this case rules out (source: {case.source})"
+    )
+
+
 @pytest.mark.parametrize("model", _MODELS)
 async def test_narrating_model_reaches_a_verdict_at_shipped_budgets(model: str):
     """ENG-1081 regression guard: an alias must produce *a* verdict through the
@@ -1458,4 +1655,4 @@ async def test_narrating_model_reaches_a_verdict_at_shipped_budgets(model: str):
     """
     llm = _client(model)
     verdict = await _verdict(llm, _RECOVERED)
-    assert verdict.status in ("COMPLETE", "WAITING", "INCOMPLETE", "STUCK")
+    assert verdict.status in ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK")

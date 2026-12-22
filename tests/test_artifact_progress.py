@@ -15,7 +15,6 @@ from anton.core.llm.provider import StreamComplete
 from anton.core.tools.generate_artifact import orchestrator
 from anton.core.tools.generate_artifact.discovery import checkpoint as cp
 from anton.core.tools.generate_artifact import engine
-from anton.core.tools.generate_artifact import sub_tools as file_tools
 from anton.core.tools.generate_artifact.progress import (
     PEEK_GROUPS,
     PEEK_LINE_MAX,
@@ -29,7 +28,9 @@ from anton.core.tools.generate_artifact.progress import (
     plan_steps,
 )
 from anton.core.llm.provider import StreamTextDelta
-from anton.core.tools.generate_artifact.state import GenState, VerifyResult
+from anton.core.tools.generate_artifact.state import (
+    FetchOutcome, FetchVerdict, GenState, RequiredData, RequiredDataItem, VerifyResult,
+)
 
 
 async def _one_event_stream(response):
@@ -46,6 +47,7 @@ def _session() -> AsyncMock:
     """A mock chat session whose scratchpad pool carries no sandbox policy."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     return session
 
 
@@ -168,6 +170,13 @@ def test_every_step_started_call_site_has_a_label():
     assert called <= set(STEP_LABELS), (
         f"nodes with no label: {sorted(called - set(STEP_LABELS))}"
     )
+    # A planned step nobody announces would leave the count short of its total.
+    # `write_prd` goes through `sub_tools.plan_step(state, STEP_WRITE_PRD)`.
+    planned = set(plan_steps(is_fullstack=True))
+    assert sub_tools.STEP_WRITE_PRD == "write_prd"
+    missing = planned - called - {sub_tools.STEP_WRITE_PRD}
+    assert not missing, f"planned steps never announced: {sorted(missing)}"
+    assert planned <= set(STEP_LABELS)
 
 
 # ── GenState.step_started ────────────────────────────────────────────────────
@@ -273,20 +282,6 @@ def test_the_plan_follows_the_artifact_type_and_the_entry_point():
         assert plan_steps(is_fullstack=True, entry=entry)[0] == "write_prd"
 
 
-def test_every_planned_step_has_a_label_and_a_call_site():
-    """A plan naming a step the orchestrator never announces would leave the
-    count short of its total; one the label table lacks would print nothing."""
-    src = Path(orchestrator.__file__).read_text(encoding="utf-8")
-    # `write_prd` is announced by the discovery phase through
-    # `sub_tools.STEP_WRITE_PRD`; the rest by the orchestrator itself.
-    from anton.core.tools.generate_artifact.discovery import sub_tools
-    assert sub_tools.STEP_WRITE_PRD == "write_prd"
-    for step in plan_steps(is_fullstack=True):
-        assert step in STEP_LABELS, step
-        if step != "write_prd":
-            assert f'step_started("{step}"' in src, step
-
-
 def test_the_counter_numbers_steps_in_start_order():
     """The two generation loops run in parallel, so the plan's order is not
     the order steps start in — and a count that jumped back would read as a
@@ -342,13 +337,51 @@ def test_a_resumed_run_counts_only_the_steps_ahead(tmp_path: Path):
     assert _drain(st) == ["Writing the backend (step 1 of 6)", "Writing the frontend (step 2 of 6)"]
 
 
-def test_the_data_phase_reports_its_iteration_as_the_attempt():
+async def test_the_data_phase_reports_its_iteration_as_the_attempt(tmp_path: Path, monkeypatch):
     """Its three steps repeat up to `DATA_LOOP_MAX` times with the same
     names; the iteration number is what tells the lines apart."""
-    src = Path(orchestrator.__file__).read_text(encoding="utf-8")
-    for step in ("define_required_data", "is_possible_to_fetch", "fetch_data_sample"):
-        assert f'step_started("{step}", attempt=state.data_iterations)' in src, step
-    assert "state.entry = entry" in src
+    st = _state(tmp_path)
+    st.gathering_complete = False  # never finished: the loop has to run
+    st.public_sources = ""
+    st.session._llm.generate_object = AsyncMock(
+        side_effect=lambda schema_class, **kw: (
+            RequiredData(items=[RequiredDataItem(name="x", where="db", why="y")], reasoning="r")
+            if schema_class is RequiredData
+            else FetchVerdict(possible=True, reasoning="yes")
+        )
+    )
+    fetches = iter([FetchOutcome("failed", False), FetchOutcome("pulled a sample", True)])
+
+    async def fake_fetch(state, required_text=""):
+        return next(fetches)
+
+    monkeypatch.setattr(orchestrator, "_fetch_data_sample", fake_fetch)
+
+    assert await orchestrator._data_phase(st) is None
+    assert _drain(st) == [
+        "Working out what data is still missing (step 1 of 5)",
+        "Checking whether the missing data can be obtained (step 2 of 6)",
+        "Fetching a data sample (step 3 of 7)",
+        "Working out what data is still missing (step 1 of 7, attempt 2)",
+        "Checking whether the missing data can be obtained (step 2 of 7, attempt 2)",
+        "Fetching a data sample (step 3 of 7, attempt 2)",
+    ]
+
+
+async def test_a_run_counts_from_the_point_it_resumes_at(tmp_path: Path, monkeypatch):
+    """`run` records its entry point, so a resumed run's total covers only the
+    steps ahead of it."""
+    st = _state(tmp_path)
+
+    async def fake_frontend(state):
+        state.step_started("generate_frontend")
+        return "stop"
+
+    monkeypatch.setattr(orchestrator, "_gen_verify_frontend", fake_frontend)
+    monkeypatch.setattr(orchestrator, "_stage_attachments", lambda state: None)
+
+    assert await orchestrator.run(st, entry=cp.ENTRY_GENERATE) == "stop"
+    assert _drain(st) == ["Writing the page (step 1 of 2)"]
 
 
 # ── live peek ───────────────────────────────────────────────────────────────
@@ -372,19 +405,16 @@ def _peeks(queue: asyncio.Queue) -> list[str]:
 
 def test_the_peek_prefix_cannot_be_mistaken_for_a_step_line():
     """Same queue as the step lines and the question sentinels; a control
-    byte keeps the three apart, and the markers the tail hides are the ones
-    the file protocol really uses."""
+    byte keeps the three apart."""
     assert PEEK_PREFIX.startswith("\x00")
     assert not QUESTION_OPEN.startswith(PEEK_PREFIX)
     assert not QUESTION_CLOSED.startswith(PEEK_PREFIX)
-    for marker in (file_tools.FILE_BEGIN_MARKER, file_tools.FILE_END_MARKER):
-        assert marker.startswith("<<<ANTON_FILE_")
 
 
-def test_the_tail_keeps_the_last_lines_and_hides_protocol_and_blanks():
+def test_the_tail_keeps_the_last_lines_and_hides_blanks():
     q: asyncio.Queue = asyncio.Queue()
     peek = LivePeek(q, lines=3, clock=_Clock())
-    peek.feed("frontend", file_tools.FILE_BEGIN_MARKER + "\n<!DOCTYPE html>\n<html>\n\n  <head>\n    <ti")
+    peek.feed("frontend", "<!DOCTYPE html>\n<html>\n\n  <head>\n    <ti")
     assert _peeks(q) == ["<html>\n  <head>\n    <ti"]
     # The partial last line grows as the stream continues.
     peek.feed("frontend", "tle>Clock</title>\n" + "x" * 300 + "\n")
@@ -445,7 +475,7 @@ async def test_the_stream_drain_hands_text_deltas_to_on_text():
     from anton.core.llm.provider import StreamComplete
 
     async def events():
-        yield StreamTextDelta(text="<<<ANTON_FILE_BEGIN>>>\n")
+        yield StreamTextDelta(text="Writing the page.\n")
         yield StreamTextDelta(text="<html>")
         yield StreamTextDelta(text="")
         yield StreamComplete(response=type("R", (), {"content": "done"})())
@@ -453,7 +483,7 @@ async def test_the_stream_drain_hands_text_deltas_to_on_text():
     seen: list[str] = []
     response = await engine._drain_stream(events(), seen.append)
     assert response.content == "done"
-    assert seen == ["<<<ANTON_FILE_BEGIN>>>\n", "<html>"]
+    assert seen == ["Writing the page.\n", "<html>"]
     # Without a taker the drain is what it always was.
     assert (await engine._drain_stream(events())).content == "done"
 
@@ -463,7 +493,7 @@ async def test_the_generation_loop_streams_its_tail_and_clears_it_after(tmp_path
     st.gathering_complete = True
 
     async def fake_loop(**kw):
-        kw["on_text"]("<<<ANTON_FILE_BEGIN>>>\n<html>\n<body>\n")
+        kw["on_text"]("<html>\n<body>\n")
         (tmp_path / "index.html").write_text("<html><body></body></html>")
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
@@ -505,3 +535,73 @@ def test_settling_a_new_type_rebuilds_the_plan_but_keeps_the_numbers(tmp_path):
     assert st.artifact_type == "fullstack-stateless-app"
     st.step_started("make_tech_spec")
     assert q.get_nowait() == "Writing the technical specification (step 2 of 9)"
+
+
+async def test_the_stream_drain_feeds_write_file_content_to_on_text():
+    from anton.core.llm.provider import StreamToolUseDelta, StreamToolUseStart
+
+    args = '{"path": "index.html", "content": "<html>\\n<body>\\n</body>\\n</html>"}'
+
+    async def events():
+        yield StreamTextDelta(text="Writing the page.")
+        yield StreamToolUseStart(id="w1", name="write_file")
+        for i in range(0, len(args), 7):
+            yield StreamToolUseDelta(id="w1", json_delta=args[i:i + 7])
+        yield StreamToolUseDelta(id="orphan", json_delta='{"content": "never shown"}')
+        yield StreamToolUseStart(id="r1", name="read_text_file")
+        yield StreamToolUseDelta(id="r1", json_delta='{"content": "not a write"}')
+        yield StreamComplete(response=type("R", (), {"content": "done"})())
+
+    seen: list[str] = []
+    response = await engine._drain_stream(events(), seen.append)
+    assert response.content == "done"
+    assert "".join(seen) == "Writing the page.\n<html>\n<body>\n</body>\n</html>"
+
+
+async def test_a_decoder_failure_drops_the_tail_but_not_the_response(monkeypatch):
+    from anton.core.llm.provider import StreamToolUseDelta, StreamToolUseStart
+    from anton.core.tools.generate_artifact import content_stream
+
+    def boom(self, delta):
+        raise RuntimeError("decoder bug")
+
+    monkeypatch.setattr(content_stream.ContentArgDecoder, "feed", boom)
+
+    async def events():
+        yield StreamToolUseStart(id="w1", name="write_file")
+        yield StreamToolUseDelta(id="w1", json_delta='{"content": "x"}')
+        yield StreamToolUseDelta(id="w1", json_delta="more")
+        yield StreamComplete(response=type("R", (), {"content": "done"})())
+
+    seen: list[str] = []
+    response = await engine._drain_stream(events(), seen.append)
+    assert response.content == "done"
+    assert seen == []
+
+
+def test_a_line_that_looks_like_an_old_marker_is_shown_like_any_other():
+    q: asyncio.Queue = asyncio.Queue()
+    peek = LivePeek(q, lines=3, clock=_Clock())
+    peek.feed("frontend", "<<<ANTON_FILE_BEGIN>>>\n<html>\n")
+    assert _peeks(q) == ["<<<ANTON_FILE_BEGIN>>>\n<html>"]
+
+
+async def test_an_on_text_failure_on_content_drops_the_tail_but_not_the_response():
+    from anton.core.llm.provider import StreamToolUseDelta, StreamToolUseStart
+
+    calls: list[str] = []
+
+    def on_text(text):
+        calls.append(text)
+        raise RuntimeError("sink bug")
+
+    async def events():
+        yield StreamToolUseStart(id="w1", name="write_file")
+        yield StreamToolUseDelta(id="w1", json_delta='{"content": "abc')
+        yield StreamToolUseDelta(id="w1", json_delta='def')
+        yield StreamToolUseDelta(id="w1", json_delta='ghi"}')
+        yield StreamComplete(response=type("R", (), {"content": "done"})())
+
+    response = await engine._drain_stream(events(), on_text)
+    assert response.content == "done"
+    assert len(calls) == 1

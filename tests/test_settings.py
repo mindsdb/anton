@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from anton.config.settings import AntonSettings
 
@@ -161,6 +162,50 @@ class TestMindsOpenAIBaseUrlDerivation:
         assert s.openai_base_url is None
 
 
+class TestMindsHubUrlsMoveToHttps:
+    """A saved http:// MindsHub URL loads as https://.
+
+    MindsHub hosts answer plain HTTP only with a redirect to https, which the
+    openai SDK follows with the key, so a saved http:// URL sent the key in
+    clear on every request. Every other http:// URL stays as saved.
+    """
+
+    @pytest.mark.parametrize(
+        ("saved", "loaded"),
+        [
+            ("http://api.mindshub.ai/v1", "https://api.mindshub.ai/v1"),
+            ("HTTP://api.mindshub.ai/v1", "https://api.mindshub.ai/v1"),
+            ("http://api-direct.mindshub.ai/v1", "https://api-direct.mindshub.ai/v1"),
+            ("http://localhost:11434/v1", "http://localhost:11434/v1"),
+            ("http://api.example.com/v1", "http://api.example.com/v1"),
+            ("https://api.mindshub.ai/v1", "https://api.mindshub.ai/v1"),
+            ("http://mindshub.ai.attacker.example/v1", "http://mindshub.ai.attacker.example/v1"),
+        ],
+    )
+    def test_saved_base_url(self, monkeypatch, saved, loaded):
+        monkeypatch.setenv("ANTON_OPENAI_BASE_URL", saved)
+        assert AntonSettings(_env_file=None).openai_base_url == loaded
+
+    def test_base_url_derived_from_an_http_minds_url_keeps_the_passthrough_flavor(self, monkeypatch):
+        """minds_url moves with openai_base_url, since the flavor check compares the two."""
+        from anton.core.llm.client import _resolve_openai_compatible_flavor
+        from anton.core.llm.openai import OpenAIProvider
+
+        for k in _ANTON_MODEL_KEYS + ["ANTON_OPENAI_API_KEY", "ANTON_OPENAI_BASE_URL"]:
+            monkeypatch.delenv(k, raising=False)
+        s = AntonSettings(
+            minds_api_key="mdb_test",
+            minds_url="http://api.mindshub.ai",
+            planning_provider="openai-compatible",
+            coding_provider="openai-compatible",
+            _env_file=None,
+        )
+
+        assert s.minds_url == "https://api.mindshub.ai"
+        assert s.openai_base_url == "https://api.mindshub.ai/v1"
+        assert _resolve_openai_compatible_flavor(s) == OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH
+
+
 class TestMindsCloudProviderNormalization:
     """A shared/desktop config sets provider = 'minds-cloud', but the CLI's
     LLMClient registry only has 'openai-compatible' (MindsHub speaks the
@@ -237,3 +282,21 @@ def test_direct_reports_flag_reads_the_env(monkeypatch):
     assert AntonSettings(_env_file=None).direct_reports is True
     monkeypatch.setenv("ANTON_DIRECT_REPORTS", "false")
     assert AntonSettings(_env_file=None).direct_reports is False
+
+
+@pytest.mark.parametrize("value", ["all", "own", "off"])
+def test_write_approval_unchecked_reads_each_value_from_the_env(monkeypatch, value):
+    monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", value)
+    assert AntonSettings(_env_file=None).write_approval_unchecked == value
+
+
+def test_write_approval_unchecked_defaults_to_all(monkeypatch):
+    monkeypatch.delenv("ANTON_WRITE_APPROVAL_UNCHECKED", raising=False)
+    assert AntonSettings(_env_file=None).write_approval_unchecked == "all"
+
+
+@pytest.mark.parametrize("value", ["OWN", "none", " own"])
+def test_write_approval_unchecked_refuses_any_other_value(monkeypatch, value):
+    monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", value)
+    with pytest.raises(ValidationError, match="write_approval_unchecked"):
+        AntonSettings(_env_file=None)

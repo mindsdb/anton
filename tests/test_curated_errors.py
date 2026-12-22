@@ -29,10 +29,14 @@ from anton.core.llm.provider import (
     ContextOverflowError,
     EndpointConfigurationError,
     FreeServingPausedError,
+    BudgetExceededError,
     MindsHubBillingStop,
+    ModelNotInTierError,
+    WindowAllowanceExhaustedError,
     ModelCallTimeoutError,
     ModelRestrictedError,
     ModelUnavailableError,
+    ZdrRestrictedError,
     ProviderAuthError,
     ProviderOverloadedError,
     RequestRefusedError,
@@ -307,9 +311,20 @@ _CURATED_SAMPLES = {
         "allowance used up", reason="included_allowance_exhausted", status_code=429,
         reset_at="2026-10-01T00:00:00Z",
     ),
+    WindowAllowanceExhaustedError: lambda: WindowAllowanceExhaustedError(
+        "plan window used up", reason="window_allowance_exhausted", status_code=429,
+        reset_at="2026-11-20T05:00:00Z", window="5h",
+    ),
+    ModelNotInTierError: lambda: ModelNotInTierError(
+        "model not in plan", reason="model_not_in_tier", status_code=403,
+        required_tier="pro",
+    ),
     FreeServingPausedError: lambda: FreeServingPausedError(
         "free serving paused", reason="free_air_daily_spend_fuse_exceeded",
         status_code=429, reset_at="2026-09-25T00:00:00Z",
+    ),
+    BudgetExceededError: lambda: BudgetExceededError(
+        "budget used up", reason="budget_exceeded", status_code=402,
     ),
     ProviderAuthError: lambda: ProviderAuthError("Invalid API key"),
     StructuredOutputError: lambda: StructuredOutputError("no tool call"),
@@ -320,6 +335,9 @@ _CURATED_SAMPLES = {
     ),
     ModelRestrictedError: lambda: ModelRestrictedError(
         "An admin in your organization restricted the model 'x'.", model="x"
+    ),
+    ZdrRestrictedError: lambda: ZdrRestrictedError(
+        "Zero data retention is on for your organization, so the model 'x' isn't available.", model="x"
     ),
     ContentValidationError: lambda: ContentValidationError("bad image block"),
     ContentTooLargeError: lambda: ContentTooLargeError("image too big"),

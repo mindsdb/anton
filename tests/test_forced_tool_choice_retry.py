@@ -88,10 +88,13 @@ class Endpoint:
 
 def _system_of(api: str, body: dict) -> str:
     if api == CHAT:
-        return body["messages"][0]["content"]
-    if api == RESPONSES:
+        system = body["messages"][0]["content"]
+    elif api == RESPONSES:
         return body["instructions"]
-    return body["system"]
+    else:
+        system = body["system"]
+    # A Claude model's system prompt arrives as cache-marked text blocks.
+    return system if isinstance(system, str) else "".join(block["text"] for block in system)
 
 
 def _effort_of(api: str, body: dict) -> str | None:

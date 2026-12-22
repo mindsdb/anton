@@ -29,20 +29,25 @@ import os
 import shutil
 import sys
 import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from anton.cloud_turn.contract import TurnRequestV1, TurnSkillEntry, parse_turn_skills
+from anton.cloud_turn.host_tools import CloudHostTools, proxy_tool_defs
+from anton.cloud_turn.scheduled_connectors import blocked_connector_tool
 from anton.core.llm.tracing import HARNESS_ANTON
 from anton.core.memory.always_on_skills import AlwaysOnSkill, render_always_on_skills
+from anton.core.tools.connector_draft import ConnectorDraftBox, connector_draft_tool
 from anton.core.tools.skill_format import SKILL_FILE
 
 if TYPE_CHECKING:
     from anton.config.settings import AntonSettings
     from anton.core.interaction.elicit import Elicitor
     from anton.core.session import ChatSession
+    from anton.core.tools.tool_defs import ToolDef
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +77,9 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         "list_artifacts",
         "update_artifact",
         "read_text_file",
+        # Without it the model cannot see a workspace image, and generate_image
+        # already tells it to check its result with read_image.
+        "read_image",
         # Safe to list only because a cortex is always built — core registers
         # `memorize` with one, and an allowlist name matching no tool is fatal.
         "memorize",
@@ -84,6 +92,56 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # tool is fatal. Writes only into this conversation's drafts dir; the
         # tenant's skill store is never touched from the pod.
         "create_skill_draft",
+        # Pictures (ENG-4024). Listed although core registers it only where an
+        # images API serves it: the session exempts it from the fatal
+        # unknown-name check when it withholds the tool.
+        "generate_image",
+        # Read-only over one artifact folder's state.json / snapshot.json.
+        # Core registers it only where the host declared `inline_visuals`, so the
+        # session exempts it from the unknown-name check when withheld.
+        "inspect_artifact",
+        # The artifact pipeline and the artifact editor write only into an
+        # artifact folder. A full-stack app's backend starts only inside this
+        # pod, for the pipeline's own health check; the user opens the app
+        # through its published preview (app_backends_reachable=False below).
+        "generate_artifact",
+        "edit_artifact",
+        # A website's look for an artifact to follow (ENG-5524): GETs of a
+        # public site through web_fetch's private-address guard, saved into a
+        # host temp folder and then into an artifact folder; no site script
+        # is ever saved. Core registers it wherever the artifact tools are.
+        "capture_site_style",
+        # Style cards (ENG-5738): a widget built in code into an artifact
+        # folder, no network. Core registers it only where the host declared
+        # `inline_visuals`, so the session exempts it when withheld.
+        "show_style_options",
+        # One shell command as a scratchpad cell: the same sandbox and write
+        # check as `scratchpad`, which the prompt sends shell commands to.
+        "run_command",
+    }
+)
+
+#: Tools anton's core may register that the cloud allowlist withholds. A host
+#: tool may not take one of these names either: core registers its tools
+#: first and a later tool of the same name is skipped, so the name would stay
+#: core's tool and the host tool's allowlist entry would expose it. The drift
+#: test covers one configuration only; tools core registers under other
+#: conditions (web_search, recall, ...) are kept here by hand.
+_CORE_TOOL_NAMES = frozenset(
+    {
+        "read_image",
+        "select_path",
+        "ask_user",
+        "approve_held_write",
+        "recall",
+        "web_search",
+        "web_fetch",
+        "launch_backend",
+        "browser",
+        "computer",
+        # Host tools of other surfaces that the session's dispatch treats specially.
+        "connect_new_datasource",
+        "publish_or_preview",
     }
 )
 
@@ -91,8 +149,9 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
 #: prompt still invites asking for them and is left alone to keep this fix
 #: web-only, so this text has to claim precedence instead of winning it by
 #: position, and it names no connector because the pod cannot see which ones
-#: auth offers.
-_CREDENTIAL_CONTEXT = (
+#: auth offers. The middle sentence is the one that changes when the turn can
+#: build a connector template.
+_CREDENTIAL_HEAD = (
     "CREDENTIALS ON THIS SURFACE: no tool here can capture a credential, and "
     "none will appear mid-turn. Never ask the user to type a password, API "
     "key, token, connection string, or private key into this conversation. "
@@ -104,11 +163,28 @@ _CREDENTIAL_CONTEXT = (
     "Apps and Data, which reads Connected Apps and Data once something is "
     "connected. You cannot see which connectors it offers, so never state "
     "that a particular one is or is not available there. When a task needs a "
-    "connection that does not exist yet, name that entry. If the user reports "
+    "connection that does not exist yet, name that entry. "
+)
+_DESKTOP_REFERRAL = (
+    "If the user reports "
     "that the connector they need is not offered, say that it is not on Cloud "
     "yet and that it can be used in the Cowork Desktop App instead, and be "
     "exact about what that means: the work itself would move to that app, "
     "because a credential added there is not readable from this conversation. "
+)
+_TEMPLATE_REFERRAL = (
+    "If the user reports that the connector they need is not offered and it "
+    "is an API that takes keys or tokens, build its template with "
+    "create_connector_draft, and still never ask for a value: the user saves "
+    "the template from its card in this chat, then enters their credentials "
+    "for it in Connect Apps and Data. Anything else that is not offered, such "
+    "as a database that needs a driver or a sign-in that redirects to the "
+    "provider, is not on Cloud yet and can be used in the Cowork Desktop App "
+    "instead; be exact about what that means: the work itself would move to "
+    "that app, because a credential added there is not readable from this "
+    "conversation. "
+)
+_CREDENTIAL_TAIL = (
     "Never offer another location inside this app: saving a credential "
     "somewhere else does not make it usable in this conversation. If a "
     "credential arrives here anyway, say plainly that it is now in the "
@@ -116,6 +192,8 @@ _CREDENTIAL_CONTEXT = (
     "it into no tool call, no file and no store: nothing here can vault it, "
     "so having it rotated is the whole of the correct response."
 )
+_CREDENTIAL_CONTEXT = _CREDENTIAL_HEAD + _DESKTOP_REFERRAL + _CREDENTIAL_TAIL
+_CREDENTIAL_CONTEXT_WITH_TEMPLATES = _CREDENTIAL_HEAD + _TEMPLATE_REFERRAL + _CREDENTIAL_TAIL
 
 #: Per-turn staging: Hippocampus reads slots from disk, so the payload has to land
 #: as files. Used only as a fallback when no shared mount is configured (desktop,
@@ -154,25 +232,22 @@ _SKILLS_ROOT_ENV = "ANTON_CLOUD_SKILLS_ROOT"
 _CLOUD_TURN_ENV = "ANTON_CLOUD_TURN"
 _DATASOURCE_CORRELATION_ENV = "ANTON_CLOUD_DATASOURCE_CORRELATION_ID"
 _DATASOURCE_CONNECTIONS_ENV = "ANTON_CLOUD_DATASOURCE_CONNECTIONS"
+_CUSTOM_API_CORRELATION_ENV = "ANTON_CLOUD_CUSTOM_API_CORRELATION_ID"
+_CUSTOM_API_CONNECTIONS_ENV = "ANTON_CLOUD_CUSTOM_API_CONNECTIONS"
 
 
-def _datasource_workspace_env(request: TurnRequestV1, settings: AntonSettings) -> dict[str, str]:
-    """Build pod-child configuration for a turn, refusing a datasource turn that could not reach the gateway.
+def _carries_this_turns_inference(request: TurnRequestV1, settings: AntonSettings) -> bool:
+    """Whether the child's ``OPENAI_API_KEY`` and base are this turn's own inference connection.
 
-    The scratchpad's datasource helper sends the child's own ``OPENAI_API_KEY``
-    to the gateway at the child's ``OPENAI_BASE_URL``, which is the inference
-    host the gateway is published on. That holds only while both are this turn's
-    own, so the turn fails here when a pod setting such as
-    ``ANTON_OPENAI_API_KEY`` has replaced either, or the base is not https at
-    ``/v1``. Raises ``ValueError`` in those cases.
+    The scratchpad's gateway helpers send the child's key to the child's base,
+    which is the inference host the gateways are published on. That holds only
+    while a pod setting such as ``ANTON_OPENAI_API_KEY`` has replaced neither,
+    and the base is https at ``/v1``. No side effects.
     """
-    overlay = {_CLOUD_TURN_ENV: "1"}
-    if request.datasource is None:
-        return overlay
     llm = request.llm or {}
     base = (settings.openai_base_url or "").rstrip("/")
     parsed = urlsplit(base)
-    if (
+    return not (
         llm.get("provider") != "minds-cloud"
         or not isinstance(llm.get("api_key"), str)
         or not llm["api_key"]
@@ -185,26 +260,96 @@ def _datasource_workspace_env(request: TurnRequestV1, settings: AntonSettings) -
         or parsed.path != "/v1"
         or parsed.query
         or parsed.fragment
-    ):
-        raise ValueError("the turn's inference connection cannot carry datasource reads")
-    if not request.correlation_id:
-        raise ValueError("datasource turn credentials are unavailable")
-    overlay.update(
-        {
-            _DATASOURCE_CORRELATION_ENV: request.correlation_id,
-            _DATASOURCE_CONNECTIONS_ENV: json.dumps(
-                [
-                    {
-                        "connection_id": ref.connection_id,
-                        "credential_version": ref.credential_version,
-                    }
-                    for ref in request.datasource.connections
-                ],
-                separators=(",", ":"),
-            ),
-        }
     )
+
+
+def _is_canonical_uuid(value: object) -> bool:
+    """Whether ``value`` is a UUID in the lowercase hyphenated form the producer sends."""
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _cloud_turn_workspace_env(request: TurnRequestV1, settings: AntonSettings) -> dict[str, str]:
+    """Build pod-child configuration for a turn, refusing a gateway turn that could not reach its gateway.
+
+    Input: the parsed request and the turn's settings. Output: the overlay for
+    every scratchpad child, which marks a cloud turn and, per block, carries the
+    datasource or custom API connections by id and version only, with the
+    correlation id. Raises ``ValueError`` when a datasource or custom API turn's
+    child would not send this turn's own key to this turn's inference host, or
+    when the correlation id is missing (or, for custom API calls, not a UUID).
+    No side effects.
+    """
+    overlay = {_CLOUD_TURN_ENV: "1"}
+    if request.datasource is not None:
+        if not _carries_this_turns_inference(request, settings):
+            raise ValueError("the turn's inference connection cannot carry datasource reads")
+        if not request.correlation_id:
+            raise ValueError("datasource turn credentials are unavailable")
+        overlay.update(
+            {
+                _DATASOURCE_CORRELATION_ENV: request.correlation_id,
+                _DATASOURCE_CONNECTIONS_ENV: json.dumps(
+                    [
+                        {
+                            "connection_id": ref.connection_id,
+                            "credential_version": ref.credential_version,
+                        }
+                        for ref in request.datasource.connections
+                    ],
+                    separators=(",", ":"),
+                ),
+            }
+        )
+    if request.custom_api is not None:
+        if not _carries_this_turns_inference(request, settings):
+            raise ValueError("the turn's inference connection cannot carry custom API calls")
+        if not _is_canonical_uuid(request.correlation_id):
+            raise ValueError("custom API turn credentials are unavailable")
+        overlay.update(
+            {
+                _CUSTOM_API_CORRELATION_ENV: request.correlation_id,
+                _CUSTOM_API_CONNECTIONS_ENV: json.dumps(
+                    [
+                        {
+                            "connection_id": ref.connection_id,
+                            "credential_version": ref.credential_version,
+                        }
+                        for ref in request.custom_api.connections
+                    ],
+                    separators=(",", ":"),
+                ),
+            }
+        )
     return overlay
+
+
+def _custom_mcp_tool_defs(request: TurnRequestV1, settings: AntonSettings) -> list[ToolDef]:
+    """Build this turn's custom MCP tools, refusing a turn whose calls could not reach its gateway.
+
+    Input: the parsed request and the turn's settings. Output: the tools in their
+    fixed form, or ``[]`` with no block. Raises ``ValueError`` when the turn's
+    inference connection is not this turn's own or the correlation id is not the
+    producer's UUID, as for a custom API turn. Makes no request.
+    """
+    if request.custom_mcp is None:
+        return []
+    from anton.cloud_turn.custom_mcp import build_custom_mcp_tools
+
+    if not _carries_this_turns_inference(request, settings):
+        raise ValueError("the turn's inference connection cannot carry custom MCP calls")
+    if not _is_canonical_uuid(request.correlation_id):
+        raise ValueError("custom MCP turn credentials are unavailable")
+    return build_custom_mcp_tools(
+        request.custom_mcp,
+        gateway_base_url=settings.openai_base_url,
+        turn_key=request.llm["api_key"],
+        correlation_id=request.correlation_id,
+    )
 
 
 def _safe_skill_file(skill_dir: Path, rel: str) -> Path | None:
@@ -643,6 +788,16 @@ def drain_pending_skills(session) -> list[dict]:
     return entries
 
 
+def drain_pending_connectors(session) -> list[dict]:
+    """Connector templates this turn built, as ``ConnectorDraft.to_dict()``.
+
+    Empty when the turn had no `create_connector_draft` tool. Clears as it
+    reads, so a second call cannot repeat them.
+    """
+    box = getattr(session, "_connector_drafts", None)
+    return box.drain() if box is not None else []
+
+
 def resolve_trusted_workspace_path() -> Path:
     """Resolve the trusted workspace mount path (never from the wire request).
 
@@ -781,14 +936,16 @@ def build_turn_content(base: Path, user_text: str) -> "str | list[dict]":
 # "AFTER FINISHING" workflow step — numbered 4 when this shipped, 6 since the
 # artifact pipeline became a single tool) instructs the OPPOSITE for the CLI
 # case — "include the primary
-# file's path … so it is clickable/openable in a plain CLI", and for
-# fullstack apps to prefer launch_backend's (loopback) url — so this block
-# overrides both BY NAME rather than merely contradicting them; suffix order
+# file's path … so it is clickable/openable in a plain CLI" — so this block
+# overrides it BY NAME rather than merely contradicting it; suffix order
 # gives it the last word, and naming the overridden rule is what makes the
 # model treat it as a deployment exception instead of a conflict (review
 # note from pnewsam on #461). When the pod is driven outside cowork (dev, CI) the panel it
 # names does not exist; that run has no end user reading prose, so the wrong
 # half of the trade is the one where a real user is told to click a dead path.
+# The backend-URL instructions are not overridden here: the session's
+# app_backends_reachable=False removes them, and this block says how a
+# full-stack app reaches the user instead.
 CLOUD_ARTIFACT_DELIVERY_GUIDANCE = (
     "Files you create as artifacts appear automatically in the Live Artifacts "
     "panel beside the chat, where the user previews them and uses the Download "
@@ -802,11 +959,12 @@ CLOUD_ARTIFACT_DELIVERY_GUIDANCE = (
     "never invent a download URL such as sandbox:/mnt/data/...; no link of "
     "that form works. This OVERRIDES the ARTIFACTS workflow instruction to "
     "include the primary file's path in your final message: here, point to "
-    "the artifact by name only — the panel is the pointer. It also overrides "
-    "the fullstack-app instruction to prefer the launch_backend url as the "
-    "pointer: that url is loopback inside this workspace and dead in the "
-    "user's browser; the artifact card's preview is how the user opens the "
-    "app. HTML and Markdown artifacts are shared to a live URL "
+    "the artifact by name only — the panel is the pointer. A full-stack app "
+    "opens in the artifact card's preview once it is published, a few "
+    "minutes after the turn ends; after a change, the preview shows the "
+    "previous version until then. An app that uses saved connections is "
+    "published only after the user approves them. HTML and Markdown "
+    "artifacts are shared to a live URL "
     "automatically at the end of the turn and that link appears on the "
     "artifact card — you do not know the link, so point at the card rather "
     "than guessing one. If the user says they cannot find, open, or download "
@@ -818,6 +976,23 @@ CLOUD_ARTIFACT_DELIVERY_GUIDANCE = (
 #: are joined here, where one definition covers the whole of it.
 _POD_PROMPT_SUFFIX = "\n\n".join(
     (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT)
+)
+#: The same, for a turn that has `create_connector_draft`.
+_POD_PROMPT_SUFFIX_WITH_TEMPLATES = "\n\n".join(
+    (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT_WITH_TEMPLATES)
+)
+
+#: Heads the missing-connection rule in a turn that offers no database connection.
+_NO_DATASOURCE_HEADER = "No database connection is offered in this turn."
+
+_FOREIGN_ARTIFACTS_RULE = (
+    "Some artifacts in this project are read-only for you in this turn. `list_artifacts` marks each one "
+    "`access: read-only for you`. You may read them, but never change, rename or delete their files, "
+    "with a tool or in the scratchpad. If the user asks you to change one, say that you can't change it in "
+    "this turn and that nothing in it changed, and offer to build a copy as a new artifact. Build the copy only when "
+    "the user asks for it. Make the copy a new artifact with `create_artifact` (or `generate_artifact` with a "
+    "new `name`) and copy only its content files into it: never `metadata.json`, `README.md`, or a "
+    "file or folder whose name starts with a dot."
 )
 
 
@@ -837,18 +1012,30 @@ def _connector_usage_notes(connectors: dict | None) -> dict[str, str]:
 
 
 def build_cloud_chat_session(
-    request: TurnRequestV1, elicitor: "Elicitor | None" = None
+    request: TurnRequestV1, elicitor: "Elicitor | None" = None, preview_checker=None,
+    host_tools: CloudHostTools | None = None,
 ) -> "ChatSession":
     """Assemble a cloud-safe ChatSession for one turn.
 
     History is DB-authoritative (from the request). The workspace path is the
     trusted pod mount, NOT ``request.workspace_path``. *elicitor* is given only
-    for an interactive turn; it is what makes ``ask_user`` available.
+    for an interactive turn; one that lists "choice" is what makes
+    ``ask_user`` available.
+    *preview_checker* (``cloud_turn/preview_check.py``) is given only when the
+    request set ``preview_checks``: it checks an edited artifact in the user's
+    open preview. *host_tools* (``cloud_turn/host_tools.py``) is given only
+    when stdin can carry the host's answers: with it, each entry of
+    ``request.host_tools`` whose name no other tool of the turn has becomes a
+    proxy tool.
     """
     from anton.config.settings import AntonSettings
     from anton.core.backends.local import local_scratchpad_runtime_factory
     from anton.core.llm.client import LLMClient
-    from anton.core.llm.identity import build_runtime_context
+    from anton.core.llm.identity import (
+        MISSING_DATASOURCE_RULE,
+        build_runtime_context,
+        render_custom_api_notes,
+    )
     from anton.core.session import ChatSession, ChatSessionConfig, SystemPromptContext
     from anton.workspace import Workspace
 
@@ -876,6 +1063,10 @@ def build_cloud_chat_session(
         # the built-in default, which the turn key may not be allowed to pay for.
         if llm.get("coding_model"):
             settings_kwargs["coding_model"] = llm["coding_model"]
+        # The user's image model (ENG-4024). Without it the turn resolves the
+        # MindsHub catalogue's `image` default.
+        if llm.get("image_model"):
+            settings_kwargs["image_model"] = llm["image_model"]
     settings = AntonSettings(**settings_kwargs)
     # Cloud turns do not inherit the desktop Minds datasource configuration. A
     # short-lived LLM key alone must never advertise or enable the static-key
@@ -893,9 +1084,50 @@ def build_cloud_chat_session(
     artifacts_root = resolve_trusted_artifacts_root()
     if artifacts_root is not None:
         settings.artifacts_dir = str(artifacts_root)
+    # A read-only shared root (the controller mounts each of the user's own
+    # artifacts writable inside it) sends new artifacts to the staging folder.
+    from anton.core.artifacts.staging import any_read_only_artifact, cloud_staging_root
+
+    artifact_staging_root = cloud_staging_root()
+    # Only with staging: an execution-only turn's root is read-only as a
+    # whole, and there the rule's offer of a copy as a new artifact cannot be
+    # kept. The rule names no artifact, so its text is the same on every turn that has it.
+    read_only_rule = (
+        f"\n\n{_FOREIGN_ARTIFACTS_RULE}"
+        if artifact_staging_root is not None
+        and artifacts_root is not None
+        and any_read_only_artifact(artifacts_root)
+        else ""
+    )
+    # A turn with connections states the rule in its datasource block instead.
+    no_datasource_rule = (
+        f"\n\n{_NO_DATASOURCE_HEADER} {MISSING_DATASOURCE_RULE}" if request.datasource is None else ""
+    )
     settings.resolve_workspace(str(base))
     if request.model:
         settings.planning_model = request.model
+    # Planning only: the router shares the coding provider, so changing coding
+    # effort would also change history summarization.
+    if request.reasoning_effort:
+        settings.planning_reasoning_effort = request.reasoning_effort
+    if not request.jev_decisions:
+        # The organization opted out of Jev: the completion check uses the
+        # LLM verifier alone.
+        settings.verifier_jev = "off"
+    if not request.jev_classify:
+        # The organization turned off labelling texts with Jev.
+        settings.classify_jev = "off"
+    if not request.web_search:
+        # Zero data retention: the scratchpad offers no web_search().
+        settings.scratchpad_web_search = "off"
+    if request.multi_file_artifacts:
+        # The host builds HTML artifacts as folders (ENG-5509).
+        settings.multi_file_artifacts = True
+    # The tenant's limits replace anton's own defaults, as the desktop harness
+    # overlays them for an in-process turn. Without them a web turn stopped at
+    # the defaults whatever the tenant set.
+    for name, limit in request.limits.items():
+        setattr(settings, name, limit)
     # The request's skills block is the complete set this turn may recall or
     # list, read once here and staged outside the workspace (that PVC outlives
     # the turn and cells could read anything left under it). Only a request
@@ -929,6 +1161,10 @@ def build_cloud_chat_session(
     llm_client = LLMClient.from_settings(settings)
 
     cortex = _build_cortex(request.memory, llm_client)
+
+    # Built before the oauth block opens MCP sessions, so a refused custom MCP
+    # turn leaves none open; not gated on oauth, since the block alone carries them.
+    custom_mcp_tool_defs = _custom_mcp_tool_defs(request, settings)
 
     # Connectors ON only when this turn carries an oauth block (Google
     # Drive/Gmail today) — clears+reinjects DS_* env before the sandbox subprocess inherits it.
@@ -975,15 +1211,50 @@ def build_cloud_chat_session(
                 request.started_at, request.conversation_id,
             )
 
-    # `ask_user` only with an elicitor: core registers the tool only then, and
-    # an allowlist name that matches no registered tool is fatal.
+    # `ask_user` only with an elicitor that lists "choice": core registers the
+    # tool only then, and an allowlist name that matches no registered tool is
+    # fatal.
+    # `browser` only with a router to drive, for the same reason: core
+    # registers the tool only when the request carried one.
     tool_allowlist = (
         CLOUD_TOOL_ALLOWLIST
         | {td.name for td in mcp_tool_defs}
-        | ({"ask_user"} if elicitor is not None else set())
+        | {td.name for td in custom_mcp_tool_defs}
+        | ({"ask_user"} if elicitor is not None and "choice" in elicitor.supported_kinds else set())
+        | ({"browser"} if request.browser is not None else set())
     )
+    # Only when cowork-server asked for it: the template a member saves can be
+    # connected only where the host offers that, so the tool is off by default.
+    connector_drafts = ConnectorDraftBox() if request.connector_drafts else None
+    # Custom MCP tools sit right after the built-in MCP tools and before the
+    # draft tool, at one fixed place in the cached tool list.
+    extra_tools = [*mcp_tool_defs, *custom_mcp_tool_defs]
+    if connector_drafts is not None:
+        draft_tool = connector_draft_tool(connector_drafts)
+        extra_tools.append(draft_tool)
+        tool_allowlist |= {draft_tool.name}
+    if request.scheduled_excluded_connectors and not request.interactive:
+        report_tool = blocked_connector_tool(request.scheduled_excluded_connectors)
+        if report_tool.name not in tool_allowlist:
+            extra_tools.append(report_tool)
+            tool_allowlist |= {report_tool.name}
 
+    # Tools the host runs, offered only with a bridge to carry their answers.
+    # A name another tool of this turn has, or one core may register, is
+    # skipped (see _CORE_TOOL_NAMES).
+    if host_tools is not None and request.host_tools:
+        proxies = proxy_tool_defs(
+            host_tools,
+            request.host_tools,
+            taken=set(tool_allowlist) | {t.name for t in extra_tools} | _CORE_TOOL_NAMES,
+            skills=turn_skills or (),
+        )
+        extra_tools.extend(proxies)
+        tool_allowlist |= {p.name for p in proxies}
+
+    custom_api_notes = render_custom_api_notes(request.custom_api, request.connectors)
     config = ChatSessionConfig(
+        scheduled_run=request.scheduled and not request.interactive,
         llm_client=llm_client,
         settings=settings,
         workspace=workspace,
@@ -1003,12 +1274,24 @@ def build_cloud_chat_session(
         # configured block is the same one desktop injects; the serving-model
         # line is derived by the session from the provider's response.
         system_prompt_context=SystemPromptContext(
-            runtime_context=build_runtime_context(settings, cloud_datasource=request.datasource),
+            runtime_context=build_runtime_context(
+                settings,
+                cloud_datasource=request.datasource,
+                cloud_custom_api=request.custom_api,
+                custom_api_notes_shown=bool(custom_api_notes),
+            ),
             # The delivery half and the credential half of the prompt context;
             # the desktop harness injects its own via `_turn_style_context`.
             # Org and team skills cowork marks always-on follow, so they hold
-            # on every turn rather than only when recalled.
-            suffix=_POD_PROMPT_SUFFIX + render_always_on_skills(_always_on_skills(turn_skills)),
+            # on every turn rather than only when recalled. Custom API usage
+            # notes are model-written, so they come first: later is stronger.
+            suffix=(
+                (f"{custom_api_notes}\n\n" if custom_api_notes else "")
+                + (_POD_PROMPT_SUFFIX_WITH_TEMPLATES if connector_drafts is not None else _POD_PROMPT_SUFFIX)
+                + read_only_rule
+                + no_datasource_rule
+                + render_always_on_skills(_always_on_skills(turn_skills))
+            ),
         ),
         # WHERE the user was, which this pod cannot know on its own — only the
         # deployment does, so cowork sends it (ENG-1459). Absent when the pod is
@@ -1025,27 +1308,45 @@ def build_cloud_chat_session(
         initial_history=list(request.history) if request.history else None,
         console=None,                       # headless
         elicitor=elicitor,                  # interactive turns only; None = no ask_user
+        preview_checker=preview_checker,    # requests with preview_checks only; None = unverified
+        artifact_staging_root=artifact_staging_root,  # None: new artifacts go to the shared root
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,
+        # Whether the client draws chart blocks, inline artifacts and widgets
+        # (ENG-4684); off, none of it reaches the session.
+        inline_visuals=request.inline_visuals,
+        proactive_mode=request.proactive_mode,
+        user_progress=request.user_progress,
+        # The user's UI language (ENG-4149); the session drops a bad value.
+        ui_locale=request.ui_locale,
+        brand=request.brand,
         cortex=cortex,                      # org memory; writes are reported, not stored
         episodic=None,
         self_awareness=None,
         data_vault=data_vault,              # connectors ON iff request.oauth is set
+        # Database and custom API connections ride by reference, outside the vault.
+        has_datasources=bool(
+            (request.datasource and request.datasource.connections)
+            or (request.custom_api and request.custom_api.connections)
+        ),
         connector_usage_notes=_connector_usage_notes(request.connectors),
         history_store=None,                 # disk history OFF (DB authoritative)
-        tools=mcp_tool_defs,                 # ENG-1816: this turn's MCP connections, if any
-        # Static CLOUD_TOOL_ALLOWLIST plus this turn's own discovered MCP
-        # tool names — _build_tools() re-enforces the allowlist on every
-        # call (not just the first), so an MCP tool left out of it would
+        tools=extra_tools,                   # this turn's MCP and custom MCP tools, the connector draft tool and host tool proxies
+        # Static CLOUD_TOOL_ALLOWLIST plus this turn's own MCP, custom MCP, draft and
+        # host tool names — _build_tools() re-enforces the allowlist on every
+        # call (not just the first), so an extra tool left out of it would
         # survive exactly one round then vanish on the turn's next rebuild.
         tool_allowlist=tool_allowlist,
         mcp_sessions=mcp_sessions,           # closed in ChatSession.close()
         background_memory=False,            # one turn per pod: no end-of-turn LLM passes
         runtime_factory=local_scratchpad_runtime_factory,
-        workspace_env_overlay=_datasource_workspace_env(request, settings),
+        workspace_env_overlay=_cloud_turn_workspace_env(request, settings),
         web_search_enabled=False,
         web_fetch_enabled=False,
+        # The user's browser cannot reach a backend in this pod.
+        app_backends_reachable=False,
+        browser=request.browser,
     )
 
     try:
@@ -1069,6 +1370,7 @@ def build_cloud_chat_session(
     # from earlier turns are already on the workspace, so without this every
     # turn would re-report all of them.
     session._skill_drafts_before = _snapshot_skill_drafts(settings.skill_drafts_root)
+    session._connector_drafts = connector_drafts
     logger.info(
         "cloud session built conversation=%s workspace=%s tools=%s",
         request.conversation_id, base, sorted(tool_allowlist),

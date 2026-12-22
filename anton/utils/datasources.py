@@ -24,6 +24,7 @@ from anton.core.datasources.data_vault import (
     _slug_env_prefix,
     _sweep_ds_env_vars,
     is_secret_key,
+    withheld_from_env,
 )
 from anton.core.datasources.datasource_registry import DatasourceRegistry, _YAML_BLOCK_RE
 
@@ -377,6 +378,14 @@ def parse_connection_slug(
     return None
 
 
+def _engine_fields(engine_def: "DatasourceEngine") -> list["DatasourceField"]:
+    """Return every field the engine definition declares, top level and per auth method."""
+    all_fields = list(engine_def.fields)
+    for am in engine_def.auth_methods or []:
+        all_fields.extend(am.fields)
+    return all_fields
+
+
 def register_secret_vars(
     engine_def: "DatasourceEngine", *, engine: str = "", name: str = ""
 ) -> None:
@@ -385,10 +394,7 @@ def register_secret_vars(
     If engine and name are given, registers namespaced vars (DS_ENGINE_NAME__FIELD).
     Otherwise registers flat vars (DS_FIELD) — for temporary test_snippet execution.
     """
-    all_fields = list(engine_def.fields)
-    for am in engine_def.auth_methods or []:
-        all_fields.extend(am.fields)
-    for f in all_fields:
+    for f in _engine_fields(engine_def):
         if engine and name:
             prefix = _slug_env_prefix(engine, name)
             key = f"{prefix}__{f.name.upper()}"
@@ -397,6 +403,28 @@ def register_secret_vars(
         _DS_KNOWN_VARS.add(key)
         if f.secret:
             _DS_SECRET_VARS.add(key)
+
+
+def _register_stored_username(
+    vault: DataVault, engine_def: "DatasourceEngine", *, engine: str, name: str
+) -> None:
+    """Mark a connection's stored ``username`` var as known when it is the engine's login name.
+
+    Connection forms store the login as ``username`` while the engine
+    definitions call it ``user``, so without this the value falls into the
+    unknown DS_* net and is hidden wherever it appears, including in the
+    connection's own var names and in auth errors. Registers it as known
+    only, never as secret, and only when the definition has a non secret
+    ``user`` field and the record's ``secure_keys`` does not list
+    ``username``. Reads the vault record; adds to ``_DS_KNOWN_VARS``.
+    """
+    if not any(f.name == "user" and not f.secret for f in _engine_fields(engine_def)):
+        return
+    record = vault.read_record(engine, name) if hasattr(vault, "read_record") else None
+    fields = (record or {}).get("fields") or {}
+    if "username" not in fields or "username" in ((record or {}).get("secure_keys") or ()):
+        return
+    _DS_KNOWN_VARS.add(f"{_slug_env_prefix(engine, name)}__USERNAME")
 
 
 def _register_unregistered_connection_vars(vault: DataVault, engine: str, name: str) -> None:
@@ -681,10 +709,12 @@ def scrub_credentials(text: str) -> str:
     Redacts, longest value first:
       * DS_* values registered as secret via register_secret_vars (driven by
         DatasourceField.secret=true). Non-secret fields of known engines
-        (DS_HOST, DS_PORT, DS_BASE_URL, …) stay readable so the LLM can reason
-        about connection errors.
-      * Unknown DS_* vars (custom engines not yet in the registry) — any long
-        value, conservatively.
+        (DS_HOST, DS_PORT, DS_BASE_URL, …), and a stored ``username`` that is
+        the engine's ``user``, stay readable so the LLM can reason about
+        connection errors.
+      * Unknown DS_* vars (custom engines not yet in the registry, or stored
+        fields a known engine's definition does not name) — any long value,
+        conservatively.
       * Provider credentials (ENG-463): the values of _PROVIDER_SECRET_VARS.
     Each value is matched in every form `_secret_forms` builds: as printed,
     URL-encoded, escaped, or in base64, but never inside a marker already in
@@ -789,6 +819,39 @@ def exact_secret_suffix_at_start(text: str) -> int:
                 longest = length
                 break
     return longest
+
+
+# A shorter match is more likely ordinary text than part of a secret.
+_CUT_SECRET_MIN_LENGTH = 8
+
+
+def redact_cut_exact_secrets(text: str) -> str:
+    """Redact the parts of exact-match secrets that a cut left anywhere in `text`.
+
+    For text printed from slices of unscrubbed output, where a cut can fall on
+    any line. A part counts when it starts or completes a secret and whitespace
+    or the edge of the text is on the side of the cut. Call it on scrubbed text.
+    """
+    for form in _exact_secret_forms():
+        if len(form) > _CUT_SECRET_MIN_LENGTH:
+            text = _redact_secret_starts(text, form, "[REDACTED_TOKEN]")
+            text = _redact_secret_starts(text[::-1], form[::-1], "[REDACTED_TOKEN]"[::-1])[::-1]
+    return text
+
+
+def _redact_secret_starts(text: str, form: str, marker: str) -> str:
+    """Replace each start of `form` in `text` that whitespace or the end of `text` follows."""
+    anchor = form[:_CUT_SECRET_MIN_LENGTH]
+    start = text.find(anchor)
+    while start != -1:
+        end = start + len(os.path.commonprefix([form, text[start : start + len(form)]]))
+        if end == len(text) or text[end].isspace():
+            text = text[:start] + marker + text[end:]
+            end = start + len(marker)
+        else:
+            end = start + 1
+        start = text.find(anchor, end)
+    return text
 
 
 @functools.cache
@@ -1048,6 +1111,81 @@ def _redact_unquoted_token_values(text: str) -> str:
         position = end
     parts.append(text[position:])
     return "".join(parts)
+
+
+# Key material a file can carry that no configured value names. A PEM or
+# OpenSSH private key counts only with a real body after its header: a run
+# of at least 32 base64 characters, after optional `Proc-Type:`-style header
+# lines, its lines split by newlines or by the `\\n` escapes of a JSON or JS
+# string. The redaction runs from the header through the END line, or through
+# the last base64 line when the key is cut off: never to the end of the text,
+# so a script that only names the header (`"-----BEGIN RSA PRIVATE KEY-----"`
+# in jsencrypt or node-forge) is untouched. Every part is linear: the body's
+# runs are separated by at least one separator, so a run is matched one way.
+_PEM_SEP = r"(?:\\[rn]|[\r\n \t])"
+# Between body lines: line breaks only, never spaces, and every base64 run
+# must be a whole line (ended by a line break, a closing quote, the END line
+# or the end of the text), so the words of the code after a cut-off key are
+# never taken for its last line.
+_PEM_LINE_SEP = r"(?:\\[rn]|[\r\n])"
+_PEM_LINE_END = r"""(?=\\[rn]|[\r\n]|["'`]|-----|\Z)"""
+_PEM_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"
+    rf"(?:{_PEM_SEP}+[A-Za-z][A-Za-z-]{{0,30}}:[^\r\n\\]{{0,200}})*"
+    rf"{_PEM_SEP}+[A-Za-z0-9+/=]{{32,}}{_PEM_LINE_END}"
+    rf"(?:{_PEM_LINE_SEP}+[A-Za-z0-9+/=]+{_PEM_LINE_END})*"
+    rf"(?:{_PEM_SEP}*-----END [A-Z0-9 ]{{0,40}}PRIVATE KEY-----)?"
+)
+_AWS_KEY_ID = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+# The value must look like an AWS secret (40 base64 characters for a secret
+# key, longer for a session token), so code that only names the setting
+# (`"aws_secret_access_key: " + v`) stays as written.
+_AWS_SECRET_SETTING = re.compile(
+    r"""(?i)((?:^|(?<=[\s"',{]))["']?(?:aws_secret_access_key|aws_session_token|aws_security_token)["']?"""
+    r"""[ \t]*[=:][ \t]*["']?)([A-Za-z0-9/+=]{40,})(?![A-Za-z0-9/+=])"""
+)
+# Provider token shapes a published file may carry and `scrub_output` does not
+# name: GitHub, Stripe, Slack. Bounded runs after a fixed prefix.
+_PUBLISHED_TOKEN_SHAPES = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"gh[pousr]_[A-Za-z0-9]{36,255}"
+    r"|github_pat_[A-Za-z0-9_]{60,255}"
+    r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,255}"
+    r"|xox[abposr]-[A-Za-z0-9-]{10,255}"
+    r")(?![A-Za-z0-9_])"
+)
+
+
+def redact_key_material(text: str) -> str:
+    """`text` with private key blocks, AWS key ids and secret values, JWTs,
+    Google `ya29.` tokens and GitHub/Stripe/Slack tokens redacted: shapes
+    only, never a value found by the name of the key before it, so code
+    (`idToken: r?.idToken?.secret || ""`) reads as written.
+
+    Separate from `scrub_credentials` on purpose: that one also cleans inbound
+    text, where a pasted key must still reach the vault. Callers that send a
+    file outward (the publisher, the render check's inlined files) add this.
+    """
+    text = _PEM_PRIVATE_KEY.sub("[REDACTED_PRIVATE_KEY]", text)
+    text = _AWS_KEY_ID.sub("[REDACTED_AWS_KEY_ID]", text)
+    text = _AWS_SECRET_SETTING.sub(r"\1[REDACTED]", text)
+    text = _TOKEN_SHAPE_PATTERN.sub("[REDACTED_TOKEN]", text)
+    return _PUBLISHED_TOKEN_SHAPES.sub("[REDACTED_TOKEN]", text)
+
+
+def scrub_outgoing_file(text: str, *, code: bool) -> str:
+    """A file's text scrubbed before it leaves for the web (publishing) or a
+    service (the render check).
+
+    Every file: `scrub_credentials` (configured values, provider key shapes)
+    and `redact_key_material` (key material and token shapes). A data file
+    (``code=False``: JSON, text, CSV, Markdown...) also gets `scrub_output`'s
+    key-named rules, which redact the value after `access_token:` and the
+    like. Code (scripts, pages, styles, SVG) never does: in code that value
+    is an expression (`{access_token: tokenVar}`), and redacting it breaks
+    the script.
+    """
+    return redact_key_material(scrub_credentials(text) if code else scrub_output(text))
 
 
 def scrub_output(text: str) -> str:
@@ -1329,9 +1467,11 @@ def collect_datasource_catalog(
         prefix = _slug_env_prefix(engine, c["name"])
         # Skip `_`-prefixed bookkeeping (`_connector_id`, `_method`, `_label`,
         # `_user_label`) — they're not credential env vars the agent should
-        # reference.
+        # reference — and an MCP connection's secrets, which env_for withholds.
         var_names = [
-            f"{prefix}__{k.upper()}" for k in fields if not k.startswith("_")
+            f"{prefix}__{k.upper()}"
+            for k in fields
+            if not k.startswith("_") and not withheld_from_env(fields, k, secure_keys)
         ]
         user_label = str(fields.get("_user_label", "")).strip() or str(
             fields.get("_label", "")
@@ -1524,8 +1664,17 @@ def _rebuild_ds_registries(vault: DataVault) -> None:
                 "scrubbed from this turn's output",
                 engine, name, exc_info=True,
             )
+        if edef is not None and not oauth:
+            try:
+                _register_stored_username(vault, edef, engine=engine, name=name)
+            except Exception:
+                logger.warning(
+                    "Could not read %s/%s to classify its username; it stays hidden",
+                    engine, name, exc_info=True,
+                )
         try:
             env_values.update(vault.env_for(engine, name) or {})
+            env_values.update(_withheld_values(vault, engine, name))
         except Exception:
             # Must not block the rest, but it leaves that connection
             # unscrubbable for this turn, so say so. Names only, never a value.
@@ -1536,6 +1685,21 @@ def _rebuild_ds_registries(vault: DataVault) -> None:
             )
     _ds_env_values.set(env_values)
     _hold_exact_secrets()
+
+
+def _withheld_values(vault: DataVault, engine: str, name: str) -> dict[str, str]:
+    """The MCP secrets env_for withholds, under the names it would have used,
+    for the scrub map only: the token never reaches a pad, but an MCP error
+    that echoes it must still be redacted."""
+    record = (vault.read_record(engine, name) if hasattr(vault, "read_record") else None) or {}
+    fields = record.get("fields") or {}
+    secure_keys = record.get("secure_keys")
+    prefix = _slug_env_prefix(engine, name)
+    return {
+        f"{prefix}__{key.upper()}": str(value)
+        for key, value in fields.items()
+        if value and not key.startswith("_") and withheld_from_env(fields, key, secure_keys)
+    }
 
 
 def find_matching_connection(

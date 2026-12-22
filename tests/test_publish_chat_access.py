@@ -73,6 +73,25 @@ async def test_publish_passes_password_access(tmp_path):
     assert published["report.html"]["access_password"] == "hunter2"
 
 
+@pytest.mark.asyncio
+async def test_publish_passes_the_artifact_name_as_title(tmp_path):
+    root = _make_artifact(tmp_path)
+    fake_publish = mock.Mock(return_value={
+        "view_url": "https://view.test/r/abc", "report_id": "abc", "md5": "m", "version": 1,
+    })
+
+    async def fake_prompt_access(*a, **k):
+        return {"mode": "public"}
+
+    with mock.patch("anton.publisher.publish", fake_publish), \
+         mock.patch("anton.publish_access.prompt_access", side_effect=fake_prompt_access), \
+         mock.patch("webbrowser.open"):
+        await chat._handle_publish(Console(), _settings(root, tmp_path), file_arg="sales/report.html")
+
+    _, kwargs = fake_publish.call_args
+    assert kwargs["title"] == "Sales"
+
+
 # ---------------------------------------------------------------------------
 # Password hash kept owner-side, and the 409 for another owner
 # ---------------------------------------------------------------------------
@@ -160,7 +179,7 @@ async def test_publish_says_why_the_upload_service_refused(tmp_path, status, rea
         return {"mode": "restricted", "emails": [], "org_allowed": True}
 
     console = Console(record=True, width=200)
-    with mock.patch("anton.publisher.minds_request", side_effect=refusal), \
+    with mock.patch("anton.publisher.minds_request_with_status", side_effect=refusal), \
          mock.patch("anton.publish_access.prompt_access", side_effect=fake_prompt_access), \
          mock.patch("webbrowser.open"):
         await chat._handle_publish(console, _settings(root, tmp_path), file_arg="sales/report.html")
@@ -193,7 +212,7 @@ async def test_publish_says_once_why_the_account_may_not_share_with_the_organiza
 
     console = Console(record=True, width=200)
     settings = _settings(root, tmp_path)
-    with mock.patch("anton.publisher.minds_request", side_effect=refusal), \
+    with mock.patch("anton.publisher.minds_request_with_status", side_effect=refusal), \
          mock.patch("anton.publish_access.prompt_access", side_effect=fake_prompt_access), \
          mock.patch("webbrowser.open"):
         await chat._handle_publish(console, settings, file_arg="sales/report.html")

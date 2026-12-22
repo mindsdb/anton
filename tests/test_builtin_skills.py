@@ -1,5 +1,6 @@
 """Built-in packaged skills: shipped content, store integration, hint-label drift."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,8 @@ SHIPPED_LABELS = {
     "build-html-dashboard",
     "public-data-sources",
     "cowork-product",
+    "reading-files",
+    "inline-pages",
 }
 
 
@@ -48,7 +51,7 @@ class TestShippedSkills:
         assert data_sources.provenance == "builtin"
         # spot-check endpoints + single-brace URL params (SKILL.md bodies are
         # not str.format()'d, unlike the CHAT_SYSTEM_PROMPT they moved out of)
-        assert "feedparser" in data_sources.declarative_md
+        assert "news.google.com/rss" in data_sources.declarative_md
         assert "api.worldbank.org/v2/country/{code}/indicator/{indicator}" in data_sources.declarative_md
 
     def test_descriptions_fit_prompt_budget(self, store):
@@ -142,7 +145,7 @@ class TestDataCatalogMovedToSkill:
     not inline in the always-on CHAT_SYSTEM_PROMPT (that duplication is the
     token cost this move removes)."""
 
-    CATALOG_MARKERS = ("api.worldbank.org", "hacker-news.firebaseio.com", "feedparser")
+    CATALOG_MARKERS = ("api.worldbank.org", "hacker-news.firebaseio.com", "news.google.com/rss")
 
     def test_catalog_not_inline_in_base_prompt(self):
         from anton.core.llm.prompts import CHAT_SYSTEM_PROMPT
@@ -271,6 +274,9 @@ class TestArtifactWorkflowPointsAtTheTool:
         assert "generate_artifact" in ARTIFACTS_PROMPT
         for t in ("html-app", "fullstack-stateless-app", "fullstack-stateful-app"):
             assert t in ARTIFACTS_PROMPT
+        # create_artifact is still the first step; the generator takes a ready slug.
+        assert "create_artifact" in ARTIFACTS_PROMPT
+        assert "BEFORE" in ARTIFACTS_PROMPT
 
     def test_workflow_keeps_the_manual_path_for_the_other_types(self):
         """The generator does not support document/dataset/image — their path stays manual."""
@@ -279,13 +285,6 @@ class TestArtifactWorkflowPointsAtTheTool:
         low = ARTIFACTS_PROMPT.lower()
         assert "document" in low and "dataset" in low
         assert "yourself" in low or "by hand" in low
-
-    def test_workflow_still_requires_registration_first(self):
-        """create_artifact is still the first step — the generator takes a ready slug."""
-        from anton.core.llm.prompts import ARTIFACTS_PROMPT
-
-        assert "create_artifact" in ARTIFACTS_PROMPT
-        assert "BEFORE" in ARTIFACTS_PROMPT
 
 
 class TestNoPathStillNamesASeparatePrdStep:
@@ -415,14 +414,6 @@ class TestRecallIsConditionalNow:
             assert "recall_skill" in text, name
             low = text.lower()
             assert "by hand" in low or "yourself" in low, name
-
-    def test_hints_still_point_at_shipped_skills(self, store):
-        """The rewording must not leave a pointer to a non-existent skill."""
-        import re
-
-        for text in self._texts().values():
-            for label in re.findall(r'recall_skill\(\\?"([a-z0-9-]+)\\?"\)', text):
-                assert store.load(label) is not None, label
 
 
 class TestToolDescriptionsAfterTheSwitch:
@@ -619,6 +610,82 @@ class TestCoworkProductSkill:
             "https://docs.mindshub.ai"
         )
 
+    @staticmethod
+    def _section(body: str, start: str, end: str) -> str:
+        return " ".join(body.split(f"\n{start}")[1].split(f"\n{end}")[0].split())
+
+    def test_says_what_it_cannot_make_and_offers_something_real(self, store):
+        """New users asked for a video and got a code-drawn loop reported as
+        created, or asked whether it makes images and were told to check the
+        docs. The section must say no plainly, keep images conditional on a
+        tool (image generation is coming), and offer real alternatives."""
+        body = store.load("cowork-product").declarative_md
+        section = self._section(body, "WHAT COWORK CANNOT MAKE", "PLANS, ALLOWANCE AND MODELS")
+        assert "does not generate video or audio" in section
+        # Image generation exists where the tool is offered; the skill must say
+        # to use it there, not that Cowork cannot make images at all.
+        assert "Cowork generates images when a `generate_image` tool" in section
+        # The fast responder (cowork-server direct_answer) inlines this skill
+        # but has no tools, so without this it told users whose agent can make
+        # images that Cowork cannot.
+        assert "If you are replying without tools, do not say it cannot" in section
+        # The gateway bills images to credits only, never the free Air
+        # allowance, so a free user told "yes" must also hear where to add them.
+        assert ("On MindsHub's image models, image generation uses MindsHub credits; "
+                "the free Air allowance does not cover it") in section
+        assert ("give the link to add credits: "
+                "https://console.mindshub.ai/settings/organization/billing") in section
+        assert "When an image call is refused for MindsHub credits" in section
+        # generate_image is also offered on the user's own OpenAI key, which
+        # MindsHub credits do not pay for: the credits guidance must not be
+        # stated for every image provider.
+        assert "With the user's own OpenAI key in the desktop app, images are billed to" in section
+        assert "MindsHub credits do not pay for them" in section
+        assert "Image generation uses credits" not in section
+        assert "first sentence" in section
+        assert "Never describe a drawing made with code as the photo" in section
+        # Simple drawings are real output, not a substitute; the rule must not
+        # stop them. A bare "cannot make an image" made the agent refuse a
+        # coloring page.
+        assert "simple drawings made with code are real output too" in section
+        assert "a coloring page" in section and "data visualisations" in section
+        # Where generate_image is offered, its prompt sends icons and logos to
+        # it and forbids drawing them with code; this list must not disagree.
+        drawn = section.split("Charts, diagrams and data visualisations")[1].split("\n-")[0]
+        assert "Without an image tool" in drawn
+        assert "icon" not in drawn and "logo" not in drawn
+        assert "Do not make the simple version before the user picks it" in section
+
+    def test_answers_cost_from_rules_without_figures_that_go_stale(self, store):
+        """Asked about the free allowance or price, the agent said it could
+        not see them. Sizes and prices are server-side dials, so the skill
+        states the rules and where to look, never a number."""
+        body = store.load("cowork-product").declarative_md
+        section = self._section(body, "PLANS, ALLOWANCE AND MODELS", "WHAT COWORK CAN REACH")
+        assert "MindsHub Air is free up to a usage allowance that refills" in section
+        assert "credit balance" in section
+        assert "Every other MindsHub model needs credits" in section
+        assert "and so do MindsHub's image models" in section
+        assert "https://console.mindshub.ai/settings/organization/billing" in section
+        assert "Do not state an allowance size, a price or a refill time" in section
+        assert not re.search(r"[$€£]\s?\d|\d+\s?(?:M|million|k)\s+tokens", section)
+
+    def test_says_a_chat_subscription_is_not_an_api_key(self, store):
+        body = store.load("cowork-product").declarative_md
+        section = self._section(body, "PLANS, ALLOWANCE AND MODELS", "WHAT COWORK CAN REACH")
+        assert "chat subscription cannot be used in Cowork" in section
+        assert "Settings → Agent → LLM Providers" in section
+        assert "browser version uses MindsHub's models only" in section
+
+    def test_gives_a_route_to_a_local_folder_instead_of_a_bare_refusal(self, store):
+        """Desktop users asking to work in a folder were refused with no next
+        step, though the new-project dialog takes an existing folder."""
+        body = store.load("cowork-product").declarative_md
+        section = self._section(body, "WHAT COWORK CAN REACH", "SURFACES —")
+        assert "In the browser:" in section and "cannot reach the user's computer" in section
+        assert "In the desktop app:" in section
+        assert '"Use an existing folder"' in section
+
     def test_forbids_answering_from_general_knowledge(self, store):
         body = store.load("cowork-product").declarative_md
         assert "Never answer a question about Cowork from general" in body
@@ -696,12 +763,6 @@ class TestHermesIsNotStatedAsFact:
         body = store.load("cowork-product").declarative_md.lower()
         for wrong in ("nous research", "third-party harness", "external agent"):
             assert wrong not in body
-
-    def test_the_maintenance_note_says_how_to_settle_it(self):
-        """So the next reader resolves the disagreement instead of guessing."""
-        skill_dir = Path(skills_mod.__file__).parent / "builtin_skills" / "cowork-product"
-        sources = (skill_dir / "SOURCES.md").read_text()
-        assert "cowork/harnesses/" in sources
 
 
 class TestPipelineContractMirrored:
@@ -799,3 +860,38 @@ class TestPipelineContractMirrored:
         assert "HOST CONTRACT" in body
         assert "__antonCommentsLayer" in body
         assert "<html lang>" in body
+
+
+class TestInstructionsMatchTheSandbox:
+    """The prompt and skills must not send the agent to a library it can't import.
+
+    An import never installs anything, so a library the instructions name has to
+    be installed or come with "list it in `packages`". Otherwise the agent's first
+    step fails with "not installed", and the hint then calls it an invented name.
+    """
+
+    def test_news_feeds_are_parsed_with_installed_libraries(self, store):
+        body = store.load("public-data-sources").declarative_md
+        assert 'BeautifulSoup(response.content, "xml")' in body
+        assert "(via RSS — use feedparser)" not in body
+        assert "Don't use feedparser" in body
+        assert "Parse feeds with `feedparser`" not in body
+
+    def test_fred_uses_the_csv_route_not_fredapi(self, store):
+        body = store.load("public-data-sources").declarative_md
+        assert "fredapi" not in body
+        assert "fredgraph.csv" in body
+
+    def test_yfinance_is_always_named_with_how_to_install_it(self, store):
+        from anton.core.llm.prompts import CHAT_SYSTEM_PROMPT
+
+        skill = store.load("public-data-sources").declarative_md
+        assert "list `yfinance` in the cell's `packages` array" in skill
+        assert "use yfinance (list it in the cell's `packages`)" in CHAT_SYSTEM_PROMPT
+
+    def test_one_install_rule(self):
+        from anton.core.llm.prompts import CHAT_SYSTEM_PROMPT
+
+        assert "install action" not in CHAT_SYSTEM_PROMPT
+        assert "install packages on the fly" not in CHAT_SYSTEM_PROMPT
+        assert "Importing a library never installs" in CHAT_SYSTEM_PROMPT

@@ -27,28 +27,40 @@ path like `.anton/.env` has no data suffix, so without a fence it would be
 copied into the artifact folder and published with it; `.anton/secrets.json`
 would be read by the gathering step and its content carried into the PRD.
 `accept_reason` below says what qualifies — an upload the host staged, or a
-plain file inside the workspace outside any dot-directory. Everything else
-is dropped with the reason, for both kinds of file.
+plain file inside the workspace outside any dot-directory. `resolve_attachments`
+also takes a file inside a folder anton manages (`owned_roots`: the artifacts
+root), so an image `generate_image` saved as an artifact can go into a page.
+Everything else is dropped with the reason, for both kinds of file.
 """
 
 from __future__ import annotations
 
 import base64
+import errno
 import mimetypes
 import os
 import re
 import shutil
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
+from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.render_check import MAX_PAGE_BYTES
 from anton.core.tools import file_access
-from anton.utils.nofollow import read_bytes_nofollow
+from anton.utils.nofollow import (
+    make_dirs_nofollow,
+    opened_dir_nofollow,
+    read_bytes_nofollow,
+    relative_parts,
+    replace_bytes_nofollow,
+)
 
 if TYPE_CHECKING:
-    from anton.core.backends.sandbox import CellSandbox
+    from anton.core.artifacts.style_reference import StyleReference
+    from anton.core.backends.sandbox import ReadPolicy
 
 # Suffixes the gathering step reads as data rather than ships as an asset.
 DATA_SUFFIXES: frozenset[str] = frozenset({
@@ -160,18 +172,50 @@ def refusal_reason(resolved: Path, workspace: Path | None) -> str | None:
     return None
 
 
+def _inside_owned_root(resolved: Path, owned_roots: Sequence[Path], policy: ReadPolicy | None) -> bool:
+    """Whether `resolved` sits in one of `owned_roots` with no dot-component
+    below it, the rule `file_access.read_refusal` reads anton's folders by."""
+    for root in owned_roots:
+        try:
+            if policy is None:
+                root = Path(root).resolve()
+            else:
+                _, root = artifact_io_paths(Path(root), policy)
+            rel = resolved.relative_to(root)
+        except (ValueError, OSError, RuntimeError):
+            continue
+        if rel.parts and not any(part.startswith(".") for part in rel.parts):
+            return True
+    return False
+
+
+def _attachment_refusal(
+    source: Path, workspace: Path | None, owned_roots: Sequence[Path], policy: ReadPolicy | None
+) -> str | None:
+    reason = refusal_reason(source, workspace)
+    if reason is not None and _inside_owned_root(source, owned_roots, policy):
+        reason = None
+    return file_access.under_policy(reason, source, policy, outside=REFUSED_OUTSIDE)
+
+
 def resolve_attachments(
-    paths, *, workspace: Path | None = None, policy: "CellSandbox | None" = None
+    paths,
+    *,
+    workspace: Path | None = None,
+    policy: "ReadPolicy | None" = None,
+    owned_roots: Sequence[Path] = (),
 ) -> tuple[list[Attachment], list[str]]:
     """Turn the tool's `attachments` argument into records, dropping what is
     not a readable, attachable file. Returns (kept, reasons for the dropped
     ones).
 
     `workspace` is the session's workspace base; `refusal_reason` says which
-    paths pass, held under a sandbox `policy` to what the person's own cells
-    may read (`file_access.under_policy`). Duplicates collapse on the resolved path. Nothing here
-    raises: a wrong path is the calling agent's mistake, recorded in the
-    trace, and must not cost the run.
+    paths pass, and a file in one of `owned_roots` (the artifacts root, which
+    `refusal_reason` refuses as a dot-directory) passes too. Both are held
+    under a sandbox `policy` to what the person's own cells may read
+    (`file_access.under_policy`). Duplicates collapse on the resolved path.
+    Nothing here raises: a wrong path is the calling agent's mistake, recorded
+    in the trace, and must not cost the run.
     """
     kept: list[Attachment] = []
     dropped: list[str] = []
@@ -190,9 +234,7 @@ def resolve_attachments(
         except OSError as exc:
             dropped.append(f"{text}: {exc.__class__.__name__}")
             continue
-        reason = file_access.under_policy(
-            refusal_reason(resolved, workspace), resolved, policy, outside=REFUSED_OUTSIDE
-        )
+        reason = _attachment_refusal(resolved, workspace, owned_roots, policy)
         if reason is not None:
             dropped.append(f"{text}: {reason}")
             continue
@@ -214,25 +256,178 @@ def _data_uri_bytes(att: Attachment) -> int:
     return len(_data_uri_prefix(att.name)) + 4 * ((att.size + 2) // 3)
 
 
-def stage_assets(attachments: list[Attachment], artifact_path: Path, *, static: bool) -> list[str]:
+def _read_source(att: Attachment, policy: ReadPolicy | None, owned_roots: Sequence[Path]) -> bytes:
+    """The attachment's bytes, read once without following a link; under a
+    `policy`, only when the person's own cells may still read it."""
+    # resolve_attachments stored the approved canonical name. Re-resolving it
+    # now could silently select a different file.
+    source = Path(att.path)
+    if not source.is_absolute() or ".." in source.parts:
+        raise PermissionError(errno.EACCES, "invalid attachment path", att.name)
+    if policy is not None and _attachment_refusal(source, policy.project_dir, owned_roots, policy) is not None:
+        raise PermissionError(errno.EACCES, "outside the files this conversation may read", att.name)
+    return read_bytes_nofollow(source.anchor, source, limit=ASSET_MAX_BYTES)
+
+
+def _copy_confined(
+    att: Attachment, dest_dir: Path, policy: ReadPolicy, owned_roots: Sequence[Path], *, dest_name: str | None = None
+) -> None:
+    """`shutil.copyfile(att.path, dest_dir / (dest_name or att.name))` for a host that agent code can race."""
+    # resolve_attachments stored the approved canonical name. Re-resolving it
+    # now could silently select a different file.
+    data = _read_source(att, policy, owned_roots)
+    name = dest_name or att.name
+    if not name or Path(name).name != name or name == "..":
+        raise PermissionError(errno.EACCES, "invalid attachment filename", name)
+    root, dest = artifact_io_paths(dest_dir, policy)
+    make_dirs_nofollow(root, dest)
+    replace_bytes_nofollow(root, dest / name, data)
+
+
+# With multi-file artifacts on (ENG-5509), an html-app's assets go here and
+# the page links them instead of embedding them.
+ASSETS_DIRNAME = "assets"
+_UNSAFE_NAME_CHARS = re.compile(r'[\x00-\x1f\x7f\\/:*?"<>|]+')
+
+
+def _bundle_name(name: str, taken: set[str], *, same: "Callable[[str], bool]" = lambda _: False) -> str | None:
+    """`name` made a plain `assets/` file name, unique among `taken` (casefolded:
+    names already in `assets/` and those staged before it); None when its type
+    is not one a page's folder may hold.
+
+    A taken name is reused only when `same(name)` says the file there already
+    holds these very bytes (a retry, a resumed run): staging never replaces a
+    file the model wrote or another attachment's copy."""
+    from anton.core.artifacts.bundle import is_bundle_path
+
+    stem, suffix = os.path.splitext(name)
+    stem = _UNSAFE_NAME_CHARS.sub("-", stem).strip(" .-") or "file"
+    suffix = suffix.lower()
+    candidate = f"{stem}{suffix}"
+    n = 2
+    while candidate.casefold() in taken and not same(candidate):
+        candidate = f"{stem}-{n}{suffix}"
+        n += 1
+    if not is_bundle_path(f"{ASSETS_DIRNAME}/{candidate}"):
+        return None
+    taken.add(candidate.casefold())
+    return candidate
+
+
+def _assets_io(artifact_path: Path, policy: ReadPolicy | None) -> tuple[Path, Path]:
+    """(root, assets folder) for descriptor-relative, no-follow access."""
+    if policy is None:
+        real = Path(os.path.realpath(artifact_path))
+        return Path(real.anchor), real / ASSETS_DIRNAME
+    root, folder = artifact_io_paths(artifact_path, policy)
+    return root, folder / ASSETS_DIRNAME
+
+
+def _names_in(root: Path, folder: Path) -> set[str]:
+    """Casefolded names in `folder`, opened without following a link; none when missing."""
+    try:
+        with opened_dir_nofollow(root, relative_parts(root, folder), list_entries=True) as fd:
+            return {name.casefold() for name in os.listdir(folder if fd is None else fd)}
+    except FileNotFoundError:
+        return set()
+
+
+def stage_assets(
+    attachments: list[Attachment],
+    artifact_path: Path,
+    *,
+    static: bool,
+    policy: ReadPolicy | None = None,
+    owned_roots: Sequence[Path] = (),
+    into_assets: bool = False,
+) -> list[str]:
     """Copy every asset into the artifact (`static/` when `static`), return
     the relative paths written. Data files are left where they are.
+
+    `into_assets` (an html-app with multi-file artifacts on, ENG-5509) copies
+    each asset to `assets/<name>` instead, under a unique bundle-safe name,
+    and the page links it there: nothing is embedded, so only the bundle's
+    caps apply (one file, and all of them together). An asset whose type a
+    page's folder may not hold is skipped with the reason.
 
     Idempotent: a retry or a resumed run copies the same source over the same
     name. Oversized assets are skipped with the reason on the record, so the
     generator is not told to reference a file that is not there. For the
     single-file page (not `static`), oversized means its `data:` URI, with
     those of the assets before it, would pass `EMBED_MAX_BYTES`.
+
+    Under a sandbox `policy` this host process copies for agent code that can
+    swap a file for a link between the check and now, and the artifact folder
+    is writable by it. So the source is checked against the policy again and
+    read once without following a link, and the copy is written without
+    following one at the destination or in the folders above it.
     """
-    dest_dir = artifact_path / "static" if static else artifact_path
+    from anton.core.artifacts.bundle import MAX_TOTAL_BYTES
+
+    linked = into_assets and not static
+    dest_dir = artifact_path / "static" if static else (artifact_path / ASSETS_DIRNAME if linked else artifact_path)
     written: list[str] = []
     embedded = 0
+    linked_bytes = 0
+    taken: set[str] = set()
+    assets_root = assets_dir = None
+    if linked:
+        try:
+            assets_root, assets_dir = _assets_io(artifact_path, policy)
+            taken = _names_in(assets_root, assets_dir)
+        except (OSError, ValueError):
+            assets_root = None
     for att in attachments:
         if att.kind != KIND_ASSET:
             continue
         if att.size > ASSET_MAX_BYTES:
             att.staged = ""
             att.skipped = f"larger than {ASSET_MAX_BYTES // (1024 * 1024)} MB, not copied"
+            continue
+        if linked:
+            if assets_root is None:
+                att.staged = ""
+                att.skipped = "copy failed: the assets folder could not be opened"
+                continue
+            try:
+                data = _read_source(att, policy, owned_roots)
+            except OSError as exc:
+                att.staged = ""
+                att.skipped = f"copy failed: {exc.__class__.__name__}"
+                continue
+
+            def _same(candidate: str, data: bytes = data) -> bool:
+                try:
+                    return read_bytes_nofollow(assets_root, assets_dir / candidate, limit=len(data)) == data
+                except OSError:
+                    return False
+
+            target = _bundle_name(att.name, taken, same=_same)
+            if target is None:
+                att.staged = ""
+                att.skipped = "not a file type a page's folder may hold (images, fonts, styles, scripts, data), not copied"
+                continue
+            # Leave room for the page and its data in the bundle.
+            if linked_bytes + att.size > MAX_TOTAL_BYTES - 5 * 1024 * 1024:
+                att.staged = ""
+                att.skipped = (
+                    f"with the files before it, the artifact would hold more than the "
+                    f"{_human_size(MAX_TOTAL_BYTES)} one artifact may, not copied"
+                )
+                continue
+            try:
+                # The same no-follow, confined write with or without a sandbox:
+                # a link planted at assets/ or at the name is refused.
+                make_dirs_nofollow(assets_root, assets_dir)
+                replace_bytes_nofollow(assets_root, assets_dir / target, data)
+            except OSError as exc:
+                att.staged = ""
+                att.skipped = f"copy failed: {exc.__class__.__name__}"
+                continue
+            att.staged = f"{ASSETS_DIRNAME}/{target}"
+            att.skipped = ""
+            linked_bytes += att.size
+            written.append(att.staged)
             continue
         uri_bytes = 0 if static else _data_uri_bytes(att)
         if embedded + uri_bytes > EMBED_MAX_BYTES:
@@ -249,9 +444,12 @@ def stage_assets(attachments: list[Attachment], artifact_path: Path, *, static: 
                     f"over the {_human_size(EMBED_MAX_BYTES)} one page may take, not copied"
                 )
             continue
-        dest_dir.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.copyfile(att.path, dest_dir / att.name)
+            if policy is None:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(att.path, dest_dir / att.name)
+            else:
+                _copy_confined(att, dest_dir, policy, owned_roots)
         except OSError as exc:
             att.staged = ""
             att.skipped = f"copy failed: {exc.__class__.__name__}"
@@ -263,8 +461,145 @@ def stage_assets(attachments: list[Attachment], artifact_path: Path, *, static: 
     return written
 
 
+# A style reference's files staged into a single-file page are embedded in
+# it as `data:` URIs, so they share the page's embed budget with nothing
+# else the reference brings; the user's own attachments keep the rest.
+STYLE_EMBED_MAX_BYTES = 4 * 1024 * 1024
+
+
+def stage_style_assets(
+    ref: "StyleReference",
+    artifact_path: Path,
+    *,
+    policy: ReadPolicy | None = None,
+    into_assets: bool = False,
+    embed_budget: int | None = None,
+) -> "StyleStaging":
+    """Copy a style reference's files (fonts, logo, backgrounds; never the
+    screenshot) into the artifact (ENG-5524): `StyleStaging` says what was
+    staged, the path the page uses for each reference file, why others were
+    not, and which paths this call created (a file already there with the
+    same bytes is reused, never created again).
+
+    With multi-file artifacts on (`into_assets`) each goes to `assets/` under
+    a unique bundle-safe name, within the bundle's total; otherwise next to
+    the page, prefixed `style-`, to be embedded as a `data:` URI
+    (`embed_assets`), within `STYLE_EMBED_MAX_BYTES` and `embed_budget` (what
+    the user's own attachments left of `EMBED_MAX_BYTES`). The reference folder
+    is the host's own; each file is read there without following a link, and
+    written into the artifact the way `stage_assets` writes, refusing a link
+    at the destination or in the folders above it."""
+    from anton.core.artifacts.bundle import MAX_TOTAL_BYTES
+    from anton.core.artifacts.style_reference import read_asset
+
+    result = StyleStaging()
+    staged, paths, skipped = result.staged, result.paths, result.skipped
+    if into_assets:
+        try:
+            root, folder = _assets_io(artifact_path, policy)
+            taken = _names_in(root, folder)
+        except (OSError, ValueError):
+            skipped.append("the artifact's assets folder could not be opened")
+            return result
+        prefix = ASSETS_DIRNAME + "/"
+        budget = MAX_TOTAL_BYTES - 5 * 1024 * 1024
+    else:
+        if policy is None:
+            real = Path(os.path.realpath(artifact_path))
+            root, folder = Path(real.anchor), real
+        else:
+            root, folder = artifact_io_paths(artifact_path, policy)
+        taken = _names_in(root, folder)
+        prefix = ""
+        # What the page's own attachments left of its embed budget.
+        budget = STYLE_EMBED_MAX_BYTES if embed_budget is None else max(0, min(STYLE_EMBED_MAX_BYTES, embed_budget))
+    used = 0
+    from anton.core.artifacts.style_reference import FONT_SUFFIXES, IMAGE_SUFFIXES, sanitize_svg_bytes, sniff
+
+    for asset in ref.assets:
+        try:
+            data = read_asset(ref, asset.name)
+        except OSError as exc:
+            skipped.append(f"{asset.name}: could not be read ({type(exc).__name__})")
+            continue
+        # Checked again by its bytes: a reference kept in the workspace sits
+        # where agent code can write, between its capture and now.
+        kind = sniff(data)
+        expected = FONT_SUFFIXES if asset.role == "font" else IMAGE_SUFFIXES
+        suffix = os.path.splitext(asset.name)[1].lower()
+        if kind is None or kind not in expected or (suffix != kind and not (kind == ".jpg" and suffix == ".jpeg")):
+            skipped.append(f"{asset.name}: not the file it was captured as")
+            continue
+        if kind == ".svg":
+            cleaned = sanitize_svg_bytes(data)
+            if cleaned is None:
+                skipped.append(f"{asset.name}: not a drawing that can be read safely")
+                continue
+            data = cleaned
+        uri_bytes = len(data) if into_assets else len(_data_uri_prefix(asset.name)) + 4 * ((len(data) + 2) // 3)
+        if used + uri_bytes > budget:
+            skipped.append(f"{asset.name}: over the size the page may carry")
+            continue
+
+        def _same(candidate: str, data: bytes = data) -> bool:
+            try:
+                return read_bytes_nofollow(root, folder / candidate, limit=len(data)) == data
+            except OSError:
+                return False
+
+        existed = {n for n in taken}
+        name = _bundle_name(asset.name if into_assets else f"style-{asset.name}", taken, same=_same)
+        if name is None:
+            skipped.append(f"{asset.name}: not a file type a page may hold")
+            continue
+        rel = prefix + name
+        if name.casefold() not in existed:
+            try:
+                make_dirs_nofollow(root, folder)
+                replace_bytes_nofollow(root, folder / name, data)
+            except OSError as exc:
+                skipped.append(f"{asset.name}: copy failed ({type(exc).__name__})")
+                continue
+            result.created.append(rel)
+        used += uri_bytes
+        paths[asset.name] = rel
+        staged.append(Attachment(path="", name=name, size=len(data), kind=KIND_ASSET, staged=rel))
+    return result
+
+
+@dataclass
+class StyleStaging:
+    staged: list[Attachment] = field(default_factory=list)
+    paths: dict[str, str] = field(default_factory=dict)
+    skipped: list[str] = field(default_factory=list)
+    created: list[str] = field(default_factory=list)
+
+
+def remove_created(artifact_path: Path, created: list[str], *, policy: ReadPolicy | None = None) -> None:
+    """Remove files `stage_style_assets` created, for an edit that was rolled
+    back; a link at the name or above it is refused, never followed."""
+    for rel in created:
+        parts = Path(rel).parts
+        if not parts or ".." in parts or Path(rel).is_absolute():
+            continue
+        try:
+            if policy is None:
+                real = Path(os.path.realpath(artifact_path))
+                root, folder = Path(real.anchor), real
+            else:
+                root, folder = artifact_io_paths(artifact_path, policy)
+            target = folder.joinpath(*parts)
+            with opened_dir_nofollow(root, relative_parts(root, target.parent)) as fd:
+                if fd is None:
+                    os.unlink(target)
+                else:
+                    os.unlink(target.name, dir_fd=fd)
+        except OSError:
+            continue
+
+
 def embed_assets(
-    html: str, attachments: list[Attachment], artifact_path: Path, *, cell_sandbox: CellSandbox | None
+    html: str, attachments: list[Attachment], artifact_path: Path, *, cell_sandbox: ReadPolicy | None
 ) -> str:
     """`html` with each reference to a staged asset replaced by the asset
     itself as a `data:` URI.
@@ -295,10 +630,17 @@ def embed_assets(
         if pattern.search(html) is None:
             continue
         try:
-            real = Path(os.path.realpath(artifact_path / att.staged))
-            if cell_sandbox is not None and not cell_sandbox.allows_read(real):
-                continue
-            raw = read_bytes_nofollow(real.anchor, real, limit=ASSET_MAX_BYTES)
+            if cell_sandbox is None:
+                real = Path(os.path.realpath(artifact_path / att.staged))
+                root = real.anchor
+            else:
+                root, folder = artifact_io_paths(artifact_path, cell_sandbox)
+                if Path(att.staged).is_absolute() or ".." in Path(att.staged).parts:
+                    continue
+                real = folder / att.staged
+                if not cell_sandbox.allows_read(real):
+                    continue
+            raw = read_bytes_nofollow(root, real, limit=ASSET_MAX_BYTES)
         except OSError:
             continue
         uri = _data_uri_prefix(att.name) + base64.b64encode(raw).decode("ascii")
@@ -358,6 +700,13 @@ def render_for_generation(attachments: list[Attachment]) -> str:
                 f"- `{att.name}` ({mime}): data file, read during gathering — "
                 "use its content from `## Data`; it is not in the artifact folder."
             )
+        elif att.staged.startswith(f"{ASSETS_DIRNAME}/"):
+            lines.append(
+                f"- `{att.name}` ({mime}, {_human_size(att.size)}): already in the "
+                f"artifact folder at `{att.staged}` — reference it by that relative path "
+                f'(for example `<img src="{att.staged}">`). It stays a separate file next '
+                "to the page and is not embedded."
+            )
         elif att.staged:
             lines.append(
                 f"- `{att.name}` ({mime}, {_human_size(att.size)}): already in the "
@@ -373,8 +722,9 @@ def render_for_generation(attachments: list[Attachment]) -> str:
 
 
 __all__ = [
-    "ASSET_MAX_BYTES", "ATTACHMENTS_HEADER", "Attachment", "DATA_SUFFIXES", "EMBED_MAX_BYTES",
+    "ASSETS_DIRNAME", "ASSET_MAX_BYTES", "ATTACHMENTS_HEADER", "Attachment", "DATA_SUFFIXES", "EMBED_MAX_BYTES",
     "KIND_ASSET", "KIND_DATA", "REFUSED_HIDDEN", "REFUSED_OUTSIDE",
     "UPLOAD_ROOTS_IN_WORKSPACE", "embed_assets", "refusal_reason", "render_for_gathering",
-    "render_for_generation", "resolve_attachments", "stage_assets",
+    "StyleStaging", "remove_created", "render_for_generation", "resolve_attachments", "stage_assets",
+    "stage_style_assets",
 ]

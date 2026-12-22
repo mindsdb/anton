@@ -14,7 +14,12 @@ from anton.cloud_turn.elicitor import (
     ask_user_answered_event,
     ask_user_event,
 )
-from anton.core.interaction.elicit import AskAnswer, AskOption, AskRequest
+from anton.core.interaction.elicit import (
+    ApprovalRequest,
+    AskAnswer,
+    AskOption,
+    AskRequest,
+)
 from anton.core.llm.provider import StreamAskUser, StreamAskUserAnswered
 
 
@@ -162,6 +167,21 @@ def test_ask_user_event_shape():
                     {"value": "my", "label": "mysql", "detail": ""}],
         "select": "many", "allow_custom": False, "timeout_s": 300,
     }
+
+
+def test_ask_user_event_carries_an_approval_card_summary():
+    request = ApprovalRequest(
+        prompt="Delete it?",
+        options=(AskOption(value="yes", label="Yes"),),
+        summary="delete `report.pdf`",
+    )
+    event = ask_user_event(StreamAskUser(id="q1", request=request))
+    assert event["summary"] == "delete `report.pdf`"
+
+
+def test_ask_user_event_leaves_out_an_empty_summary():
+    request = ApprovalRequest(prompt="Delete it?", options=(AskOption(value="yes", label="Yes"),))
+    assert "summary" not in ask_user_event(StreamAskUser(id="q1", request=request))
 
 
 async def test_ask_user_answered_event_carries_the_accepted_answer_id():
