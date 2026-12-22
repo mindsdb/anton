@@ -30,6 +30,7 @@ import re
 from html.parser import HTMLParser
 from pathlib import Path
 
+from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy
 from anton.core.artifacts.web_fonts import is_web_font_stylesheet
 
 __all__ = [
@@ -391,14 +392,12 @@ class _Reader(HTMLParser):
         self.text.append(text)
 
 
-# The one host the app preview loads a script from (cowork's web shell,
-# `script-src`), where the html-app generator loads Tailwind, ECharts and its
-# map libraries. Matched by host, as the generator's verifier matches it
-# (`generate_artifact.verifiers._PREVIEW_SCRIPT_HOST`); the preview loads no
-# external image from any host, and no external stylesheet but a listed web
-# font's (`web_fonts`).
-_PREVIEW_SCRIPT_HOST = "cdn.jsdelivr.net"
 _EXTERNAL_URL = re.compile(r"\s*(?:https?:)?//([^/?#\s:]+)", re.I)
+
+
+def _allowed_hosts(tag: str, page: PagePolicy) -> tuple[str, ...]:
+    """The hosts a resource tag may load from; none for an iframe."""
+    return {"script": page.script_hosts, "link": page.style_hosts, "img": page.img_hosts}.get(tag, ())
 
 
 def _external_host(url: str | None) -> str | None:
@@ -418,12 +417,12 @@ def shown_markup(html: str) -> list[str]:
     return reader.shown_tags[:3]
 
 
-def check(path) -> dict:
+def check(path, *, policy: PreviewPolicy = DEFAULT) -> dict:
     """Read a saved page back. Raises ValueError on structural problems.
 
-    Checks: lang and viewport present, no external scripts (but scripts from
-    the app preview's script host, `cdn.jsdelivr.net`), styles (but a listed
-    web font's stylesheet) or images,
+    Checks: lang and viewport present, no external script, stylesheet (but a
+    listed web font's, `web_fonts`) or image from a host the preview policy
+    does not allow for it,
     unique element ids, every local link resolving to an existing file, and no
     HTML tags shown to the reader as text (markup passed as a plain string is
     escaped; wrap trusted markup from these helpers, or pass it to ``section``).
@@ -442,7 +441,7 @@ def check(path) -> dict:
     external = [
         url for tag, url in reader.resources
         if (host := _external_host(url)) is not None
-        and not (tag == "script" and host == _PREVIEW_SCRIPT_HOST)
+        and host not in _allowed_hosts(tag, policy.static)
         and not (tag == "link" and is_web_font_stylesheet(url))
     ]
     if external:

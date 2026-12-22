@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts import geography_pages
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, preview_policy_of
 from anton.core.artifacts.store import normalize_artifact_name
 from anton.core.artifacts.staging import (
     artifact_staging_root_of,
@@ -626,6 +627,7 @@ def _check_pages(
     geography_requirements: dict[PageKey, GeographyRequirement] | None = None,
     held_back: frozenset[PageKey] = frozenset(),
     editor: bool = False,
+    hosts: tuple[str, ...] = DEFAULT_PREVIEW_POLICY.static.hosts,
 ) -> ArtifactLint:
     """Load the changed artifacts' pages in a browser.
 
@@ -813,7 +815,7 @@ def _check_pages(
                 )
                 page_checks[page.key(store)] = "unverified"
                 continue
-            findings = lint_html(page.path, cell_sandbox=read_policy)
+            findings = lint_html(page.path, cell_sandbox=read_policy, hosts=hosts)
             if findings is None:
                 reason = (
                     "the configured browser was not found" if discover_browser() is None
@@ -990,6 +992,7 @@ def lint_changed_artifact_files(
     geography_requirements: dict[PageKey, GeographyRequirement] | None = None,
     held_back: frozenset[PageKey] = frozenset(),
     editor: bool = False,
+    hosts: tuple[str, ...] = DEFAULT_PREVIEW_POLICY.static.hosts,
 ) -> ArtifactLint:
     """Run the format-appropriate checker on artifact folders this cell
     changed (any content file written, replaced, added or removed since
@@ -1047,7 +1050,7 @@ def lint_changed_artifact_files(
         findings_listed_earlier=findings_listed_earlier,
         failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
         geography_request=geography_request, geography_requirements=geography_requirements, held_back=held_back,
-        editor=editor,
+        editor=editor, hosts=hosts,
     )
     return replace(checked, messages=messages + checked.messages)
 
@@ -1338,7 +1341,7 @@ async def _check_cell_artifacts(
             failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
             geography_request=getattr(session, "_artifact_geography_request", ""),
             geography_requirements=geography_pages.requirements_of(session), held_back=held_back,
-            editor=editor_offered(session),
+            editor=editor_offered(session), hosts=preview_policy_of(session).static.hosts,
         )
     except Exception:
         # Best-effort: a lint crash must never fail the cell's own result.

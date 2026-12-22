@@ -111,14 +111,6 @@ def test_the_local_browser_check_fails_a_page_that_calls_another_host():
     assert "query1.finance.yahoo.com" in verdict.errors[0]
 
 
-def test_the_runner_blocks_other_hosts_only_for_a_static_page():
-    runner = (Path(html_lint.__file__).parent / "_html_lint_runner.js").read_text()
-    assert "if (staticPage && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net')" in runner
-    assert "result.blockedRequests.push" in runner
-    # Websockets to another host are blocked too; data: and blob: never are.
-    assert "['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)" in runner
-
-
 @pytest.mark.parametrize("builder", [prompts.build_subagent_system_prompt, prompts.build_frontend_system_prompt])
 def test_each_rule_starts_on_its_own_line(builder, tmp_path):
     """GEOGRAPHY_GUIDANCE ends without a newline; the next item was glued to it."""

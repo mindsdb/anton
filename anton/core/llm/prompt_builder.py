@@ -4,7 +4,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import geography_guidance
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 from anton.core.artifacts.live_data_guidance import (
     LIVE_DATA_AGENT,
     LIVE_DATA_AGENT_PUBLISHED,
@@ -448,6 +449,7 @@ class ChatSystemPromptBuilder:
         product_lines: list[str] | None = None,
         deployment_identity: DeploymentIdentity | None = None,
         fullstack_offered: bool = True,
+        preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
         direct_reports: bool = True,
         internet_research: bool = True,
         classify: bool = True,
@@ -570,7 +572,7 @@ class ChatSystemPromptBuilder:
             )
 
         # Geography must reach direct writes and repairs even without a skill store.
-        prompt += "\n\n" + GEOGRAPHY_GUIDANCE
+        prompt += "\n\n" + geography_guidance(preview_policy)
 
         # Fixed for the session, so cache-stable like the discipline above.
         if proactive_mode:

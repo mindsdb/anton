@@ -414,6 +414,33 @@ def test_a_static_page_served_over_http_is_held_to_the_same_hosts(tmp_path: Path
     assert any("query1.finance.yahoo.com" in d for d in blocked)
 
 
+@requires_browser
+def test_a_static_page_reaches_the_hosts_it_is_given_and_no_other(tmp_path: Path):
+    page = tmp_path / "index.html"
+    page.write_text(
+        "<!doctype html><html><body><p>x</p><script>"
+        "fetch('https://allowed.example.test/a.json').catch(()=>{});"
+        "fetch('https://cdn.jsdelivr.net/npm/x@1.0.0/a.json').catch(()=>{});"
+        "</script></body></html>"
+    )
+    blocked = [f.detail for f in lint_html(page, cell_sandbox=None, hosts=("allowed.example.test",))
+               if f.kind == "blocked_request"]
+    assert not any("allowed.example.test" in d for d in blocked)
+    assert any("cdn.jsdelivr.net" in d for d in blocked)
+
+
+@requires_browser
+def test_a_static_page_given_no_host_reaches_none(tmp_path: Path):
+    page = tmp_path / "index.html"
+    page.write_text(
+        "<!doctype html><html><body><p>x</p><script>"
+        "fetch('https://cdn.jsdelivr.net/npm/x@1.0.0/a.json').catch(()=>{});"
+        "</script></body></html>"
+    )
+    blocked = [f.detail for f in lint_html(page, cell_sandbox=None, hosts=()) if f.kind == "blocked_request"]
+    assert any("cdn.jsdelivr.net" in d for d in blocked)
+
+
 def test_overlapping_text_becomes_a_finding():
     """A two-line headline drawn over its subtitle, reported by the runner's
     overlap check, reaches the verifier as an `overlap` finding."""
