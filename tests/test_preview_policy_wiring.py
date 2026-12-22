@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -12,12 +13,22 @@ from anton.core.artifact_editor.checkers import ChainChecker, select_checker
 from anton.core.artifact_editor.editor import ArtifactEditor
 from anton.core.artifact_editor.workspace import ArtifactWorkspace
 from anton.core.artifacts.geography_guidance import geography_guidance
-from anton.core.artifacts.preview_policy import JSDELIVR, PagePolicy, PreviewPolicy, parse_preview_policy
+from anton.core.artifacts.preview_policy import (
+    DEFAULT,
+    JSDELIVR,
+    PagePolicy,
+    PreviewPolicy,
+    parse_preview_policy,
+    preview_policy_json,
+)
+from anton.core.backends.manager import ScratchpadManager
+from anton.core.backends.wire import PREVIEW_POLICY_ENV
 from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
 from anton.core.llm.provider import LLMResponse, StreamComplete
 from anton.core.tools.generate_artifact import component_page, fast_static, orchestrator, prompts
 from anton.core.tools.generate_artifact.state import BrowserCheck, GenState, VerifyResult
 from anton.core.tools.generate_artifact.verifiers import verify_frontend
+from anton.workspace import Workspace
 
 CDN = "cdn.example.test"
 DATA = "data.example.test"
@@ -298,3 +309,53 @@ async def test_the_fast_static_path_gets_the_skill_as_recalled(tmp_path):
 
     assert cached == {"t1"}
     assert "https://static.example.test/npm/echarts@5.5.1" in section and "{library_base}" not in section
+
+
+IMAGE_POLICY = PreviewPolicy(
+    static=PagePolicy(script_hosts=(JSDELIVR,), connect_hosts=(JSDELIVR,), img_hosts=(IMAGES,)),
+    live_app=DEFAULT.live_app,
+)
+CHECK_A_PAGE = f"""
+from pathlib import Path
+from anton.core.artifacts import report_tools as rt
+page = Path("report.html")
+rt.save(page, rt.page("Report", rt.Html('<img alt="" src="https://{IMAGES}/logo.png">')))
+try:
+    rt.check(page)
+    print("ALLOWED")
+except ValueError as error:
+    print("REFUSED", error)
+"""
+
+
+@pytest.mark.parametrize(("policy", "expected"), [(IMAGE_POLICY, "ALLOWED"), (None, "REFUSED")])
+async def test_a_cells_report_check_holds_the_page_to_the_sessions_hosts(
+    make_session, tmp_path, monkeypatch, policy, expected,
+):
+    # Neither the host's environment nor a project .env decides the policy.
+    stale = preview_policy_json(DEFAULT if policy else IMAGE_POLICY)
+    monkeypatch.setenv(PREVIEW_POLICY_ENV, stale)
+    session = make_session(
+        preview_policy=policy, workspace=Workspace(tmp_path), workspace_env_overlay={PREVIEW_POLICY_ENV: stale},
+    )
+    try:
+        cell = await (await session._scratchpads.get_or_create("report")).execute(CHECK_A_PAGE)
+    finally:
+        await session._scratchpads.close_all()
+    assert cell.error is None, cell.error
+    assert cell.stdout.startswith(expected)
+
+
+async def test_a_runtime_factory_without_the_policy_keyword_still_builds_pads():
+    built = []
+
+    def factory(*, name, cells, coding_provider, coding_model, coding_api_key, coding_base_url, workspace_path):
+        built.append(name)
+        return AsyncMock()
+
+    manager = ScratchpadManager(
+        runtime_factory=factory, coding_provider="p", coding_model="m", coding_api_key="", coding_base_url="",
+        preview_policy=IMAGE_POLICY,
+    )
+    await manager.get_or_create("report")
+    assert built == ["report"]
