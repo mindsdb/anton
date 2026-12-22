@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from anton.core.artifact_editor.checkers import CheckResult, Checker
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 
 __all__ = ["QuickEditResult", "quick_edit_llm_from_settings", "run_quick_edit"]
 
@@ -158,6 +159,7 @@ async def run_quick_edit(
     images: bool = True,
     multi_file: bool = False,
     brand: dict | None = None,
+    preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
 ) -> QuickEditResult:
     """Make the change MESSAGE asks for in the artifact at FOLDER, check it, fix it, or hand it back.
 
@@ -170,6 +172,8 @@ async def run_quick_edit(
     may then gain text files next to its page (ENG-5509). ``brand`` is the
     org brand (`artifacts.styles.brand.parse_brand`): the edit stays in the
     page's catalog style and the brand, and "make it <style>" restyles.
+    ``preview_policy`` is the hosts the page may load from; a host that passes its
+    own ``checker`` builds it with the same policy.
     """
     from anton.core.artifact_editor.checkers import select_checker
     from anton.core.artifact_editor.editor import ArtifactEditor
@@ -196,7 +200,7 @@ async def run_quick_edit(
     except (ValueError, OSError) as exc:
         return result("failed", "This artifact can't be edited from the bar.", error=str(exc))
     if checker is None:
-        checker = select_checker(kind, slug=folder.name)
+        checker = select_checker(kind, slug=folder.name, preview_policy=preview_policy)
     progress = _StageProgress(on_progress)
     from anton.core.artifacts.styles.brand import parse_brand
     from anton.core.artifacts.styles.render import render_for_edit
@@ -205,6 +209,7 @@ async def run_quick_edit(
     editor = ArtifactEditor(
         ws, llm, checker, progress, role=role, slug=folder.name, name=name or str(meta.get("name") or ""),
         images=images, escalation=True, max_fix_rounds=max(0, int(max_fix_rounds)), design=design,
+        preview_policy=preview_policy,
     )
     try:
         outcome = await editor.edit(_task(message, history))
