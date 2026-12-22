@@ -186,7 +186,10 @@ en, es, pt-BR, de, fr, it, ja, ko, zh-CN) tells the agent which
 language the user's app is set to (ENG-4149); absent or unsupported adds nothing.
 A request with `preview_policy` ({"version": 1, "static": {...}, "live_app":
 {...}}, host lists per resource type) sets the hosts a web artifact may load
-from; absent or malformed keeps the built-in jsDelivr policy.
+from; absent or malformed keeps the built-in jsDelivr policy. The first host in
+`static.script_hosts` is the library host: it must serve jsDelivr's
+`/npm/<package>@<version>/` layout, because every library URL, the deck
+runtime and the pinned-data check are written against it.
 A request with `brand` (an object: name, accent, background_light,
 background_dark, font, radius, logo_data_uri, guidelines, house_style,
 allowed_styles; all optional) builds artifacts in the organization's brand and

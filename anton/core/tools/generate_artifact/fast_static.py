@@ -15,7 +15,7 @@ from anton.core.artifacts.bundle import multi_file_artifacts_enabled
 from anton.core.artifacts.geography_guidance import geography_guidance
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER, LIVE_DATA_PAGE
 from anton.core.artifacts.deck_fit import looks_like_deck, settle_deck_fit
-from anton.core.artifacts.preview_policy import preview_policy_of
+from anton.core.artifacts.preview_policy import host_urls, preview_policy_of
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
 from anton.core.artifacts.web_fonts import WEB_FONTS_GUIDANCE
 from anton.core.artifacts.geography_pages import generated_requirement
@@ -51,6 +51,25 @@ _GEO_REQUEST_RE = re.compile(
     r"mapas?|globos?|rutas?|ubicaci[oó]n(?:es)?|d[oó]nde|cartes?|karten?|routen|wo|o[uù])\b",
     re.I,
 )
+
+
+def _external_hosts_sentence(preview) -> str:
+    """The prompt's line on the hosts a static page may reach.
+
+    Under the default policy, which allows the library host alone, it is the
+    fixed sentence. A policy with other style, image or data hosts names them."""
+    page = preview.static
+    others = {
+        "stylesheets": tuple(h for h in page.style_hosts if h not in page.script_hosts),
+        "images": tuple(h for h in page.img_hosts if h not in page.script_hosts),
+        "pinned data files": tuple(h for h in page.connect_hosts if h not in page.script_hosts),
+    }
+    others = {kind: hosts for kind, hosts in others.items() if hosts}
+    base = "scripts, data files and WEB FONTS at pinned exact versions"
+    if not others:
+        return f"The only external host is {preview.library_base}, for {base}"
+    extra = "; ".join(f"{kind} from {host_urls(hosts)}" for kind, hosts in others.items())
+    return f"The library host is {preview.library_base}, for {base}, and the policy also allows {extra}"
 
 
 def _drop_images(messages: list[dict]) -> bool:
@@ -598,9 +617,8 @@ async def run(state):
         "identifiers and codes intact. Include viewport meta, responsive layout, "
         "legible phone tables and an explicit body. Fulfil requested map or 3D views as actual views. "
         "The preview is an opaque sandboxed iframe: no localStorage, cookies, relative asset files, "
-        f"backend, or external fonts but WEB FONTS. The only external host is {preview.library_base}, for "
-        "scripts, data files and WEB FONTS at pinned exact versions; requests to any other host fail once the "
-        "page is published. Prefer SVG/CSS/native browser capabilities for non-geographic presentation where suitable. "
+        f"backend, or external fonts but WEB FONTS. {_external_hosts_sentence(preview)}; "
+        "requests to any other host fail once the page is published. Prefer SVG/CSS/native browser capabilities for non-geographic presentation where suitable. "
         "Factor repeated card, chart, and table builders into small helpers, omit dead CSS and verbose "
         "comments, and avoid infinite CSS animations or requestAnimationFrame loops unless the user "
         "explicitly asks for motion. Do not use placeholder data or print code as UI. When editing, make the requested change and "

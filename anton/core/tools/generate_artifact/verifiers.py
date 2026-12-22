@@ -788,10 +788,14 @@ def verify_frontend(
         listed = ", ".join(_shown_value(url) for url in blocked[:_EXTERNAL_SHOWN])
         if len(blocked) > _EXTERNAL_SHOWN:
             listed += f" and {len(blocked) - _EXTERNAL_SHOWN} more"
-        loads = (
-            "no external stylesheet or image" if not (page.style_hosts or page.img_hosts)
-            else _styles_and_images(page)
+        # A listed web font's stylesheet passes the check under any policy, so
+        # the message says so: else the model drops fonts it was told to use.
+        styles = (
+            f"stylesheets only from {host_urls(page.style_hosts)} or a listed web font's"
+            if page.style_hosts else "no external stylesheet but a listed web font's"
         )
+        images = f"images only from {host_urls(page.img_hosts)}" if page.img_hosts else "no external image"
+        loads = f"{styles}, and {images}"
         warnings.append(
             f"External resource the app preview does not load: {listed}. The preview loads "
             f"scripts only from {host_urls(page.script_hosts)}, {loads}: {_fix_styles_and_images(page)}."

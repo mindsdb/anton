@@ -62,6 +62,25 @@ def test_the_warning_names_the_hosts_the_policy_allows():
     assert "logo.png" in message and "css2" not in message
 
 
+def test_the_warning_keeps_the_web_font_exception_under_the_default_and_a_custom_policy():
+    for policy in (DEFAULT, _with_static(style_hosts=(FONTS,))):
+        warnings = verify_frontend(_STYLED_PAGE, is_fullstack=False, policy=policy).warnings
+        message = next(w for w in warnings if "does not load" in w)
+        assert "a listed web font's" in message
+
+
+def test_the_fast_static_prompt_names_the_extra_hosts_only_when_the_policy_has_them():
+    from anton.core.tools.generate_artifact.fast_static import _external_hosts_sentence
+
+    assert _external_hosts_sentence(DEFAULT) == (
+        "The only external host is https://cdn.jsdelivr.net/npm/, "
+        "for scripts, data files and WEB FONTS at pinned exact versions"
+    )
+    sentence = _external_hosts_sentence(_with_static(style_hosts=(FONTS,), img_hosts=(IMAGES,)))
+    assert "only external host" not in sentence
+    assert FONTS in sentence and IMAGES in sentence
+
+
 def test_a_data_file_from_a_connect_host_is_allowed_and_jsdelivr_then_is_not():
     page = "<!doctype html><html><body><script>fetch('{url}')</script></body></html>"
     pinned = "https://{host}/npm/world-atlas@2.0.2/countries-110m.json"
