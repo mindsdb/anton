@@ -1750,7 +1750,11 @@ def _day_page(name: str, label: str, *, cell: bool = True, col: int = 4, text: s
     (_day_page("Friday, 12 February 2027, €408", "", text="12 €408"),
      _day_page("Friday, 12 February 2027, €412", "", text="12 €412"), False),
     (_day_page("Friday, 12 February 2027", "", text="12"),
-     _day_page("Friday, 12 March 2027, €408", "", text="12 €408"), True),
+     _day_page("Friday, 12 February 2027, €408", "", text="12 €408"), False),
+    (_day_page("Friday, 12 February 2027", "", text="12"),
+     _day_page("Friday, 12 March 2027", "", text="12"), True),
+    (_day_page("12.02.2027", "", text="12"), _day_page("12.03.2027", "", text="12"), True),
+    (_day_page("2027-02-12", "", text="12 €408"), _day_page("2027-03-12", "", text="12 €412"), True),
     # Not in a grid: any change of name is a change of element, as before.
     (_day_page("12", "", cell=False), _day_page("12 €408", "", cell=False), True),
 ])

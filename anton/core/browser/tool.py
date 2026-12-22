@@ -828,7 +828,8 @@ def _moved_element(*, seen: Page | None, current: Page, body: dict) -> str | Non
 def _same_grid_day(seen: Page, before: Element, current: Page, now: Element) -> bool:
     """A grid day whose price came or changed since the model read it ("12",
     then "12 €408"), in a grid of the same name. Anything more than a price
-    after the day is another element: "12 March" against "12 April"."""
+    after the day is another element: "12 March" against "12 April". A name
+    in full behind the text may differ only by that price."""
     if before.cell is None or now.cell is None or before.role != now.role:
         return False
     # Redrawn in place: the same row and column, or day 12 of another month.
@@ -842,14 +843,18 @@ def _same_grid_day(seen: Page, before: Element, current: Page, now: Element) -> 
     # Both priced: the price changed, not what it is ("Feb 2027" against "Mar 2027").
     if was[1] and is_now[1] and price_shape(was[1]) != price_shape(is_now[1]):
         return False
-    # A day named in full behind its text may change only its numbers, never its month.
-    if before.text and now.text and price_shape(before.name) != price_shape(now.name):
+    # A day named in full behind its text: the name may change only by the price its text shows.
+    if (before.text or now.text) and _name_without(before.name, was[1]) != _name_without(now.name, is_now[1]):
         return False
 
     def label(page: Page, el: Element) -> str | None:
         return next((grid.label for grid in page.grids if el.cell is not None and grid.id == el.cell.grid), None)
 
     return label(seen, before) == label(current, now)
+
+
+def _name_without(name: str, price: str) -> str:
+    return (name.replace(price, "", 1) if price else name).strip(" ,.;:·|-–")
 
 
 def _is_text_entry(el: Element | None) -> bool:
