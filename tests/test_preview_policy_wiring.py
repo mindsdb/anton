@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +12,7 @@ from anton.core.artifact_editor.checkers import ChainChecker, select_checker
 from anton.core.artifact_editor.editor import ArtifactEditor
 from anton.core.artifact_editor.workspace import ArtifactWorkspace
 from anton.core.artifacts.geography_guidance import geography_guidance
-from anton.core.artifacts.preview_policy import JSDELIVR, PagePolicy, PreviewPolicy
+from anton.core.artifacts.preview_policy import JSDELIVR, PagePolicy, PreviewPolicy, parse_preview_policy
 from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
 from anton.core.llm.provider import LLMResponse, StreamComplete
 from anton.core.tools.generate_artifact import component_page, fast_static, orchestrator, prompts
@@ -236,3 +237,64 @@ async def test_the_generators_page_is_loaded_in_a_browser_under_the_sessions_pol
     state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="page", brief="b")
     await orchestrator._gen_verify_frontend(state)
     assert live == [POLICY]
+
+
+_SKILL_POLICY = parse_preview_policy({
+    "version": 1,
+    "static": {"script_hosts": ["static.example.test"], "connect_hosts": ["static.example.test"]},
+    "live_app": {"script_hosts": ["live.example.test"], "connect_hosts": ["live.example.test"]},
+})
+
+
+async def _recall(store, label: str) -> str:
+    from anton.core.tools.recall_skill import handle_recall_skill
+
+    session = SimpleNamespace(_skill_store=store, _app_backends_reachable=True, preview_policy=_SKILL_POLICY)
+    outcome = await handle_recall_skill(session, {"label": label})
+    return getattr(outcome, "content", outcome)
+
+
+async def test_a_recalled_built_in_skill_names_the_sessions_hosts(tmp_path):
+    from anton.core.memory.skills import SkillStore
+
+    import anton.core.memory
+
+    store = SkillStore(root=tmp_path / "skills", builtin_root=Path(anton.core.memory.__file__).parent / "builtin_skills")
+    page = await _recall(store, "build-html-dashboard")
+    backend = await _recall(store, "build-fullstack-backend")
+
+    assert "https://static.example.test/npm/echarts@5.5.1/dist/echarts.min.js" in page
+    # Both are filled from the static hosts, which the check on a hand-built page enforces.
+    assert "https://static.example.test/npm/" in backend and "live.example.test" not in backend
+    for text in (page, backend):
+        assert "{library_base}" not in text and "cdn.jsdelivr.net/npm/echarts" not in text
+
+
+@pytest.mark.parametrize("provenance", ["manual", "builtin"])
+async def test_a_projects_own_copy_of_a_skill_is_never_filled(tmp_path, provenance):
+    from anton.core.memory.skills import Skill, SkillStore
+
+    store = SkillStore(root=tmp_path / "skills")
+    store.save(Skill(
+        label="build-html-dashboard", name="Dashboards", description="d",
+        declarative_md="Load ECharts from {library_base}echarts@5.5.1/dist/echarts.min.js.",
+        created_at="2026-12-21T00:00:00+00:00", provenance=provenance,
+    ))
+    assert "{library_base}echarts@5.5.1" in await _recall(store, "build-html-dashboard")
+
+
+async def test_the_fast_static_path_gets_the_skill_as_recalled(tmp_path):
+    import anton.core.memory
+    from anton.core.memory.skills import SkillStore
+
+    store = SkillStore(root=tmp_path / "skills", builtin_root=Path(anton.core.memory.__file__).parent / "builtin_skills")
+    recalled = await _recall(store, "build-html-dashboard")
+    session = SimpleNamespace(_skill_store=store, _app_backends_reachable=True, preview_policy=_SKILL_POLICY, history=[
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "recall_skill", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": recalled}]},
+    ])
+
+    section, cached = fast_static.recalled_static_skills(session)
+
+    assert cached == {"t1"}
+    assert "https://static.example.test/npm/echarts@5.5.1" in section and "{library_base}" not in section

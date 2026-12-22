@@ -168,6 +168,7 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
     from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE
     from anton.core.tools.recall_skill import (
         _PROCEDURE_HEADER,
+        _for_surface,
         _format_skill_response,
         _hidden_labels,
     )
@@ -218,12 +219,15 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
                         if skill is None or skill.label in hidden:
                             all_static = False
                             break
-                        preface = (
+                        # The same text recall_skill sent: the session's hosts and the surface's cut.
+                        skill, surface_preface = _for_surface(session, skill)
+                        product_preface = (
                             DEPLOYMENT_PRODUCT_SKILL_PREFACE
                             if skill.label == "cowork-product"
                             and getattr(session, "_deployment_identity", None) is not None
                             else ""
                         )
+                        preface = "\n\n".join(p for p in (product_preface, surface_preface) if p)
                         rendered = scrub_output(
                             _format_skill_response(skill, preface=preface)
                         ).strip()
