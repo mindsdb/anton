@@ -357,6 +357,7 @@ async def test_failures_come_back_as_messages_to_relay(status, body, headers, co
 @pytest.mark.parametrize("detail, phrase", [
     ("model_restricted", "restricted the model"),
     ("zdr_restricted", "Zero data retention"),
+    ("workspace_read_only", "can no longer use"),
 ])
 async def test_a_gateway_model_rule_keeps_its_own_code(detail, phrase):
     """An admin's rule and zero data retention each keep their code, and neither is retried."""
@@ -366,6 +367,7 @@ async def test_a_gateway_model_rule_keeps_its_own_code(detail, phrase):
         await _client(gateway).generate_image(prompt="x")
     assert caught.value.code == detail
     assert phrase in str(caught.value)
+    assert "No image was made" in str(caught.value)
     assert th._IMAGE_FAILURE_REASONS[detail] == "image_unavailable"
 
 

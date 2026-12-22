@@ -33,6 +33,7 @@ from anton.core.session import (
 from anton.core.llm.provider import (
     LLMResponse,
     ModelUnavailableError,
+    WorkspaceReadOnlyError,
     ProviderConnectionInfo,
     StreamComplete,
     StreamTaskProgress,
@@ -1199,6 +1200,8 @@ async def test_empty_diagnosis_is_logged_not_circular(workspace, caplog):
     (lambda: ModelUnavailableError(
         "404: The model 'gemini-3.6-flash' does not exist",
         code="model_not_found", model="gemini-3.6-flash"), "model-404"),
+    # Not a ModelUnavailableError, so only its own entry in the denied set latches it.
+    (lambda: WorkspaceReadOnlyError("You can only view this workspace."), "workspace-read-only-403"),
 ])
 async def test_denied_verdict_latches_silently_on_first_occurrence(
     workspace, caplog, exc_factory, label
