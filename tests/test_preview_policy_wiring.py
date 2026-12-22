@@ -78,7 +78,7 @@ def test_a_live_apps_prompt_names_only_the_live_app_hosts():
 
 
 _SENT_WIDE = {"script_hosts": [CDN, "more.example.test"], "style_hosts": [CDN, FONTS],
-              "img_hosts": [IMAGES], "connect_hosts": [CDN, DATA]}
+              "img_hosts": [CDN, IMAGES], "connect_hosts": [CDN, DATA]}
 WIDE = parse_preview_policy({"version": 1, "static": _SENT_WIDE, "live_app": _SENT_WIDE})
 
 
@@ -98,9 +98,11 @@ def test_every_rule_on_hosts_names_all_the_policy_allows(build):
     text = " ".join(build().split())
     rules = [text[m.start():m.start() + 400] for m in re.finditer("except a data file from|besides the WEB FONTS", text)]
     assert rules and all(f"https://{CDN}/npm/" in rule and f"https://{DATA}/npm/" in rule for rule in rules)
-    for note in ("a script from `https://more.example.test/`", f"an image from `https://{IMAGES}/`"):
-        assert f"({note} loads too)" in text
-    assert re.search(rf"\(a stylesheet from [^)]*`https://{FONTS}/` loads too\)", text)
+    scripts = "(scripts from `https://more.example.test/` are allowed too)"
+    images = f"(images from `https://{CDN}/` or `https://{IMAGES}/` are allowed too)"
+    assert scripts in text and images in text
+    assert all(scripts in rule for rule in rules if rule.startswith("besides"))
+    assert re.search(rf"\(stylesheets from [^)]*`https://{FONTS}/` are allowed too\)", text)
     assert not re.search(r"\{(library_base|data_\w+|more_\w+)\}", text)
 
 

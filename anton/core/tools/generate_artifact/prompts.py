@@ -180,7 +180,7 @@ VISUAL DESIGN (for every HTML file you produce):
   packages under MAPS AND GLOBES, each at exactly the version shown, are the
   ONLY external resources a page may load, besides the WEB FONTS
   stylesheets{more_styles} and data files from
-  {data_packages}{more_images}; a request to
+  {data_packages}{more_scripts}{more_images}; a request to
   any other host fails once the page is published. Scripts are fetched every
   time the page opens, so a page that must work OFFLINE or without external
   resources (brief or PRD says so) skips Tailwind and styles itself with

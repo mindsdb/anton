@@ -101,16 +101,17 @@ def fill_hosts(text: str, policy: PreviewPolicy, *, live_app: bool = False) -> s
     The `{more_...}` ones name what the policy allows beyond the fixed text, so they are empty by default."""
     page = policy.page(live_app=live_app)
     library = page.script_hosts[0]
+    more_scripts = _also_allowed("scripts", page.script_hosts[1:])
     # A live app's own prompt section already says its library host serves stylesheets.
-    known = (library,) if live_app else ()
-    more_scripts = _also_loads("a script", page.script_hosts, but=(library,))
-    more_styles = _also_loads("a stylesheet", page.style_hosts, but=known)
-    more_images = _also_loads("an image", page.img_hosts, but=known)
+    more_styles = _also_allowed(
+        "stylesheets", tuple(host for host in page.style_hosts if not (live_app and host == library))
+    )
+    more_images = _also_allowed("images", page.img_hosts)
     data_files = f" and data files from {host_names(page.connect_hosts)}" if page.connect_hosts else ""
     data_bases = [f"https://{host}/npm/" for host in page.connect_hosts or (library,)]
     fills = {
         "{library_base}": page.library_base,
-        "{data_files}": f"{more_styles}{data_files}{more_images}",
+        "{data_files}": f"{more_styles}{data_files}{more_scripts}{more_images}",
         "{data_bases}": " or ".join(f"`{base}`" for base in data_bases),
         "{data_packages}": " or ".join(f"`{base}<package>@<exact version>/...`" for base in data_bases),
         "{more_scripts}": more_scripts,
@@ -122,9 +123,9 @@ def fill_hosts(text: str, policy: PreviewPolicy, *, live_app: bool = False) -> s
     return text
 
 
-def _also_loads(what: str, hosts: tuple[str, ...], *, but: tuple[str, ...]) -> str:
-    more = [f"`{host_url(host)}`" for host in hosts if host not in but]
-    return f" ({what} from {' or '.join(more)} loads too)" if more else ""
+def _also_allowed(what: str, hosts: tuple[str, ...]) -> str:
+    urls = " or ".join(f"`{host_url(host)}`" for host in hosts)
+    return f" ({what} from {urls} are allowed too)" if hosts else ""
 
 
 def parse_preview_policy(value: object) -> PreviewPolicy:
