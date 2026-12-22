@@ -1495,7 +1495,8 @@ def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | 
 async def _do_screenshot(session: "ChatSession", tc_input: dict):
     state = _state(session)
     await _ensure_open(session)
-    image, size = await state.client.screenshot(session_id=state.session_id, annotate=tc_input.get("annotate", True) is not False)
+    shot = await state.client.screenshot(session_id=state.session_id, annotate=tc_input.get("annotate", True) is not False)
+    image, size = shot.image, shot.size
     sized = f", {size[0]}x{size[1]} pixels" if size else ""
     return ToolOutcome(
         content=[

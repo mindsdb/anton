@@ -1,5 +1,5 @@
 {
-  "description": "GET /sessions/{id}/page: the active tab as numbered elements and text. Secret fields (password, one-time code, card) carry value_hidden and never their value. challenges lists only check frames the person can see: a non-empty box in the viewport, not hidden. An element may carry context (the names of up to two containers around it, innermost last, joined by ' › ') and in_dialog (true inside an open dialog). The element the focus is on may carry focused (true). A slider may carry value (what the site says it shows) and range (now, min, max: its place on its own scale). truncated means the element list was cut. text is the text on screen, cut at max_text. A grid's cells (a date picker's days) carry cell (grid, row, col) and text (what the cell shows), and the page lists its grids (id, label, columns). An element may carry y (where its box starts, in CSS pixels from the top of the viewport, negative above), section (an id in the page's sections: id, title, y) and card (group and item in the page's cards: group, titles, section), so the agent can tell what is near the screen and summarize the rest. stopped is true when the browser stopped the page's loading so a read could run: parts of the page may be missing.",
+  "description": "GET /sessions/{id}/page: the active tab as numbered elements and text. Secret fields (password, one-time code, card) carry value_hidden and never their value. challenges lists only check frames the person can see: a non-empty box in the viewport, not hidden. An element may carry context (the names of up to two containers around it, innermost last, joined by ' › ') and in_dialog (true inside an open dialog). The element the focus is on may carry focused (true). A slider may carry value (what the site says it shows) and range (now, min, max: its place on its own scale). truncated means the element list was cut. text is the text on screen, cut at max_text. A grid's cells (a date picker's days) carry cell (grid, row, col) and text (what the cell shows), and the page lists its grids (id, label, columns). An element may carry y (where its box starts, in CSS pixels from the top of the viewport, negative above), section (an id in the page's sections: id, title, y) and card (group and item in the page's cards: group, titles, section), so the agent can tell what is near the screen and summarize the rest. stopped is true when the browser stopped the page's loading so a read could run: parts of the page may be missing. An element on screen may carry box (x, y, width, height: its box in CSS pixels relative to the viewport); elements off screen carry none. The page may carry dialog (title, box, modal) for the innermost open dialog that holds the focus, or else the last open dialog in document order; modal is true for aria-modal=\"true\" or an open modal <dialog>. GET /sessions/{id}/screenshot?element=N answers a close-up of element N: its box plus a margin, enlarged, with no labels and with secret fields still masked, and the header x-image-element: N. An element off screen or without a box answers 400 bad_request that says to scroll it into view. A host that does not know the query answers a normal screenshot without the header.",
   "examples": {
     "a sign-in page with a check frame": {
       "where": "GET /sessions/{id}/page",
@@ -432,6 +432,148 @@
         "text": "Today's news. World. Sport.",
         "challenges": [],
         "stopped": true
+      }
+    },
+    "a page with an open window": {
+      "where": "GET /sessions/{id}/page",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://mail.example.test/inbox",
+        "title": "Inbox",
+        "scroll": {
+          "y": 0,
+          "height": 800,
+          "viewport": 800
+        },
+        "elements": [
+          {
+            "id": 1,
+            "role": "button",
+            "name": "Compose",
+            "box": {
+              "x": 16,
+              "y": 80,
+              "width": 120,
+              "height": 40
+            }
+          },
+          {
+            "id": 2,
+            "role": "link",
+            "name": "Inbox",
+            "box": {
+              "x": 16,
+              "y": 140,
+              "width": 120,
+              "height": 32
+            }
+          },
+          {
+            "id": 3,
+            "role": "link",
+            "name": "Weekly report",
+            "box": {
+              "x": 180,
+              "y": 140,
+              "width": 560,
+              "height": 48
+            }
+          },
+          {
+            "id": 4,
+            "role": "link",
+            "name": "Archive",
+            "offscreen": true
+          },
+          {
+            "id": 10,
+            "role": "textbox",
+            "name": "To",
+            "in_dialog": true,
+            "value": "ada@example.test",
+            "box": {
+              "x": 820,
+              "y": 330,
+              "width": 420,
+              "height": 32
+            }
+          },
+          {
+            "id": 11,
+            "role": "textbox",
+            "name": "Subject",
+            "in_dialog": true,
+            "box": {
+              "x": 820,
+              "y": 380,
+              "width": 420,
+              "height": 32
+            }
+          },
+          {
+            "id": 12,
+            "role": "textbox",
+            "name": "Send at",
+            "in_dialog": true,
+            "value": "12/28/2026 09:00 AM",
+            "box": {
+              "x": 820,
+              "y": 520,
+              "width": 300,
+              "height": 40
+            }
+          },
+          {
+            "id": 13,
+            "role": "button",
+            "name": "",
+            "in_dialog": true,
+            "box": {
+              "x": 1124,
+              "y": 528,
+              "width": 24,
+              "height": 24
+            }
+          },
+          {
+            "id": 14,
+            "role": "button",
+            "name": "Send",
+            "in_dialog": true,
+            "box": {
+              "x": 820,
+              "y": 700,
+              "width": 96,
+              "height": 36
+            }
+          },
+          {
+            "id": 15,
+            "role": "button",
+            "name": "",
+            "in_dialog": true,
+            "box": {
+              "x": 1216,
+              "y": 706,
+              "width": 24,
+              "height": 24
+            }
+          }
+        ],
+        "dialog": {
+          "title": "New Message",
+          "box": {
+            "x": 800,
+            "y": 280,
+            "width": 460,
+            "height": 480
+          },
+          "modal": true
+        },
+        "truncated": false,
+        "text": "Inbox. Weekly report. New Message.",
+        "challenges": []
       }
     }
   }

@@ -22,7 +22,7 @@ Each file is one JSON object:
 | File | Covers |
 |---|---|
 | `sessions.json` | Opening a conversation's session, and the one answer shape both hosts give |
-| `page.json` | The page snapshot: elements, `value_hidden` on secret fields, `challenges` for visible check frames |
+| `page.json` | The page snapshot: elements, `value_hidden` on secret fields, `challenges` for visible check frames, element `box` and the open `dialog`, and the screenshot's `element` close-up |
 | `action.json` | Step requests and the action answer |
 | `control.json` | The control record (`holder`, `reason`, `since`, `seq`, `by`), the hand-over request and its answer's `watching`, and the refused take-back |
 | `tabs.json` | Tab list, open, activate and close |
@@ -32,3 +32,7 @@ Each file is one JSON object:
 | `error.json` | Every error body, named by its code; status and code are the contract, the messages are examples |
 | `session_event.json` | The cloud turn's `{"kind": "browser", "session_id"}` line |
 | `browser_config.json` | Router turn blocks, the in-app browser's constructor arguments, and the forms both refuse |
+
+## Screenshot close-up
+
+`GET /sessions/{id}/screenshot?element=N` asks for a close-up of element N from the latest page: its `box` plus a margin, enlarged, with no labels, and with secret fields masked as in a full screenshot. The host answers the image with the header `x-image-element: N`. An element off screen or without a box answers 400 `bad_request` with a message that says to scroll it into view. A host that does not know the query answers a normal screenshot without the header, and Anton labels it as one. No file pins this request, because the request harnesses compare JSON bodies and a screenshot has none.

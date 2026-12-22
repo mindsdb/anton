@@ -3087,6 +3087,31 @@ async def test_screenshot_returns_an_image_block():
     assert "1024x640 pixels" in result.content[1]["text"]
 
 
+@pytest.mark.parametrize("echo, shown", [("15", 15), (None, None), ("3", None)])
+async def test_screenshot_of_an_element_is_a_close_up_only_when_the_host_echoes_it(echo, shown):
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(dict(request.url.params))
+        headers = {"x-image-width": "96", "x-image-height": "72"}
+        if echo is not None:
+            headers["x-image-element"] = echo
+        return httpx.Response(200, content=b"\xff\xd8jpeg", headers=headers)
+
+    async def key():
+        return "k"
+
+    client = BrowserClient(
+        base_url=BASE, credential=key, trust_env=True, first_call_timeout_s=45.0,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    shot = await client.screenshot(session_id=SID, element=15)
+    assert asked[-1]["element"] == "15"
+    assert (shot.size, shot.element) == ((96, 72), shown)
+    full = await client.screenshot(session_id=SID)
+    assert "element" not in asked[-1] and full.element is None
+
+
 # ── tabs ───────────────────────────────────────────────────────────────────
 
 
