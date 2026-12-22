@@ -1728,8 +1728,9 @@ async def test_act_refuses_an_element_that_changed_since_the_model_read_it():
     assert host.posted("/action") == []
 
 
-def _day_page(name: str, label: str, *, cell: bool = True, col: int = 4) -> dict:
-    day = {"id": 192, "role": "button", "name": name, **({"cell": {"grid": 1, "row": 2, "col": col}} if cell else {})}
+def _day_page(name: str, label: str, *, cell: bool = True, col: int = 4, text: str = "") -> dict:
+    day = {"id": 192, "role": "button", "name": name, **({"text": text} if text else {}),
+           **({"cell": {"grid": 1, "row": 2, "col": col}} if cell else {})}
     return {"url": "https://flights.example/", "title": "Flights", "elements": [day], "grids": [{"id": 1, "label": label}]}
 
 
@@ -1745,6 +1746,11 @@ def _day_page(name: str, label: str, *, cell: bool = True, col: int = 4) -> dict
     (_day_page("12 March 2027", ""), _day_page("12 April 2027", ""), True),
     # Short month names pass as words of a price; their shape still differs.
     (_day_page("12 Feb 2027", ""), _day_page("12 Mar 2027", ""), True),
+    # A day named in full: its text tells the day, as the drawn grid shows it.
+    (_day_page("Friday, 12 February 2027, €408", "", text="12 €408"),
+     _day_page("Friday, 12 February 2027, €412", "", text="12 €412"), False),
+    (_day_page("Friday, 12 February 2027", "", text="12"),
+     _day_page("Friday, 12 March 2027, €408", "", text="12 €408"), True),
     # Not in a grid: any change of name is a change of element, as before.
     (_day_page("12", "", cell=False), _day_page("12 €408", "", cell=False), True),
 ])
