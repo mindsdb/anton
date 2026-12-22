@@ -9,11 +9,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from anton.core.artifact_editor.checkers import ChainChecker, select_checker
+from anton.core.artifact_editor.checkers import ChainChecker, StaticChecker, select_checker
 from anton.core.artifact_editor.editor import ArtifactEditor
 from anton.core.artifact_editor.records import LOG_ENV_VAR
 from anton.core.artifact_editor.workspace import ArtifactWorkspace
 from anton.core.artifacts.geography_guidance import geography_guidance
+from anton.core.artifacts.live_app_slots import SLOTS_ENV_VAR
 from anton.core.artifacts.preview_policy import (
     DEFAULT,
     JSDELIVR,
@@ -167,6 +168,28 @@ async def test_the_editors_static_check_lets_a_page_call_only_the_policys_data_h
     static = ChainChecker([chain.checkers[1]])
     result = await static.check(ws, ["index.html"])
     assert any(f.kind == "data_service" for f in result.findings) is flagged
+
+
+@pytest.mark.parametrize(("kind", "slots", "allowed", "blocked"), [
+    ("fullstack-stateless-app", "http://slot:9000", LIVE_CDN, DATA),
+    ("fullstack-stateful-app", "http://slot:9000", LIVE_CDN, DATA),
+    ("fullstack-stateless-app", "", DATA, LIVE_CDN),
+    ("html-app", "http://slot:9000", DATA, LIVE_CDN),
+])
+async def test_an_edit_holds_a_live_app_to_its_own_data_hosts(tmp_path, monkeypatch, kind, slots, allowed, blocked):
+    monkeypatch.setenv(SLOTS_ENV_VAR, slots)
+    for name, host in (("allowed", allowed), ("blocked", blocked)):
+        (tmp_path / f"{name}.html").write_text(
+            f"<!doctype html><html><body><script>fetch('https://{host}/api/v1/prices')</script></body></html>"
+        )
+    ws = ArtifactWorkspace(tmp_path, kind=kind, primary="allowed.html")
+    editor = ArtifactEditor(ws, object(), None, None, preview_policy=SPLIT)
+    assert f"no host but {allowed}" in editor.system and blocked not in editor.system
+
+    static = StaticChecker(node=None, preview_policy=SPLIT)
+    assert not (await static.check(ws, ["allowed.html"])).findings
+    findings = (await static.check(ws, ["blocked.html"])).findings
+    assert [f.kind for f in findings] == ["data_service"] and f"no host but {allowed}" in findings[0].message
 
 
 async def test_a_sessions_own_system_prompt_carries_the_geography_recipe_for_its_policy(make_session):
