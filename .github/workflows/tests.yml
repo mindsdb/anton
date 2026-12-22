@@ -147,7 +147,6 @@ jobs:
             "tests/test_seatbelt.py::test_a_real_move_names_its_refused_destination" \
             "tests/test_sandbox_refusal_note.py::test_the_exec_tool_hands_the_model_the_note" \
             "tests/test_sandbox_refusal_note.py::test_the_streaming_turn_hands_the_model_the_note" \
-            tests/test_seatbelt_project_grants.py \
             --junitxml="$RUNNER_TEMP/native.xml"
           python3 .github/scripts/require_no_skips.py "$RUNNER_TEMP/native.xml"
 

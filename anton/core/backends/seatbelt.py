@@ -27,14 +27,6 @@ What the profile allows, measured on macOS 15 (ENG-4907):
   ``read_only_dirs`` (skills, and the folders the server's own runtime and
   uv live in). Only ``attachment_dirs`` let a host tool take in a file its
   own rules call outside (``admits_attachment``);
-- read, write and execute in ``project_grants`` (another project's folder
-  the person added to the chat), except inside any folder below one named
-  ``.anton``, ``conversations`` or ``skills`` in any letter case (a
-  project's memory, chats and skills), where nothing at all is allowed. The
-  grant's own entry can't be written, so it can't be moved, removed, cloned
-  or locked, and a withheld folder directly in it can't be moved out. A
-  folder deeper in the grant can, with any withheld folder below it, so the
-  host grants no folder that holds another project's folder;
 - the network, and only the Mach services libc, TLS and DNS need.
 
 It denies by default. An allow-by-default profile let a cell ``open`` an app
@@ -139,9 +131,6 @@ UNGRANTED_NOTE = (
     "To read the file, attach it to this chat. To save a file, save it in the project instead. "
     "No system privacy setting changes this."
 )
-#: The folder names a project grant never opens: a project's memory and
-#: settings, its chats' attachments, and the skills its own chats load.
-WITHHELD_NAMES: tuple[str, ...] = (".anton", "conversations", "skills")
 #: What the agent reads when this chat's project is a folder the person
 #: adopted, outside Cowork's data: other projects can't be told apart from
 #: Cowork's private data there, so the note covers both and never suggests
@@ -231,12 +220,7 @@ def _identity(path: Path) -> tuple[int, int] | None:
 
 
 def _inside(path: Path, root: Path) -> bool:
-    """Whether ``path`` is ``root`` or below it, as the volume sees names."""
-    return _below(path, root) is not None
-
-
-def _below(path: Path, root: Path) -> tuple[str, ...] | None:
-    """The names of ``path``'s parts below ``root``, or None when it is not inside.
+    """Whether ``path`` is ``root`` or below it, as the volume sees names.
 
     A macOS volume is usually case-insensitive, so ``~/.COWORK`` names the
     folder ``~/.cowork`` does while comparing unequal as strings. A root that
@@ -246,32 +230,11 @@ def _below(path: Path, root: Path) -> tuple[str, ...] | None:
     """
     root_id = _identity(root)
     if root_id is not None:
-        same = (lambda ancestor: _identity(ancestor) == root_id)
-    elif sys.platform == "darwin":
+        return any(_identity(ancestor) == root_id for ancestor in (path, *path.parents))
+    if sys.platform == "darwin":
         folded = str(root).casefold()
-        same = (lambda ancestor: str(ancestor).casefold() == folded)
-    else:
-        same = (lambda ancestor: ancestor == root)
-    for ancestor in (path, *path.parents):
-        if same(ancestor):
-            return path.relative_to(ancestor).parts
-    return None
-
-
-_WITHHELD_FOLDED = frozenset(name.casefold() for name in WITHHELD_NAMES)
-
-
-def _withheld_regex(grant: Path) -> str:
-    """An SBPL ``regex`` for every path below ``grant`` with a withheld name as one of its parts.
-
-    The grant is written as its real path with ``re.escape``; each letter of a
-    name is spelled in both cases, because SBPL regexes take no flags.
-    """
-    names = "|".join(
-        "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else re.escape(c) for c in name)
-        for name in WITHHELD_NAMES
-    )
-    return f"^{re.escape(str(grant))}/(.*/)?({names})(/|$)"
+        return any(str(ancestor).casefold() == folded for ancestor in (path, *path.parents))
+    return path == root or root in path.parents
 
 
 def _literal(path: Path) -> str:
@@ -292,9 +255,6 @@ class SeatbeltSandbox:
     denied_roots: tuple[Path, ...]
     read_only_dirs: tuple[Path, ...] = ()
     attachment_dirs: tuple[Path, ...] = ()
-    #: Other projects' folders, each holding no further project: see the
-    #: module docstring for why the host checks that.
-    project_grants: tuple[Path, ...] = ()
     _writable: tuple[Path, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -303,22 +263,15 @@ class SeatbeltSandbox:
         object.__setattr__(self, "denied_roots", tuple(_real(p) for p in self.denied_roots))
         object.__setattr__(self, "read_only_dirs", tuple(_real(p) for p in self.read_only_dirs))
         object.__setattr__(self, "attachment_dirs", tuple(_real(p) for p in self.attachment_dirs))
-        object.__setattr__(self, "project_grants", tuple(_real(p) for p in self.project_grants))
         object.__setattr__(self, "_writable", (self.project_dir, self.private_dir))
         if not self.denied_roots:
             raise ValueError("a Seatbelt sandbox needs at least one denied root")
         # A grant that holds a denied root would allow it back: the profile's
         # later allow wins over its deny.
-        for grant in (*self._writable, *self.read_only_dirs, *self.attachment_dirs, *self.project_grants):
+        for grant in (*self._writable, *self.read_only_dirs, *self.attachment_dirs):
             for root in self.denied_roots:
                 if _inside(root, grant):
                     raise ValueError(f"the grant {grant} holds the denied root {root}")
-        # Its withheld names and its locked entry would then close this
-        # chat's own folders.
-        for grant in self.project_grants:
-            for own in self._writable:
-                if _inside(own, grant):
-                    raise ValueError(f"the project grant {grant} holds {own}")
 
     def allows_read(self, path: Path | str) -> bool:
         """Whether agent code under this sandbox may read ``path``'s content.
@@ -327,25 +280,13 @@ class SeatbeltSandbox:
         it never reads what the cell itself could not.
         """
         real = Path(os.path.realpath(path))
-        if self._withheld(real):
-            return False
         if any(_inside(real, grant) for grant in self._read_grants()):
             return True
         return not any(_inside(real, root) for root in self.denied_roots)
 
-    def _withheld(self, real: Path) -> bool:
-        """Whether ``real`` is in a project grant at or below a withheld name."""
-        for grant in self.project_grants:
-            parts = _below(real, grant)
-            if parts and any(part.casefold() in _WITHHELD_FOLDED for part in parts):
-                return True
-        return False
-
     def _writes(self, real: Path) -> bool:
         """Whether agent code may write ``real``, a resolved path."""
-        if any(_inside(real, grant) for grant in self._writable):
-            return True
-        return not self._withheld(real) and any(_inside(real, grant) for grant in self.project_grants)
+        return any(_inside(real, grant) for grant in self._writable)
 
     def refusal_note(self, *texts: str) -> str | None:
         """What to tell the agent about a file this sandbox refused, or None.
@@ -375,9 +316,6 @@ class SeatbeltSandbox:
                     continue
                 if readable:
                     return WRITE_REFUSED_NOTE.format(path=_quoted(written), project=_quoted(self.project_dir))
-                if any(_inside(real, grant) for grant in self.project_grants):
-                    # A folder a project grant withholds: its memory, chats or skills.
-                    return PRIVATE_NOTE.format(path=_quoted(written))
                 if any(_inside(real, root) for root in self.denied_roots):
                     if not self._places_projects():
                         return PROJECT_OR_PRIVATE_NOTE.format(path=_quoted(written))
@@ -414,7 +352,7 @@ class SeatbeltSandbox:
         return False
 
     def _read_grants(self) -> tuple[Path, ...]:
-        return (*self._writable, *self.read_only_dirs, *self.attachment_dirs, *self.project_grants)
+        return (*self._writable, *self.read_only_dirs, *self.attachment_dirs)
 
     def admits_attachment(self, path: Path | str) -> bool:
         """Whether ``path`` lies in one of the turn's attachment folders.
@@ -488,17 +426,6 @@ class SeatbeltSandbox:
             '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty")'
             ' (literal "/dev/dtracehelper") (regex #"^/dev/fd/"))',
         ]
-        # Last, so no earlier allow outranks the withheld names or the grant's
-        # own entry: every operation is named, as in the writable allow above.
-        # Every grant's allow comes before any grant's deny, so a grant inside
-        # another can't reopen what the other withholds.
-        operations = "file-read* file-read-data file-read-xattr file-test-existence file-map-executable file-write*"
-        lines += [f"(allow {operations} (subpath {_literal(grant)}))" for grant in self.project_grants]
-        for grant in self.project_grants:
-            lines += [
-                f"(deny {operations} (regex {_literal(_withheld_regex(grant))}))",
-                f"(deny file-write* file-clone (literal {_literal(grant)}))",
-            ]
         return "\n".join(lines)
 
     def wrap(self, argv: Sequence[str]) -> list[str]:

@@ -293,9 +293,6 @@ class AppContainerSandbox(SeatbeltSandbox):
     """The folders one session's agent code may reach on a Windows desktop."""
 
     def __post_init__(self) -> None:
-        # An ACL grant can't withhold the names inside a folder yet.
-        if self.project_grants:
-            raise ValueError("an AppContainer takes no project grants")
         super().__post_init__()
         # Grants stay on a container's SID for good, so one shared by two
         # projects would let each reach the other's folders and attachments.

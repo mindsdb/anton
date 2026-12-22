@@ -568,7 +568,7 @@ async def launch_artifact_backend(
         preview_directory.check_folder(folder)
         desktop = seatbelt_of(scratchpad_pool)
         if desktop and any(preview_directory.root.is_relative_to(grant)
-                           for grant in (desktop.project_dir, desktop.private_dir, *desktop.project_grants)):
+                           for grant in (desktop.project_dir, desktop.private_dir)):
             raise ValueError("Preview storage must be outside agent-writable folders")
 
     script = (folder / path).resolve()
