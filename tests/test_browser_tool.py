@@ -1085,6 +1085,14 @@ def test_a_step_picks_among_a_modal_windows_elements_only_and_among_the_whole_pa
     banner = {**COMPOSE, "dialog": {**COMPOSE["dialog"], "modal": False}}
     beside = step_request(goal="open the weekly report", page=model(banner), inputs=None, history=[])
     assert 3 in {el.id for el in beside.candidates}
+    # A date popover holding the focus over the modal compose window: the page behind both stays out.
+    popover = {
+        **COMPOSE,
+        "elements": [*COMPOSE["elements"], {"id": 200, "role": "button", "name": "28", "in_dialog": True, "box": _box(900, 600, 40, 40)}],
+        "dialog": {"title": "", "box": _box(820, 560, 300, 200), "modal": False},
+    }
+    over = step_request(goal="pick the 28th", page=model(popover), inputs=None, history=[])
+    assert {el.id for el in over.candidates} == {160, 161, 165, 166, 167, 168, 200}
 
 
 def test_parse_step_reads_choices_and_tolerates_junk():

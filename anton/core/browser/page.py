@@ -730,9 +730,12 @@ def _in_window(page: Page, el: Element) -> bool:
     """Whether ``el`` is in the page's open window. Hosts mark an element in
     any open dialog, and a page can have two (a date popover beside a compose
     window), so one with a box counts only when its centre is in the window's."""
-    if page.dialog is None or not el.in_dialog:
-        return False
-    box, frame = el.box, page.dialog.box
+    return page.dialog is not None and el.in_dialog and _in_box(el, page.dialog)
+
+
+def _in_box(el: Element, window: Dialog) -> bool:
+    """Whether ``el``'s centre is in ``window``'s box; true when either has no box."""
+    box, frame = el.box, window.box
     if box is None or frame is None:
         return True
     x, y = box.x + box.width / 2, box.y + box.height / 2
@@ -1032,10 +1035,12 @@ def _words(text: str) -> set[str]:
 
 def candidates(elements: list[Element], window: Dialog | None = None) -> list[Element]:
     """The elements a step could act on: enabled ones, and with a dialog open
-    only the dialog's, since the step is about it. A ``window`` that is not
-    modal (a popover, a cookie banner) leaves the page behind it usable."""
+    only the dialogs', since the step is about them. A ``window`` that is not
+    modal (a popover, a cookie banner) and the only dialog open leaves the
+    page behind it usable; a popover over a modal form does not."""
     usable = [el for el in elements if not el.disabled]
-    if (window is None or window.modal) and any(el.in_dialog for el in usable):
+    alone = window is not None and not window.modal and all(_in_box(el, window) for el in usable if el.in_dialog)
+    if not alone and any(el.in_dialog for el in usable):
         usable = [el for el in usable if el.in_dialog]
     return usable
 
