@@ -392,23 +392,23 @@ async def test_the_generators_result_asks_the_sessions_checker(tmp_path, checker
     assert "unverified in a browser" in json.loads(out.content)["instruction"]
 
 
-def test_the_render_check_asks_about_the_cell_sandbox_not_the_read_policy():
+async def test_the_render_check_asks_about_the_cell_sandbox_not_the_read_policy():
     """On the desktop `cell_sandbox` holds the Seatbelt read policy, with no cell sandbox at all."""
     asked: list[bool] = []
 
     class Asked(HostChecker):
         def can_load(self, *, sandboxed):
             asked.append(sandboxed)
-            return True
+            return False
 
     policy = SimpleNamespace(allows_read=lambda path: True)
-    chain = select_checker("html-app", read_policy=policy, preview_policy=POLICY, page_checker=Asked(renders_preview=True))
-    render = next(c for c in chain.checkers if type(c).__name__ == "RenderCheckChecker")
-    assert render.sandboxed is False
-    assert render.cell_sandbox is policy
-    chain = select_checker(
-        "html-app", cell_sandbox=policy, read_policy=policy, preview_policy=POLICY,
-        page_checker=Asked(renders_preview=True),
-    )
-    render = next(c for c in chain.checkers if type(c).__name__ == "RenderCheckChecker")
-    assert render.sandboxed is True
+    for cell_sandbox in (None, policy):
+        chain = select_checker(
+            "html-app", cell_sandbox=cell_sandbox, read_policy=policy, preview_policy=POLICY,
+            page_checker=Asked(renders_preview=True),
+        )
+        render = next(c for c in chain.checkers if type(c).__name__ == "RenderCheckChecker")
+        assert render.cell_sandbox is policy
+        # A checker that can't load the page ends the check before it reads the workspace.
+        assert (await render.check(None, [])).status == "unverified"
+    assert asked == [False, True]
