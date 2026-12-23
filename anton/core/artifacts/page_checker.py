@@ -87,7 +87,8 @@ class PageChecker(ABC):
         if self.renders_preview:
             known = isinstance(outcome, (render_check.RenderCheckResult, render_check.RenderCheckUnavailable))
             return outcome if known else render_check.RenderCheckUnavailable(reason=reason)
-        return outcome if isinstance(outcome, list) else None
+        findings = isinstance(outcome, list) and all(isinstance(f, html_lint.HtmlFinding) for f in outcome)
+        return outcome if findings else None
 
 
 class RenderServiceChecker(PageChecker):

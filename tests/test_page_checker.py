@@ -208,7 +208,11 @@ def test_a_multi_file_page_is_prepared_for_a_hosts_checker_within_the_read_polic
     assert live.status == "unverified" and "outside the files this conversation may read" in live.reason
 
 
-@pytest.mark.parametrize("answer", [RuntimeError("no display"), None, "fine"], ids=["raises", "none", "wrong shape"])
+@pytest.mark.parametrize(
+    "answer",
+    [RuntimeError("no display"), None, "fine", [{"kind": "console_error"}], ["console_error"]],
+    ids=["raises", "none", "wrong shape", "dicts", "strings"],
+)
 def test_a_checker_that_fails_leaves_the_page_unverified(tmp_path, monkeypatch, checker, answer):
     def load(request):
         if isinstance(answer, Exception):
@@ -386,3 +390,25 @@ async def test_the_generators_result_asks_the_sessions_checker(tmp_path, checker
     asked = {"slug": slug, "user_request": "a map", "agent_understanding": "a map", "user_language": "English"}
     out = [item async for item in tool_handlers.handle_generate_artifact(session, asked)][-1]
     assert "unverified in a browser" in json.loads(out.content)["instruction"]
+
+
+def test_the_render_check_asks_about_the_cell_sandbox_not_the_read_policy():
+    """On the desktop `cell_sandbox` holds the Seatbelt read policy, with no cell sandbox at all."""
+    asked: list[bool] = []
+
+    class Asked(HostChecker):
+        def can_load(self, *, sandboxed):
+            asked.append(sandboxed)
+            return True
+
+    policy = SimpleNamespace(allows_read=lambda path: True)
+    chain = select_checker("html-app", read_policy=policy, preview_policy=POLICY, page_checker=Asked(renders_preview=True))
+    render = next(c for c in chain.checkers if type(c).__name__ == "RenderCheckChecker")
+    assert render.sandboxed is False
+    assert render.cell_sandbox is policy
+    chain = select_checker(
+        "html-app", cell_sandbox=policy, read_policy=policy, preview_policy=POLICY,
+        page_checker=Asked(renders_preview=True),
+    )
+    render = next(c for c in chain.checkers if type(c).__name__ == "RenderCheckChecker")
+    assert render.sandboxed is True

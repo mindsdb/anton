@@ -499,10 +499,13 @@ class RenderCheckChecker:
     def __init__(
         self, *, previous_html: str | None = None, screenshot: bool = True, cell_sandbox=None,
         timeout_s: float | None = None, hosts: tuple[str, ...] = DEFAULT.static.hosts,
-        page_checker: PageChecker | None = None,
+        page_checker: PageChecker | None = None, sandboxed: bool | None = None,
     ) -> None:
         self.page_checker = page_checker or RenderServiceChecker()
         self.hosts = hosts
+        # Whether agent code runs under a cell sandbox. `cell_sandbox` may hold
+        # the desktop's read policy instead, so a caller that knows says so.
+        self.sandboxed = cell_sandbox is not None if sandboxed is None else sandboxed
         self.previous_html = previous_html
         self.screenshot = screenshot
         self.cell_sandbox = cell_sandbox
@@ -512,7 +515,7 @@ class RenderCheckChecker:
         from anton.core.artifacts import render_check
 
         started = time.monotonic()
-        if not self.page_checker.can_load(sandboxed=self.cell_sandbox is not None):
+        if not self.page_checker.can_load(sandboxed=self.sandboxed):
             return CheckResult("unverified", self.channel, note="no render-check service configured")
         page = _entry_page(ws, changed)
         if page is None:
@@ -762,7 +765,8 @@ def select_checker(
         if service:
             chain.append(RenderCheckChecker(previous_html=previous_html, screenshot=screenshot,
                                             cell_sandbox=read_policy if read_policy is not None else cell_sandbox,
-                                            hosts=preview_policy.static.hosts, page_checker=page_checker))
+                                            hosts=preview_policy.static.hosts, page_checker=page_checker,
+                                            sandboxed=cell_sandbox is not None))
         elif local_browser:
             chain.append(ElectronChecker(read_policy=read_policy, hosts=preview_policy.static.hosts,
                                          page_checker=page_checker))
