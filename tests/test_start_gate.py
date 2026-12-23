@@ -2493,8 +2493,8 @@ def test_on_linux_another_accounts_real_fuse_mount_refuses_the_start_before_any_
     done = _start_anton_in(project, home)
 
     assert done.returncode == 1, done.stdout + done.stderr
-    shown_top = str(top).replace("\r", "?")
-    assert done.stderr.splitlines()[-1] == f"{_refused_on_others_fuse(top=shown_top, folder=project / '.anton')}."
+    # The display name is sanitized. Only the original path decides whether a command is safe.
+    assert done.stderr.splitlines()[-1] == f"{_refused_on_others_fuse(top=top, folder=project / '.anton')}."
 
 
 def _start_anton_in(folder: Path, home: Path) -> subprocess.CompletedProcess[str]:

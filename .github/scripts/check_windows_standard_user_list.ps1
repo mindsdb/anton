@@ -9,7 +9,7 @@
 # full control to SYSTEM, Administrators and that account and to no one else.
 # Any other result, or a run that fails, fails the step.
 #
-# The account runs through a scheduled task, which logs it on with its own
+# The account runs in its own process with its own
 # profile and environment, as a standard user's own start would. Its Python
 # and anton sit under a folder every local account can read, since the
 # runner's own uv folders are in the administrator's profile.
@@ -23,9 +23,7 @@ $project = Join-Path $work 'project'
 $python = Join-Path $root 'venv\Scripts\python.exe'
 $runner = Join-Path $root 'run.cmd'
 $log = Join-Path $work 'start.log'
-$exitFile = Join-Path $work 'start.exit'
 $name = 'anton-ci-user'
-$task = 'anton-ci-standard-user'
 # At most 14 characters, so net user asks no question. It never leaves the runner.
 $password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
 
@@ -53,44 +51,50 @@ from anton.workspace import Workspace
 
 Workspace(Path(sys.argv[1])).initialize(private=True)
 '@
-# The redirection comes first, so cmd never reads the status as a handle number.
 Set-Content -LiteralPath $runner -Encoding ascii -Value @(
     '@echo off'
     "`"$python`" `"$(Join-Path $root 'start.py')`" `"$project`" > `"$log`" 2>&1"
-    ">`"$exitFile`" echo %ERRORLEVEL%"
+    'exit /b %ERRORLEVEL%'
 )
 
+Write-Output "::add-mask::$password"
 net user $name $password /add | Out-Null
 Assert-Exit 'net user /add'
 try {
     $sid = [System.Security.Principal.NTAccount]::new($env:COMPUTERNAME, $name).Translate(
         [System.Security.Principal.SecurityIdentifier]).Value
-    # The account writes the project's .anton, its log and its exit status here.
+    # The account writes the project's .anton, its log here.
     icacls $work /grant "*${sid}:(OI)(CI)M" | Out-Null
     Assert-Exit 'icacls /grant'
 
-    schtasks /Create /TN $task /TR $runner /SC ONCE /ST 23:59 /RU "$env:COMPUTERNAME\$name" /RP $password /RL LIMITED /F | Out-Null
-    Assert-Exit 'schtasks /Create'
-    schtasks /Run /TN $task | Out-Null
-    Assert-Exit 'schtasks /Run'
-
-    $deadline = (Get-Date).AddMinutes(3)
-    $status = ''
-    while (-not $status) {
-        if ((Get-Date) -gt $deadline) {
-            schtasks /Query /TN $task /V /FO LIST
-            throw "The standard account's start did not finish within 3 minutes"
+    # A fresh local user can log on normally, but a hosted runner may
+    # withhold batch logon rights. Keep the user unprivileged and run
+    # directly with that user's profile. Leave the environment unset so
+    # Windows supplies the test user's paths instead of the runner's.
+    $start = [System.Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $start.Arguments = '/d /s /c ""{0}""' -f $runner
+    $start.WorkingDirectory = $work
+    $start.UseShellExecute = $false
+    $start.LoadUserProfile = $true
+    $start.UserName = $name
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = ConvertTo-SecureString $password -AsPlainText -Force
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        if (-not $process.WaitForExit(180000)) {
+            $process.Kill()
+            throw "The standard account's run did not finish within 3 minutes"
         }
-        Start-Sleep -Seconds 2
-        if (Test-Path -LiteralPath $exitFile) {
-            # cmd makes the file before it writes the status, so a read in between finds it
-            # empty, which Get-Content returns as null: the next poll reads it again.
-            $text = Get-Content -LiteralPath $exitFile -Raw
-            if ($text) { $status = $text.Trim() }
+        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
+        if ($process.ExitCode -ne 0) {
+            throw "The standard account's run exited with status $($process.ExitCode)"
         }
     }
-    Get-Content -LiteralPath $log
-    if ($status -ne '0') { throw "The standard account's start exited with status $status" }
+    finally {
+        $process.Dispose()
+        $start.Password.Dispose()
+    }
 
     $anton = Join-Path $project '.anton'
     icacls $anton
@@ -125,6 +129,5 @@ try {
     Write-Host "The standard account's .anton holds only SYSTEM, Administrators and $sid, and so does each of its $($entries.Count) entries"
 }
 finally {
-    schtasks /Delete /TN $task /F 2>$null | Out-Null
     net user $name /delete | Out-Null
 }
