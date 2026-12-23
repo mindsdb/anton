@@ -4379,7 +4379,7 @@ def test_on_windows_the_named_entry_check_reads_a_file_only_when_its_open_is_the
     folder = tmp_path / "project" / ".anton"
     folder.mkdir(parents=True)
     env = folder / ".env"
-    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    env.write_bytes(b"ANTON_PLANNING_MODEL=users-model\n")
     check = private_dir.OwnEntryCheck(folder=folder, shown_from=folder.parent, cut_names=False)
 
     if opened_owner == _USER:
