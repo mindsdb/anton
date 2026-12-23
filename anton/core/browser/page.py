@@ -787,6 +787,8 @@ def _window_head(page: Page) -> list[str]:
     behind = sum(1 for el in page.elements if el.id not in windowed)
     if page.dialog.modal and behind:
         lines.append(_behind_line(behind))
+    if page.dialog.modal and page.truncated:
+        lines.append("… more elements not shown")
     return lines
 
 

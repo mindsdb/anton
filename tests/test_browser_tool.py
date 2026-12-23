@@ -3811,6 +3811,11 @@ def test_a_modal_window_comes_first_in_full_and_the_page_behind_it_is_one_line()
     assert "(in the open dialog)" not in text
 
 
+def test_behind_a_modal_window_a_list_the_host_cut_short_still_says_so():
+    text = format_page(model({**COMPOSE, "truncated": True}))
+    assert text.index("Behind the window: 4 more elements") < text.index("… more elements not shown")
+
+
 def test_a_window_that_is_not_modal_comes_first_and_the_rest_of_the_page_stays_listed():
     popover = {
         **COMPOSE,
