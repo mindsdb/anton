@@ -36,6 +36,7 @@ from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_
 
 from anton.core.artifacts.deck_fit import is_component_page, looks_like_deck, settle_deck_fit
 from anton.core.artifacts.presentation_guidance import is_presentation_request
+from anton.core.artifacts.page_checker import app_checker, page_checker_of
 from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.artifacts.staging import owned_artifact_roots
 from . import attachments, design, engine, prompts, style, verifiers
@@ -1253,14 +1254,15 @@ async def _gen_verify_frontend(
                 from anton.core.tools.tool_handlers import render_screenshots_refused
 
                 policy = _cell_sandbox(state)
-                if verifiers.browser_can_load(sandboxed=policy is not None):
+                page_checker = page_checker_of(state.session)
+                if page_checker.can_load(sandboxed=policy is not None):
                     state.step_started("browser_check", attempt=attempt)
                 live = await asyncio.to_thread(
                     verifiers.verify_frontend_live, entry_file, cell_sandbox=policy,
                     read_policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
                     screenshot=not render_screenshots_refused(state.session),
                     previous_html=state.previous_page[1] if state.previous_page is not None else None,
-                    policy=preview_policy_of(state.session),
+                    policy=preview_policy_of(state.session), page_checker=page_checker,
                 )
                 state.browser_status = live.status
                 state.comparison = live.comparison
@@ -1722,10 +1724,13 @@ async def _verify_app_in_browser(state: GenState) -> "str | None | object":
     target = prompts.FULLSTACK_FRONTEND_TARGET
     policy = _cell_sandbox(state)
     browser_policy = read_policy_of(getattr(state.session, "_scratchpads", None)) or policy
+    page_checker = page_checker_of(state.session)
     for attempt in range(RUNAPP_MAX_RETRIES + 1):
-        live = await asyncio.to_thread(verifiers.verify_app_live, state.app_url, cell_sandbox=browser_policy)
+        live = await asyncio.to_thread(
+            verifiers.verify_app_live, state.app_url, cell_sandbox=browser_policy, page_checker=page_checker,
+        )
         if live is None:
-            reason = verifiers.browser_check_skip_reason(sandboxed=policy is not None)
+            reason = app_checker(page_checker).skip_reason(sandboxed=policy is not None)
             state.trace_log.node("verify_fullstack", "browser_skipped", reason)
             _note_skipped(state, f"browser load of {target} via the running backend: {reason}")
             state.browser_status = "unverified"
