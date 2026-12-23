@@ -1011,8 +1011,10 @@ def test_a_plain_deny_entry_after_an_entry_with_a_condition_stays(kind):
         f"D:PAI(D;OICI;0x2;;;S-1-5-21-9-9-9-1500)(A;OICI;FA;;;{_USER}",
         f"D:PAI(XA;OICI;FA;;;WD;(Member_of {{SID(BA)}})(D;OICI;0x2;;;S-1-5-21-9-9-9-1500)(A;OICI;FA;;;{_USER})",
         f"D:PAI(A;OICI;FA;;;{_USER})junk",
+        "",
+        "S:",
     ],
-    ids=["entry-never-closes", "condition-never-closes", "text-after-the-entries"],
+    ids=["entry-never-closes", "condition-never-closes", "text-after-the-entries", "missing", "wrong-kind"],
 )
 def test_windows_a_list_it_cannot_read_whole_refuses_the_folder_before_any_change(
     tmp_path, icacls_calls, monkeypatch, saved
@@ -1917,17 +1919,9 @@ def test_windows_an_entry_that_fails_to_read_once_refuses_and_says_to_try_again(
 
 
 @pytest.mark.parametrize("when", ["before-the-list", "after-the-list"])
-def test_windows_an_error_leaves_the_folder_as_it_is_only_while_its_list_is_open(
+def test_windows_a_disk_error_refuses_the_folder_before_or_after_applying_the_list(
     tmp_path, icacls_calls, monkeypatch, when
 ):
-    """A Windows folder has no mode, so the CLI reads its list, as it reads a POSIX folder's mode, before it uses the folder as it is.
-
-    An error raised before the owner-only list is applied leaves the folder
-    as it is: it is open to every account anyway. One raised after it,
-    such as from the check that the folder is still the one anton checked,
-    refuses it: using it as it is would skip the one-time walk, and leave a
-    file another account planted deeper down.
-    """
     import anton.cli as cli_mod
 
     anton_dir = tmp_path / ".anton"
@@ -1964,14 +1958,10 @@ def test_windows_an_error_leaves_the_folder_as_it_is_only_while_its_list_is_open
         cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args)))
     )
 
-    if when == "after-the-list":
-        with pytest.raises(OSError, match="I/O device error") as raised:
-            cli_mod._open_anton_dir(base=tmp_path, shown=str(anton_dir))
-        assert raised.value.errno == errno.EIO
-        assert not [line for line in printed if "stays as it is" in line]
-    else:
-        assert cli_mod._open_anton_dir(base=tmp_path, shown=str(anton_dir)) is False
-        assert [line for line in printed if "stays as it is" in line]
+    with pytest.raises(OSError, match="I/O device error") as raised:
+        cli_mod._open_anton_dir(base=tmp_path, shown=str(anton_dir))
+    assert raised.value.errno == errno.EIO
+    assert not [line for line in printed if "stays as it is" in line]
     assert failed == [when]
     assert not [name for name in os.listdir(anton_dir) if name.startswith(_TREE_MARKER)]
 
@@ -2861,9 +2851,18 @@ def test_the_walks_markers_are_the_names_and_body_cowork_and_cowork_server_share
     assert private_dir.PRIVATE_TREE_MARKER == _TREE_MARKER
     assert private_dir.HARD_LINKS_CUT_MARKER == ".hard-links-cut"
     assert private_dir._marker_names(_TREE_MARKER) == (_TREE_MARKER, f"{_TREE_MARKER}.done")
-    assert private_dir._MARKER_MAX_BYTES == 4096
+    assert private_dir._MARKER_MAX_BYTES == 256
     body = private_dir._MarkerBody.model_validate_json(_MARKER_BODY)
     assert set(json.loads(body.model_dump_json(by_alias=True))) == {"tightenedAt"}
+    for invalid in (
+        _MARKER_BODY.replace("tightenedAt", "tightened_at"),
+        _MARKER_BODY.replace("}", ', "extra":1}'),
+        _MARKER_BODY.replace(".000Z", "Z"),
+        _MARKER_BODY.replace(".000Z", ".000+00:00"),
+        _MARKER_BODY.replace("-01-", "-13-"),
+    ):
+        with pytest.raises(ValueError):
+            private_dir._MarkerBody.model_validate_json(invalid)
 
 
 #: cowork's ``MARKER_INSTANT``: the only ``tightenedAt`` its ``isMarkerBody`` takes.
@@ -3088,14 +3087,17 @@ def test_seen_with_forgets_an_entry_once_its_last_name_goes(tmp_path, seen_with,
 
 @_posix_only
 @pytest.mark.parametrize("failing", ["unlink", "stat"], ids=["cannot-remove", "cannot-read"])
-def test_an_old_marker_a_closing_start_cannot_take_away_refuses_the_folder(tmp_path, monkeypatch, umask_022, failing):
+def test_an_old_marker_a_closing_start_cannot_take_away_refuses_the_folder(
+    tmp_path, monkeypatch, umask_022, failing, unprotected_hard_links
+):
     """A marker the closing start can't remove, or can't read, stops it with a message that says to try again.
 
     That is what a walk that can't finish does. The start neither walks past
     the marker nor counts a marker it couldn't read as gone.
     """
     anton_dir = tmp_path / ".anton"
-    _deep_file(anton_dir)
+    shared = _deep_file(anton_dir)
+    os.link(shared, tmp_path / "outside")
     marker = anton_dir / _TREE_MARKER
     marker.write_text(_MARKER_BODY)
     os.chmod(marker, 0o600)
@@ -3117,6 +3119,10 @@ def test_an_old_marker_a_closing_start_cannot_take_away_refuses_the_folder(tmp_p
     assert failed == [failing]
     assert marker.read_text() == _MARKER_BODY
     assert not (anton_dir / ".env").exists()
+    assert _mode(anton_dir) == 0o755
+    Workspace(tmp_path).initialize(private=True)
+    assert shared.stat().st_nlink == 1
+    assert _mode(anton_dir) == 0o700
 
 
 @_posix_only
@@ -4851,7 +4857,7 @@ class _WindowsFiles:
 
 
 @pytest.mark.parametrize(
-    ("renames_taken", "tried", "other_name_read_only"),
+    ("renames_taken", "tried", "supported"),
     [
         ({"ignore-read-only", "posix"}, ["ignore-read-only"], True),
         ({"posix"}, ["ignore-read-only", "posix"], True),
@@ -4860,16 +4866,14 @@ class _WindowsFiles:
     ids=["windows-10-1809-and-later", "windows-10-1607-to-1803", "a-share-or-an-older-windows"],
 )
 def test_windows_a_read_only_files_other_name_stays_read_only_where_windows_can_hold_it(
-    tmp_path, monkeypatch, renames_taken, tried, other_name_read_only
+    tmp_path, monkeypatch, renames_taken, tried, supported
 ):
     """Git for Windows hard-links a local clone's objects and makes them read-only; a cut gives such a file one name.
 
     Before Windows 10 1809, which doesn't take IGNORE_READONLY_ATTRIBUTE,
     the old file is held open while it is replaced, and its read-only
     attribute goes back on through that handle, which still reaches its
-    other name, as cowork-server's middle step does. Only where Windows
-    takes neither rename does the other name keep a file that is no longer
-    read-only.
+    other name. Where neither rename is supported, the operation is refused.
     """
     from anton.utils.private_dir import _replace_on_windows
 
@@ -4885,13 +4889,17 @@ def test_windows_a_read_only_files_other_name_stays_read_only_where_windows_can_
     files.read_only.add(os.lstat(target).st_ino)
     monkeypatch.setattr(os, "replace", files.replace)
 
-    _replace_on_windows(win=files.win32(), source=source, target=target)
-
-    assert target.read_text() == "new\n"
+    if supported:
+        _replace_on_windows(win=files.win32(), source=source, target=target)
+        assert target.read_text() == "new\n"
+        assert os.lstat(target).st_nlink == 1 and os.lstat(twin).st_nlink == 1
+        assert os.lstat(target).st_ino not in files.read_only
+    else:
+        with pytest.raises(PermissionError, match="read-only"):
+            _replace_on_windows(win=files.win32(), source=source, target=target)
+        assert os.path.samefile(target, twin)
     assert twin.read_text() == "old\n"
-    assert os.lstat(target).st_nlink == 1 and os.lstat(twin).st_nlink == 1
-    assert (os.lstat(twin).st_ino in files.read_only) is other_name_read_only
-    assert os.lstat(target).st_ino not in files.read_only
+    assert os.lstat(twin).st_ino in files.read_only
     assert files.tried == tried
     assert files.handles == {}
 
@@ -5456,3 +5464,192 @@ def test_a_folder_by_the_short_name_ntfs_gives_dot_anton_counts_as_a_dot_anton_o
 
     assert is_anton_dir(alias) is not on_linux
     assert looked_up == ([] if on_linux else [str(alias), str(anton_dir)])
+
+
+@_posix_only
+def test_another_process_waits_for_the_marker_before_using_the_private_directory(tmp_path):
+    from anton.utils.private_dir import private_anton_dir
+    from anton.workspace import check_anton_dir
+
+    root = tmp_path / ".anton"
+    root.mkdir()
+    root.chmod(0o755)
+    for marker in (_TREE_MARKER, _TREE_MARKER + ".done"):
+        (root / marker).write_text(_MARKER_BODY)
+        (root / marker).chmod(0o600)
+    probe = """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("waiting", flush=True)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+print(sys.argv[2] in os.listdir(fd))
+"""
+    with private_anton_dir(base=tmp_path, at_home=False) as closed:
+        assert closed
+        assert not list(root.iterdir())
+        child = subprocess.Popen([sys.executable, "-I", "-c", probe, str(root), _TREE_MARKER],
+                                 stdout=subprocess.PIPE, text=True)
+        assert child.stdout.readline().strip() == "waiting"
+        check_anton_dir(base=tmp_path, at_home=False, closed_this_run=closed)
+        assert child.poll() is None
+    output, _ = child.communicate(timeout=10)
+    assert output.strip() == "True"
+    assert child.returncode == 0
+
+
+@_posix_only
+def test_a_walk_splits_long_aliases_and_lists_each_directory_once(tmp_path, unprotected_hard_links, monkeypatch):
+    root = tmp_path / ".anton"
+    folder = root / "artifacts" / "report"
+    folder.mkdir(parents=True)
+    outside = tmp_path / "shared"
+    outside.write_text("shared")
+    names = ["é" * 120 + ".csv", *(f"{i}.csv" for i in range(32))]
+    for name in names:
+        os.link(outside, folder / name)
+    scans = []
+    real_listdir = os.listdir
+    real_scandir = os.scandir
+
+    def count(method, path):
+        if isinstance(path, int) and os.path.samestat(os.fstat(path), folder.stat()):
+            scans.append(method.__name__)
+        return method(path)
+
+    monkeypatch.setattr(os, "listdir", lambda path=".": count(real_listdir, path))
+    monkeypatch.setattr(os, "scandir", lambda path=".": count(real_scandir, path))
+    Workspace(tmp_path).initialize(private=True)
+
+    assert scans == ["listdir"]
+    assert all((folder / name).stat().st_nlink == 1 for name in names)
+    assert outside.stat().st_nlink == 1
+
+
+@_posix_only
+@pytest.mark.parametrize("link", ["sessions", "conversation", "snapshot", "venvs", "environment"])
+def test_no_local_scratchpad_restores_or_saves_through_a_redirect_in_a_marked_project(tmp_path, link):
+    from anton.core.backends.local import LocalScratchpadRuntime, snapshot_file
+
+    Workspace(tmp_path).initialize(private=True)
+    root = tmp_path / ".anton"
+    assert (root / _TREE_MARKER).exists()
+    venvs = root / "scratchpad-venvs"
+    snapshot = snapshot_file(venvs, "conversation", "main")
+    path = {
+        "sessions": snapshot.parent.parent,
+        "conversation": snapshot.parent,
+        "snapshot": snapshot,
+        "venvs": venvs,
+        "environment": venvs / "main",
+    }[link]
+    external = tmp_path / "external"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if link == "snapshot":
+        external.write_text("outside")
+    else:
+        external.mkdir()
+        external.chmod(0o755)
+    path.symlink_to(external, target_is_directory=link != "snapshot")
+    pad = LocalScratchpadRuntime(
+        "main", coding_provider="", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=tmp_path, session_id="conversation",
+    )
+    if link == "environment":
+        with pytest.raises(ValueError):
+            pad._venv_path()
+    else:
+        for create in (False, True):
+            actual = pad._session_snapshot_path(create=create)
+            assert actual is None or not actual.resolve().is_relative_to(external)
+            if actual is not None and create:
+                actual.write_text("private")
+    if link == "snapshot":
+        assert external.read_text() == "outside"
+    else:
+        assert _mode(external) == 0o755
+        assert not list(external.iterdir())
+
+
+def test_windows_an_intact_empty_dacl_can_be_replaced(tmp_path, icacls_calls, monkeypatch):
+    calls, _ = icacls_calls
+    _current_list(monkeypatch, "D:")
+    Workspace(tmp_path).make_anton_dir_private()
+    _assert_owner_only_call(calls[0], tmp_path / ".anton")
+
+
+@pytest.mark.parametrize("capture", [".anton\r\n", ".anton\r\nD:", "different\r\nD:\r\n"])
+def test_windows_a_truncated_or_mismatched_capture_never_reaches_restore(tmp_path, icacls_calls, monkeypatch, capture):
+    calls, _ = icacls_calls
+    monkeypatch.setattr(f"{_HELPER}._save_own_list", lambda **kw: capture.encode("utf-16-le"))
+    with pytest.raises(PermissionError, match="could not be read whole"):
+        Workspace(tmp_path).make_anton_dir_private()
+    assert not calls
+
+
+@pytest.mark.parametrize("source", ["COWORK_SOURCE_DIR", "COWORK_SERVER_SOURCE_DIR"])
+def test_cross_repo_folder_constants(source):
+    """Check only explicitly supplied source paths. No other checkout is needed to run Anton's tests."""
+    import ast
+
+    from anton.config.settings import COWORK_HOME_NAMES
+    from anton.utils.private_dir import _SDDL_DENY_KINDS
+    from anton.workspace import SCRATCHPAD_FOLDERS
+
+    if not os.environ.get(source):
+        pytest.skip(f"Set {source} to compare folder conventions across projects")
+    root = Path(os.environ[source])
+    if source == "COWORK_SOURCE_DIR":
+        channels = (root / "src/main/channels.ts").read_text(encoding="utf-8")
+        homes = re.findall(r"""\bhomeDirName:\s*['"]([^'"]+)['"]""", channels)
+        assert set(homes) == set(COWORK_HOME_NAMES)
+        code = (root / "src/main/private-files.ts").read_text(encoding="utf-8")
+
+        def declaration(name):
+            assignment = re.search(rf"\bconst\s+{name}\s*=\s*(?:new Set\(\s*)?(\[[^]]+])", code)
+            assert assignment is not None, name
+            return ast.literal_eval(assignment.group(1))
+
+        folders = declaration("SCRATCHPAD_FOLDERS")
+        deny = declaration("SDDL_DENY_KINDS")
+    else:
+        code = (root / "cowork/common/private_project.py").read_text(encoding="utf-8")
+        constants = {}
+        for statement in ast.parse(code).body:
+            if isinstance(statement, ast.Assign):
+                target = statement.targets[0]
+            elif isinstance(statement, ast.AnnAssign):
+                target = statement.target
+            else:
+                continue
+            if isinstance(target, ast.Name) and target.id in {"_SCRATCHPAD_FOLDERS", "_SDDL_DENY_KINDS"}:
+                value = statement.value
+                if isinstance(value, ast.Call):
+                    assert isinstance(value.func, ast.Name) and value.func.id == "frozenset"
+                    value = value.args[0]
+                constants[target.id] = ast.literal_eval(value)
+        folders = constants["_SCRATCHPAD_FOLDERS"]
+        deny = constants["_SDDL_DENY_KINDS"]
+    assert tuple(folders) == SCRATCHPAD_FOLDERS
+    assert set(deny) == _SDDL_DENY_KINDS
+
+
+@_posix_only
+@pytest.mark.parametrize("mode", [0o700, 0o755])
+def test_a_hard_link_at_the_marker_cannot_certify_a_failed_walk(tmp_path, seen_with, unprotected_hard_links, mode):
+    root = tmp_path / ".anton"
+    planted = _deep_file(root)
+    seen_with(planted, st_uid=os.getuid() + 1)
+    root.chmod(mode)
+    outside = tmp_path / "outside"
+    outside.write_text(_MARKER_BODY)
+    outside.chmod(0o664)
+    os.link(outside, root / _TREE_MARKER)
+
+    for _ in range(2):
+        with pytest.raises(PermissionError, match="belongs to another account"):
+            Workspace(tmp_path).initialize(private=True)
+        assert _mode(outside) == 0o664
+        assert outside.read_text() == _MARKER_BODY

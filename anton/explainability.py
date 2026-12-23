@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from anton.utils.private_dir import left_unread
+from anton.utils.private_dir import left_unread, write_text_with_umask_mode
 
 
 def _utc_now() -> str:
@@ -74,9 +74,10 @@ class ExplainabilityStore:
         self._dir.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(record.to_dict(), ensure_ascii=False, indent=2) + "\n"
         latest = self._dir / "latest.json"
-        latest.write_text(payload, encoding="utf-8")
         turn_file = self._dir / f"turn-{record.turn:04d}.json"
-        turn_file.write_text(payload, encoding="utf-8")
+        for destination in (latest, turn_file):
+            if not left_unread(destination):
+                write_text_with_umask_mode(destination, payload)
 
     def load_latest(self) -> ExplainabilityRecord | None:
         latest = self._dir / "latest.json"

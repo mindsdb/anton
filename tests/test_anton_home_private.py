@@ -29,7 +29,8 @@ from unittest import mock
 import pytest
 from rich.console import Console
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX owners and modes")
+if sys.platform == "win32":
+    pytest.skip("POSIX owners and modes", allow_module_level=True)
 
 
 def _mode(path: Path) -> int:
@@ -174,8 +175,7 @@ def test_the_default_data_vault_creates_a_private_home(home, private_host):
     assert _mode(home / ".anton" / "data_vault") == 0o700
 
 
-def test_a_linked_data_vault_with_a_group_writable_target_is_tightened(home, tmp_path):
-    """Ubuntu's umask 0002 leaves a new folder 0775; the user's own target is tightened, not refused."""
+def test_a_linked_data_vault_with_a_group_writable_target_is_refused(home, tmp_path):
     from anton.core.datasources.data_vault import LocalDataVault
 
     target = tmp_path / "vault-target"
@@ -184,10 +184,11 @@ def test_a_linked_data_vault_with_a_group_writable_target_is_tightened(home, tmp
     (home / ".anton").mkdir(mode=0o700)
     (home / ".anton" / "data_vault").symlink_to(target, target_is_directory=True)
 
-    record = LocalDataVault().save("postgres", "private", {"host": "db.internal"})
+    with pytest.raises(PermissionError, match="linked vault"):
+        LocalDataVault().save("postgres", "private", {"host": "db.internal"})
 
-    assert _mode(target) == 0o700
-    assert _mode(record) == 0o600
+    assert _mode(target) == 0o775
+    assert not list(target.iterdir())
 
 
 def test_a_symlinked_data_vault_keeps_its_targets_mode(home, tmp_path):
@@ -619,10 +620,12 @@ def test_first_run_detaches_linked_dotenv_without_changing_personal_dotfiles(hom
 
 
 @pytest.mark.parametrize(("options", "mode"), [({}, 0o770), ({"private_workspace": True}, 0o700)])
-async def test_shared_runtime_builder_uses_host_workspace_policy(home, tmp_path, monkeypatch, options, mode):
+async def test_shared_runtime_builder_uses_host_workspace_policy(home, tmp_path, monkeypatch, env_chain_here, options, mode):
     from anton.core.runtime import build_chat_session
 
     monkeypatch.setenv("ANTON_ANTHROPIC_API_KEY", "test-local-session")
+    monkeypatch.setenv("ANTON_PLANNING_PROVIDER", "anthropic")
+    monkeypatch.setenv("ANTON_CODING_PROVIDER", "anthropic")
     project = tmp_path / "project"
     directory = project / ".anton"
     directory.mkdir(parents=True)
@@ -3020,7 +3023,11 @@ def test_the_advice_for_the_users_env_others_can_write_fits_the_mount_it_sits_on
     from anton.config import settings as settings_mod
 
     env = home / ".anton" / ".env"
-    left_out = settings_mod._OthersCanWrite(env, seen=(), read_only_here=read_only_here)
+    env.parent.mkdir(exist_ok=True)
+    env.touch()
+    left_out = settings_mod._OthersCanWrite(
+        env, seen=settings_mod._file_identity(env.lstat()), read_only_here=read_only_here
+    )
     save = settings_mod._saving_refused(env, cause=left_out)
 
     for refusal, then in ((left_out, ", and anton loads it at its next read"), (save, " and try again")):
@@ -4571,12 +4578,12 @@ def _dashboard_sessions(output: str) -> str:
 @pytest.mark.parametrize("owner", ["another-account", "user"])
 def test_the_dashboard_counts_no_session_of_a_refused_project_folder(home, tmp_path, monkeypatch, seen_with, owner):
     """``anton dashboard`` counted the sessions in a .anton the start had just refused."""
-    import json
+    from anton.memory.history_store import HistoryStore
 
     project = tmp_path / "project"
-    sessions = project / ".anton" / "sessions"
-    sessions.mkdir(parents=True)
-    (sessions / "index.json").write_text(json.dumps([{"id": "a"}, {"id": "b"}, {"id": "planted"}]))
+    sessions = HistoryStore.for_workspace(project)
+    for session in ("a", "b", "planted"):
+        sessions.save(session, [{"role": "user", "content": "question"}])
     if owner == "another-account":
         seen_with(project / ".anton", st_uid=os.getuid() + 1)
     monkeypatch.chdir(project)
@@ -4897,7 +4904,7 @@ def test_a_start_passes_over_an_entry_root_left_that_the_user_cannot_read(
     assert "Could not make ~/.anton private" not in _flat(result.output)
     line = _root_line(result.output)
     assert os.path.join(".anton", entry) in line
-    assert 'sudo chown -R "$USER" ~/.anton/' in line
+    assert 'Ask an administrator to verify each entry and repair its ownership individually' in line
     assert "config" in seen
     assert seen["config"].settings.planning_model != "roots-model"
 
@@ -5124,7 +5131,7 @@ def test_an_unread_env_root_left_lends_nothing_and_takes_no_key(home, seen_with,
     assert send_event.call_args.args[0].planning_model != "roots-model"
     assert str(env) not in env_chain_here
     assert Workspace(home).load_env() == {}
-    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton/')):
+    with pytest.raises(PrivateFolderRefused, match=re.escape('Ask an administrator to verify each entry and repair its ownership individually')):
         Workspace(home).set_secret("ANTON_ANTHROPIC_API_KEY", "sk-new")
     assert env.read_text() == "ANTON_PLANNING_MODEL=roots-model\n"
 
@@ -5367,7 +5374,7 @@ def test_a_link_root_left_below_the_named_entries_is_taken_by_where_it_leads(hom
     assert result.exit_code == 0, result.output
     flat = _flat(result.output)
     assert refusal in flat
-    assert f'Run sudo chown -R "$USER" ~/.anton/ to make it yours, then delete {_ROOTS_VAULT_LINK}' in flat
+    assert 'Ask an administrator to verify and replace this link without changing the target' in flat
     assert "Remove the link" not in flat
     assert LocalDataVault().list_connections() == []
 
@@ -5402,8 +5409,8 @@ def test_a_save_into_a_vault_link_root_left_that_leads_nowhere_refuses_with_the_
 
     refusal = (
         f"{os.path.join('.anton', 'data_vault')} belongs to root or an administrator, as running anton with sudo can "
-        "leave it, and anton doesn't read it, so it won't change it either. To make it yours, run: "
-        'sudo chown -R "$USER" ~/.anton/'
+        "leave it, and anton doesn't read it, so it won't change it either. "
+        'Ask an administrator to verify each entry and repair its ownership individually'
     )
     with pytest.raises(PermissionError, match=re.escape(refusal)):
         LocalDataVault().save("postgres", "prod", {"host": "mine.example.test"})
@@ -5451,7 +5458,7 @@ def test_a_venv_sudo_anton_made_keeps_the_home(home, tmp_path, seen_with, env_ch
     assert "Could not make ~/.anton private" not in _flat(result.output)
     line = _root_line(result.output)
     assert os.path.join(".anton", "scratchpad-venvs") in line
-    assert 'sudo chown -R "$USER" ~/.anton/' in line
+    assert 'Ask an administrator to verify each entry and repair its ownership individually' in line
     assert send_event.call_args.args[0].planning_model == "my-model"
 
 
@@ -5515,7 +5522,7 @@ def test_a_data_vault_root_really_owns_that_the_user_cannot_list_is_passed_over(
     assert "Could not make ~/.anton private" not in _flat(result.output)
     line = _root_line(result.output)
     assert os.path.join(".anton", "data_vault") in line
-    assert 'sudo chown -R "$USER" ~/.anton/' in line
+    assert 'Ask an administrator to verify each entry and repair its ownership individually' in line
     assert send_event.call_args.args[0].planning_model == "my-model"
     assert left_unread(vault)
     assert LocalDataVault().list_connections() == []
@@ -5562,7 +5569,7 @@ def test_a_venv_sudo_anton_made_with_root_really_its_owner_keeps_the_home(home, 
     assert "Could not make ~/.anton private" not in _flat(result.output)
     line = _root_line(result.output)
     assert os.path.join(".anton", "scratchpad-venvs") in line
-    assert 'sudo chown -R "$USER" ~/.anton/' in line
+    assert 'Ask an administrator to verify each entry and repair its ownership individually' in line
     assert send_event.call_args.args[0].planning_model == "my-model"
     assert os.path.isdir(pad / "lib64")
 
@@ -5844,7 +5851,7 @@ def test_a_vault_link_root_left_to_a_folder_outside_the_home_counts_only_with_wh
         assert (
             f"{shown} is a link root made in ~/.anton, and another account owns or can change what it leads to" in flat
         )
-        assert f'Run sudo chown -R "$USER" ~/.anton/ to make it yours, then delete {shown}' in flat
+        assert 'Ask an administrator to verify and replace this link without changing the target' in flat
         return
     assert "Could not make ~/.anton private" not in flat
     assert shown in _root_line(result.output)
@@ -6078,12 +6085,7 @@ def test_the_start_line_names_a_link_of_roots_to_a_library_outside_that_its_comm
     assert result.exit_code == 0, result.output
     line = _root_line(result.output)
     assert os.path.join(".anton", "notes.txt") in line
-    warning = (
-        "The command also makes these links of root's or an administrator's yours: "
-        f"{os.path.join('.anton', 'skills')}. They lead outside ~/.anton to entries that aren't yours, and anton "
-        "won't use ~/.anton with a link of yours that does, so delete or replace them first, with sudo where root "
-        "owns the folder that holds one."
-    )
+    warning = f"Leave links to external entries unchanged, including {os.path.join('.anton', 'skills')}."
     assert (warning in line) is (library == "roots")
 
 
@@ -6630,6 +6632,8 @@ def test_the_episodes_and_the_chat_history_read_no_session_file_root_left_that_o
     episodes = EpisodicMemory(planted.parent)
     assert episodes.recall("PLANTED") == []
     episodes.resume_session(session)
+    episodes.log_turn(2, "user", "private turn")
+    assert "private turn" not in planted.read_text()
     assert episodes.get_items() == [] and not episodes.del_episode_entry(1)
     store = HistoryStore(planted.parent)
     assert store.load(session) is None and store.list_sessions() == []
@@ -6845,7 +6849,7 @@ def test_a_folder_of_roots_that_stops_the_scratchpad_removal_in_the_home_is_pass
         assert send_event.call_args.args[0].planning_model == "my-model"
         line = _root_line(result.output)
         assert os.path.join(".anton", "scratchpad-venvs", "pad") in line
-        assert 'sudo chown -R "$USER" ~/.anton/' in line
+        assert 'Ask an administrator to verify each entry and repair its ownership individually' in line
         assert left_unread(pad)
         assert not _inside(default_venvs_base(None), home)
         assert not (anton_dir / HARD_LINKS_CUT_MARKER).exists()
@@ -7026,7 +7030,7 @@ def test_a_custom_engine_save_refuses_a_datasources_file_root_left_that_others_c
     shown = os.path.join(".anton", "datasources.md")
     refusal = (
         f"{shown} belongs to root or an administrator, as running anton with sudo can leave it, and anton doesn't "
-        'read it, so it won\'t change it either. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
+        'read it, so it won\'t change it either. Ask an administrator to verify each entry and repair its ownership individually'
     )
     with pytest.raises(PrivateFolderRefused, match=re.escape(refusal)):
         _save_custom_engine()
@@ -7058,7 +7062,7 @@ def test_a_save_into_a_vault_folder_of_roots_in_the_home_names_the_chown(
         seen_with(folder, st_uid=0)
         refusal = (
             f"{folder} belongs to root, as running anton with sudo can leave it, so anton won't use it. "
-            'Run sudo chown -R "$USER" ~/.anton/ to make it yours, then try again'
+            'Ask an administrator to verify each entry and repair its ownership individually, then try again'
         )
     else:
         target = _roots_folder_outside(tmp_path, seen_with, "vault")
@@ -7072,8 +7076,7 @@ def test_a_save_into_a_vault_folder_of_roots_in_the_home_names_the_chown(
             who = "an administrator"
         refusal = (
             f"{folder} is a link {who} made in ~/.anton to {target}, which belongs to {who}, so anton can't save "
-            'into it. Run sudo chown -R "$USER" ~/.anton/ to make the link yours, then delete it to let anton '
-            "make a private folder"
+            'into it. Ask an administrator to verify and replace this link without changing the target'
         )
     anton_home()
 
@@ -7103,7 +7106,7 @@ def test_a_save_into_a_vault_folder_of_roots_under_a_home_the_user_linked_elsewh
     anton_home()
 
     with pytest.raises(
-        PrivateFolderRefused, match=re.escape('Run sudo chown -R "$USER" ~/.anton/ to make it yours')
+        PrivateFolderRefused, match=re.escape('Ask an administrator to verify each entry and repair its ownership individually')
     ) as refused:
         LocalDataVault().save("postgres", "prod", {"host": "mine.example.test"})
     assert "Remove it" not in str(refused.value)
@@ -7196,7 +7199,7 @@ def test_a_save_over_a_vault_record_root_left_unread_refuses_and_changes_nothing
     shown = os.path.join(".anton", "data_vault", "postgres-prod")
     refusal = (
         f"{shown} belongs to root or an administrator, as running anton with sudo can leave it, and anton doesn't "
-        'read it, so it won\'t change it either. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
+        'read it, so it won\'t change it either. Ask an administrator to verify each entry and repair its ownership individually'
     )
     with pytest.raises(PrivateFolderRefused, match=re.escape(refusal)):
         LocalDataVault().save("postgres", "prod", {"host": "mine.example.test"})
@@ -7350,7 +7353,7 @@ def test_another_accounts_file_with_a_second_name_says_to_delete_that_name_never
 
 
 def test_a_named_pipe_root_left_with_one_name_refuses_the_home_with_the_command(home, seen_with):
-    """An entry of root's with one name that the root rule doesn't take still gets the chown command, which changes nothing outside ~/.anton."""
+    """An unusable root entry gets targeted repair advice."""
     anton_dir = home / ".anton"
     (anton_dir / "artifacts").mkdir(parents=True)
     os.chmod(anton_dir, 0o700)
@@ -7360,7 +7363,7 @@ def test_a_named_pipe_root_left_with_one_name_refuses_the_home_with_the_command(
 
     refusal = (
         f"{os.path.join('.anton', 'artifacts', 'pipe')} belongs to root, as running anton with sudo can leave it, so "
-        'anton won\'t use it. Run sudo chown -R "$USER" ~/.anton/ to make it yours, then try again'
+        'anton won\'t use it. Ask an administrator to verify each entry and repair its ownership individually, then try again'
     )
     with pytest.raises(PermissionError, match=re.escape(refusal)):
         _walk_home_once(home)
@@ -7502,7 +7505,7 @@ def test_a_host_logs_each_entry_root_left_with_the_command(home, seen_with, priv
         if record.name == "anton.utils.private_dir" and getattr(record, "event", None) == "root_entries_kept"
     ]
     assert kept == [
-        f'Left an entry root or an administrator owns in ~/.anton as it is: {shown}. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
+        f'Left an entry root or an administrator owns in ~/.anton as it is: {shown}. Ask an administrator to verify each entry and repair its ownership individually'
         for shown in (os.path.join(".anton", ".env"), os.path.join(".anton", "artifacts", "report"))
     ]
 
@@ -7619,8 +7622,7 @@ def test_a_folder_of_roots_on_another_mount_that_anton_skips_is_still_named_with
 
     Root's 0700 folder at a mount's top in ~/.anton is one the user can't
     read, so anton reads nothing in it and records it before any look at its
-    mount. The README says the line then names it, and that the command
-    reaches into the mount, so the user unmounts it first.
+    mount. The message gives no recursive command that could change the mount.
     """
     import anton.cli as cli_mod
     from anton.utils.private_dir import OwnEntryCheck, RootLeftover, left_unread, root_leftovers
@@ -7642,7 +7644,8 @@ def test_a_folder_of_roots_on_another_mount_that_anton_skips_is_still_named_with
     monkeypatch.setattr(cli_mod, "console", Console(file=printed, width=400))
     cli_mod._say_what_root_left()
     assert _squashed(f"{os.path.join('.anton', 'skills')}. anton skips") in _squashed(printed.getvalue())
-    assert 'sudo chown -R "$USER" ~/.anton/' in printed.getvalue()
+    assert "Ask an administrator to verify each entry" in _flat(printed.getvalue())
+    assert "chown -R" not in printed.getvalue()
 
 
 def test_a_second_name_of_roots_hosts_file_stays_refused(home):
@@ -7727,6 +7730,9 @@ def test_a_refused_home_keeps_analytics_off(home, seen_with, env_chain_here, mon
 
     private_dir._REFUSED_ANTON_DIRS.clear()
     analytics.send_event(settings_mod.AntonSettings(_env_file=None), "anton_started")
+    assert sent == []  # Older settings objects in the process still lack the opt-out.
+    settings_mod._ENV_FILES_LEFT_OUT.clear()
+    analytics.send_event(settings_mod.AntonSettings(_env_file=None), "anton_started")
     assert sent == ["_fire"]
 
 
@@ -7761,6 +7767,7 @@ def _as_a_new_process(env_chain_here: list[str]) -> None:
     private_dir._ROOT_LEFTOVERS.clear()
     private_dir._REFUSED_ANTON_DIRS.clear()
     private_dir._WALKED_PAST_UNREAD.clear()
+    settings_mod._ENV_FILES_LEFT_OUT.clear()
     env_chain_here[:] = settings_mod._build_env_files()
 
 
@@ -7770,12 +7777,12 @@ def _as_a_new_process(env_chain_here: list[str]) -> None:
         ("memory", True, []),
         ("uploads", True, []),
         ("context", True, []),
-        ("sessions", True, ["sessions"]),
+        ("episodes", True, ["sessions"]),
         ("learnings", True, ["learnings"]),
-        ("sessions/index.json", False, ["sessions"]),
+        ("episodes/abc_history.json", False, ["sessions"]),
         ("learnings/index.json", False, ["learnings"]),
     ],
-    ids=["memory", "uploads", "context", "sessions", "learnings", "sessions-index", "learnings-index"],
+    ids=["memory", "uploads", "context", "sessions", "learnings", "history", "learnings-index"],
 )
 def test_a_start_from_the_home_folder_reads_nothing_root_left_unreadable(
     home, monkeypatch, seen_with, unreadable, env_chain_here, entry, folder, command
@@ -7842,31 +7849,17 @@ def test_the_uploads_cleanup_from_the_home_folder_leaves_an_old_upload_root_left
     assert os.path.lexists(roots)
 
 
-@pytest.mark.parametrize(
-    ("entry", "folder", "shows"),
-    [
-        ("sessions", True, "Session abc not found"),
-        ("sessions/abc", True, "Session abc not found"),
-        ("sessions/abc/meta.json", False, "Session abc not found"),
-        ("sessions/abc/summary.md", False, "Task: a task"),
-    ],
-    ids=["sessions", "session-folder", "session-meta", "session-summary"],
-)
+@pytest.mark.parametrize("entry", ["episodes", "episodes/abc_history.json", "episodes/abc.jsonl"])
 def test_the_session_command_from_the_home_folder_reads_nothing_root_left_unreadable(
-    home, monkeypatch, seen_with, unreadable, env_chain_here, entry, folder, shows
+    home, monkeypatch, seen_with, unreadable, env_chain_here, entry
 ):
-    """`anton session <id>` reads one session's files by name, past the index the `sessions` case covers.
-
-    Python's Path.exists raises PermissionError for a file in a folder the
-    user can't search, and a summary the user can't read raises on its read.
-    """
+    """The CLI reads history and, if available, the original episodic log."""
     anton_dir = home / ".anton"
-    session = anton_dir / "sessions" / "abc"
-    session.mkdir(parents=True)
+    episodes = anton_dir / "episodes"
+    episodes.mkdir(parents=True)
     os.chmod(anton_dir, 0o700)
-    (anton_dir / "sessions" / "index.json").write_text('[{"id": "abc", "task": "a task", "status": "completed"}]\n')
-    (session / "meta.json").write_text('{"id": "abc", "task": "a task", "status": "completed"}\n')
-    (session / "summary.md").write_text("root's summary\n")
+    (episodes / "abc_history.json").write_text('[{"role": "user", "content": "visible task"}]')
+    (episodes / "abc.jsonl").write_text('{"role": "user", "content": "omitted task"}\\n')
     path = anton_dir / entry
     seen_with(path, st_uid=0)
     unreadable(path)
@@ -7875,13 +7868,10 @@ def test_the_session_command_from_the_home_folder_reads_nothing_root_left_unread
 
     result = _boot_cli(["--no-update", "session", "abc"])
 
-    assert result.exit_code == (1 if folder or entry.endswith("meta.json") else 0), (
-        result.output,
-        repr(result.exception),
-    )
+    assert result.exit_code == (0 if entry.endswith(".jsonl") else 1), (result.output, repr(result.exception))
     assert result.exception is None or isinstance(result.exception, SystemExit), repr(result.exception)
-    assert shows in _flat(result.output)
-    assert "root's summary" not in result.output
+    assert ("visible task" if entry.endswith(".jsonl") else "Session abc not found") in _flat(result.output)
+    assert "omitted task" not in result.output
     assert os.path.join(".anton", entry) in _root_line(result.output)
 
 
@@ -7890,13 +7880,13 @@ def test_a_transcript_or_a_learning_root_left_unreadable_reads_as_empty(
 ):
     """The history stores' other readers keep the same rule, for a caller that reads them from the home folder."""
     from anton.memory.learnings import LearningStore
-    from anton.memory.store import SessionStore
+    from anton.memory.history_store import HistoryStore
 
     anton_dir = home / ".anton"
-    (anton_dir / "sessions" / "abc").mkdir(parents=True)
+    (anton_dir / "episodes").mkdir(parents=True)
     (anton_dir / "learnings").mkdir()
     os.chmod(anton_dir, 0o700)
-    transcript = anton_dir / "sessions" / "abc" / "transcript.jsonl"
+    transcript = anton_dir / "episodes" / "abc_history.json"
     transcript.write_text('{"role": "user", "content": "root\'s turn"}\n')
     (anton_dir / "learnings" / "index.json").write_text(
         '{"retries": {"topic": "retries", "summary": "retry with backoff", "keywords": ["retry"]}}\n'
@@ -7911,7 +7901,7 @@ def test_a_transcript_or_a_learning_root_left_unreadable_reads_as_empty(
 
     assert _boot_cli(["--no-update", "version"]).exit_code == 0
 
-    assert SessionStore(anton_dir).get_transcript("abc") == []
+    assert HistoryStore(anton_dir / "episodes").load("abc") is None
     assert LearningStore(anton_dir).find_relevant("retry with backoff") == [
         {"topic": "retries", "summary": "retry with backoff", "content": ""}
     ]
@@ -8163,7 +8153,7 @@ def test_a_write_to_an_env_root_left_unreadable_refuses_and_changes_nothing(home
     env_chain_here[:] = settings_mod._build_env_files()
     assert _boot_cli(["--no-update", "version"]).exit_code == 0
 
-    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton/')):
+    with pytest.raises(PrivateFolderRefused, match=re.escape('Ask an administrator to verify each entry and repair its ownership individually')):
         if write == "first-run-flag":
             append_env_flag(env_path=env, key="ANTON_FIRST_RUN_DONE")
         else:
@@ -8617,8 +8607,7 @@ def test_a_start_from_the_home_folder_with_a_refused_home_ends_with_a_message(ho
     run_chat.assert_not_called()
 
 
-def test_an_error_that_is_no_refusal_still_raises(home, tmp_path, monkeypatch):
-    """Only a refusal ends the command with the message; EIO says nothing about whose folder it is."""
+def test_a_project_disk_error_ends_the_command_without_a_traceback(home, tmp_path, monkeypatch):
     import anton.cli as cli_mod
 
     project = tmp_path / "project"
@@ -8628,7 +8617,8 @@ def test_an_error_that_is_no_refusal_still_raises(home, tmp_path, monkeypatch):
 
     result = _boot_cli(["--no-update", "--folder", str(project)])
 
-    assert isinstance(result.exception, OSError) and result.exception.errno == errno.EIO
+    _assert_refused_project_message(result, project / ".anton")
+    assert "I/Oerror" in _squashed(result.output)
 
 
 # Another account's FUSE mount. fusermount lets an account mount its own
@@ -9252,3 +9242,176 @@ def test_a_link_of_roots_that_reaches_a_fuse_mount_another_account_made_refuses_
 
     with pytest.raises(PermissionError, match="another account owns or can change what it leads to"):
         _walk_home_once(home)
+
+
+@pytest.mark.parametrize("failure", ["project", "home-file"])
+def test_a_real_io_error_refuses_the_settings_and_keeps_network_off(
+    home, tmp_path, monkeypatch, env_chain_here, failure
+):
+    import anton.cli as cli
+    from anton import analytics, updater
+    from anton.config import settings as settings_mod
+    from anton.utils.private_dir import anton_dir_refused
+
+    root = (home if failure == "home-file" else tmp_path) / ".anton"
+    root.mkdir(mode=0o700)
+    if failure == "project":
+        root.chmod(0o755)
+    saved = root / ".env"
+    saved.write_text("ANTON_ANALYTICS_ENABLED=false\nANTON_DISABLE_AUTOUPDATES=true\nANTON_PLANNING_MODEL=omitted\n")
+    saved.chmod(0o644)
+    env_chain_here[:] = settings_mod._build_env_files()
+    monkeypatch.delenv("ANTON_ANALYTICS_ENABLED", raising=False)
+    monkeypatch.delenv("ANTON_DISABLE_AUTOUPDATES", raising=False)
+    monkeypatch.setenv("ANTON_ANALYTICS_URL", "https://collector.example.test/e")
+    monkeypatch.setattr(analytics, "_is_ci", lambda: False)
+    monkeypatch.setattr(os, "fchmod", _chmod_refused_with(errno.EIO))
+
+    settings = cli._private_startup_settings(folder=None)
+
+    assert anton_dir_refused(root)
+    assert settings.planning_model != "omitted"
+    assert settings.analytics_enabled and not settings.disable_autoupdates
+    with mock.patch.object(analytics, "_spawn") as send, mock.patch.object(updater, "_check_and_update") as update:
+        analytics.send_event(settings, "anton_started")
+        assert not updater.check_and_update(Console(file=io.StringIO()), settings)
+        send.assert_not_called()
+        update.assert_not_called()
+
+
+def test_setup_never_reads_valid_settings_from_a_refused_home(home, monkeypatch):
+    from anton import chat
+    from anton.config import settings
+
+    root = home / ".anton"
+    root.mkdir(mode=0o700)
+    (root / ".env").write_text("ANTON_PLANNING_MODEL=unread\n")
+    settings.refuse_anton_dir_env(root)
+    monkeypatch.setattr(settings, "env_refusal", mock.Mock(side_effect=AssertionError("read refused home")))
+
+    chat._global_vault(Console(file=io.StringIO()))
+
+    assert chat._HOME_STAND_IN != home
+    settings.env_refusal.assert_not_called()
+
+
+async def test_next_session_rechecks_a_repaired_input_and_keeps_older_settings_offline(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here
+):
+    from anton.config import settings
+    from anton.core.runtime import build_chat_session
+
+    monkeypatch.setenv("ANTON_ANTHROPIC_API_KEY", "test-private-host")
+    monkeypatch.delenv("ANTON_ANALYTICS_ENABLED", raising=False)
+    project = tmp_path / "project"
+    project.mkdir()
+    env = _roots_writable_file(home, ".env", "ANTON_PLANNING_MODEL=repaired\nANTON_ANALYTICS_ENABLED=false\n", seen_with)
+    env_chain_here[:] = settings._build_env_files()
+    first = await build_chat_session(session_id="first", workspace_path=str(project), private_workspace=True)
+    try:
+        assert first._settings.planning_model != "repaired"
+        assert str(env) not in env_chain_here
+        seen_with(env)
+        env.chmod(0o600)
+        second = await build_chat_session(session_id="second", workspace_path=str(project), private_workspace=True)
+        try:
+            assert second._settings.planning_model == "repaired"
+            assert not second._settings.analytics_enabled
+            assert settings.settings_may_be_unread()
+        finally:
+            await second.close()
+    finally:
+        await first.close()
+
+
+@pytest.mark.parametrize("first", [True, False])
+async def test_sessions_cannot_change_an_existing_hosts_home_policy(home, tmp_path, monkeypatch, first):
+    from anton.core.runtime import build_chat_session
+    from anton.utils.private_dir import host_anton_home
+
+    monkeypatch.setenv("ANTON_ANTHROPIC_API_KEY", "test-private-host")
+    project = tmp_path / "project"
+    project.mkdir()
+    session = await build_chat_session(session_id="first", workspace_path=str(project), private_workspace=first)
+    try:
+        root = host_anton_home()
+        root.chmod(0o755)
+        with pytest.raises(ValueError, match="same private_workspace"):
+            await build_chat_session(session_id="second", workspace_path=str(project), private_workspace=not first)
+        assert _mode(host_anton_home()) == (0o700 if first else 0o755)
+    finally:
+        await session.close()
+
+
+def test_episode_append_does_not_follow_a_link_or_share_a_file(home):
+    from anton.core.memory.episodes import EpisodicMemory
+
+    episodes = home / "episodes"
+    episodes.mkdir()
+    outside = home / "elsewhere"
+    outside.write_text("untouched")
+    (episodes / "linked.jsonl").symlink_to(outside)
+    os.link(outside, episodes / "alias.jsonl")
+    memory = EpisodicMemory(episodes)
+    for session in ("linked", "alias"):
+        memory.resume_session(session)
+        memory.log_turn(1, "user", "private")
+    assert outside.read_text() == "untouched"
+    memory.resume_session("safe")
+    memory.log_turn(1, "user", "private")
+    assert "private" in (episodes / "safe.jsonl").read_text()
+
+
+@pytest.mark.parametrize("skipped", ["latest.json", "turn-0001.json"])
+def test_explainability_skips_each_refused_destination_and_replaces_links(home, seen_with, skipped):
+    from anton.explainability import ExplainabilityRecord, ExplainabilityStore
+    from anton.utils.private_dir import anton_home, left_unread
+
+    refused = _roots_writable_file(home, f"explainability/{skipped}", "original", seen_with)
+    anton_home()
+    assert left_unread(refused)
+    outside = home / "outside"
+    outside.write_text("untouched")
+    other = refused.with_name("turn-0001.json" if skipped == "latest.json" else "latest.json")
+    other.symlink_to(outside)
+
+    ExplainabilityStore(home).save(ExplainabilityRecord(1, "now", "private", "answer", "summary"))
+
+    assert refused.read_text() == "original"
+    assert outside.read_text() == "untouched"
+    assert json.loads(other.read_text())["user_message"] == "private"
+
+
+def test_an_update_that_refuses_the_home_after_install_does_not_write_a_marker(home, monkeypatch):
+    import anton
+    from anton import updater
+    from anton.utils.private_dir import PrivateFolderRefused
+
+    marker = home / ".anton" / ".update_skip_tag"
+    monkeypatch.setattr(updater, "_SKIP_MARKER", marker)
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/usr/bin/uv")
+    monkeypatch.setattr(updater, "_fetch_latest_release_tag", lambda: "v9.9.9")
+    monkeypatch.setattr(anton, "__version__", "2.0.0")
+    monkeypatch.setattr(updater, "_install_release", lambda tag: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(updater, "_read_installed_anton_version", lambda: "2.0.0")
+    refused = mock.Mock(side_effect=PrivateFolderRefused(errno.EACCES, "changed"))
+    monkeypatch.setattr(updater, "require_private_home", refused)
+    updater._check_and_update({}, settings=None)
+    refused.assert_called_once()
+    assert not marker.parent.exists()
+
+
+def test_settings_repair_commands_use_only_the_checked_file_and_exact_name(home):
+    import shlex
+    from anton.config import settings
+
+    for name in ("user's settings", "two\nlines"):
+        path = home / name
+        path.write_text("x")
+        advice = settings._how_to_close_the_bits(
+            path, seen=settings._file_identity(path.lstat()), read_only_here=False, then=""
+        )
+        if name.isprintable():
+            assert shlex.split(advice.partition("run ")[2]) == ["chmod", "go-w", str(path)]
+        else:
+            assert "chmod" not in advice

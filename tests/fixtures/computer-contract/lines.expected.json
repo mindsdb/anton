@@ -1,0 +1,427 @@
+{
+ "about": "Each line of lines.txt, in order, and what it parses to against the frame and element table of observe.json (1280x832, table t42). 'op' objects are /act commands, except say and done, which stay in anton. {\"reject\": code} is a line that is a command but can't run; {\"prose\": true} is a line that isn't a command.",
+ "frame": {
+  "width": 1280,
+  "height": 832
+ },
+ "elements": "observe.json",
+ "cases": [
+  {
+   "line": "click 640 400",
+   "expect": {
+    "op": "click",
+    "x": 640,
+    "y": 400,
+    "button": "left",
+    "count": 1
+   }
+  },
+  {
+   "line": "click 640 400 right x2",
+   "expect": {
+    "op": "click",
+    "x": 640,
+    "y": 400,
+    "button": "right",
+    "count": 2
+   }
+  },
+  {
+   "line": "- click 10, 20",
+   "expect": {
+    "op": "click",
+    "x": 10,
+    "y": 20,
+    "button": "left",
+    "count": 1
+   }
+  },
+  {
+   "line": "`click(700, 120)`",
+   "expect": {
+    "op": "click",
+    "x": 700,
+    "y": 120,
+    "button": "left",
+    "count": 1
+   }
+  },
+  {
+   "line": "1. double 640 400",
+   "expect": {
+    "op": "click",
+    "x": 640,
+    "y": 400,
+    "button": "left",
+    "count": 2
+   }
+  },
+  {
+   "line": "doubleclick 10 10",
+   "expect": {
+    "op": "click",
+    "x": 10,
+    "y": 10,
+    "button": "left",
+    "count": 2
+   }
+  },
+  {
+   "line": "rightclick 5 5",
+   "expect": {
+    "op": "click",
+    "x": 5,
+    "y": 5,
+    "button": "right",
+    "count": 1
+   }
+  },
+  {
+   "line": "move 5 5",
+   "expect": {
+    "op": "move",
+    "x": 5,
+    "y": 5
+   }
+  },
+  {
+   "line": "hover 100 100",
+   "expect": {
+    "op": "move",
+    "x": 100,
+    "y": 100
+   }
+  },
+  {
+   "line": "drag 10 10 200 200",
+   "expect": {
+    "op": "drag",
+    "x1": 10,
+    "y1": 10,
+    "x2": 200,
+    "y2": 200
+   }
+  },
+  {
+   "line": "scroll 640 400 0 -400",
+   "expect": {
+    "op": "scroll",
+    "x": 640,
+    "y": 400,
+    "dx": 0,
+    "dy": -400
+   }
+  },
+  {
+   "line": "type \"hello\"",
+   "expect": {
+    "op": "type",
+    "text": "hello"
+   }
+  },
+  {
+   "line": "write \"hello\"",
+   "expect": {
+    "op": "type",
+    "text": "hello"
+   }
+  },
+  {
+   "line": "type “smart quotes”",
+   "expect": {
+    "op": "type",
+    "text": "smart quotes"
+   }
+  },
+  {
+   "line": "type \"line one\\nline two\"",
+   "expect": {
+    "op": "type",
+    "text": "line one\nline two"
+   }
+  },
+  {
+   "line": "press cmd+shift+t",
+   "expect": {
+    "op": "press",
+    "keys": [
+     "cmd",
+     "shift",
+     "t"
+    ]
+   }
+  },
+  {
+   "line": "hotkey cmd+l",
+   "expect": {
+    "op": "press",
+    "keys": [
+     "cmd",
+     "l"
+    ]
+   }
+  },
+  {
+   "line": "key enter",
+   "expect": {
+    "op": "press",
+    "keys": [
+     "return"
+    ]
+   }
+  },
+  {
+   "line": "press return",
+   "expect": {
+    "op": "press",
+    "keys": [
+     "return"
+    ]
+   }
+  },
+  {
+   "line": "press ⌘+q",
+   "expect": {
+    "op": "press",
+    "keys": [
+     "cmd",
+     "q"
+    ]
+   }
+  },
+  {
+   "line": "press option+command+escape",
+   "expect": {
+    "op": "press",
+    "keys": [
+     "alt",
+     "cmd",
+     "escape"
+    ]
+   }
+  },
+  {
+   "line": "wait 300",
+   "expect": {
+    "op": "wait",
+    "ms": 300
+   }
+  },
+  {
+   "line": "sleep 500",
+   "expect": {
+    "op": "wait",
+    "ms": 500
+   }
+  },
+  {
+   "line": "open \"Safari\"",
+   "expect": {
+    "op": "open",
+    "target": "Safari"
+   }
+  },
+  {
+   "line": "open \"https://example.com/path\"",
+   "expect": {
+    "op": "open",
+    "target": "https://example.com/path"
+   }
+  },
+  {
+   "line": "open \"mailto:ana@example.com?subject=Hi\"",
+   "expect": {
+    "op": "open",
+    "target": "mailto:ana@example.com?subject=Hi"
+   }
+  },
+  {
+   "line": "say \"On it\"",
+   "expect": {
+    "op": "say",
+    "text": "On it"
+   }
+  },
+  {
+   "line": "done \"Sent to Ana\"",
+   "expect": {
+    "op": "done",
+    "text": "Sent to Ana"
+   }
+  },
+  {
+   "line": "finish \"ok\"",
+   "expect": {
+    "op": "done",
+    "text": "ok"
+   }
+  },
+  {
+   "line": "press #1",
+   "expect": {
+    "op": "el_press",
+    "n": 1
+   }
+  },
+  {
+   "line": "click #1",
+   "expect": {
+    "op": "el_press",
+    "n": 1
+   }
+  },
+  {
+   "line": "focus #2",
+   "expect": {
+    "op": "el_focus",
+    "n": 2
+   }
+  },
+  {
+   "line": "type #3 \"invoice\"",
+   "expect": {
+    "op": "el_type",
+    "n": 3,
+    "text": "invoice"
+   }
+  },
+  {
+   "line": "Click the Send button to finish.",
+   "expect": {
+    "prose": true
+   }
+  },
+  {
+   "line": "I'll open Safari now.",
+   "expect": {
+    "prose": true
+   }
+  },
+  {
+   "line": "Type the query into the search box",
+   "expect": {
+    "prose": true
+   }
+  },
+  {
+   "line": "click 1280 400",
+   "expect": {
+    "reject": "out_of_bounds"
+   }
+  },
+  {
+   "line": "click 640 832",
+   "expect": {
+    "reject": "out_of_bounds"
+   }
+  },
+  {
+   "line": "click -1 5",
+   "expect": {
+    "reject": "out_of_bounds"
+   }
+  },
+  {
+   "line": "drag 10 10 2000 10",
+   "expect": {
+    "reject": "out_of_bounds"
+   }
+  },
+  {
+   "line": "scroll 640 900 0 100",
+   "expect": {
+    "reject": "out_of_bounds"
+   }
+  },
+  {
+   "line": "click 10 20 sideways",
+   "expect": {
+    "reject": "unknown_option"
+   }
+  },
+  {
+   "line": "press cmd+banana",
+   "expect": {
+    "reject": "unknown_key"
+   }
+  },
+  {
+   "line": "wait 20000",
+   "expect": {
+    "reject": "bad_wait"
+   }
+  },
+  {
+   "line": "type \"\"",
+   "expect": {
+    "reject": "empty_text"
+   }
+  },
+  {
+   "line": "type \"unterminated",
+   "expect": {
+    "reject": "unterminated_quote"
+   }
+  },
+  {
+   "line": "open \"file:///etc/passwd\"",
+   "expect": {
+    "reject": "bad_target"
+   }
+  },
+  {
+   "line": "open \"javascript:alert(1)\"",
+   "expect": {
+    "reject": "bad_target"
+   }
+  },
+  {
+   "line": "open \"/Applications/Calculator.app\"",
+   "expect": {
+    "reject": "bad_target"
+   }
+  },
+  {
+   "line": "press #9",
+   "expect": {
+    "reject": "no_element"
+   }
+  },
+  {
+   "line": "type #1",
+   "expect": {
+    "reject": "bad_args"
+   }
+  },
+  {
+   "line": "click #1 right",
+   "expect": {
+    "reject": "bad_args"
+   }
+  },
+  {
+   "line": "drag 10 10",
+   "expect": {
+    "reject": "bad_args"
+   }
+  },
+  {
+   "line": "move 5",
+   "expect": {
+    "reject": "bad_args"
+   }
+  },
+  {
+   "line": "type \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+   "expect": {
+    "reject": "too_long"
+   }
+  },
+  {
+   "line": "open \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"",
+   "expect": {
+    "reject": "bad_target"
+   }
+  }
+ ]
+}

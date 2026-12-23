@@ -1353,6 +1353,10 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     return pad, code, description, estimated_time, estimated_seconds
 
 
+_LLM_LOGS_MAX = 1_200
+_LLM_STDERR_MAX = 2_500
+
+
 def format_cell_result(cell) -> str:
     """Format a Cell into a tool result string.
 
@@ -1362,27 +1366,26 @@ def format_cell_result(cell) -> str:
     [stderr] — warnings and stderr writes
     [error]  — Python traceback if the cell raised an exception
 
-    cowork-server's figure sources read these labels, the truncation note and
-    the no-output sentence (cowork/harnesses/anton_harness/stream_formatter.py),
+    cowork-server's figure sources read these labels and the no-output
+    sentence (cowork/harnesses/anton_harness/stream_formatter.py),
     so a change here needs the same change there.
     """
     parts: list[str] = []
     if cell.stdout:
-        stdout = cell.stdout
-        from anton.core.backends.wire import MAX_OUTPUT, TRUNCATION_PREFIX, truncation_note
-
-        # Output the scratchpad already cut carries its note, which scrubbing can move before
-        # MAX_OUTPUT; cutting again would split it and misstate the total.
-        if len(stdout) > MAX_OUTPUT and TRUNCATION_PREFIX not in stdout:
-            stdout = stdout[:MAX_OUTPUT] + truncation_note(len(stdout))
-        parts.append(f"[output]\n{stdout}")
+        # The scratchpad already limits stdout length and marks its own cuts.
+        parts.append(f"[output]\n{cell.stdout}")
     if cell.logs if hasattr(cell, "logs") else False:
         logs = cell.logs.strip()
-        if len(logs) > 3_000:
-            logs = logs[:3_000] + "\n... (logs truncated)"
+        if len(logs) > _LLM_LOGS_MAX:
+            half = _LLM_LOGS_MAX // 2
+            logs = logs[:half] + "\n... (logs truncated)\n" + logs[-half:]
         parts.append(f"[logs]\n{logs}")
     if cell.stderr:
-        parts.append(f"[stderr]\n{cell.stderr}")
+        stderr = cell.stderr
+        if len(stderr) > _LLM_STDERR_MAX:
+            half = _LLM_STDERR_MAX // 2
+            stderr = stderr[:half] + "\n... (stderr truncated)\n" + stderr[-half:]
+        parts.append(f"[stderr]\n{stderr}")
     if cell.error:
         parts.append(f"[error]\n{cell.error}")
     if not parts:

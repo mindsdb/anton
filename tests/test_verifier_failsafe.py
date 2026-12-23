@@ -33,6 +33,7 @@ from anton.core.session import (
 from anton.core.llm.provider import (
     LLMResponse,
     ModelUnavailableError,
+    WorkspaceReadOnlyError,
     ProviderConnectionInfo,
     StreamComplete,
     StreamTaskProgress,
@@ -1199,6 +1200,8 @@ async def test_empty_diagnosis_is_logged_not_circular(workspace, caplog):
     (lambda: ModelUnavailableError(
         "404: The model 'gemini-3.6-flash' does not exist",
         code="model_not_found", model="gemini-3.6-flash"), "model-404"),
+    # Not a ModelUnavailableError, so only its own entry in the denied set latches it.
+    (lambda: WorkspaceReadOnlyError("You can only view this workspace."), "workspace-read-only-403"),
 ])
 async def test_denied_verdict_latches_silently_on_first_occurrence(
     workspace, caplog, exc_factory, label
@@ -1828,3 +1831,41 @@ async def test_without_the_flag_each_message_diagnoses_again(workspace):
     assert diagnosed1 is True
     assert diagnosed2 is True, "an unshared latch starts fresh per session"
     assert latch.latched is False
+
+
+async def test_a_fast_path_completion_books_the_verification_as_skipped(workspace, monkeypatch):
+    """A turn the fast path ends without a verdict must not book like a verified pass."""
+    monkeypatch.delenv("ANTON_VERIFY_MIN_TOOL_ROUNDS")
+    mock_llm = make_mock_llm()
+    mock_llm.generate_object_code = AsyncMock(
+        return_value=_VerifierVerdict(status="COMPLETE", reason="done")
+    )
+    recall = LLMResponse(
+        content="Checking the skill.",
+        tool_calls=[ToolCall(id="tc_0", name="recall_skill", input={"label": "browser"})],
+        usage=Usage(input_tokens=10, output_tokens=20),
+        stop_reason="tool_use",
+    )
+    responses = [
+        recall,
+        _scratchpad_response("Running.", "exec", "main", "print(1)"),
+        _text_response("The script ran and printed 1, which is the value you asked for."),
+    ]
+    mock_llm.plan_stream = lambda **kwargs: _FakeAsyncIter(
+        [StreamComplete(response=responses.pop(0))]
+    )
+
+    session = ChatSession(ChatSessionConfig(
+        llm_client=mock_llm, workspace=workspace, session_id="conv-fast"
+    ))
+    with patch("anton.analytics.send_event") as send:
+        try:
+            [e async for e in session.turn_stream("run my script")]
+        finally:
+            await session.close()
+        books = next(c.kwargs for c in send.call_args_list if c.args[1:2] == ("turn_completed",))
+
+    assert mock_llm.generate_object_code.await_count == 0
+    assert books["ended_by"] == "completed"
+    assert books["verification_skipped"] == "true"
+    assert books["verifier_failure"] == "fast_path_single_action_round"

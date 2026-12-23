@@ -18,14 +18,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from anton.core.artifacts.web_fonts import is_font_url, is_web_font_stylesheet
 from anton.core.artifacts import html_lint, render_check
 from anton.core.artifacts.geography import GeographyRequirement, check_geography
 from anton.core.artifacts.html_lint import lint_html, lint_url
+from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy, host_urls, no_host_but
 from anton.core.artifacts.render_check import RenderFinding
 from anton.core.artifacts.report_tools import shown_markup
-from anton.core.backends.sandbox import CellSandbox, SandboxedSpawn, cell_sandbox_of
+from anton.core.backends.seatbelt import SeatbeltSandbox, seatbelt_of
+from anton.core.backends.sandbox import (
+    CellSandbox,
+    ReadPolicy,
+    SandboxedSpawn,
+    agent_env,
+    cell_sandbox_of,
+    inherits_server_env,
+)
 from anton.core.utils.scratchpad import install_call_failed
 from anton.utils.datasources import scrub_output
+
+from anton.core.artifacts.live_data_guidance import data_service_in_page
 
 from .state import BrowserCheck, VerifyResult
 
@@ -46,36 +58,63 @@ _API_METHODS = ("get", "post", "put", "patch", "delete")
 _HEALTH_PATH = "/api/health"
 
 
-# Rule 4's one exception: a data file of an npm package on jsDelivr, pinned to
-# an exact version, such as a map atlas. The artifact hosts allow this host in
-# connect-src. A URL passed through api() is not one: api() prefixes the
+# Rule 4's one exception: a data file of an npm package, pinned to an exact
+# version, on a host the policy lets a page fetch from (`connect_hosts`), such
+# as a map atlas. A URL passed through api() is not one: api() prefixes the
 # backend's base and breaks it.
-_JSDELIVR_DATA_HOST = "https://cdn.jsdelivr.net"
-_JSDELIVR_DATA_PATH = "/npm/"
-_JSDELIVR_PINNED_HINT = f"{_JSDELIVR_DATA_HOST}{_JSDELIVR_DATA_PATH}<package>@<exact version>/..."
 # Each segment after the version must not start with `.`: that rejects `.` and
 # `..`, which a CDN would resolve out of the pinned package.
-_JSDELIVR_PINNED_PATH = re.compile(
+_PINNED_DATA_PATH = re.compile(
     r"/npm/(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*@[0-9]+\.[0-9]+\.[0-9]+"
     r"(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)+"
 )
-_ABSOLUTE_FETCH = re.compile(
-    r"""(?<![\w$.])(?:(?:window|self|globalThis)\.)?fetch\s*\(\s*(api\s*\(\s*)?['"]?(https?://[^'"\s)]*)""",
-    re.I,
+# The opening of a `fetch(` or `EventSource(` call, up to its first argument.
+# The global is caught bare or as `window.`/`self.`/`globalThis.`;
+# `cache.fetch(` is some object's own method and `prefetch(` another name.
+# `(?=[wsgfE])` holds the first letters, so the engine skips to candidates.
+_CALL_HEAD = (
+    r"""(?=[wsgfE])(?<![\w$.])(?:(?:window|self|globalThis)\.)?"""
+    r"""(?P<name>fetch|EventSource)\s*\(\s*"""
+)
+# A `fetch()` or `new EventSource()` whose first argument is a string or
+# template literal with an absolute http(s) URL, directly or through `api()`.
+# Names are case-sensitive, as in JS; only the scheme is not. Not seen: a
+# scheme built in JS (`${proto}://host`).
+_ABSOLUTE_CALL = re.compile(
+    _CALL_HEAD + r"""(?P<api>api\s*\(\s*)?['"`](?P<url>(?i:https?)://[^'"`\s)]*)"""
 )
 
 
-def _fetch_allowed_absolute(via_api: bool, url: str) -> bool:
-    """Whether an absolute `fetch()` target is a file of an exact-version npm
-    package on jsDelivr, called directly. Scheme and host compare
-    case-insensitively and the path as written, so
+def _host_is_interpolated(url: str) -> bool:
+    """Whether a template literal starts the host with an interpolation
+    (`https://${host}/x`): such a URL cannot be checked without running the
+    page. A literal host followed by one (`https://example.com${path}`,
+    `…:${port}`) is checked: the request goes to that host whatever follows."""
+    return url.split("://", 1)[1].startswith("${")
+
+
+def _fetch_allowed_absolute(via_api: bool, url: str, hosts: tuple[str, ...]) -> bool:
+    """Whether an absolute `fetch()` or `new EventSource()` target is a file
+    of an exact-version npm package on one of `hosts`, called directly. An
+    interpolated file part (`${name}`) fails: it may become `..`. Scheme and
+    host compare case-insensitively and the path as written, so
     `https://cdn.jsdelivr.net.evil.com/npm/`, `/gh/`, a version range or tag,
     and a path with a `.`/`..` segment or an encoded dot all fail."""
-    host_len = len(_JSDELIVR_DATA_HOST)
-    if via_api or url[:host_len].lower() != _JSDELIVR_DATA_HOST:
+    if via_api:
         return False
-    path = re.split(r"[?#]", url[host_len:], maxsplit=1)[0]
-    return "%2e" not in path.lower() and _JSDELIVR_PINNED_PATH.fullmatch(path) is not None
+    for host in hosts:
+        origin = f"https://{host}/"
+        if url[: len(origin)].lower() == origin:
+            path = re.split(r"[?#]", url[len(origin) - 1:], maxsplit=1)[0]
+            return "%2e" not in path.lower() and _PINNED_DATA_PATH.fullmatch(path) is not None
+    return False
+
+
+def _data_file_hint(page: PagePolicy) -> str | None:
+    """Where a page may fetch a data file from, or None when from nowhere."""
+    if not page.connect_hosts:
+        return None
+    return " or ".join(f"https://{host}/npm/<package>@<exact version>/..." for host in page.connect_hosts)
 
 
 def normalise_api_path(path: str) -> str:
@@ -164,13 +203,10 @@ _LINK_REL = re.compile(
 # not fetched at all, so a root-relative `href` on them breaks nothing.
 _LOADING_LINK_RELS = frozenset({"stylesheet", "preload", "modulepreload", "prefetch"})
 # A `fetch()` or `new EventSource()` whose first argument is a string literal
-# from the root, i.e. not wrapped in `api()`. The global is caught bare or as
-# `window.`/`self.`/`globalThis.`; `cache.fetch(` is some object's own method
-# and `prefetch(` another name. `(?=[wsgfE])` holds the first letters, so the
-# engine skips to candidates; `re.S` for multi-line template literals.
+# from the root, i.e. not wrapped in `api()`; `re.S` for multi-line template
+# literals.
 _ROOT_RELATIVE_CALL = re.compile(
-    r"""(?=[wsgfE])(?<![\w$.])(?:(?:window|self|globalThis)\.)?"""
-    r"""(?P<name>fetch|EventSource)\s*\(\s*(?P<quote>['"`])(?P<value>/(?![/\\]).*?)(?P=quote)""",
+    _CALL_HEAD + r"""(?P<quote>['"`])(?P<value>/(?![/\\]).*?)(?P=quote)""",
     re.S,
 )
 # The page gets one retry, so the message names enough paths for a page full
@@ -191,12 +227,6 @@ _HINT_API_CALL = (
     "new EventSource(api('/api/stream'))."
 )
 _HINT_EMBED = "Embed the data in the page instead of fetching it."
-# The one host the app preview's content security policy lets a page load a
-# script from (cowork's web shell, `script-src`). Its `style-src` and
-# `img-src` name no host a page can use, so an external stylesheet or image
-# never loads there at all. Matched by host, not by library name, so a
-# library from another CDN is flagged whatever it is called.
-_PREVIEW_SCRIPT_HOST = "cdn.jsdelivr.net"
 _SCRIPT_TAG = re.compile(r"<script\b[^>]*>", re.I)
 _IMG_TAG = re.compile(r"<img\b[^>]*>", re.I)
 _SRC_ATTR = re.compile(r"""(?<![\w-])src\s*=\s*(?:['"](?P<quoted>[^'"]*)['"]|(?P<bare>[^\s'"<>]+))""", re.I)
@@ -221,10 +251,12 @@ _EXEMPT_MEDIA_HEADER = re.compile(
 )
 # Since Tailwind v4, `cdn.jsdelivr.net/npm/tailwindcss` has no browser bundle
 # (returns non-JS / ORB-blocked); the browser build is `@tailwindcss/browser`.
-_TAILWIND_V4_CDN = re.compile(
-    r"^(?:https?:)?//cdn\.jsdelivr\.net/npm/tailwindcss(?:@(?:latest|[\^~]?4(?:[.-][^/?#]*)?))?(?:/[^?#]*)?(?:[?#].*)?$",
-    re.I,
-)
+@functools.cache
+def _tailwind_v4_cdn(host: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"^(?:https?:)?//{re.escape(host)}/npm/tailwindcss(?:@(?:latest|[\^~]?4(?:[.-][^/?#]*)?))?(?:/[^?#]*)?(?:[?#].*)?$",
+        re.I,
+    )
 
 
 def _strip_html_comments_linear(html: str) -> str:
@@ -277,6 +309,35 @@ def _shown_value(value: str) -> str:
     return f"'{value}'"
 
 
+def _absolute_call_detail(html: str, *, is_fullstack: bool, page: PagePolicy) -> str | None:
+    """The rest of rule 4's message after its fixed head, or None when no
+    call has a disallowed absolute URL: every such call in page order without
+    repeats, so the one retry can fix them all, then the hint."""
+    found = list(dict.fromkeys(
+        (m["name"], bool(m["api"]), m["url"])
+        for m in _ABSOLUTE_CALL.finditer(html)
+        if not _host_is_interpolated(m["url"])
+        and not _fetch_allowed_absolute(bool(m["api"]), m["url"], page.connect_hosts)
+    ))
+    if not found:
+        return None
+    listed = ", ".join(
+        f"{name}(api({_shown_value(url)}))" if via_api else f"{name}({_shown_value(url)})"
+        for name, via_api, url in found[:_ROOT_RELATIVE_SHOWN]
+    )
+    if len(found) > _ROOT_RELATIVE_SHOWN:
+        listed += f" and {len(found) - _ROOT_RELATIVE_SHOWN} more"
+    data_file = _data_file_hint(page)
+    if is_fullstack:
+        hint = "Call the backend with a path through api(), e.g. api('/api/items'), not a full URL"
+        hint += f"; a data file may come only from {data_file}." if data_file else "."
+    elif data_file:
+        hint = f"A data file may come only from {data_file}; embed other data in the page."
+    else:
+        hint = "Embed the data in the page."
+    return f"{listed}. {hint}"
+
+
 def _loads_nothing(tag: str) -> bool:
     """A `<link>` with no relation in `_LOADING_LINK_RELS`."""
     if not _LINK_TAG.match(tag):
@@ -300,17 +361,41 @@ def _external_host(url: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
-def _resources_the_preview_blocks(html: str) -> list[str]:
-    """External scripts from a host other than `_PREVIEW_SCRIPT_HOST`, and
-    every external stylesheet and image, in page order without repeats."""
+# A URL in CSS: an `@import`, or a `url(...)` such as a `@font-face` source.
+_CSS_URL = re.compile(
+    r"""@import\s+(?:url\(\s*)?['"]?(?P<imported>[^'")\s;]+)|url\(\s*['"]?(?P<url>(?:https?:)?//[^'")\s]+)""", re.I
+)
+
+
+def _unlisted_fonts(html: str) -> list[str]:
+    """Font stylesheets and files the page loads from outside the verified
+    list (`web_fonts`), in page order without repeats."""
+    found: list[str] = []
+    for tag in _LINK_TAG.finditer(html):
+        body = _TAG_BODY.match(html, tag.start())
+        href = _attr_value(_HREF_ATTR, body.group() if body else "")
+        if href and is_font_url(href) and not is_web_font_stylesheet(href):
+            found.append(href)
+    for m in _CSS_URL.finditer(html):
+        url = m["imported"] or m["url"]
+        if is_font_url(url) and not is_web_font_stylesheet(url):
+            found.append(url)
+    return list(dict.fromkeys(found))
+
+
+def _resources_the_preview_blocks(html: str, page: PagePolicy) -> list[str]:
+    """External scripts, stylesheets and images from a host the policy does
+    not allow for their type, in page order without repeats; a listed web
+    font's stylesheet is allowed on any page. Matched by host, not by library
+    name, so a library from another CDN is flagged whatever it is called."""
     found: list[tuple[int, str]] = []
     for tag in _SCRIPT_TAG.finditer(html):
         src = _attr_value(_SRC_ATTR, tag.group())
         host = _external_host(src) if src else None
-        if host is not None and host != _PREVIEW_SCRIPT_HOST:
+        if host is not None and host not in page.script_hosts:
             found.append((tag.start(), src))
     for m in _MODULE_IMPORT.finditer(html):
-        if _external_host(m["url"]) != _PREVIEW_SCRIPT_HOST:
+        if _external_host(m["url"]) not in page.script_hosts:
             found.append((m.start(), m["url"]))
     for tag in _LINK_TAG.finditer(html):
         body = _TAG_BODY.match(html, tag.start())
@@ -318,19 +403,22 @@ def _resources_the_preview_blocks(html: str) -> list[str]:
         rel = _LINK_REL.search(text)
         rels = (rel["quoted"] or rel["bare"] or "").lower().split() if rel else []
         href = _attr_value(_HREF_ATTR, text)
-        if "stylesheet" in rels and href and _external_host(href) is not None:
+        host = _external_host(href) if href else None
+        if (
+            "stylesheet" in rels
+            and host is not None
+            and host not in page.style_hosts
+            and not is_web_font_stylesheet(href)
+        ):
             found.append((tag.start(), href))
     for tag in _IMG_TAG.finditer(html):
         src = _attr_value(_SRC_ATTR, tag.group())
-        if src and _external_host(src) is not None:
+        host = _external_host(src) if src else None
+        if host is not None and host not in page.img_hosts:
             found.append((tag.start(), src))
     return list(dict.fromkeys(url for _, url in sorted(found)))
 
 
-# The one host a live app's content security policy (the edge's
-# `script-src` and `style-src`) lets a page load a script or stylesheet
-# from, over https only. Its `img-src` and `font-src` name no host.
-_LIVE_APP_SCRIPT_HOST = "cdn.jsdelivr.net"
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 # `<script type="importmap">`: the addresses its `imports` and `scopes` map
 # modules to load under `script-src` too.
@@ -344,16 +432,16 @@ _LIVE_APP_MODULE_IMPORT = re.compile(
 )
 
 
-def _from_live_app_script_host(url: str) -> bool:
-    """An https URL on `_LIVE_APP_SCRIPT_HOST` at its default port: what a
-    live app's policy loads. A protocol-relative `//cdn.jsdelivr.net` URL
-    isn't, since the app is served over http and it would load over http."""
+def _from_live_app_host(url: str, hosts: tuple[str, ...]) -> bool:
+    """An https URL on one of `hosts` at its default port: what a live app's
+    policy loads. A protocol-relative `//cdn.jsdelivr.net` URL isn't, since
+    the app is served over http and it would load over http."""
     parts = urlsplit(url.strip())
     try:
         port = parts.port
     except ValueError:
         return False
-    return parts.scheme.lower() == "https" and parts.hostname == _LIVE_APP_SCRIPT_HOST and port in (None, 443)
+    return parts.scheme.lower() == "https" and parts.hostname in hosts and port in (None, 443)
 
 
 def _import_map_urls(html: str) -> list[tuple[int, str]]:
@@ -375,30 +463,30 @@ def _import_map_urls(html: str) -> list[tuple[int, str]]:
     return found
 
 
-def _scripts_a_live_app_blocks(html: str) -> list[str]:
+def _scripts_a_live_app_blocks(html: str, page: PagePolicy) -> list[str]:
     """External scripts a live app's policy blocks: a `<script src>`, a
-    module import or an import map's address that isn't an https URL on
-    `_LIVE_APP_SCRIPT_HOST`, in page order without repeats. Commented-out
-    markup loads nothing, so it is left out."""
+    module import or an import map's address that isn't an https URL on a
+    script host, in page order without repeats. Commented-out markup loads
+    nothing, so it is left out."""
     html = _HTML_COMMENT.sub("", html)
     found: list[tuple[int, str]] = []
     for tag in _SCRIPT_TAG.finditer(html):
         src = _attr_value(_SRC_ATTR, tag.group())
-        if src and _external_host(src) is not None and not _from_live_app_script_host(src):
+        if src and _external_host(src) is not None and not _from_live_app_host(src, page.script_hosts):
             found.append((tag.start(), src))
     for m in _LIVE_APP_MODULE_IMPORT.finditer(html):
-        if not _from_live_app_script_host(m["url"]):
+        if not _from_live_app_host(m["url"], page.script_hosts):
             found.append((m.start(), m["url"]))
     for start, url in _import_map_urls(html):
-        if _external_host(url) is not None and not _from_live_app_script_host(url):
+        if _external_host(url) is not None and not _from_live_app_host(url, page.script_hosts):
             found.append((start, url))
     return list(dict.fromkeys(url for _, url in sorted(found)))
 
 
-def _resources_a_live_app_blocks(html: str) -> list[str]:
-    """Every external stylesheet not on `_LIVE_APP_SCRIPT_HOST` over https,
-    and every external image, in page order without repeats: what a live
-    app's policy blocks besides scripts."""
+def _resources_a_live_app_blocks(html: str, page: PagePolicy) -> list[str]:
+    """Every external stylesheet or image not over https on a host the policy
+    allows for its type, in page order without repeats: what a live app's
+    policy blocks besides scripts."""
     html = _HTML_COMMENT.sub("", html)
     found: list[tuple[int, str]] = []
     for tag in _LINK_TAG.finditer(html):
@@ -407,13 +495,26 @@ def _resources_a_live_app_blocks(html: str) -> list[str]:
         rel = _LINK_REL.search(text)
         rels = (rel["quoted"] or rel["bare"] or "").lower().split() if rel else []
         href = _attr_value(_HREF_ATTR, text)
-        if "stylesheet" in rels and href and _external_host(href) is not None and not _from_live_app_script_host(href):
+        if "stylesheet" in rels and href and _external_host(href) is not None and not _from_live_app_host(href, page.style_hosts):
             found.append((tag.start(), href))
     for tag in _IMG_TAG.finditer(html):
         src = _attr_value(_SRC_ATTR, tag.group())
-        if src and _external_host(src) is not None:
+        if src and _external_host(src) is not None and not _from_live_app_host(src, page.img_hosts):
             found.append((tag.start(), src))
     return list(dict.fromkeys(url for _, url in sorted(found)))
+
+
+def _styles_and_images(page: PagePolicy) -> str:
+    """What the policy lets a page load besides scripts, as prose."""
+    styles = f"stylesheets only from {host_urls(page.style_hosts)}" if page.style_hosts else "no external stylesheet"
+    images = f"images only from {host_urls(page.img_hosts)}" if page.img_hosts else "no external image"
+    return f"{styles} and {images}"
+
+
+def _fix_styles_and_images(page: PagePolicy) -> str:
+    other_styles = "other " if page.style_hosts else ""
+    other_images = "other " if page.img_hosts else ""
+    return f"put {other_styles}styles in a <style> block and embed {other_images}images as data: URIs"
 
 
 def _root_relative_detail(html: str, *, is_fullstack: bool) -> str | None:
@@ -460,9 +561,29 @@ def _root_relative_detail(html: str, *, is_fullstack: bool) -> str | None:
     )
 
 
+# A deck's stage scaled by the window's width and height (ENG-5126): one
+# scaled by a single axis ran past the right edge.
+_READS_WIDTH = re.compile(r"\b(?:innerWidth|clientWidth|\d*vw)\b")
+_READS_HEIGHT = re.compile(r"\b(?:innerHeight|clientHeight|\d*vh)\b")
+
+
+def _fits_both_ways(html: str) -> bool:
+    # The host's fit script does it (ENG-5521) for a page that marks its
+    # stage. The script alone, with nothing marked, may find nothing to fit,
+    # and its own text reads both axes, so it is never taken as the page's
+    # own fit code: an unmarked page must still scale both ways itself.
+    from anton.core.artifacts.deck_fit import has_deck_fit, has_deck_stage, strip_deck_fit
+
+    if has_deck_fit(html) and has_deck_stage(html):
+        return True
+    own = strip_deck_fit(html)
+    return "scale(" in own and bool(_READS_WIDTH.search(own)) and bool(_READS_HEIGHT.search(own))
+
+
 def verify_frontend(
     html: str, *, is_fullstack: bool, api_paths: set[str] | None = None, live_app: bool = False,
-    geography: GeographyRequirement | None = None,
+    geography: GeographyRequirement | None = None, presentation: bool = False,
+    policy: PreviewPolicy = DEFAULT,
 ) -> VerifyResult:
     """Static checks of the page. `api_paths` (from `contract_paths`) is the
     set of normalised `openapi.json` paths a fullstack page may call; None
@@ -484,13 +605,25 @@ def verify_frontend(
     if not re.search(r"""<meta[^>]+name=['"]viewport['"]""", html, re.I):
         errors.append('Missing <meta name="viewport" content="width=device-width, initial-scale=1.0">.')
 
+    # 2b. A deck's slides fit the window both ways.
+    if presentation and not _fits_both_ways(html):
+        errors.append(
+            "A slide must fit the window's width and height: no element is marked "
+            "data-deck-stage. Build every slide inside ONE element with width: 1920px; "
+            "height: 1080px and the attribute data-deck-stage; the host's script scales "
+            "and centres that element to the window."
+        )
+
     # 3. api-base meta (fullstack only).
     if is_fullstack and not re.search(r"""<meta[^>]+name=['"]api-base['"]""", html, re.I):
         errors.append('Missing <meta name="api-base" content=""> (required for fullstack frontends).')
 
-    # 4. No absolute URLs in fetch() calls. Only fetch() — a hardcoded host in
-    #    a data call breaks the artifact the moment it is published, because the
-    #    backend it names is the local one.
+    # 4. No absolute URLs in fetch() or new EventSource() calls, in a quoted
+    #    or a template literal. Only these calls — a hardcoded host in a data
+    #    call breaks the artifact the moment it is published: the backend it
+    #    names is the local one, and the artifact hosts' connect-src blocks
+    #    any other host. A template literal that builds the host is skipped:
+    #    it cannot be checked from the text.
     #
     #    Absolute URLs in `href`/`src` are NOT checked at all — not an error and
     #    not a warning. The rule used to cover them and produced two live
@@ -503,26 +636,21 @@ def verify_frontend(
     #    A check that a correct artifact fails and an incorrect one passes is
     #    worse than no check.
     #
-    #    A data file of an exact-version npm package on jsDelivr is the
-    #    one absolute URL allowed: the artifact hosts let a page reach it.
-    for m in _ABSOLUTE_FETCH.finditer(html):
-        if _fetch_allowed_absolute(bool(m.group(1)), m.group(2)):
-            continue
-        if is_fullstack:
-            hint = (
-                f"Call the backend through api(); a data file may come only from "
-                f"{_JSDELIVR_PINNED_HINT}."
-            )
-        else:
-            hint = (
-                f"A data file may come only from "
-                f"{_JSDELIVR_PINNED_HINT}; embed other data in the page."
-            )
+    #    A data file of an exact-version npm package on a policy data host is
+    #    the one absolute URL allowed: the artifact hosts let a page reach it.
+    page = policy.page(live_app=live_app)
+    absolute = _absolute_call_detail(html, is_fullstack=is_fullstack, page=page)
+    if absolute:
+        errors.append(f"Absolute URL is not allowed in fetch() or new EventSource(): {absolute}")
+
+    # 4b. No data service called from the browser (ENG-5126): a page that did
+    #     showed nothing in the preview and once published.
+    hit = data_service_in_page(html, allowed_hosts=page.connect_hosts)
+    if hit:
         errors.append(
-            f"Absolute URL is not allowed in fetch(): ...{html[m.start():m.start()+60]!r}. "
-            f"{hint}"
+            f"A data service is called from the browser: {hit[:80]!r}. The preview and a "
+            f"published page reach {no_host_but(page.connect_hosts)}: gather the data into the page."
         )
-        break
 
     # 4a. No root-relative path in a `src`/`href` value or a literal `fetch()`
     #     / `new EventSource()` target. The page is served under a path prefix
@@ -584,10 +712,10 @@ def verify_frontend(
         html_no_comments = _strip_html_comments_linear(html)
         for tag in _SCRIPT_TAG.finditer(html_no_comments):
             src = _attr_value(_SRC_ATTR, tag.group())
-            if src and _TAILWIND_V4_CDN.match(src.strip()):
+            if src and _tailwind_v4_cdn(page.script_hosts[0]).match(src.strip()):
                 errors.append(
                     f"Tailwind v4 script {_shown_value(src)} has no browser build; "
-                    "load https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4 instead (or use inline CSS)."
+                    f"load {page.library_base}@tailwindcss/browser@4 instead (or use inline CSS)."
                 )
                 break
 
@@ -606,19 +734,31 @@ def verify_frontend(
             break
 
     # A live app's page opens at its own address, whose content security
-    # policy loads scripts only from https://cdn.jsdelivr.net: any other
-    # script never runs there, so the page fails rather than warns.
+    # policy loads scripts only from its script hosts: any other script never
+    # runs there, so the page fails rather than warns.
     if live_app:
-        blocked_scripts = _scripts_a_live_app_blocks(html)
+        blocked_scripts = _scripts_a_live_app_blocks(html, page)
         if blocked_scripts:
             listed = ", ".join(_shown_value(url) for url in blocked_scripts[:_EXTERNAL_SHOWN])
             if len(blocked_scripts) > _EXTERNAL_SHOWN:
                 listed += f" and {len(blocked_scripts) - _EXTERNAL_SHOWN} more"
             errors.append(
                 f"Script from a host a live app does not load: {listed}. A live app loads scripts "
-                "only from https://cdn.jsdelivr.net/npm/, so load each library from there at the "
+                f"only from {host_urls(page.script_hosts)}, so load each library from there at the "
                 "version these rules name, or write the code into the page."
             )
+
+    # A font from anywhere but the verified list: an unpinned or unhashed file
+    # could change under the page, and the hosts allow only these.
+    fonts = _unlisted_fonts(html)
+    if fonts:
+        listed = ", ".join(_shown_value(url) for url in fonts[:_EXTERNAL_SHOWN])
+        if len(fonts) > _EXTERNAL_SHOWN:
+            listed += f" and {len(fonts) - _EXTERNAL_SHOWN} more"
+        errors.append(
+            f"Font not in the verified list: {listed}. Load only the `<link>` tags the STYLE section "
+            "lists, copied whole with their `integrity`, or use system font stacks."
+        )
 
     # ── Warnings (advisory) ────────────────────────────────────────────────
     # Block-level containers without any stable id — weak anchors for the
@@ -630,29 +770,35 @@ def verify_frontend(
     # Advisory, as for the preview: the page still works without it. Its
     # scripts are the error above.
     if live_app:
-        blocked = _resources_a_live_app_blocks(html)
+        blocked = _resources_a_live_app_blocks(html, page)
         if blocked:
             listed = ", ".join(_shown_value(url) for url in blocked[:_EXTERNAL_SHOWN])
             if len(blocked) > _EXTERNAL_SHOWN:
                 listed += f" and {len(blocked) - _EXTERNAL_SHOWN} more"
             warnings.append(
                 f"External resource a live app does not load: {listed}. A live app loads "
-                "stylesheets only from https://cdn.jsdelivr.net/npm/ and no external image: "
-                "put other styles in a <style> block and embed images as data: URIs."
+                f"{_styles_and_images(page)}: {_fix_styles_and_images(page)}."
             )
         return VerifyResult(errors=errors, warnings=warnings)
     # A script, stylesheet or image the app preview's content security policy
     # blocks. Advisory: the page works opened from disk or on the desktop,
     # and the browser check reports what the preview really blocks.
-    blocked = _resources_the_preview_blocks(html)
+    blocked = _resources_the_preview_blocks(html, page)
     if blocked:
         listed = ", ".join(_shown_value(url) for url in blocked[:_EXTERNAL_SHOWN])
         if len(blocked) > _EXTERNAL_SHOWN:
             listed += f" and {len(blocked) - _EXTERNAL_SHOWN} more"
+        # A listed web font's stylesheet passes the check under any policy, so
+        # the message says so: else the model drops fonts it was told to use.
+        styles = (
+            f"stylesheets only from {host_urls(page.style_hosts)} or a listed web font's"
+            if page.style_hosts else "no external stylesheet but a listed web font's"
+        )
+        images = f"images only from {host_urls(page.img_hosts)}" if page.img_hosts else "no external image"
+        loads = f"{styles}, and {images}"
         warnings.append(
             f"External resource the app preview does not load: {listed}. The preview loads "
-            "scripts only from https://cdn.jsdelivr.net/npm/ and no external stylesheet or "
-            "image: put styles in a <style> block and embed images as data: URIs."
+            f"scripts only from {host_urls(page.script_hosts)}, {loads}: {_fix_styles_and_images(page)}."
         )
 
     return VerifyResult(errors=errors, warnings=warnings)
@@ -822,7 +968,13 @@ def check_inline_js_syntax(html: str, *, timeout_s: float = 3.0, cell_sandbox: C
 
 
 def verify_frontend_live(
-    entry: Path, *, cell_sandbox: CellSandbox | None, screenshot: bool = True, previous_html: str | None = None
+    entry: Path,
+    *,
+    cell_sandbox: CellSandbox | None,
+    screenshot: bool = True,
+    previous_html: str | None = None,
+    read_policy: ReadPolicy | None = None,
+    policy: PreviewPolicy = DEFAULT,
 ) -> BrowserCheck:
     """Load the written page once in a browser.
 
@@ -839,8 +991,8 @@ def verify_frontend_live(
     page the way the app preview does, sandbox policy or not: the browser
     runs in its own container and only the page's text leaves this process.
     Otherwise the local Electron browser loads it (`html_lint`), which a
-    sandbox policy refuses. `screenshot=False` asks the service for no
-    screenshot. `previous_html`, the page as the turn found it, asks the
+    shared-server policy refuses. Desktop checks serve allowed files over
+    HTTP. `screenshot=False` asks the service for no screenshot. `previous_html`, the page as the turn found it, asks the
     render-check service to compare the two; a loaded page's `comparison`
     carries the answer. The local browser compares nothing. A loaded page's
     `coverage` names the views the browser measured: the service's, with the
@@ -863,9 +1015,12 @@ def verify_frontend_live(
     `lint_html`: Electron's `loadFile` reads a relative path against its own
     app directory, not the cwd.
     """
+    hosts = policy.static.hosts
+    read = read_policy if read_policy is not None else cell_sandbox
     if render_check.configured_url() is not None:
         outcome = render_check.check_file(
-            entry.resolve(), cell_sandbox=cell_sandbox, screenshot=screenshot, previous_html=previous_html
+            entry.resolve(), cell_sandbox=read,
+            screenshot=screenshot, previous_html=previous_html,
         )
         if outcome.status == "unverified":
             found = render_check.unverified_findings(outcome)
@@ -878,12 +1033,12 @@ def verify_frontend_live(
             status="passed" if verdict.ok else "failed", verdict=verdict, screenshot=outcome.screenshot,
             coverage=outcome.coverage, views=tuple(outcome.views), comparison=outcome.comparison,
         )
-    findings = lint_html(entry.resolve(), cell_sandbox=cell_sandbox)
+    findings = lint_html(entry.absolute(), cell_sandbox=read, hosts=hosts)
     if findings is None:
         return BrowserCheck(
             status="unverified", reason=browser_check_skip_reason(sandboxed=cell_sandbox is not None)
         )
-    verdict = _browser_verdict(findings, served=False)
+    verdict = _browser_verdict(findings, served=False, hosts=hosts)
     # The local browser presses nothing: it saw the page as it opens.
     return BrowserCheck(
         status="passed" if verdict.ok else "failed", verdict=verdict, coverage=render_check.view_coverage()
@@ -947,6 +1102,10 @@ def _render_verdict(findings: list[RenderFinding]) -> VerifyResult:
             errors.append(
                 f"Loaded in a headless browser, the page is wider than the screen: {detail} ({where})"
             )
+        elif kind == "overlap":
+            errors.append(
+                f"Loaded in a headless browser, text was drawn over other text: {detail} ({where})"
+            )
         elif kind == "loading_label":
             errors.append(
                 "Loaded in a headless browser, a loading message still showed over a view that had "
@@ -962,7 +1121,7 @@ def _render_verdict(findings: list[RenderFinding]) -> VerifyResult:
     return VerifyResult(errors=errors)
 
 
-def verify_app_live(url: str, *, cell_sandbox: CellSandbox | None) -> VerifyResult | None:
+def verify_app_live(url: str, *, cell_sandbox: ReadPolicy | None) -> VerifyResult | None:
     """Load the fullstack page from its running backend in a headless browser.
 
     The counterpart of `verify_frontend_live` for `static/index.html`: served
@@ -979,7 +1138,11 @@ def verify_app_live(url: str, *, cell_sandbox: CellSandbox | None) -> VerifyResu
     return _browser_verdict(findings, served=True)
 
 
-def _browser_verdict(findings, *, served: bool) -> VerifyResult:
+def _reach(hosts: tuple[str, ...]) -> str:
+    return "no host but " + " or ".join(f"https://{h}" for h in hosts) if hosts else "no other host"
+
+
+def _browser_verdict(findings, *, served: bool, hosts: tuple[str, ...] = DEFAULT.static.hosts) -> VerifyResult:
     """Browser findings as verifier errors and warnings.
 
     Every literal below is a `.append(...)` on purpose: the contract lock
@@ -1005,6 +1168,16 @@ def _browser_verdict(findings, *, served: bool) -> VerifyResult:
             errors.append(
                 "Loaded in a headless browser, the page requested a local file that "
                 f"does not exist: {f.detail}"
+            )
+        elif f.kind == "blocked_request":
+            # The local browser loads a page the way the preview does, held to the policy's hosts.
+            errors.append(
+                "Loaded in a headless browser, the page broke the app preview's content "
+                f"security policy (it reaches {_reach(hosts)}): {f.detail}"
+            )
+        elif f.kind == "overlap":
+            errors.append(
+                f"Loaded in a headless browser, text was drawn over other text: {f.detail}"
             )
         elif f.kind == "empty_page":
             # A warning, not an error: the runner calls this a heuristic. A
@@ -1416,18 +1589,22 @@ async def _spawn_check(
     argv: list[str],
     cwd: Path,
     env: dict[str, str] | None,
+    seatbelt: SeatbeltSandbox | None = None,
 ) -> _Check:
     """Start one verifier check, through the sandbox launcher when the pool has a policy.
 
-    With no policy the call is the verifier's original one: no `env` keyword
-    when `env` is None, so the child inherits the server's environment.
+    With no policy the child gets `env` as given; None means the server's own.
+    Under the desktop's Seatbelt sandbox it starts through `sandbox-exec`.
     """
     if policy is None:
+        if seatbelt is not None:
+            seatbelt.prepare()
+            argv, env = seatbelt.wrap(argv), seatbelt.child_env(env if env is not None else os.environ)
         return _Check(await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            **({} if env is None else {"env": env}),
+            env=env,
         ))
     launch = policy.launch(argv, env=policy.child_env(env or {}))
     try:
@@ -1479,7 +1656,12 @@ def _sandboxed_check_env(ds_env: dict[str, str] | None) -> dict[str, str]:
 
 
 async def _check_backend_syntax(
-    venv_python: str, artifact_path: Path, *, policy: CellSandbox | None = None
+    venv_python: str,
+    artifact_path: Path,
+    *,
+    policy: CellSandbox | None = None,
+    inherit_server_env: bool = False,
+    seatbelt: SeatbeltSandbox | None = None,
 ) -> str | None:
     """Compile `backend.py` with the backend's own interpreter.
 
@@ -1489,12 +1671,21 @@ async def _check_backend_syntax(
     the stdlib module; `-B` disables bytecode writes regardless of env. `-I`
     also drops an inherited `PYTHONUTF8`, so `-X utf8` keeps stderr in UTF-8,
     which is how it is decoded here.
+
+    The venv's Python still reads its site-packages' `.pth` files, which
+    agent code can write, so with no policy the check gets the allowlist,
+    unless the host keeps the server's environment (`inherit_server_env`).
     """
+    if policy is not None or inherit_server_env:
+        env = None
+    else:
+        env = agent_env(dict(os.environ), ds_env={}, host_basics=True)
     check = await _spawn_check(
         policy=policy,
         argv=[venv_python, "-I", "-B", "-X", "utf8", "-c", _SYNTAX_CHECK_SCRIPT],
         cwd=artifact_path,
-        env=None,
+        env=env,
+        seatbelt=seatbelt,
     )
     finished = await _finish_check(check, timeout=_COMPILE_TIMEOUT if policy is not None else None)
     if finished is None:
@@ -1549,18 +1740,19 @@ async def verify_backend(
     installed, since its app slot installs nothing: a requirement the
     slot lacks fails the check instead, before any launch card.
     """
-    backend_py = artifact_path / "backend.py"
-    if not backend_py.is_file():
-        return VerifyResult(errors=["backend.py was not written."]), []
-    source = backend_py.read_text(encoding="utf-8")
-    req_text = ""
-    req_path = artifact_path / "requirements.txt"
-    if req_path.is_file():
-        req_text = req_path.read_text(encoding="utf-8")
-    state_manifest: str | None = None
-    manifest_path = artifact_path / "state_manifest.json"
-    if manifest_path.is_file():
-        state_manifest = manifest_path.read_text(encoding="utf-8")
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
+    # Under a read policy these are read as the sandbox would, so a link agent
+    # code planted at one of them can't bring a denied file's lines into the
+    # verifier's errors.
+    try:
+        source = read_artifact_text(artifact_path, "backend.py", scratchpad_pool)
+        if source is None:
+            return VerifyResult(errors=["backend.py was not written."]), []
+        req_text = read_artifact_text(artifact_path, "requirements.txt", scratchpad_pool) or ""
+        state_manifest = read_artifact_text(artifact_path, "state_manifest.json", scratchpad_pool)
+    except OSError as exc:
+        return VerifyResult(errors=[f"A backend file could not be read: {exc}"]), []
 
     # Provision venv and install deps. The launcher's parser, so the verifier
     # installs exactly what the real launch will: `anton_state` is skipped
@@ -1591,7 +1783,10 @@ async def verify_backend(
     policy = cell_sandbox_of(scratchpad_pool)
 
     try:
-        compile_error = await _check_backend_syntax(venv_python, artifact_path, policy=policy)
+        compile_error = await _check_backend_syntax(
+            venv_python, artifact_path, policy=policy, inherit_server_env=inherits_server_env(pad),
+            seatbelt=seatbelt_of(scratchpad_pool),
+        )
     except asyncio.TimeoutError:
         return VerifyResult(errors=[f"backend.py compile timed out after {_COMPILE_TIMEOUT:.0f}s."]), \
             _ds_keys(source)
@@ -1609,7 +1804,12 @@ async def verify_backend(
         policy=policy,
         argv=[venv_python, "-B", "-c", _INTROSPECT_SCRIPT],
         cwd=artifact_path,
-        env=build_backend_env(None, ds_env) if policy is None else _sandboxed_check_env(ds_env),
+        env=(
+            build_backend_env(None, ds_env, inherit_server_env=inherits_server_env(pad))
+            if policy is None
+            else _sandboxed_check_env(ds_env)
+        ),
+        seatbelt=seatbelt_of(scratchpad_pool),
     )
     finished = await _finish_check(check, timeout=import_timeout)
     if finished is None:

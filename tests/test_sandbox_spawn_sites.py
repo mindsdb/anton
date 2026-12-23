@@ -511,6 +511,7 @@ async def test_the_cell_runs_the_installed_boot_script_through_the_launcher(
         "stdin": asyncio.subprocess.PIPE,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
+        "limit": local._PAD_LINE_MAX,
         "env": _LAUNCHER_ENV,
         "cwd": str(project),
         "start_new_session": sys.platform != "win32",
@@ -621,7 +622,7 @@ async def test_installs_run_pip_through_the_launcher_and_never_uv(project, polic
     monkeypatch.setattr(local.asyncio, "create_subprocess_exec", capture)
     assert await pad.install_packages(["pandas"]) == "installed"
     args, kwargs = seen["args"], seen["kwargs"]
-    assert _launcher_argv(args, kwargs) == [pad._venv_python, "-m", "pip", "install", "--no-input", "pandas"]
+    assert _launcher_argv(args, kwargs) == [pad._venv_python, "-m", "pip", "install", "--no-input", "--client-cert", "", "pandas"]
     assert kwargs == {
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.STDOUT,
@@ -703,8 +704,9 @@ async def test_both_verifier_checks_run_through_the_launcher(tmp_path, project, 
     assert not any(k.startswith("DS_") for k in compile_payload["env"])
 
 
-async def test_the_compile_check_has_a_timeout_under_the_sandbox(tmp_path, policy, monkeypatch):
-    artifact = tmp_path / "artifact"
+async def test_the_compile_check_has_a_timeout_under_the_sandbox(tmp_path, project, policy, monkeypatch):
+    # In the project, where the policy lets the host read the artifact.
+    artifact = project / "artifact"
     artifact.mkdir()
     (artifact / "backend.py").write_text("app = None\n", encoding="utf-8")
     killed: list[bool] = []
@@ -791,8 +793,9 @@ async def test_the_launch_backend_tool_relays_the_refusal(tmp_path, policy, monk
     folder = tmp_path / "artifacts" / "app"
     folder.mkdir(parents=True)
     store = SimpleNamespace(
-        open=lambda slug: SimpleNamespace(datasources=[]),
+        open=lambda slug: SimpleNamespace(datasources=[], port=None, slug=slug, name=slug),
         folder_for=lambda slug: folder,
+        is_read_only=lambda slug: False,
     )
     monkeypatch.setattr(tool_handlers, "resolve_artifact_store", lambda session: store)
     session = SimpleNamespace(_scratchpads=_Pool("/venv/bin/python", policy), _data_vault=None)
@@ -890,6 +893,12 @@ class _Store:
     def __init__(self, root: Path) -> None:
         self.root = root
 
+    def folder_for(self, slug: str) -> Path:
+        return self.root / slug
+
+    def iter_folders(self):
+        return ((child.name, child) for child in self.root.iterdir() if child.is_dir())
+
     def read_metadata(self, slug: str) -> None:
         return None
 
@@ -920,7 +929,7 @@ def test_browser_and_office_lints_are_skipped_and_say_so(tmp_path, policy, monke
     before |= _artifact(store.root, "deck", "deck.pptx", b"not a zip")
 
     messages = tool_handlers.lint_changed_artifact_files(store, before, cell_sandbox=policy).messages
-    assert f"page/page.html — {tool_handlers._SANDBOX_BROWSER_SKIP}" in messages
+    assert f"page/page.html — {tool_handlers._NO_PAGE_CHECK}" in messages
     # The in-process structural lint still runs and reports the broken deck.
     assert any(m.startswith("deck/deck.pptx — ") and "LibreOffice" not in m for m in messages)
 
@@ -934,8 +943,8 @@ def test_a_page_the_sandbox_cannot_load_says_so_even_with_no_browser_installed(t
     store = _Store(tmp_path / "artifacts")
     before = _artifact(store.root, "page", "page.html", b"<html></html>")
     lint = tool_handlers.lint_changed_artifact_files(store, before, cell_sandbox=policy)
-    assert lint.messages == [f"page/page.html — {tool_handlers._SANDBOX_BROWSER_SKIP}"]
-    assert tool_handlers._SANDBOX_BROWSER_SKIP.startswith("not checked in a browser: ")
+    assert lint.messages == [f"page/page.html — {tool_handlers._NO_PAGE_CHECK}"]
+    assert tool_handlers._NO_PAGE_CHECK.startswith("not checked in a browser: ")
     assert lint.page_checks == {("page", "page.html"): "unverified"}
 
 
@@ -1130,3 +1139,12 @@ def test_a_venv_folder_that_resolves_outside_the_venvs_is_never_deleted(project,
     with pytest.raises(ValueError, match="outside"):
         pad._ensure_venv()
     assert _unchanged(victim)
+
+
+def test_a_pip_config_reader_that_fails_leaves_the_install_unrouted(monkeypatch):
+    runtime = object.__new__(local.LocalScratchpadRuntime)
+    runtime._venv_dir = "unused"
+    monkeypatch.setattr(runtime, "_unsandboxed_check_env", lambda: {})
+    for script in ("raise SystemExit(1)", "print('not json')", "print('[]')"):
+        monkeypatch.setattr(runtime, "_confined", lambda argv, env, script=script: ([sys.executable, "-c", script], env))
+        assert runtime._installer_pip_settings() == {}

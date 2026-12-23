@@ -32,8 +32,9 @@ from anton.utils.private_dir import (
     give_private_file_mode,
     keeps_profile_list,
     left_unread,
-    require_private_dir,
+    private_anton_dir,
     root_leftover_refused,
+    set_private_home,
     write_private_text,
 )
 
@@ -230,17 +231,9 @@ def protect_anton_dir(*, base: Path) -> None:
     settings, so the CLI can call it before ``AntonSettings`` reads the
     folder's ``.env``.
     """
-    anton_dir = base / ".anton"
     at_home = is_home_folder(folder=base)
-    # A workspace at the home folder is ~/.anton itself, which the user
-    # may link elsewhere; a project's .anton link stays refused.
-    closed_this_run = require_private_dir(
-        path=anton_dir,
-        windows_acl=not at_home,
-        follow_link=at_home,
-        marker=anton_dir_marker(base=base, at_home=at_home),
-    )
-    check_anton_dir(base=base, at_home=at_home, closed_this_run=closed_this_run)
+    with private_anton_dir(base=base, at_home=at_home) as closed_this_run:
+        check_anton_dir(base=base, at_home=at_home, closed_this_run=closed_this_run)
 
 
 def check_anton_dir(*, base: Path, at_home: bool, closed_this_run: bool) -> None:
@@ -255,8 +248,7 @@ def check_anton_dir(*, base: Path, at_home: bool, closed_this_run: bool) -> None
     despite its marker, and the user's old marker is removed before either
     check (`drop_tree_markers`): a check that refuses the folder then leaves
     no marker for the next start, which finds the folder private, to take.
-    On Windows `require_private_dir` already removed it just before it
-    applied the owner-only list. `anton.utils.private_dir.require_private_home`
+    `require_private_dir` already invalidated it before changing permissions. `anton.utils.private_dir.require_private_home`
     calls it too, at each call that reaches ``~/.anton`` from another host
     or writer.
 
@@ -405,7 +397,9 @@ class Workspace:
         """Create the workspace structure. Returns list of actions taken.
 
         Desktop and CLI callers pass ``private=True`` to enforce user-only access.
-        Managed callers retain the permissions selected for their mounted workspace.
+        This opts the process into the same private home and scratchpad policy
+        as the CLI and desktop runtime. Managed callers retain the permissions
+        selected for their mounted workspace.
 
         Retries once on ESTALE: on a shared NFS/EFS workspace another
         client (cowork-server re-staging `.anton/anton.md`, or a workspace
@@ -432,6 +426,8 @@ class Workspace:
         ``.anton`` is a link. The default follows links, as the desktop, the
         CLI and the cloud pod always have.
         """
+        if private:
+            set_private_home(enabled=True)
         self._private_writes = private
         if refuse_links:
             self._refuse_links = True

@@ -7,7 +7,6 @@ import importlib
 import logging
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import webbrowser
@@ -26,7 +25,6 @@ from rich.text import Text
 
 if TYPE_CHECKING:
     from anton.config.settings import AntonSettings
-    from anton.utils.private_dir import PrivateFolderRefused
 
 from anton import __version__
 from anton.core.llm.provider import close_live_providers, install_asyncgen_noise_filter
@@ -82,6 +80,7 @@ def _build_scratchpad_manager(
         coding_base_url=coding_conn.base_url or "",
         coding_flavor=coding_conn.flavor,
         image_model=llm_client.image_model,
+        scratchpad_web_search_enabled=settings.scratchpad_web_search == "on",
         workspace_path=settings.workspace_path,
         # Without a vault the manager cannot derive a pad's DS_* and the pad
         # falls back to inheriting the whole process env.
@@ -675,6 +674,7 @@ def _secure_anton_home() -> bool:
         tighten_private_file(path=home / ".env")
     except OSError as exc:
         console.print(f"[anton.muted]  Could not make ~/.anton private: {escape(str(exc))}[/]")
+        return exc.errno == errno.EROFS
     return True
 
 
@@ -688,10 +688,14 @@ def _secure_project_anton(*, folder: Path) -> bool:
     """
     from anton.workspace import is_home_folder
 
-    if not os.path.lexists(folder / ".anton") or is_home_folder(folder=folder):
+    if is_home_folder(folder=folder):
         # ~/.anton is _secure_anton_home's.
         return True
     try:
+        try:
+            os.lstat(folder / ".anton")
+        except FileNotFoundError:
+            return True
         _open_anton_dir(base=folder, shown=str(folder / ".anton"))
     except OSError as exc:
         console.print(f"[anton.muted]  Did not load {escape(str(folder / '.anton' / '.env'))}: {escape(str(exc))}[/]")
@@ -734,38 +738,18 @@ def _open_anton_dir(*, base: Path, shown: str) -> bool:
 
 
 def _used_as_it_is(*, exc: OSError, anton_dir: Path) -> bool:
-    """Whether a ``.anton`` that `protect_anton_dir` couldn't finish is used as it is.
+    """Only a read-only volume or one known to lack modes permits a degraded read."""
+    from anton.utils.private_dir import PrivateFolderRefused, SecondNameKept, modes_not_kept
 
-    Only where refusing it would protect nothing: on a read-only filesystem
-    (EROFS), where no one can write the folder, and for a folder whose mode
-    is still not 0700 after the attempt, whose files any account that can
-    list it reads anyway. A refusal never is, such as a folder or an entry
-    another account owns. Nor is a file anton couldn't give a single name
-    (`SecondNameKept`) in a folder that is now private: its other name would
-    see every later write. A Windows folder has no mode to read, so a failed
-    cut is refused there too, and any other error leaves the folder as it is
-    only while its list is still open to other accounts
-    (`windows_list_left_open`): an error raised once the owner-only list is
-    in place, or when the list or the user's account can't be read, refuses
-    it. The list read is that of the folder a linked ``~/.anton`` leads to,
-    which is the folder that got the list, as ``os.stat`` reads a POSIX
-    folder's mode past the link.
-    """
-    from anton.utils import private_dir
-    from anton.utils.private_dir import PRIVATE_DIR_MODE, PrivateFolderRefused, SecondNameKept, windows_list_left_open
-
-    cut_failed = isinstance(exc, SecondNameKept)
-    if isinstance(exc, PrivateFolderRefused) and not cut_failed:
+    if isinstance(exc, PrivateFolderRefused) and not isinstance(exc, SecondNameKept):
         return False
     if exc.errno == errno.EROFS:
         return True
-    # The flag private_dir's Windows rules follow, so both take the same branch.
-    if private_dir._IS_WINDOWS:
-        return not cut_failed and windows_list_left_open(path=Path(os.path.realpath(anton_dir)))
-    try:
-        return stat.S_IMODE(os.stat(anton_dir).st_mode) != PRIVATE_DIR_MODE
-    except OSError:
-        return False
+    return (
+        isinstance(exc, SecondNameKept)
+        and exc.cause_errno in (errno.EACCES, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP)
+        and modes_not_kept(anton_dir)
+    )
 
 
 def _ensure_workspace(settings) -> None:
@@ -779,7 +763,6 @@ def _ensure_workspace(settings) -> None:
     A project ``.anton`` anton refuses, such as one with an entry another
     account owns, ends the command with a message (`_exit_refused_project`).
     """
-    from anton.utils.private_dir import PrivateFolderRefused
     from anton.workspace import Workspace
 
     local_path = settings.workspace_path
@@ -797,7 +780,7 @@ def _ensure_workspace(settings) -> None:
             # An earlier version left an existing .anton at the umask's mode. A
             # refusal stops the command here, before anything reads the folder.
             _open_anton_dir(base=local_path, shown=str(local_path / ".anton"))
-    except PrivateFolderRefused as exc:
+    except OSError as exc:
         _exit_refused_project(anton_dir=local_path / ".anton", exc=exc)
 
     # Local env wins, then global fills in anything missing (API keys, etc.)
@@ -809,7 +792,7 @@ def _ensure_workspace(settings) -> None:
         global_ws.apply_env_to_process()
 
 
-def _exit_refused_project(*, anton_dir: Path, exc: PrivateFolderRefused) -> NoReturn:
+def _exit_refused_project(*, anton_dir: Path, exc: OSError) -> NoReturn:
     """Say why anton won't use the project's ``anton_dir`` and what to do instead, then end the command with exit code 1.
 
     The command stops rather than going on without the folder: the chat
@@ -881,28 +864,14 @@ _ROOT_ENTRIES_NAMED = 5
 
 
 def _say_what_root_left() -> None:
-    """Name, in one line, the entries of root's, and the links of an administrator's, that the checks of ``~/.anton`` left as they are, and how to make them the user's.
-
-    Running anton with sudo can leave them (`anton.utils.private_dir.root_leftovers`).
-    anton passes over the ones the user can't read and the ones another
-    account could have written, such as root's file that its group or others
-    can write, and can't save into a folder of root's, so the line gives the
-    command that fixes both
-    (`anton.utils.private_dir.CHOWN_COMMAND`), whose trailing slash makes
-    chown follow a ``~/.anton`` that is the user's link. Once the user owns
-    a file another account could have written, anton reads it like any
-    other, so the line asks the user to check those first. The command also
-    makes the user's each link of root's or an administrator's that the
-    check of the entries anton reads took and that leads outside
-    ``~/.anton`` to an entry that is not the user's
-    (`anton.utils.private_dir.roots_links_out`), and the check takes the
-    user's own link only to the user's own entry, so the line names those
-    links and says to delete or replace them first, with sudo where root
-    owns the folder that holds one, since the user can't remove an entry
-    from a folder of root's. Nothing is said for a
-    ``~/.anton`` the start refused, which has its own line.
-    """
-    from anton.utils.private_dir import CHOWN_COMMAND, anton_dir_refused, root_leftovers, roots_links_out
+    """Show only the affected names and request a targeted repair. A recursive ownership change is unsafe."""
+    from anton.utils.private_dir import (
+        OWNERSHIP_ADVICE,
+        _shown_in_one_line,
+        anton_dir_refused,
+        root_leftovers,
+        roots_links_out,
+    )
 
     leftovers = root_leftovers()
     if not leftovers or anton_dir_refused(Path.home() / ".anton"):
@@ -916,18 +885,14 @@ def _say_what_root_left() -> None:
         shown_links = ", ".join(links[:_ROOT_ENTRIES_NAMED])
         if len(links) > _ROOT_ENTRIES_NAMED:
             shown_links += f" and {len(links) - _ROOT_ENTRIES_NAMED} more"
-        before = (
-            f"The command also makes these links of root's or an administrator's yours: {shown_links}. They lead "
-            "outside ~/.anton to entries that aren't yours, and anton won't use ~/.anton with a link of yours "
-            "that does, so delete or replace them first, with sudo where root owns the folder that holds one. "
-        )
+        before = f"Leave links to external entries unchanged, including {shown_links}. "
     console.print(
         f"[anton.muted]  These entries in ~/.anton belong to root or an administrator, as running anton with sudo can "
         f"leave them: "
-        f"{escape(names)}. anton skips the ones you can't read and the ones another account could have written, "
+        f"{escape(_shown_in_one_line(names))}. anton skips the ones you can't read and the ones another account could have written, "
         f"and it can't save into a folder of root's. Check what the ones another account could have written hold "
-        f"before you make them yours, since anton reads them once they are. {escape(before)}To make them yours, run: "
-        f"{escape(CHOWN_COMMAND)}[/]"
+        f"before you make them yours, since anton reads them once they are. {escape(_shown_in_one_line(before))}"
+        f"{OWNERSHIP_ADVICE}. Avoid recursive changes, links and mounted folders.[/]"
     )
 
 
@@ -2092,57 +2057,63 @@ def setup_search(ctx: typer.Context) -> None:
 
 
 @app.command("dashboard")
-def dashboard() -> None:
+def dashboard(ctx: typer.Context) -> None:
     """Show the Anton status dashboard."""
     from anton.channel.branding import render_dashboard
 
-    render_dashboard(console)
+    render_dashboard(console, _get_settings(ctx))
 
 
-def _history_directory(settings) -> Path:
+# Same limit cowork uses for a task title built from the first message.
+_SESSION_TASK_CHARS = 80
+
+
+def _history_directory(settings, *, sessions: bool = False) -> Path:
     """Secure the project's default history root before a store can create it.
 
     A folder that can't be made private, such as one on a read-only
     filesystem, is listed as it is (`_open_anton_dir`). One anton refuses
     ends the command with a message (`_exit_refused_project`).
     """
-    from anton.utils.private_dir import PrivateFolderRefused
 
-    directory = Path(settings.memory_dir)
     anton_dir = settings.workspace_path / ".anton"
+    directory = anton_dir / "episodes" if sessions else Path(settings.memory_dir)
     if Path(os.path.abspath(directory)).is_relative_to(anton_dir):
         try:
             _open_anton_dir(base=settings.workspace_path, shown=str(anton_dir))
-        except PrivateFolderRefused as exc:
+        except OSError as exc:
             _exit_refused_project(anton_dir=anton_dir, exc=exc)
     return directory
 
 
 @app.command("sessions")
 def list_sessions(ctx: typer.Context) -> None:
-    """List recent sessions."""
-    from anton.memory.store import SessionStore
+    """List recent chat sessions of this workspace."""
+    from anton.memory.history_store import HistoryStore, format_local_time
 
-    settings = _get_settings(ctx)
-    memory_dir = _history_directory(settings)
-    store = SessionStore(memory_dir)
-
-    sessions = store.list_sessions()
+    sessions = HistoryStore(_history_directory(_get_settings(ctx), sessions=True)).list_sessions()
     if not sessions:
         console.print("[dim]No sessions found.[/]")
         return
 
-    table = Table(title="Recent Sessions")
-    table.add_column("ID", style="anton.cyan")
-    table.add_column("Task")
-    table.add_column("Status")
-    table.add_column("Summary")
+    # One line per session. Task takes the width the other columns leave and
+    # is the one cut; without expand + ratio Rich shrinks every column, ID too.
+    table = Table(title="Recent Sessions", expand=True)
+    id_width = max(len(s["session_id"]) for s in sessions)
+    table.add_column("ID", style="anton.cyan", no_wrap=True, min_width=id_width)
+    table.add_column("Started", no_wrap=True)
+    table.add_column("Last", no_wrap=True)
+    table.add_column("Turns", justify="right", no_wrap=True)
+    table.add_column("Task", no_wrap=True, overflow="ellipsis", ratio=1)
 
     for s in sessions:
-        preview = s.get("summary_preview") or ""
-        if len(preview) > 60:
-            preview = preview[:60] + "..."
-        table.add_row(s["id"], s.get("task", "")[:50], s.get("status", ""), preview)
+        table.add_row(
+            s["session_id"],
+            s["date"],
+            format_local_time(s["last_at"]),
+            str(s["turns"]),
+            escape(s["first_message"]),
+        )
 
     console.print(table)
 
@@ -2152,25 +2123,23 @@ def show_session(
     ctx: typer.Context,
     session_id: str = typer.Argument(..., help="Session ID to display"),
 ) -> None:
-    """Show session details and summary."""
-    from anton.memory.store import SessionStore
+    """Show one chat session: start and last message time, turns, task."""
+    from anton.memory.history_store import HistoryStore, format_local_time, truncate
 
-    settings = _get_settings(ctx)
-    memory_dir = _history_directory(settings)
-    store = SessionStore(memory_dir)
-
+    store = HistoryStore(_history_directory(_get_settings(ctx), sessions=True))
     session = store.get_session(session_id)
     if session is None:
-        console.print(f"[red]Session {session_id} not found.[/]")
+        console.print(f"[red]Session {escape(session_id)} not found.[/]")
         raise typer.Exit(1)
 
-    console.print(f"[bold]Session:[/] {session['id']}")
-    console.print(f"[bold]Task:[/] {session.get('task', 'N/A')}")
-    console.print(f"[bold]Status:[/] {session.get('status', 'N/A')}")
+    task = truncate(session["first_message"], _SESSION_TASK_CHARS)
 
-    summary = session.get("summary")
-    if summary:
-        console.print(f"\n[bold]Summary:[/]\n{summary}")
+    console.print(f"[bold]Session:[/]  {session['session_id']}")
+    console.print(f"[bold]Started:[/]  {session['date']}")
+    console.print(f"[bold]Last:[/]     {format_local_time(session['last_at'])}")
+    console.print(f"[bold]Turns:[/]    {session['turns']}")
+    console.print()
+    console.print(f"[bold]Task:[/] {escape(task)}")
 
 
 @app.command("learnings")

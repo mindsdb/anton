@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import geography_guidance
+from anton.core.artifacts.preview_policy import DEFAULT
 from anton.core.llm.prompt_builder import (
     SESSION_CONTEXT_MARKER,
     ChatSystemPromptBuilder,
@@ -17,6 +18,8 @@ from anton.core.tools.generate_artifact import component_page, engine, fast_stat
 from anton.core.tools.generate_artifact.discovery import sub_tools
 from anton.core.tools.generate_artifact.discovery.prompts import step_message
 from anton.core.tools.generate_artifact.state import BrowserCheck, GenState
+
+GEOGRAPHY_GUIDANCE = geography_guidance(DEFAULT)
 
 
 @pytest.mark.parametrize("tool_has_name", [False, True])
@@ -56,7 +59,7 @@ def test_standard_page_builders_receive_the_shared_geography_recipe(builder, tmp
 
 def _state(tmp_path, **overrides):
     values = dict(
-        session=AsyncMock(question_count=0), artifact_type="html-app",
+        session=AsyncMock(question_count=0, _scratchpads=None), artifact_type="html-app",
         artifact_path=tmp_path, slug="geography", user_request="Show an Earth globe",
         agent_understanding="A globe showing the supplied places",
         brief="A globe showing the supplied places", prd="# Globe requirements",

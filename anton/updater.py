@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from anton.utils.private_dir import (
+    PrivateFolderRefused,
     anton_dir_refused,
     left_unread,
     require_private_home,
@@ -161,9 +162,13 @@ def _check_and_update(result: dict, settings) -> None:
             if not home_refused:
                 try:
                     require_private_home(home=_SKIP_MARKER.parent)
+                except PrivateFolderRefused:
+                    # Installation may have changed the home since the first check.
+                    raise
                 except OSError:
                     _SKIP_MARKER.parent.mkdir(parents=True, exist_ok=True)
-                write_text_with_umask_mode(_SKIP_MARKER, latest_tag)
+                if not (anton_dir_refused(_SKIP_MARKER.parent) or left_unread(_SKIP_MARKER)):
+                    write_text_with_umask_mode(_SKIP_MARKER, latest_tag)
         except Exception:
             pass
         messages.append(
@@ -173,7 +178,7 @@ def _check_and_update(result: dict, settings) -> None:
 
     # Success \u2014 clear any stale skip marker so a future re-install isn't blocked.
     try:
-        if not home_refused:
+        if not home_refused and not anton_dir_refused(_SKIP_MARKER.parent) and not left_unread(_SKIP_MARKER):
             _SKIP_MARKER.unlink(missing_ok=True)
     except Exception:
         pass

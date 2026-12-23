@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -11,8 +12,10 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from anton.utils.private_dir import (
+    PrivateFolderRefused,
     anton_dir_refused,
     host_anton_home,
+    keeps_profile_list,
     left_unread,
     require_private_dir,
     root_leftover_refused,
@@ -260,10 +263,8 @@ class LocalDataVault:
         One the check passed over (`left_unread`), such as root's folder that
         the user can't read, as running anton with sudo can leave it, or a
         link of root's or an administrator's that leads nowhere anton takes,
-        lends nothing either, and a save there refuses with the command that
-        makes it the user's (`root_leftover_refused`), before anything follows
-        the link. A save into root's folder that the user can read refuses
-        with that command too (`require_private_dir`).
+        lends nothing either. A save there refuses with recovery advice
+        (`root_leftover_refused`) before following any link.
         """
         return self._in_anton_home and (anton_dir_refused(self._dir.parent) or left_unread(self._dir))
 
@@ -278,9 +279,16 @@ class LocalDataVault:
             # A user-selected vault link keeps its target's mode. Each record
             # is private from creation, even when the target allows listing.
             target = self._dir.stat()
-            if stat.S_ISDIR(target.st_mode) and target.st_uid == os.getuid() and not target.st_mode & 0o022:
+            if stat.S_ISDIR(target.st_mode) and target.st_uid == os.getuid():
+                if target.st_mode & 0o022:
+                    raise PrivateFolderRefused(
+                        errno.EACCES, "Choose a linked vault that only you can write to", str(self._dir)
+                    )
                 return
-        require_private_dir(path=self._dir, follow_link=self._in_anton_home)
+        # Only the legacy home itself may carry its Windows ACL to an
+        # external location. Never modify an outside vault via a junction.
+        follow = self._in_anton_home and (os.name != "nt" or keeps_profile_list(path=self._dir))
+        require_private_dir(path=self._dir, follow_link=follow)
 
     def save(
         self,

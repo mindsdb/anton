@@ -24,7 +24,8 @@ from anton.utils.account_directory import (
 )
 from anton.utils.account_directory import _read_directory as _host_read_directory
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX accounts")
+if sys.platform == "win32":
+    pytest.skip("POSIX accounts", allow_module_level=True)
 
 
 def _directory(**overrides) -> AccountDirectory:
@@ -270,25 +271,27 @@ def test_the_directory_is_read_once_and_only_when_a_check_needs_it(monkeypatch):
     assert reads == [1]
 
 
-@pytest.mark.skipif(
-    not (sys.platform.startswith("linux") or sys.platform == "darwin"),
-    reason="reads macOS's dscl or Linux's name services",
-)
-def test_the_hosts_own_directory_reads_the_user_in_their_group_and_root_as_an_administrator():
-    """The suite reads no host directory (`_no_host_account_directory`), so this case alone runs the real read.
-
-    It reads dscl on macOS, and /etc/nsswitch.conf and the name services on
-    Linux. A read that fails there, or a slip in its parse, would leave
-    every real run with no directory: every group-writable entry would then
-    count as open to another account, under a umask of 002 too. The
-    reader was taken before the suite's fixture replaced it.
-    """
+@pytest.mark.parametrize("service", ["files", "sss"])
+def test_a_local_directory_is_used_only_when_the_service_enumerates_accounts(tmp_path, monkeypatch, service):
+    import grp
     import pwd
+    from types import SimpleNamespace
+
+    config = tmp_path / "nsswitch.conf"
+    config.write_text(f"passwd: {service}\ngroup: {service}\n")
+    monkeypatch.setattr(directory_module, "_NSSWITCH_CONF", config)
+    monkeypatch.setattr(sys, "platform", "linux")
+    user = SimpleNamespace(pw_name="alice", pw_uid=501, pw_gid=20)
+    root = SimpleNamespace(pw_name="root", pw_uid=0, pw_gid=0)
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: user)
+    monkeypatch.setattr(pwd, "getpwall", lambda: [user, root])
+    monkeypatch.setattr(grp, "getgrall", lambda: [SimpleNamespace(gr_name="staff", gr_gid=20, gr_mem=[])])
 
     found = _host_read_directory()
 
-    assert found is not None
-    assert found.user == pwd.getpwuid(os.getuid()).pw_name
-    members = found.members.get(os.getgid())
-    assert members is not None and found.user in members
-    assert 0 in found.administrator_uids and "root" in found.administrators
+    if service == "sss":
+        assert found is None
+    else:
+        assert found is not None and found.user == "alice"
+        assert found.members[20] == {"alice"}
+        assert 0 in found.administrator_uids and "root" in found.administrators

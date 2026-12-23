@@ -1,0 +1,2 @@
+{"id": "c-6f1d2a", "summary": "Send email to Ana?", "detail": "Clicks \"Send\" in Mail",
+ "target": {"x": 700, "y": 120, "frame_seq": 42}, "countdown_s": 10}

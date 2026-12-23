@@ -154,24 +154,46 @@ Events written back on stdout (JSONL):
       window (`WindowAllowanceExhaustedError`) adds `"window": "<5h|7d>"` when
       the gateway named it, and a model outside the plan's tier
       (`ModelNotInTierError`) adds `"required_tier": "<plus|pro|...>"` likewise.
+      Either of those two adds `"balance_use": "off"` when the subscriber turned
+      off using their balance beyond the plan.
 
 The tool/round step kinds the controller relays unchanged as `turn_step` are
 not spelled out above: `tool_start`, `tool_end`, `tool_result`, `compacted`,
-`round_end`, and `turn_ended` ({"ended_by": "..."}, sent before the terminal
-event when a turn handed back early). A `heartbeat` only resets the
-controller's stall timer.
+`round_end`, `turn_ended` ({"ended_by": "..."}, sent before the terminal
+event when a turn handed back early) and `served_models`
+({"kind": "served_models", "calls": [[role, requested, served], ...]}, ENG-5543:
+the model each call asked for and the one that answered, oldest first and a
+repeated triple kept once, sent before `turn_ended` or the terminal event; left
+out when no call named an answering model and after a cancelled or failed turn).
+A `heartbeat` only resets the controller's stall timer.
 A `tool_result` with `action: "message"` is a tool's message to the user,
 rendered as an agent message; the pod sends it only when the request set
 `tool_messages`.
 A request with `inline_visuals` set to true teaches the agent chart blocks,
 inline artifacts and widgets, which the cowork UI draws in the reply.
+A request with `proactive_mode` set to true adds the PROACTIVE NEXT STEPS rules
+(ENG-5349); its optional `user_progress` object (artifacts_total,
+artifacts_in_conversation, schedules_total, connectors_total, first_conversation,
+plan) tells the agent what the person has done so far.
 A request with `jev_decisions` set to false never asks Jev, MindsHub's
 decision model, whether the agent finished: the organization opted out.
 A request with `jev_classify` set to false gives the agent no scratchpad
 classify() or classify_yes_no(), which label texts with Jev.
+A request with `web_search` set to false gives the agent no scratchpad
+web_search(): the organization has zero data retention.
 A request with `ui_locale` (a tag in `anton.core.llm.ui_locale.UI_LOCALE_NAMES`:
 en, es, pt-BR, de, fr, it, ja, ko, zh-CN) tells the agent which
 language the user's app is set to (ENG-4149); absent or unsupported adds nothing.
+A request with `preview_policy` ({"version": 1, "static": {...}, "live_app":
+{...}}, host lists per resource type) sets the hosts a web artifact may load
+from; absent or malformed keeps the built-in jsDelivr policy. The first host in
+`static.script_hosts` is the library host: it must serve jsDelivr's
+`/npm/<package>@<version>/` layout, because every library URL, the deck
+runtime and the pinned-data check are written against it.
+A request with `brand` (an object: name, accent, background_light,
+background_dark, font, radius, logo_data_uri, guidelines, house_style,
+allowed_styles; all optional) builds artifacts in the organization's brand and
+within its allowed styles (ENG-5738); a malformed key is dropped.
 
 Answer lines on stdin (interactive turns only), one JSON object per line,
 at most 64 KB:
@@ -218,6 +240,7 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict
 
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy, parse_preview_policy
 from anton.core.browser.config import BrowserConfig
 from anton.core.tools.skill_format import validate_name
 
@@ -235,8 +258,8 @@ MAX_CUSTOM_API_CONNECTIONS = 25
 _CUSTOM_CONNECTOR_ID = re.compile(r"[a-z][a-z0-9_]{1,40}")
 _CUSTOM_NAME_MAX = 128
 _REQUIRED_REF_KEYS = frozenset({"connection_id", "credential_version"})
-# Names only, for the prompt. cowork-server's queue check allows the same two.
-_OPTIONAL_REF_KEYS = frozenset({"label", "engine"})
+# For the prompt only. cowork-server's queue check allows the same three.
+_OPTIONAL_REF_KEYS = frozenset({"label", "engine", "shared"})
 _ENGINE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,31}")
 #: Auth caps a connection's name at this many characters; the prompt keeps the same bound.
 MAX_CONNECTION_LABEL_LEN = 128
@@ -291,6 +314,8 @@ class DatasourceConnectionRefV1:
     label: str | None = None
     #: Auth's connector id for the connection, such as ``postgres``.
     engine: str | None = None
+    #: Another member manages it and shared it with this person, who can only read it.
+    shared: bool = False
 
 
 @dataclass(frozen=True)
@@ -321,6 +346,9 @@ def _parse_datasource_block(value: object) -> DatasourceBlockV1 | None:
             raise ValueError("datasource connection reference is invalid")
         connection_id = connection.get("connection_id")
         credential_version = connection.get("credential_version")
+        # Only a JSON true is sent; any other value means a writer we do not know.
+        if "shared" in connection and connection["shared"] is not True:
+            raise ValueError("datasource connection reference is invalid")
         if (
             isinstance(connection_id, bool)
             or not isinstance(connection_id, int)
@@ -338,6 +366,7 @@ def _parse_datasource_block(value: object) -> DatasourceBlockV1 | None:
                 credential_version,
                 label=_usable_label(connection.get("label")),
                 engine=_usable_engine(connection.get("engine")),
+                shared="shared" in connection,
             )
         )
     return DatasourceBlockV1(DATASOURCE_PROTOCOL_VERSION, tuple(refs))
@@ -988,6 +1017,12 @@ class TurnRequestV1:
     #: it the session teaches none of them. Anything but a JSON `true` reads
     #: as False.
     inline_visuals: bool = False
+    #: Proactive mode (ENG-5349): one short next-step offer after real work.
+    #: Anything but a JSON `true` reads as False.
+    proactive_mode: bool = False
+    #: What the person has done so far, from cowork-server's records; read
+    #: only with `proactive_mode`. Malformed fields are dropped in the session.
+    user_progress: dict | None = None
     #: Whether the turn may ask Jev, MindsHub's decision model, whether the
     #: agent finished. A missing field or a JSON `true` keeps it on, so a
     #: controller that does not forward the field changes nothing; anything
@@ -996,6 +1031,14 @@ class TurnRequestV1:
     #: Whether the agent's scratchpad may label texts with Jev through
     #: classify() and classify_yes_no(). Read like `jev_decisions`.
     jev_classify: bool = True
+    #: Whether the agent's scratchpad offers web_search(); false under zero data
+    #: retention. Read like `jev_decisions`.
+    web_search: bool = True
+    #: Whether this turn builds HTML artifacts as folders (ENG-5509): the
+    #: host's setting, which sets `multi_file_artifacts` on the turn's
+    #: settings. Anything but a JSON `true` reads as False, so a controller
+    #: that does not forward it keeps single-file pages.
+    multi_file_artifacts: bool = False
     #: The language the user's app is set to, a tag in
     #: `anton.core.llm.ui_locale.UI_LOCALE_NAMES` (en, es, pt-BR, de, fr, it,
     #: ja, ko, zh-CN), which cowork-server read from the app's
@@ -1003,11 +1046,24 @@ class TurnRequestV1:
     #: session validates it (`anton.core.llm.ui_locale`); absent, or a
     #: controller that does not forward it, leaves the prompt unchanged.
     ui_locale: str | None = None
+    #: The organization's brand (ENG-5738): an object whose keys are all
+    #: optional (name, accent, background_light, background_dark, font,
+    #: radius, logo_data_uri, guidelines, house_style, allowed_styles).
+    #: Passed on as sent (None when not an object), like `ui_locale`; the
+    #: session reads it defensively (`artifacts.styles.brand.parse_brand`): a
+    #: key of the wrong type, a colour that is not hex or an unknown style is
+    #: dropped.
+    brand: dict | None = None
     #: Whether the host answers `artifact_check` events with `check_result`
     #: stdin lines (the user's open artifact preview, ENG-4227). Only a JSON
     #: `true` turns it on: without a host that answers, every artifact edit
     #: would wait out the check's timeout for nothing.
     preview_checks: bool = False
+    #: The hosts a web artifact may load from, which cowork-server owns:
+    #: {"version": 1, "static": {...}, "live_app": {...}}, read by
+    #: `parse_preview_policy`. Absent, malformed or another version keeps the
+    #: built-in default, never a looser one.
+    preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY
     #: Per-engine connector data cowork-server resolved for this turn:
     #: {engine: {"usage_notes": str}}. Rendered only for engines the turn's
     #: vault connects and, apart and as data, for the connector ids of the
@@ -1042,6 +1098,7 @@ class TurnRequestV1:
     host_tools: tuple[HostToolSpecV1, ...] = ()
     #: Engine and display name pairs excluded from this scheduled run.
     scheduled_excluded_connectors: tuple[tuple[str, str], ...] = ()
+    scheduled: bool = False
 
     @staticmethod
     def from_json(raw: str) -> "TurnRequestV1":
@@ -1079,10 +1136,16 @@ class TurnRequestV1:
             interactive=d.get("interactive") is True,
             tool_messages=d.get("tool_messages") is True,
             inline_visuals=d.get("inline_visuals") is True,
+            proactive_mode=d.get("proactive_mode") is True,
+            user_progress=d.get("user_progress") if isinstance(d.get("user_progress"), dict) else None,
             jev_decisions=d.get("jev_decisions", True) is True,
             jev_classify=d.get("jev_classify", True) is True,
+            web_search=d.get("web_search", True) is True,
+            multi_file_artifacts=d.get("multi_file_artifacts") is True,
             ui_locale=d.get("ui_locale") if isinstance(d.get("ui_locale"), str) else None,
+            brand=d.get("brand") if isinstance(d.get("brand"), dict) else None,
             preview_checks=d.get("preview_checks") is True,
+            preview_policy=parse_preview_policy(d.get("preview_policy")),
             # Same defensive isinstance check as oauth/trace.
             connectors=(
                 d.get("connectors") if isinstance(d.get("connectors"), dict) else None
@@ -1092,6 +1155,7 @@ class TurnRequestV1:
             browser=BrowserConfig.from_dict(d.get("browser")),
             limits=_parse_limits(d.get("limits"), str(d["conversation_id"])),
             host_tools=parse_host_tools(d.get("host_tools"), str(d["conversation_id"])),
+            scheduled=d.get("scheduled") is True,
             scheduled_excluded_connectors=_parse_scheduled_exclusions(d.get("scheduled_excluded_connectors")),
         )
 

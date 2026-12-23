@@ -4,6 +4,7 @@ import errno
 import io
 import logging
 import os
+import shlex
 import stat
 import sys
 from collections.abc import Callable, Mapping
@@ -49,8 +50,19 @@ def refuse_anton_dir_env(anton_dir: Path) -> None:
     When the working folder is the refused folder, or sits in it, the
     chain's relative ``.env`` stays out too (`_working_folder_env_left_out`).
     """
+    # A refused project can contain opt-outs even when we could not stat its file.
+    _ENV_FILES_LEFT_OUT.add(os.path.abspath(anton_dir / ".env"))
     refuse_anton_dir(anton_dir)
-    _ENV_FILES[:] = _build_env_files()
+    _refresh_env_files()
+
+
+def _refresh_env_files() -> None:
+    """Revisit original candidates without clearing the guard for older settings objects."""
+    eligible = _build_env_files()
+    _ENV_FILES_LEFT_OUT.update(os.path.abspath(name) for name in _ENV_FILES if name not in eligible)
+    if home_settings_unread():
+        _ENV_FILES_LEFT_OUT.add(os.path.abspath(Path.home() / ".anton" / ".env"))
+    _ENV_FILES[:] = eligible
 
 
 class LeftOutEnvFile(NamedTuple):
@@ -60,7 +72,7 @@ class LeftOutEnvFile(NamedTuple):
     cause: OSError
 
 
-def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
+def leave_out_env_files_not_own(*, refresh: bool = False) -> list[LeftOutEnvFile]:
     """Leave each `.env` in the chain that is not the user's own file out of it, and say why for each.
 
     The chain reads ``~/.cowork/.env``, which Cowork keeps and anton never
@@ -120,6 +132,8 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
     global _CHECKED_ENV_FILES, _ENV_CHAIN_CHECKED
     left_out: list[LeftOutEnvFile] = []
     checked: dict[str, _CheckedEnvFile] = {}
+    if refresh:
+        _refresh_env_files()
     chain = list(_ENV_FILES)
     for name in chain:
         env_file = Path(name)
@@ -145,7 +159,9 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
     # thread never finds a checked file without its record.
     _CHECKED_ENV_FILES = checked
     _ENV_CHAIN_CHECKED = True
-    _ENV_FILES[:] = [name for name in _ENV_FILES if not left_unread(Path.cwd() / name)]
+    unread = {name for name in _ENV_FILES if left_unread(Path.cwd() / name)}
+    _ENV_FILES_LEFT_OUT.update(os.path.abspath(name) for name in unread)
+    _ENV_FILES[:] = [name for name in _ENV_FILES if name not in unread]
     return left_out
 
 
@@ -189,7 +205,7 @@ class _OthersCanWrite(PrivateFolderRefused):
             errno.EACCES,
             f"{env_file} is yours, but another account can write it, so anton won't load it. "
             + _how_to_close_the_bits(
-                env_file, read_only_here=read_only_here, then=", and anton loads it at its next read"
+                env_file, seen=seen, read_only_here=read_only_here, then=", and anton loads it at its next read"
             ),
             str(env_file),
         )
@@ -199,7 +215,7 @@ class _OthersCanWrite(PrivateFolderRefused):
         self.read_only_here = read_only_here
 
 
-def _how_to_close_the_bits(env_file: Path, *, read_only_here: bool, then: str) -> str:
+def _how_to_close_the_bits(env_file: Path, *, seen: tuple[int, ...], read_only_here: bool, then: str) -> str:
     """What the user does about ``env_file``, their own file that another account can write (`_OthersCanWrite`), followed by ``then``.
 
     They check what it holds and remove its group and other write bits. On
@@ -216,7 +232,16 @@ def _how_to_close_the_bits(env_file: Path, *, read_only_here: bool, then: str) -
             "write bits where that filesystem is written, such as on the server that shares it or in the image "
             f"file it is read from{then}"
         )
-    return f"Check what it holds, then run chmod go-w {env_file}{then}"
+    try:
+        entry = env_file.lstat()
+    except OSError:
+        entry = None
+    if (
+        entry is None or not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1
+        or _file_identity(entry) != seen or not str(env_file).isprintable() or not env_file.is_absolute()
+    ):
+        return f"Verify the original file and restrict write access to its owner{then}"
+    return f"Check what it holds, then run chmod go-w {shlex.quote(str(env_file))}{then}"
 
 
 def _left_out_until_changed(exc: OSError, *, env_file: Path) -> bool:
@@ -305,7 +330,7 @@ def _saving_refused(env_file: Path, *, cause: OSError) -> PrivateFolderRefused:
         return PrivateFolderRefused(
             errno.EACCES,
             f"{env_file} is yours, but another account can write it, so anton won't save into it. "
-            + _how_to_close_the_bits(env_file, read_only_here=cause.read_only_here, then=" and try again"),
+            + _how_to_close_the_bits(env_file, seen=cause.seen, read_only_here=cause.read_only_here, then=" and try again"),
             str(env_file),
         )
     refused = CheckUnfinished if isinstance(cause, CheckUnfinished) else PrivateFolderRefused
@@ -946,6 +971,11 @@ class AntonSettings(CoreSettings):
     # "Do first, ask later": act on reasonable defaults and surface assumptions
     # inline instead of stopping to ask. False = cautious ask-first discipline.
     act_first: bool = True
+
+    # Proactive mode (ENG-5349): after real work, end with one short offer of
+    # the obvious next step, and steer a new person toward making something.
+    # Off here (standalone anton, benchmarks); cowork-server turns it on.
+    proactive_mode: bool = False
 
     # False drops the DIRECT REPORTS path from the prompts and tool texts, so
     # every web artifact goes through `generate_artifact`.

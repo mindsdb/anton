@@ -31,8 +31,8 @@ from pathlib import Path
 from typing import Literal
 
 from anton.core.memory.base import Engram, MemoryPresence
-from anton.utils.nofollow import open_nofollow
-from anton.utils.private_dir import write_text_with_umask_mode
+from anton.utils.nofollow import open_append_nofollow, open_nofollow
+from anton.utils.private_dir import left_unread, root_leftover_refused, write_text_with_umask_mode
 
 def _entry_text(text: str) -> str:
     """Make `text` safe to store as one entry line, changing nothing else.
@@ -803,10 +803,13 @@ class Hippocampus:
         never written through or moved over the memory file. The file keeps
         the mode any new file gets under the umask, as an append creates it.
         """
+        if left_unread(path):
+            raise root_leftover_refused(path=path)
         if mode == "write":
             write_text_with_umask_mode(path, text)
         else:
-            with open(path, "a", encoding="utf-8") as f:
+            fd = open_append_nofollow(path.parent, path, mode=0o666)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(text)
 
     @staticmethod

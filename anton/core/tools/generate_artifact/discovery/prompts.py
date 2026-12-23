@@ -6,8 +6,10 @@ neither has to re-derive it — only the task-specific instructions differ.
 
 from __future__ import annotations
 
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
-from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
+from anton.core.artifacts.geography_guidance import geography_guidance
+from anton.core.artifacts.preview_policy import preview_policy_of
+from anton.core.artifacts.live_data_guidance import LIVE_DATA_CHOICE, LIVE_DATA_GATHER
+from anton.core.llm.prompt_builder import with_session_context
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.utils.scratchpad import WriteGate
 
@@ -19,11 +21,14 @@ from .state import PrdState
 def build_pipeline_system_prompt(state: PrdState) -> str:
     """The ONE system prompt for phases A-D.
 
-    Immutable content only. Everything that changes per artifact or during
-    the run — the artifact slug/folder, current artifact type, remaining
-    question budget, and step instructions — arrives in user messages instead,
-    so both cross-artifact and multi-round prefix caches hold. Project rules
-    sit behind ``SESSION_CONTEXT_MARKER`` when present.
+    Universal static instructions stay ahead of ``SESSION_CONTEXT_MARKER`` so
+    every project shares the same base prefix; project-static context
+    (``state.project_rules``, connected data sources, and verified full recalled
+    project skills) follows without any volatile marker so MindsHub non-Claude
+    models keep the full prompt in ``instructions`` (cross-artifact same-project
+    cache hits) while Claude gets dual breakpoints. Everything per-artifact or
+    mutable — slug/folder, current artifact type, remaining question budget, and
+    step instructions — arrives in user messages instead.
     """
     types = state.buildable_types
     types_list = ", ".join(f"`{t}`" for t in types)
@@ -38,7 +43,7 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "`fullstack-stateless-app` — an external DB is a data source, not "
         "app-owned state. Heavy or relational data (joins, transactions, "
         "analytics) always belongs in an external database, which usually "
-        "means stateless. Prefer stateless when in doubt."
+        "means stateless. Prefer stateless when in doubt." + LIVE_DATA_CHOICE
         if "fullstack-stateless-app" in types
         else ""
     )
@@ -49,7 +54,15 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "- `gathering` — facts only: the artifact type, the external data the "
         "artifact reads (each source verified with a real sample), and the "
         "points only the user can decide. No requirements, no feature lists, "
-        "no design.\n"
+        "no design. Design the user GIVES is a fact, though: a brand, colours, "
+        "fonts, a logo or attached asset, a reference site or screenshot. "
+        "Record each as given, with where it lives (file path, URL), and for a "
+        "reference site note what to take from it (sections, layout, type, "
+        "colours). The artifact type is yours to settle from the request: "
+        "the current type is only the agent's first guess, so change it when "
+        "the request calls for another and never ask the user to choose a "
+        "type or any other technical option. Ask only what only the user can "
+        "decide, in plain words." + LIVE_DATA_GATHER + "\n"
         "- `draft_brief` — a short brief shown to the user. Anything decided "
         "without the user appears there as a proposal or an assumption, not "
         "as a fact.\n"
@@ -76,18 +89,34 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "strict `<` in code. Always inspect actual date ranges and pagination "
         "metadata first: retrieve every page of paginated endpoints, and do not "
         "impose an unrequested date cut on a table already scoped to the "
-        "requested subject.\n\n"
+        "requested subject. For flow, shipment, transfer, or delivery tables "
+        "that carry both a departure/ship date and a lead-time or "
+        "arrival/receipt/due date, inspect rows dated before the window start "
+        "before filtering: records dispatched before the window start may "
+        "arrive inside it and belong in horizon totals, so bucket by "
+        "arrival/receipt date (or keep all scenario-scoped rows) rather than "
+        "clipping on departure date.\n\n"
         "PLACE NAMES. When source records already provide recognizable place "
         "names (towns, cities, ports, or a town with its region/country), "
         "preserve those source place names directly rather than calling "
         "external web geocoders during gathering; the page builder resolves "
         "unambiguous place names offline."
         + fullstack_choice
-        + "\n\n" + GEOGRAPHY_GUIDANCE
+        + "\n\n" + geography_guidance(preview_policy_of(getattr(state, "session", None)))
     )
+    project_blocks: list[str] = []
     if state.project_rules:
-        return static_prompt + SESSION_CONTEXT_MARKER + state.project_rules.lstrip("\n")
-    return static_prompt
+        project_blocks.append(state.project_rules.lstrip("\n"))
+    connections = datasources_or_none(state)
+    if connections:
+        project_blocks.append(connections)
+    from ..fast_static import recalled_static_skills
+
+    recalled_skills, cached_skill_ids = recalled_static_skills(state.session)
+    state._pipeline_cached_skill_tool_ids = cached_skill_ids
+    if recalled_skills:
+        project_blocks.append(recalled_skills)
+    return with_session_context(static_prompt, *project_blocks)
 
 
 SCRATCHPADS_HEADER = "## Scratchpads already in this session"
@@ -121,7 +150,7 @@ def render_scratchpads_context(pads: list[tuple[str, int, str]]) -> str:
     return "\n".join(lines)
 
 
-def build_call_kickoff(state: PrdState) -> str:
+def build_call_kickoff(state: PrdState, *, include_connections: bool = True) -> str:
     """The first user message of a run: what the tool was actually asked for.
 
     These four fields used to live in the phase-1 system prompt. They cannot
@@ -129,14 +158,21 @@ def build_call_kickoff(state: PrdState) -> str:
     built once, while `agent_understanding` legitimately differs between
     repeat calls for the same request. A model told to "gather what the
     artifact needs" without them gathers for a request it cannot see.
+
+    When `include_connections` is False (the live pipeline path, where
+    `build_pipeline_system_prompt` already carries project-static connections
+    in the cached system prompt), the redundant connections section is omitted
+    from this per-artifact user message.
     """
-    # The connections section is the same text the fetch node and the
-    # backend generator receive (`build_datasource_context`): slugs and
-    # DS_* names, never values. Without it a request over "the orders table"
-    # sends the gathering model looking for connections blind.
-    connections = datasources_or_none(state)
+    connections = datasources_or_none(state) if include_connections else ""
     pads = (state.scratchpads_context or "").strip()
     attached = render_for_gathering(state.attachments)
+    ref = getattr(state, "style_reference", None)
+    if ref is not None:
+        # The design is settled by the site the user pointed at (ENG-5524).
+        from anton.core.artifacts.style_reference import render_for_gathering as style_for_gathering
+
+        attached = (f"{attached}\n\n" if attached else "") + style_for_gathering(ref)
     return (
         f"## Artifact target\n"
         f"Artifact slug: {state.slug}\n"
@@ -147,8 +183,8 @@ def build_call_kickoff(state: PrdState) -> str:
         f"{KNOWN_DATA_HEADER}\n{state.known_data or '(none provided)'}\n\n"
         + (f"{attached}\n\n" if attached else "")
         + (f"{pads}\n\n" if pads else "")
-        + f"## User preferences\n{state.user_preferences or '(none known)'}\n\n"
-        f"{connections}\n"
+        + f"## User preferences\n{state.user_preferences or '(none known)'}"
+        + (f"\n\n{connections}\n" if connections else "\n")
     )
 
 
@@ -161,7 +197,7 @@ def restored_context(state: PrdState) -> str:
     goes in — never a reconstructed fake conversation, which would put words
     in the model's mouth that it never said.
     """
-    parts = [build_call_kickoff(state)]
+    parts = [build_call_kickoff(state, include_connections=False)]
     if state.brief.strip():
         parts.append(f"## Brief shown earlier\n{state.brief.strip()}")
     if state.declared_sources:
@@ -260,7 +296,8 @@ _WHEN_TO_ASK = (
     "- When the request leaves something open, either ask the user or write "
     "your choice as ONE line under `assumptions`. Ask only when the answer "
     "changes the artifact type or a data source, or the artifact would be "
-    "useless if guessed wrong. Taste and style are never worth a question. "
+    "useless if guessed wrong. Taste and style are never worth a question, "
+    "but a brand or reference the user names is recorded, never dropped. "
     "One question with options beats several.\n"
 )
 

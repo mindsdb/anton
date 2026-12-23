@@ -31,6 +31,9 @@ import secrets
 from html.parser import HTMLParser
 from pathlib import Path
 
+from anton.core.artifacts.preview_policy import PagePolicy, PreviewPolicy, pad_preview_policy
+from anton.core.artifacts.web_fonts import is_web_font_stylesheet
+
 __all__ = [
     "Html", "page", "section", "para", "bullets", "table", "bar_chart", "filter_table",
     "link", "inline", "rel_link", "data", "save", "check", "update", "insert",
@@ -67,10 +70,10 @@ def _slug(text: str) -> str:
 _CSS = """
 :root{--bg:#f6f7f9;--fg:#18202b;--muted:#566070;--card:#fff;--line:#d9dee5;--accent:#2462b8;--mark:#b5531e}
 [data-theme=dark]{--bg:#11161d;--fg:#e8edf3;--muted:#a3adba;--card:#1a212b;--line:#334050;--accent:#7fb0ff;--mark:#f0a070}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1100px;margin:0 auto;padding:24px 16px}h1{font-size:1.7rem;margin:.2em 0 .6em}
-h2{font-size:1.15rem;margin:0 0 .6em}section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin:0 0 16px}
-p{margin:.4em 0}.subtitle{color:var(--muted);margin-top:-.4em}a{color:var(--accent)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1100px;margin:0 auto;padding:32px 16px 48px}h1,h2{font-weight:600;letter-spacing:-.015em;line-height:1.25;text-wrap:balance}
+h1{font-size:2rem;margin:0 0 .5em}h2{font-size:1.25rem;margin:0 0 .75em}section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px 24px;margin:0 0 24px}
+p{margin:.5em 0;max-width:72ch;text-wrap:pretty}.subtitle{color:var(--muted);margin:-.25em 0 1.5em}a{color:var(--accent);text-underline-offset:.15em}
 .table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.95rem}
 caption{text-align:left;color:var(--muted);padding:0 0 6px}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);overflow-wrap:break-word}
 th{font-weight:600;background:color-mix(in srgb,var(--line) 35%,transparent)}td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -273,7 +276,7 @@ def link(href: str, text: str) -> Html:
 
 
 def inline(*parts) -> Html:
-    """Text and links run together, for use inside para, bullets or table cells."""
+    """Text, links or whole blocks run together, for one para, list item, table cell or ``update``."""
     return Html("".join(_esc(p) for p in parts))
 
 
@@ -402,13 +405,12 @@ class _Reader(HTMLParser):
         self.text.append(text)
 
 
-# The one host the app preview loads a script from (cowork's web shell,
-# `script-src`), where the html-app generator loads Tailwind, ECharts and its
-# map libraries. Matched by host, as the generator's verifier matches it
-# (`generate_artifact.verifiers._PREVIEW_SCRIPT_HOST`); the preview loads no
-# external stylesheet or image from any host.
-_PREVIEW_SCRIPT_HOST = "cdn.jsdelivr.net"
 _EXTERNAL_URL = re.compile(r"\s*(?:https?:)?//([^/?#\s:]+)", re.I)
+
+
+def _allowed_hosts(tag: str, page: PagePolicy) -> tuple[str, ...]:
+    """The hosts a resource tag may load from; none for an iframe."""
+    return {"script": page.script_hosts, "link": page.style_hosts, "img": page.img_hosts}.get(tag, ())
 
 
 def _external_host(url: str | None) -> str | None:
@@ -428,18 +430,21 @@ def shown_markup(html: str) -> list[str]:
     return reader.shown_tags[:3]
 
 
-def check(path) -> dict:
+def check(path, *, policy: PreviewPolicy | None = None) -> dict:
     """Read a saved page back. Raises ValueError on structural problems.
 
-    Checks: lang and viewport present, no external scripts (but scripts from
-    the app preview's script host, `cdn.jsdelivr.net`), styles or images,
+    Checks: lang and viewport present, no external script, stylesheet (but a
+    listed web font's, `web_fonts`) or image from a host the preview policy
+    does not allow for it,
     unique element ids, every local link resolving to an existing file, and no
     HTML tags shown to the reader as text (markup passed as a plain string is
     escaped; wrap trusted markup from these helpers, or pass it to ``section``).
     Returns the title, the visible text and each table's columns and rows (as
     shown text), for comparing with the values the page was built from. This
     is not a browser check and says nothing about business correctness.
+    ``policy`` defaults to the session's own.
     """
+    policy = policy or pad_preview_policy(os.environ)
     path = Path(path)
     reader = _Reader()
     reader.feed(_read(path))
@@ -450,7 +455,9 @@ def check(path) -> dict:
         problems.append("no viewport meta tag")
     external = [
         url for tag, url in reader.resources
-        if (host := _external_host(url)) is not None and not (tag == "script" and host == _PREVIEW_SCRIPT_HOST)
+        if (host := _external_host(url)) is not None
+        and host not in _allowed_hosts(tag, policy.static)
+        and not (tag == "link" and is_web_font_stylesheet(url))
     ]
     if external:
         problems.append(f"external resources: {external}")

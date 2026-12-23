@@ -35,8 +35,10 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import re
 import unicodedata
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 from urllib.parse import parse_qs, urlparse
@@ -52,7 +54,19 @@ from anton.core.browser.client import (
     cut_reason,
 )
 from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, StepKey, Tab, WaitFor
-from anton.core.browser.page import CAPTCHA_NAME, format_page, human_check, signature
+from anton.core.browser.page import (
+    CAPTCHA_NAME,
+    day_cell,
+    format_diff,
+    format_gone,
+    format_page,
+    human_check,
+    is_price,
+    number_text,
+    past_screen,
+    price_shape,
+    signature,
+)
 from anton.core.browser.policy import (
     StepDecision,
     parse_step,
@@ -68,6 +82,7 @@ from anton.core.utils.scratchpad import _fence, ask_approval_card, ask_approval_
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from anton.core.browser.config import DecisionsProxy, DecisionsTarget
     from anton.core.session import ChatSession
 
 #: A step Jev may take on its own needs at least this probability, the same
@@ -87,6 +102,10 @@ ACTIONS = (
     "tabs", "new_tab", "switch_tab", "close_tab", "save_tab", "saved_tabs", "close",
 )
 STEP_ACTIONS = ("click", "type", "press", "select", "scroll", "hover", "drag", "back", "forward", "reload", "wait", "navigate")
+#: Steps that put another document in the tab, or the same one anew.
+_NEW_DOCUMENT_STEPS = frozenset({"navigate", "back", "forward", "reload"})
+#: Steps that can open a tab: a link with target=_blank, a window.open.
+_TAB_OPENING_STEPS = frozenset({"click", "press"})
 
 #: A click on an element named with one of these words commits something on
 #: the user's behalf, so it waits for Approve. Authorize and grant finish an
@@ -313,9 +332,17 @@ class _BrowserState:
     client: BrowserClient
     session_id: str
     opened: bool = False
-    #: The latest page the tool returned to the model: the page its element
-    #: numbers come from.
+    #: The latest page the tool returned to the model, in full or as a diff:
+    #: the page its element numbers come from, and the next diff's base.
     page: Page | None = None
+    #: The history generation the last full page went out under: diffs build
+    #: on it only while it is still in the model's history.
+    baseline_generation: int = 0
+    #: The session's history generation, read as each browser call starts.
+    history_generation: int = 0
+    #: A step or a tab change may have put another document in the tab: the
+    #: next page goes in full.
+    new_document: bool = False
     #: Steps taken so far, without typed text: Jev reads them.
     steps: list[str] = field(default_factory=list)
     #: The page address where the user approved clicks by position. Approval
@@ -430,6 +457,36 @@ def _state(session: "ChatSession") -> _BrowserState:
     return state
 
 
+class DecisionEndpoint(NamedTuple):
+    url: str
+    api_key: str
+    model: str
+    verify: bool
+
+
+async def host_decision_endpoint(
+    session: "ChatSession",
+    own: "DecisionsTarget | None",
+    proxy: "DecisionsProxy | None",
+    *,
+    credential: Callable[[], Awaitable[str]],
+) -> DecisionEndpoint | None:
+    """The decision model a host handed a tool, or None when it handed none
+    or the proxy has no credential to send. ``own`` is called with its own
+    key; ``proxy`` with ``credential()``, the session's MindsHub credential,
+    which the host checks and maps to the organization. Shared by the
+    browser and the computer tool, so both send decisions the same way."""
+    if own is not None:
+        return DecisionEndpoint(own.url, own.api_key.get_secret_value(), own.model, True)
+    if proxy is None:
+        return None
+    api_key = await credential()
+    if not api_key:
+        return None
+    connection = _mindshub_connection(session)
+    return DecisionEndpoint(proxy.url, api_key, proxy.model, connection is None or connection.ssl_verify is not False)
+
+
 def _jev_mode(session: "ChatSession") -> str:
     return "on" if str(_setting(session, "browser_jev", "on")).lower() == "on" else "off"
 
@@ -453,15 +510,12 @@ async def _jev(session: "ChatSession", *, jev_state: dict, questions: dict):
     if browser.jev_refused:
         return None
     connection = _mindshub_connection(session)
-    if own is not None:
-        base_url, url, api_key, model, verify = "", own.url, own.api_key.get_secret_value(), own.model, True
-    elif proxy is not None:
+    if own is not None or proxy is not None:
         # The turn key, which the host checks and maps to the organization.
-        api_key = await _credential(session)
-        if not api_key:
+        endpoint = await host_decision_endpoint(session, own, proxy, credential=lambda: _credential(session))
+        if endpoint is None:
             return None
-        base_url, url, model = "", proxy.url, proxy.model
-        verify = connection is None or connection.ssl_verify is not False
+        base_url, (url, api_key, model, verify) = "", endpoint
     else:
         if connection is None:
             return None
@@ -598,6 +652,8 @@ async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
     only: the desktop app shows its own browser, and the web app mints a
     viewer link with the person's own credential."""
     state = _state(session)
+    if url:
+        state.new_document = True
     if state.opened:
         # The host relaunches the browser on the same profile by itself if it
         # was reaped for idleness, so only a new URL needs a call here.
@@ -611,14 +667,32 @@ async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
     await session.emit(StreamBrowserSession(session_id=state.session_id))
 
 
-def _show(state: _BrowserState, page: Page) -> str:
-    """``page`` as the model reads it. It becomes the page the model's element
+def _page_diff(state: _BrowserState, before: Page | None, page: Page) -> str | None:
+    """``page`` as changes since ``before``, the page the model read last,
+    when it is the same document and the last full page is still in the
+    model's history."""
+    if before is None or state.new_document or before.url != page.url or state.baseline_generation != state.history_generation:
+        return None
+    return format_diff(before, page)
+
+
+def _show(state: _BrowserState, page: Page, *, full: bool = False) -> str:
+    """``page`` as the model reads it, as a diff when that reads better
+    (``full`` sends it whole). It becomes the page the model's element
     numbers come from."""
-    state.page = page
+    before, state.page = state.page, page
     # A position approval lasts until the page goes to another address.
     if state.position_url is not None and state.position_url != page.url:
         state.position_url = None
-    text = format_page(page)
+    text = None if full else _page_diff(state, before, page)
+    if text is None:
+        text = format_page(page)
+        same_document = before is not None and not state.new_document and before.url == page.url
+        gone = format_gone(before, page) if same_document else None
+        if gone:
+            text = f"{gone}\n\n{text}"
+        state.baseline_generation = state.history_generation
+        state.new_document = False
     kind = human_check(page)
     if kind and page.url in state.checked_urls:
         text = (
@@ -657,14 +731,14 @@ async def _do_open(session: "ChatSession", tc_input: dict) -> str:
     checked = await _unless_human_check(session, page)
     if checked is not None:
         return f"{lead}\n\n{checked}"
-    return f"{lead}\n\n{_show(state, page)}"
+    return f"{lead}\n\n{_show(state, page, full=True)}"
 
 
 async def _do_page(session: "ChatSession", tc_input: dict) -> str:
     state = _state(session)
     await _ensure_open(session)
     page = await state.client.page(session_id=state.session_id)
-    return await _unless_human_check(session, page) or _show(state, page)
+    return await _unless_human_check(session, page) or _show(state, page, full=True)
 
 
 def _is_id(value: object) -> bool:
@@ -674,6 +748,22 @@ def _is_id(value: object) -> bool:
 def _ends(step: dict) -> list[dict]:
     """The step and its drag ends: every place an element or a point can be."""
     return [end for end in (step, step.get("from"), step.get("to")) if isinstance(end, dict)]
+
+
+#: Steps on an element that the browser scrolls into view first.
+_SCROLLING_STEPS = frozenset({"click", "type", "select", "hover"})
+
+
+def _scrolled_to(seen: Page, body: dict) -> str:
+    """" The page scrolled to [107] first." when the step's element was past
+    the screen on ``seen``, the page read just before the step. Not from the
+    scroll after it: a sort or an anchor click moves the page too."""
+    if body.get("action") not in _SCROLLING_STEPS or _has_position(body):
+        return ""
+    el = _element(seen, body.get("element"))
+    if el is None or not past_screen(seen, el):
+        return ""
+    return f" The page scrolled to [{el.id}] first."
 
 
 def _has_position(step: dict) -> bool:
@@ -691,6 +781,9 @@ def _step_body(tc_input: dict) -> dict:
     if any("element" in end and not _is_id(end["element"]) for end in _ends(step)):
         raise ValueError("`element` must be a whole number from the latest page, e.g. 17")
     body = {**step, "include_page": True}
+    # A slider's number often comes as a JSON number; hosts read only strings.
+    if step.get("action") == "select" and isinstance(step.get("value"), (int, float)) and not isinstance(step.get("value"), bool):
+        body["value"] = str(step["value"])
     # The model only ever reads coordinates off a screenshot, which the host
     # scales down on a wide viewport: say so, and the host scales them back.
     if _has_position(step):
@@ -722,12 +815,46 @@ def _moved_element(*, seen: Page | None, current: Page, body: dict) -> str | Non
     if now is None:
         return f"Element [{element_id}] isn't on the page now: it changed since you last read it."
     before = _element(seen, element_id) if seen is not None else None
-    if before is not None and (before.role, before.name) != (now.role, now.name):
-        return (
-            f"Element [{element_id}] is now {_named(now)}, not the {_named(before)} you read: "
-            "the page changed since you last read it."
-        )
-    return None
+    if seen is None or before is None or (before.role, before.name) == (now.role, now.name):
+        return None
+    if _same_grid_day(seen, before, current, now):
+        return None
+    return (
+        f"Element [{element_id}] is now {_named(now)}, not the {_named(before)} you read: "
+        "the page changed since you last read it."
+    )
+
+
+def _same_grid_day(seen: Page, before: Element, current: Page, now: Element) -> bool:
+    """A grid day whose price came or changed since the model read it ("12",
+    then "12 €408"), in a grid of the same name. Anything more than a price
+    after the day is another element: "12 March" against "12 April". A name
+    in full behind the text may differ only by that price."""
+    if before.cell is None or now.cell is None or before.role != now.role:
+        return False
+    # Redrawn in place: the same row and column, or day 12 of another month.
+    if (before.cell.row, before.cell.col) != (now.cell.row, now.cell.col):
+        return False
+    was, is_now = day_cell(before.text or before.name), day_cell(now.text or now.name)
+    if was is None or is_now is None or was[0] != is_now[0]:
+        return False
+    if any(rest and not is_price(rest) for rest in (was[1], is_now[1])):
+        return False
+    # Both priced: the price changed, not what it is ("Feb 2027" against "Mar 2027").
+    if was[1] and is_now[1] and price_shape(was[1]) != price_shape(is_now[1]):
+        return False
+    # A day named in full behind its text: the name may change only by the price its text shows.
+    if (before.text or now.text) and _name_without(before.name, was[1]) != _name_without(now.name, is_now[1]):
+        return False
+
+    def label(page: Page, el: Element) -> str | None:
+        return next((grid.label for grid in page.grids if el.cell is not None and grid.id == el.cell.grid), None)
+
+    return label(seen, before) == label(current, now)
+
+
+def _name_without(name: str, price: str) -> str:
+    return (name.replace(price, "", 1) if price else name).strip(" ,.;:·|-–")
 
 
 def _is_text_entry(el: Element | None) -> bool:
@@ -739,6 +866,89 @@ def _is_search(el: Element | None) -> bool:
     name that starts with "search", never one with "search" further in
     ("Message #user-research")."""
     return _is_text_entry(el) and (el.role == "searchbox" or re.match(r"search\b", el.name, re.IGNORECASE) is not None)
+
+
+STALE_SUGGESTIONS = "Suggestions did not update; wait or type again before picking one."
+
+
+def _shown_options(page: Page) -> list[str]:
+    return [el.name for el in page.elements if el.role == "option" and not el.offscreen]
+
+
+def _types_into_suggestions(body: dict, before: Page) -> bool:
+    """Whether ``body`` types into a field that offers suggestions to pick
+    from: a combobox, or any field typed while the page shows options."""
+    if body.get("action") != "type" or body.get("submit") is True:
+        return False
+    element = _element(before, body.get("element"))
+    return element is not None and (element.role == "combobox" or bool(_shown_options(before)))
+
+
+def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
+    """Whether the options shown after the typing are the ones from before it:
+    a site can keep showing its popular places until its answer for the text
+    comes. Not when the field already held the text, since the list caught up
+    then. The options' words say nothing: "Munich" can come back as "München"."""
+    if not _types_into_suggestions(body, before):
+        return False
+    options = _shown_options(after)
+    if not options or options != _shown_options(before):
+        return False
+    field = _element(before, body.get("element"))
+    held = _folded(field.value or "").casefold().strip() if field else ""
+    return held != _folded(str(body.get("text", ""))).casefold().strip()
+
+
+def _slider_line(body: dict, slid: Element | None) -> str:
+    """What a slider shows after a select, and where it stopped when that is not
+    the number asked for: a slider that moves in steps can stop beside it."""
+    if slid is None or slid.range is None:
+        return ""
+    line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}."
+    try:
+        wanted = float(str(body.get("value", "")).strip())
+    except ValueError:
+        return line
+    scale = slid.range
+    # A host can report a float with rounding error for a fractional step.
+    if math.isfinite(wanted) and abs(wanted - scale.now) > (scale.max - scale.min) * 1e-9:
+        line += f" That is {number_text(scale.now)} on its scale, not {number_text(wanted)}: check that it still fits the request."
+    return line
+
+
+def _focus_moved(body: dict, before: Page, after: Page) -> Element | None:
+    """The text field the focus moved into with a click on another element: a
+    site can open a field over the one clicked ("Where else?" over "Where
+    to?") or a button can open a search box. None when the focus stayed where
+    it was (an option picked while the field keeps it), is not in a text
+    field, or landed on the element a click by element named."""
+    if body.get("action") != "click":
+        return None
+    focused = next((el for el in after.elements if el.focused), None)
+    if focused is None or focused.id == body.get("element") or not _is_text_entry(focused):
+        return None
+    was = next((el for el in before.elements if el.focused), None)
+    return None if was is not None and was.id == focused.id else focused
+
+
+def _new_field_typed(body: dict, before: Page, after: Page) -> Element | None:
+    """The one field that holds the typed text and wasn't on ``before``, when
+    the step's own field doesn't: a site can open a field over the one the
+    step named and move the focus there. None after a navigation, since a
+    results page's search box holds the query too."""
+    if body.get("action") != "type" or after.url != before.url:
+        return None
+    typed = _folded(str(body.get("text", ""))).casefold().strip()
+
+    def holds(el: Element | None) -> bool:
+        # An inline completion adds to the text: "New York" shows "New York, USA".
+        return el is not None and _folded(el.value or "").casefold().strip().startswith(typed)
+
+    if not typed or holds(_element(after, body.get("element"))):
+        return None
+    known = {el.id for el in before.elements}
+    new = [el for el in after.elements if el.id not in known and _is_text_entry(el) and holds(el)]
+    return new[0] if len(new) == 1 else None
 
 
 def _folded(name: str) -> str:
@@ -1147,6 +1357,8 @@ async def _act_once(state: _BrowserState, body: dict) -> ActionResult | ToolOutc
     """Send one step. A step whose answer doesn't say whether it ran comes back
     as what to tell the model, so nothing sends it again blindly; any other
     refusal raises."""
+    if body.get("action") in _NEW_DOCUMENT_STEPS:
+        state.new_document = True
     try:
         result = await state.client.act(session_id=state.session_id, step=body)
     except BrowserError as exc:
@@ -1222,13 +1434,62 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     refusal = await _gate(session, state=state, body=body, page=current, risky=False)
     if refusal is not None:
         return refusal
+    opens_tabs = body.get("action") in _TAB_OPENING_STEPS
+    tabs_before: set[str] = set()
+    if opens_tabs:
+        # A failed read here only costs the tab switch; the step still goes out.
+        try:
+            tabs_before = {tab.id for tab in await state.client.tabs(session_id=state.session_id)}
+        except BrowserError as exc:
+            logger.info("browser tab list before a step unreadable, no tab switch: %s", exc.code)
+            opens_tabs = False
     result = await _send_step(session, state=state, body=body, page=current)
     if isinstance(result, ToolOutcome):
         return result
     state.steps.append(_describe(body, typed=False))
+    tab_failed = ""
+    switched: Tab | None = None
+    if opens_tabs:
+        # The host opens it behind the active tab, which the step left as it was.
+        # The step ran either way, so a failed switch must not read as a failed step.
+        try:
+            opened = [tab for tab in await state.client.tabs(session_id=state.session_id) if tab.id not in tabs_before]
+            if opened:
+                await state.client.activate_tab(session_id=state.session_id, tab_id=opened[-1].id)
+                switched = opened[-1]
+        except BrowserError as exc:
+            tab_failed = f" The switch to a new tab it may have opened failed ({exc}); this tab is still the active one, and action=tabs lists them."
+    if switched is not None:
+        where = f": {_host_and_path(switched.url)}" if switched.url and switched.url != "about:blank" else ""
+        lead = f"Done: {_describe(body)}. It opened new tab {switched.id}{where}, which is the active tab now."
+        try:
+            return await _after_tab_change(session, lead)
+        except BrowserError as exc:
+            return f"{lead} Its page could not be read yet ({exc}); read it with action=page."
     page = result.page or await state.client.page(session_id=state.session_id)
     checked = await _unless_human_check(session, page)
-    return f"Done: {_describe(body)}.\n\n{checked or _show(state, page)}"
+    stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, current, page) else ""
+    new_field = _new_field_typed(body, current, page)
+    went = f" The text went into [{new_field.id}] {_named(new_field)}, a new field, not [{body['element']}]." if new_field else ""
+    focus = _focus_moved(body, current, page)
+    focus_line = f" The focus is now in [{focus.id}] {_named(focus)}." if focus else ""
+    slider_line = _slider_line(body, _element(page, body.get("element"))) if body.get("action") == "select" else ""
+    return f"Done: {_describe(body)}.{went}{focus_line}{slider_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
+
+
+def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:
+    """``action=click`` and the like: the model's shorthand for act with that
+    step, its fields at the top level or in ``step``."""
+
+    async def run(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
+        nested = tc_input.get("step") if isinstance(tc_input.get("step"), dict) else {}
+        fields = {key: value for key, value in tc_input.items() if key not in ("action", "step")}
+        step = {**fields, **nested, "action": action}
+        if action == "scroll":
+            step.setdefault("direction", "down")
+        return await _do_act(session, {"step": step})
+
+    return run
 
 
 async def _do_screenshot(session: "ChatSession", tc_input: dict):
@@ -1438,6 +1699,8 @@ async def _after_hand_over(
     if answer != "done":
         ended = _ENDED_WITHOUT_DONE.get(answer, f"The hand-over card closed ({answer}).")
         return f"{ended} {_STAYS} End your turn and wait for them."
+    # The person may have gone anywhere while they held the browser.
+    state.new_document = True
     page = await state.client.page(session_id=state.session_id)
     lines = [lead]
     shows = _waited_for(waited, page)
@@ -1717,7 +1980,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             if refusal is not None:
                 return _handback(state, f"Paused before {_describe(body)}. {refusal.content}", taken, page)
 
-            before = signature(page)
+            seen = page
             result = await _send_step(session, state=state, body={**body, "include_page": True}, page=page)
             if isinstance(result, ToolOutcome):
                 return _handback(state, f"Paused at {_describe(body)}. {result.content}", taken, page)
@@ -1725,7 +1988,20 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             taken.append(_describe(body))
             state.steps.append(_describe(body, typed=False))
             page = result.page or await state.client.page(session_id=state.session_id)
-            stalls = stalls + 1 if signature(page) == before else 0
+            new_field = _new_field_typed(body, seen, page)
+            if new_field is not None:
+                taken[-1] += f", which went into new field [{new_field.id}] {_named(new_field)}"
+            focus = _focus_moved(body, seen, page)
+            if focus is not None:
+                taken[-1] += f", after which the focus is in [{focus.id}] {_named(focus)}"
+            if _types_into_suggestions(body, seen):
+                # Jev can't tell a fresh suggestion from a stale one; the model picks.
+                stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, seen, page) else ""
+                return _handback(
+                    state, f"Typed into a field with suggestions; pick one by clicking its option with action=act.{stale}",
+                    taken, page,
+                )
+            stalls = stalls + 1 if signature(page) == signature(seen) else 0
             if stalls >= MAX_STALLS:
                 return _handback(state, "The last steps changed nothing on the page; take over with action=act.", taken, page)
 
@@ -1738,6 +2014,13 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
 
 
 # ── tabs ───────────────────────────────────────────────────────────────────
+
+
+def _host_and_path(url: str) -> str:
+    """``www.booking.com/hotel/it/sol.html`` for a new tab's address: its
+    query can run to hundreds of characters, and the page read has it all."""
+    parsed = urlparse(url)
+    return f"{parsed.netloc}{parsed.path}" if parsed.netloc else url
 
 
 def _tab_line(tab: Tab) -> str:
@@ -1756,6 +2039,7 @@ def _tab_id(tc_input: dict, action: str) -> str:
 async def _after_tab_change(session: "ChatSession", lead: str) -> str:
     """The active tab's page after a tab change, the same way act returns one."""
     state = _state(session)
+    state.new_document = True
     page = await state.client.page(session_id=state.session_id)
     checked = await _unless_human_check(session, page)
     return f"{lead}\n\n{checked or _show(state, page)}"
@@ -1843,6 +2127,8 @@ _HANDLERS = {
     "run": _do_run,
     "page": _do_page,
     "act": _do_act,
+    # Not in ACTIONS: aliases the model reaches for, never offered.
+    **{step: _step_alias(step) for step in STEP_ACTIONS},
     "screenshot": _do_screenshot,
     "hand_to_user": _do_hand_to_user,
     "note_login": _do_note_login,
@@ -2000,8 +2286,10 @@ async def handle_browser(session: "ChatSession", tc_input: dict):
     handler = _HANDLERS.get(action)
     if handler is None:
         return ToolOutcome(content=f"Unknown action {action!r}; use one of {', '.join(ACTIONS)}.", ok=False, reason="browser_bad_input")
+    state = _state(session)
     # The turn used the browser: its end may tidy it.
-    _state(session).used = True
+    state.used = True
+    state.history_generation = getattr(session, "history_generation", 0)
     try:
         result = await handler(session, tc_input)
     except ValueError as exc:
@@ -2140,10 +2428,16 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - The browser is the last resort. Use a connected connector or API first (Gmail, Calendar, Slack, a CRM). If the service has a connector that isn't connected, offer to connect it instead of browsing; its connect form also lets the user choose the browser.
 - Use the browser when the user asks to open, go to or show a page or site (open it there so they see it, even if a connector or a scratchpad fetch could read it), when there is no connector, when fetching the page in the scratchpad fails, or for what sites do better than APIs: booking tickets, travel and reservations, shopping and checkout.
 - Only open sites the user named or that the task plainly needs. Never invent URLs; the one exception is a site's own search address, below.
-- When a site takes its search in the address (most travel, shopping and search sites, e.g. kayak.com/flights/SFO-WAS/2026-11-27/2026-11-29), open the results address directly instead of filling the form. Building that address from the site's known pattern is allowed.
+- When a site takes its search in the address (most travel, shopping and search sites, e.g. kayak.com/flights/SFO-WAS/2026-11-27/2026-11-29), open the results address directly instead of filling the form. Building that address from the site's known pattern is allowed. Add filter parameters to an address only in the form this site already showed in this conversation: a site ignores parameters it doesn't know. After opening results by address, check the place, dates and filters against the results title and the filter chips; if they differ, go back to the form and fill it.
+- Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address: an edited address can drop the other filters too.
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
-- Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn, sliders moved and items reordered.
+- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A range filter has two sliders, its minimum and its maximum: set each one.
+- After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
+- A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.
+- The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.
+- After a step, a page of the same document may come as its changes since the page before it; element numbers you have read stay valid until a full page replaces them. Then use only the numbers on that full page; it names what went. Use action=page to read the page in full.
+- Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn and items reordered, and how a slider moves when select can't set it.
 - Never ask for, read out, or type a password, one-time code, or card number; the tool refuses to type into a secret field. For sign-ins, CAPTCHAs, two-factor codes and payments, call action=hand_to_user with a short reason and let the user do it in the browser.
 - Never tick, agree to or affirm a policy, consent, terms or "I've read and understood" box for the user, and never make a choice only they can make; those are theirs, through hand_to_user too. A cookie banner is the one exception: close or reject it when it offers that, and accept it only when accepting is the only way past and the banner covers cookies alone. A banner that also asks to agree to terms, a policy or anything beyond cookies is the user's.
 - hand_to_user is only for those. Never use it to hand over work you found hard; if you can't do something with these actions, stop and say so in the chat, with what you tried and another way to get it done.

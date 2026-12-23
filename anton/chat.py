@@ -29,6 +29,7 @@ from anton.core.llm.prompt_builder import SystemPromptContext
 from anton.core.llm.provider import (
     EndpointConfigurationError,
     ModelUnavailableError,
+    WorkspaceReadOnlyError,
     TokenLimitExceeded,
     StreamAskUser,
     StreamComplete,
@@ -483,15 +484,16 @@ def _global_vault(console: Console):
     from anton.workspace import Workspace as _W
 
     global _HOME_STAND_IN
-    home_env_refused = env_refusal(Path.home() / ".anton" / ".env")
-    if not home_settings_unread() and home_env_refused is None:
+    unread = home_settings_unread()
+    home_env_refused = None if unread else env_refusal(Path.home() / ".anton" / ".env")
+    if not unread and home_env_refused is None:
         return _W(Path.home())
     if _HOME_STAND_IN is None:
         _HOME_STAND_IN = Path(tempfile.mkdtemp(prefix="anton-home-"))
         atexit.register(shutil.rmtree, _HOME_STAND_IN, ignore_errors=True)
         if anton_dir_refused(Path.home() / ".anton"):
             line = "~/.anton was refused when anton started, so what you set up here holds for this run only."
-        elif home_settings_unread():
+        elif unread:
             # Passed over (`left_unread`): the user may be able to read it, as
             # root's file that its group or others can write, and it may be a
             # link an administrator made, which the checks take as root's.
@@ -555,6 +557,7 @@ async def _handle_publish(
         ArtifactOwnedByOtherUserError,
         ArtifactShareOrgRequiredError,
         publish,
+        published_artifact_name,
     )
 
     console.print()
@@ -770,6 +773,7 @@ async def _handle_publish(
 
     # 3. Resolve where .published.json lives (unified convention) + read prev.
     _t, published_dir, published_key, _fs = resolve_publish_target(target, [artifacts_root])
+    link_title = published_artifact_name(published_dir, published_key, [artifacts_root])
     published_json = published_dir / ".published.json"
     published_map = {}
     try:
@@ -837,6 +841,8 @@ async def _handle_publish(
                 pwd_version=pwd_version,
                 access_version=access_version,
                 previous_access=prev,
+                title=link_title,
+                multi_file=getattr(settings, "multi_file_artifacts", False) is True,
             )
         except Exception as e:
             import urllib.error
@@ -1494,7 +1500,8 @@ def _desktop_greeting(console: Console, settings) -> None:
 def _default_turn_error_action(exc: BaseException) -> str:
     """Which action the turn-failure prompt should default to.
 
-    ModelUnavailableError (plan/kill-switch gate) and EndpointConfigurationError
+    ModelUnavailableError (plan/kill-switch gate), WorkspaceReadOnlyError (a key
+    whose owner may only view its workspace) and EndpointConfigurationError
     (wrong base URL / route) are deterministic for the identical request —
     retrying re-sends a doomed call — so the default steers to "setup" (switch
     model / provider / fix endpoint). A provider-auth 401 (ENG-1310) is
@@ -1504,7 +1511,9 @@ def _default_turn_error_action(exc: BaseException) -> str:
     possibly be fixed by retrying (review feedback on ENG-1310). Any other
     ConnectionError (transient) keeps "retry" as the default.
     """
-    if isinstance(exc, (ModelUnavailableError, EndpointConfigurationError)) or _is_provider_auth_error(exc):
+    if isinstance(exc, (ModelUnavailableError, EndpointConfigurationError, WorkspaceReadOnlyError)) or (
+        _is_provider_auth_error(exc)
+    ):
         return "setup"
     return "retry" if isinstance(exc, ConnectionError) else "setup"
 
@@ -1712,6 +1721,7 @@ async def _chat_loop(
         tool_messages=True,
         proactive_dashboards=settings.proactive_dashboards,
         act_first=settings.act_first,
+        proactive_mode=settings.proactive_mode,
         output_dir=settings.artifacts_dir,
         tools=list(DEFAULT_SESSION_TOOLS),
         web_search_enabled=settings.web_search_enabled,

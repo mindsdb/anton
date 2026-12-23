@@ -106,8 +106,8 @@ INSTRUCTIONS = (
 CRITERIA: dict[str, str] = {
     "edit": (
         "A change to this artifact that its own files and the data already in it are enough for: wording, "
-        "titles, labels, number or date formats, colours, fonts, sizes, spacing, layout, themes, chart type or "
-        "chart styling; showing, hiding, moving, sorting, filtering, grouping, totalling or highlighting what "
+        "headings and titles on the page, labels, number or date formats, colours, fonts, sizes, spacing, "
+        "layout, themes, chart type or chart styling; showing, hiding, moving, sorting, filtering, grouping, totalling or highlighting what "
         "the page already has; adding a control, tab, table, chart, total or percentage computed from data "
         "already in the page; changing how a calculator, form, timer or app behaves; fixing something that is "
         "broken, blank or wrong in the page; or a short follow-up to an earlier edit."
@@ -117,8 +117,8 @@ CRITERIA: dict[str, str] = {
         "or last year, newer or refreshed data, more rows, another source, a column or metric that is not in "
         "its data), querying a database or datasource, data cleaning, joining, preparation or ETL, an analysis, "
         "forecast, insight, explanation or summary of the data, a question to be answered rather than a change "
-        "to make, building a different or new artifact, publishing, sharing, exporting or scheduling, or a "
-        "request that is unclear."
+        "to make, building a different or new artifact, renaming the artifact itself (its name in the artifact "
+        "list or on its link), publishing, sharing, exporting or scheduling, or a request that is unclear."
     ),
 }
 
@@ -137,8 +137,9 @@ REPLY_CRITERIA: dict[str, str] = {
         "or last year, newer or refreshed data, more rows, another source, a column or metric that is not in "
         "its data), querying a database or datasource, data cleaning, joining, preparation or ETL, an analysis, "
         "forecast, insight or explanation that goes beyond what state.artifact shows, a question that "
-        "state.artifact cannot answer, building a different or new artifact, publishing, sharing, exporting or "
-        "scheduling, or a request that is unclear."
+        "state.artifact cannot answer, building a different or new artifact, renaming the artifact itself (its "
+        "name in the artifact list or on its link), publishing, sharing, exporting or scheduling, or a request "
+        "that is unclear."
     ),
     "reply": (
         "A greeting, thanks or small talk, or a question about this artifact that what state.artifact shows (its "

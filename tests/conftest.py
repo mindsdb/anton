@@ -593,7 +593,7 @@ def _no_private_home_request(monkeypatch):
     """
     from anton.utils import private_dir
 
-    monkeypatch.setattr(private_dir, "_private_home_requested", False)
+    monkeypatch.setattr(private_dir, "_private_home_requested", None)
 
 
 @pytest.fixture(autouse=True)

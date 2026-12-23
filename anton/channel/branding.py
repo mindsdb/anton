@@ -16,6 +16,8 @@ from anton import __version__
 if TYPE_CHECKING:
     from rich.console import Console
 
+    from anton.config.settings import AntonSettings
+
 TAGLINES = [
     "autonomous by design",
     "your problem, my obsession",
@@ -164,12 +166,7 @@ def render_banner(console: Console, *, animate: bool = True) -> None:
     )
 
 
-def render_dashboard(console: Console) -> None:
-    from pathlib import Path
-
-    from anton.config.settings import AntonSettings
-
-    settings = AntonSettings()
+def render_dashboard(console: Console, settings: AntonSettings) -> None:
     tagline = pick_tagline()
 
     _render_robot_static(console)
@@ -180,20 +177,16 @@ def render_dashboard(console: Console) -> None:
     console.print(f"[anton.cyan_dim] {'━' * 40}[/]")
     console.print()
 
-    # Count sessions. A folder the CLI's start refused, such as a .anton
-    # another account owns, is not read, and a missing one is not created
-    # here at the umask's mode, so either counts none.
     session_count = 0
-    if settings.memory_enabled:
-        try:
-            from anton.memory.store import SessionStore
-            from anton.utils.private_dir import anton_dir_refused
+    try:
+        from anton.memory.history_store import HistoryStore
 
-            memory_dir = Path(settings.memory_dir).expanduser()
-            if memory_dir.is_dir() and not anton_dir_refused(memory_dir):
-                session_count = len(SessionStore(memory_dir).list_sessions())
-        except Exception:
-            pass
+        from anton.utils.private_dir import anton_dir_refused
+
+        if not anton_dir_refused(settings.workspace_path / ".anton"):
+            session_count = HistoryStore.for_workspace(settings.workspace_path).count_sessions()
+    except Exception:
+        pass
 
     from anton.channel.theme import detect_color_mode
 

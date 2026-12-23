@@ -43,6 +43,61 @@ class Challenge(_Answer):
     kind: str
 
 
+class Cell(_Answer):
+    """Where an element sits in one of the page's grids (``Page.grids``)."""
+
+    grid: int
+    row: int
+    col: int
+
+
+class Grid(_Answer):
+    """A grid of cells on the page, such as a date picker's month."""
+
+    id: int
+    label: str = ""
+    #: The header row's text, one per column ("Mo", "Tu", ...).
+    columns: list[str] = []
+
+
+class SliderRange(_Answer):
+    """A slider's position on its own scale: ``now`` between ``min`` and ``max``."""
+
+    now: float
+    min: float
+    max: float
+
+
+class CardPlace(_Answer):
+    """Which card an element is in: item ``item`` of card group ``group``
+    (``Page.cards``)."""
+
+    group: int
+    item: int
+
+
+class Section(_Answer):
+    """A part of the page under one heading (an ``h2``, a form's legend), or
+    a landmark such as the sidebar when no heading comes before it."""
+
+    id: int
+    title: str = ""
+    #: Where its heading starts, in CSS pixels from the top of the viewport;
+    #: negative above it.
+    y: int = 0
+
+
+class CardGroup(_Answer):
+    """Blocks of the same make repeated side by side, such as a results
+    list's hotels."""
+
+    group: int
+    #: Each card's title, in page order.
+    titles: list[str] = []
+    #: The section the cards are in.
+    section: int | None = None
+
+
 class Element(_Answer):
     """One numbered element of a page, as the agent reads and acts on it."""
 
@@ -63,6 +118,22 @@ class Element(_Answer):
     context: str = ""
     #: Inside an open dialog, which is what a step on that page is about.
     in_dialog: bool = False
+    #: The focus is on it: what typing would go into now. False from a host
+    #: that doesn't say.
+    focused: bool = False
+    #: A slider's scale; ``value`` is what the site says it shows ("3h 0m").
+    range: SliderRange | None = None
+    #: The text it shows, when that differs from its name: a date picker's
+    #: day is named "Monday, 4 January 2027" and shows "4".
+    text: str = ""
+    #: Its place in a grid, which the model reads drawn as a grid.
+    cell: Cell | None = None
+    #: Where its box starts, in CSS pixels from the top of the viewport;
+    #: negative above it. None from a host that doesn't say.
+    y: int | None = None
+    #: The section it is in (``Page.sections``).
+    section: int | None = None
+    card: CardPlace | None = None
 
     @property
     def secret(self) -> bool:
@@ -89,6 +160,11 @@ class Page(_Answer):
     #: when there are none) and leaves out invisible checks. None from a host
     #: that doesn't say.
     challenges: list[Challenge] | None = None
+    grids: list[Grid] = []
+    sections: list[Section] = []
+    cards: list[CardGroup] = []
+    #: The browser stopped the page's loading so a read could run: parts may be missing.
+    stopped: bool = False
 
 
 class ActionResult(_Answer):

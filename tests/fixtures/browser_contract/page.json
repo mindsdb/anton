@@ -1,5 +1,5 @@
 {
-  "description": "GET /sessions/{id}/page: the active tab as numbered elements and text. Secret fields (password, one-time code, card) carry value_hidden and never their value. challenges lists only check frames the person can see: a non-empty box in the viewport, not hidden. An element may carry context (the names of up to two containers around it, innermost last, joined by ' › ') and in_dialog (true inside an open dialog).",
+  "description": "GET /sessions/{id}/page: the active tab as numbered elements and text. Secret fields (password, one-time code, card) carry value_hidden and never their value. challenges lists only check frames the person can see: a non-empty box in the viewport, not hidden. An element may carry context (the names of up to two containers around it, innermost last, joined by ' › ') and in_dialog (true inside an open dialog). The element the focus is on may carry focused (true). A slider may carry value (what the site says it shows) and range (now, min, max: its place on its own scale). truncated means the element list was cut. text is the text on screen, cut at max_text. A grid's cells (a date picker's days) carry cell (grid, row, col) and text (what the cell shows), and the page lists its grids (id, label, columns). An element may carry y (where its box starts, in CSS pixels from the top of the viewport, negative above), section (an id in the page's sections: id, title, y) and card (group and item in the page's cards: group, titles, section), so the agent can tell what is near the screen and summarize the rest. stopped is true when the browser stopped the page's loading so a read could run: parts of the page may be missing.",
   "examples": {
     "a sign-in page with a check frame": {
       "where": "GET /sessions/{id}/page",
@@ -23,7 +23,8 @@
             "id": 2,
             "role": "textbox",
             "name": "Email",
-            "value": "ada@example.test"
+            "value": "ada@example.test",
+            "focused": true
           },
           {
             "id": 3,
@@ -69,6 +70,17 @@
             "id": 9,
             "role": "clickable",
             "name": "Widget containing a Cloudflare security challenge"
+          },
+          {
+            "id": 11,
+            "role": "slider",
+            "name": "Maximum layover duration",
+            "value": "23h 40m",
+            "range": {
+              "now": 1420,
+              "min": 0,
+              "max": 1420
+            }
           },
           {
             "id": 10,
@@ -127,6 +139,299 @@
         "truncated": true,
         "text": "Your cart. 1 item. Total $999.",
         "challenges": []
+      }
+    },
+    "a date picker month": {
+      "where": "GET /sessions/{id}/page",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://hotels.example.test/",
+        "title": "Find a stay",
+        "scroll": {
+          "y": 0,
+          "height": 800,
+          "viewport": 800
+        },
+        "elements": [
+          {
+            "id": 9,
+            "role": "button",
+            "name": "Next month"
+          },
+          {
+            "id": 11,
+            "role": "checkbox",
+            "name": "Friday, 1 January 2027",
+            "text": "1",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 0,
+              "col": 4
+            },
+            "disabled": true
+          },
+          {
+            "id": 12,
+            "role": "checkbox",
+            "name": "Saturday, 2 January 2027",
+            "text": "2",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 0,
+              "col": 5
+            }
+          },
+          {
+            "id": 13,
+            "role": "checkbox",
+            "name": "Sunday, 3 January 2027",
+            "text": "3",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 0,
+              "col": 6
+            }
+          },
+          {
+            "id": 14,
+            "role": "checkbox",
+            "name": "Monday, 4 January 2027",
+            "text": "4",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 1,
+              "col": 0
+            }
+          },
+          {
+            "id": 15,
+            "role": "checkbox",
+            "name": "Tuesday, 5 January 2027",
+            "text": "5",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 1,
+              "col": 1
+            }
+          },
+          {
+            "id": 16,
+            "role": "checkbox",
+            "name": "Wednesday, 6 January 2027",
+            "text": "6",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 1,
+              "col": 2
+            }
+          },
+          {
+            "id": 17,
+            "role": "checkbox",
+            "name": "Thursday, 7 January 2027",
+            "text": "7",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 1,
+              "col": 3
+            }
+          }
+        ],
+        "grids": [
+          {
+            "id": 1,
+            "label": "January 2027",
+            "columns": [
+              "Mo",
+              "Tu",
+              "We",
+              "Th",
+              "Fr",
+              "Sa",
+              "Su"
+            ]
+          }
+        ],
+        "truncated": false,
+        "text": "January 2027",
+        "challenges": []
+      }
+    },
+    "a results page with sections and cards": {
+      "where": "GET /sessions/{id}/page",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://hotels.example.test/search?city=naples",
+        "title": "Stays in Naples",
+        "scroll": {
+          "y": 0,
+          "height": 6400,
+          "viewport": 800
+        },
+        "elements": [
+          {
+            "id": 1,
+            "role": "searchbox",
+            "name": "Where to?",
+            "value": "Naples",
+            "y": 20,
+            "section": 1
+          },
+          {
+            "id": 2,
+            "role": "checkbox",
+            "name": "Breakfast included: 57 stays",
+            "checked": false,
+            "y": 300,
+            "section": 2
+          },
+          {
+            "id": 3,
+            "role": "link",
+            "name": "Hotel Sol",
+            "y": 320,
+            "section": 4,
+            "card": {
+              "group": 1,
+              "item": 0
+            }
+          },
+          {
+            "id": 4,
+            "role": "checkbox",
+            "name": "Compare",
+            "checked": false,
+            "y": 340,
+            "section": 4,
+            "card": {
+              "group": 1,
+              "item": 0
+            }
+          },
+          {
+            "id": 5,
+            "role": "link",
+            "name": "Casa Luna",
+            "y": 1100,
+            "offscreen": true,
+            "section": 4,
+            "card": {
+              "group": 1,
+              "item": 1
+            }
+          },
+          {
+            "id": 6,
+            "role": "checkbox",
+            "name": "Compare",
+            "checked": false,
+            "y": 1120,
+            "offscreen": true,
+            "section": 4,
+            "card": {
+              "group": 1,
+              "item": 1
+            }
+          },
+          {
+            "id": 7,
+            "role": "checkbox",
+            "name": "Superb: 9+: 283 stays",
+            "checked": false,
+            "y": 2300,
+            "offscreen": true,
+            "section": 3
+          },
+          {
+            "id": 8,
+            "role": "checkbox",
+            "name": "Very good: 8+: 512 stays",
+            "checked": true,
+            "y": 2340,
+            "offscreen": true,
+            "section": 3
+          }
+        ],
+        "sections": [
+          {
+            "id": 1,
+            "title": "Search",
+            "y": 0
+          },
+          {
+            "id": 2,
+            "title": "Popular filters",
+            "y": 260
+          },
+          {
+            "id": 3,
+            "title": "Review score",
+            "y": 2270
+          },
+          {
+            "id": 4,
+            "title": "Search results",
+            "y": 280
+          },
+          {
+            "id": 5,
+            "title": "Guest reviews",
+            "y": 5800
+          }
+        ],
+        "cards": [
+          {
+            "group": 1,
+            "titles": [
+              "Hotel Sol",
+              "Casa Luna",
+              "Villa Mare"
+            ],
+            "section": 4
+          }
+        ],
+        "truncated": false,
+        "text": "Stays in Naples\n€120 a night",
+        "challenges": []
+      }
+    },
+    "a page whose loading was stopped": {
+      "where": "GET /sessions/{id}/page",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://news.example.test/",
+        "title": "Today's news",
+        "scroll": {
+          "y": 0,
+          "height": 3200,
+          "viewport": 800
+        },
+        "elements": [
+          {
+            "id": 1,
+            "role": "link",
+            "name": "World"
+          },
+          {
+            "id": 2,
+            "role": "link",
+            "name": "Sport"
+          }
+        ],
+        "truncated": false,
+        "text": "Today's news. World. Sport.",
+        "challenges": [],
+        "stopped": true
       }
     }
   }

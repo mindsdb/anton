@@ -6,8 +6,8 @@ another person's file. Writes inside a venv anton builds, and the agent-pads
 record, refuse a symlink and write no file with another hard link on Linux
 and macOS; Windows follows links. Workspace-level folders (a linked `.anton`
 or conversation folder) and the reads of the workspace's `.env`, `anton.md`
-and agent-pads record are refused only under a sandbox policy; without one,
-the desktop, the CLI and the cloud pod follow them as they always have.
+and agent-pads record retain the host's sandbox policy. Private hosts also
+refuse redirected scratchpad state when the sandbox is off.
 """
 
 from __future__ import annotations
@@ -165,7 +165,10 @@ def test_the_agent_pads_record_never_writes_through_a_link(project, victim, kind
     manager.record_agent_pad("main")
     assert _unchanged(victim)
     assert json.loads((record / "_agent_pads.json").read_text()) == ["main"]
-    assert not (record / "_agent_pads.json.tmp").exists()
+    # Each writer owns a unique temporary file. A pre-existing sibling is untouched.
+    if name.endswith(".tmp"):
+        assert (record / name).samefile(victim / "private.txt")
+    assert not list(record.glob(".anton-*.tmp"))
 
 
 def test_on_windows_the_agent_pads_record_never_writes_through_a_link_at_a_temp_name(project, victim, monkeypatch):
@@ -260,9 +263,13 @@ def test_under_the_sandbox_the_agent_pads_record_still_reads_its_own(project, po
     assert manager.agent_pads() == {"main", "other"}
 
 
-def test_without_the_sandbox_the_agent_pads_record_follows_a_linked_folder(project, victim):
+@pytest.mark.parametrize("private", [False, True])
+def test_without_the_sandbox_only_non_private_hosts_read_a_linked_folder(project, victim, private):
+    from anton.utils.private_dir import set_private_home
+
+    set_private_home(enabled=private)
     _alice_pads(victim, project / ".anton" / "scratchpad-sessions", "linked folder")
-    assert _manager(project).agent_pads() == {"alice-pad"}
+    assert _manager(project).agent_pads() == (set() if private else {"alice-pad"})
 
 
 def test_without_the_sandbox_a_linked_anton_folder_still_builds_and_deletes_venvs(
@@ -408,8 +415,12 @@ def test_under_the_sandbox_a_reset_still_deletes_its_own_snapshot(project, polic
     assert sorted(p.name for p in own.parent.iterdir()) == ["_agent_pads.json"]
 
 
-def test_under_the_sandbox_a_folder_at_the_snapshot_name_still_lets_a_reset_delete_the_rest(project, policy):
-    pad = _pad(project, policy, session_id="conv-1")
+@pytest.mark.parametrize("private", [False, True])
+def test_reset_removes_partial_saves_even_with_a_folder_at_the_snapshot_name(project, policy, private):
+    from anton.utils.private_dir import set_private_home
+
+    set_private_home(enabled=private)
+    pad = _pad(project, None if private else policy, session_id="conv-1")
     own = pad._session_snapshot_path(create=True)
     own.mkdir()
     (own.parent / f"{own.name}.42.tmp").write_bytes(b"partial")
@@ -417,13 +428,25 @@ def test_under_the_sandbox_a_folder_at_the_snapshot_name_still_lets_a_reset_dele
     assert sorted(p.name for p in own.parent.iterdir()) == [own.name]
 
 
-def test_without_the_sandbox_a_linked_conversation_folder_is_followed_as_before(project, victim):
-    saved, _ = _alice_snapshot(victim)
+@pytest.mark.parametrize("private", [False, True])
+def test_only_non_private_unsandboxed_hosts_reset_through_a_linked_conversation_folder(project, victim, private):
+    from anton.utils.private_dir import set_private_home
+
+    set_private_home(enabled=private)
+    saved, before = _alice_snapshot(victim)
     sessions = project / ".anton" / "scratchpad-sessions"
     sessions.mkdir(parents=True)
     (sessions / "conv-1").symlink_to(victim, target_is_directory=True)
-    _pad(project, session_id="conv-1")._discard_session_snapshot()
-    assert not saved.exists()
+    pad = _pad(project, session_id="conv-1")
+    partial = victim / f"{saved.name}.123.tmp"
+    pad._discard_session_snapshot()
+    if private:
+        assert saved.read_bytes() == before
+        assert partial.read_bytes() == b"alice's partial save"
+        assert pad._session_snapshot_path(create=True) is None
+    else:
+        assert not saved.exists() and not partial.exists()
+        assert pad._session_snapshot_path(create=True).parent.samefile(victim)
 
 
 # ── The Windows branches, driven on this host ───────────────────────────────
@@ -487,3 +510,84 @@ async def test_a_linked_artifact_folder_still_launches_its_backend(tmp_path):
     )
     assert isinstance(result, str) and "exited early" in result and "backend output" in result
     assert "backend output" in (real / "backend.log").read_text()
+
+
+def _seatbelt(tmp_path):
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    project = tmp_path / "project"
+    (project / "artifacts" / "page").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    return SeatbeltSandbox(project, tmp_path / "cache", (tmp_path / "private",)), project / "artifacts" / "page", outside
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
+@pytest.mark.parametrize("mode", ["w", "a"])
+def test_the_generators_write_file_never_follows_a_swapped_artifact_folder(tmp_path, mode):
+    """A cell can replace the artifact folder with a link; the host's write must not land behind it."""
+    from anton.core.tools.generate_artifact import sub_tools
+
+    policy, folder, outside = _seatbelt(tmp_path)
+    folder.rmdir()
+    folder.symlink_to(outside, target_is_directory=True)
+
+    result = sub_tools.write_file(folder, "agent.plist", "planted", mode=mode, policy=policy)
+
+    assert result["ok"] is False
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
+@pytest.mark.parametrize("mode", ["w", "a"])
+def test_the_generators_write_file_never_writes_through_a_linked_file(tmp_path, mode):
+    from anton.core.tools.generate_artifact import sub_tools
+
+    policy, folder, outside = _seatbelt(tmp_path)
+    victim = outside / "victim.txt"
+    victim.write_text("original")
+    os.link(victim, folder / "hard.html")
+
+    result = sub_tools.write_file(folder, "hard.html", "planted", mode=mode, policy=policy)
+
+    assert result["ok"] is False
+    assert victim.read_text() == "original"
+
+
+def test_the_generators_write_file_still_writes_and_appends_under_a_policy(tmp_path):
+    from anton.core.tools.generate_artifact import sub_tools
+
+    policy, folder, _ = _seatbelt(tmp_path)
+    first = sub_tools.write_file(folder, "static/app.js", "one\n", policy=policy)
+    second = sub_tools.write_file(folder, "static/app.js", "two\n", mode="a", policy=policy)
+
+    assert first["ok"] and second["ok"] and second["written"] == "static/app.js"
+    assert (folder / "static" / "app.js").read_text() == "one\ntwo\n"
+    assert "lines 2-2" in second["message"]
+
+
+def test_seatbelt_conversation_records_use_the_project_grant(project, tmp_path):
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    policy = SeatbeltSandbox(project, tmp_path / "cache", (tmp_path / "private",))
+
+    def manager(workspace):
+        return ScratchpadManager(
+            runtime_factory=local.local_scratchpad_runtime_factory,
+            coding_provider="anthropic", coding_model="", coding_api_key="", coding_base_url="",
+            workspace_path=workspace, session_id="conv-1", seatbelt_sandbox=policy,
+        )
+
+    inside = manager(project)
+    inside.write_conversation_text("_pin.json", "first")
+    inside.write_conversation_text("_pin.json", "second")
+    assert inside.read_conversation_text("_pin.json") == "second"
+
+    outside = manager(tmp_path / "elsewhere")
+    outside.write_conversation_text("_pin.json", "unused")
+    assert outside.read_conversation_text("_pin.json") is None
+    assert not (tmp_path / "elsewhere").exists()
+
+    project.rename(tmp_path / "moved-project")
+    inside.write_conversation_text("_pin.json", "unused")
+    assert not project.exists()

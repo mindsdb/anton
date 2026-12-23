@@ -40,7 +40,7 @@ from anton.cloud_turn.elicitor import (
     ask_user_event,
 )
 from anton.cloud_turn.history_rows import split_turn_into_rows
-from anton.cloud_turn.launcher import forbid_same_user_access
+from anton.cloud_turn.launcher import forbid_same_user_access, refuse_turn
 from anton.cloud_turn.session import (
     build_cloud_chat_session,
     build_turn_content,
@@ -299,6 +299,7 @@ async def _stream_turn(
         StreamToolUseDelta,
         StreamToolUseEnd,
         StreamToolUseStart,
+        StreamServedModels,
         StreamTurnEnded,
         WindowAllowanceExhaustedError,
     )
@@ -479,6 +480,8 @@ async def _stream_turn(
                 wire({"kind": "round_end",
                       "stop_reason": event.response.stop_reason,
                       "had_tool_calls": bool(event.response.tool_calls)})
+            elif isinstance(event, StreamServedModels):
+                wire({"kind": "served_models", "calls": [list(call) for call in event.calls]})
             elif isinstance(event, StreamTurnEnded):
                 logger.info("turn handed back: %s", event.ended_by)
                 wire({"kind": "turn_ended", "ended_by": event.ended_by})
@@ -580,6 +583,9 @@ async def _stream_turn(
             failed["window"] = exc.window
         if isinstance(exc, ModelNotInTierError) and exc.required_tier:
             failed["required_tier"] = exc.required_tier
+        # Balance use turned off points the host at the setting, not at adding funds.
+        if isinstance(exc, (WindowAllowanceExhaustedError, ModelNotInTierError)) and exc.balance_use:
+            failed["balance_use"] = exc.balance_use
         with contextlib.suppress(Exception):
             addons.return_unread()  # before the terminal: cowork stops reading at it
         wire(failed)
@@ -621,8 +627,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             forbid_same_user_access()
         except OSError as exc:
-            # The launcher makes the same choice: losing it is not worth losing the turn.
-            print(f"cloud turn: could not close /proc access: {exc}", file=sys.stderr, flush=True)
+            return refuse_turn(exc, "cloud turn")
     with _isolated_protocol_stdout() as emit:
         # A private reader over a dup of fd 0, never `sys.stdin` (why: see the
         # cloud_turn/stdin.py docstring).

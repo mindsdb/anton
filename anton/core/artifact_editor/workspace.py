@@ -13,7 +13,10 @@ folder, and every rule about what the model may see or touch lives here:
   same definitions `ArtifactStore` uses to build an artifact's `files[]`.
 * **What each kind of artifact may contain.** An `html-app` is one
   self-contained page: the preview serves that file alone, and the render
-  check fails a page that loads a sibling (`separate_file`). A fullstack app
+  check fails a page that loads a sibling (`separate_file`). With multi-file
+  artifacts on (`multi_file`, ENG-5509) it is its folder: the page may also
+  create text files (css, js, json, svg, ...) at bundle paths
+  (`anton.core.artifacts.bundle.is_bundle_path`); binaries are still refused. A fullstack app
   has a fixed layout: `backend.py` and `requirements.txt` at the root (plus
   `state_manifest.json` for the stateful kind) and every frontend file under
   `static/`, the only folder the backend serves (the build-fullstack-backend
@@ -63,6 +66,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from anton.core.artifacts.bundle import is_bundle_path, is_text_path
+from anton.core.artifacts.data_files import LOADER_PREFIX
+from anton.core.artifacts.file_io import artifact_io_paths
+from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.artifacts.internal_files import (
     GENERATION_INPUT_FILES,
     HOUSEKEEPING_DIRS,
@@ -243,8 +250,44 @@ _OBSERVED_META = r"<meta\b(?=[^>]*\bdata-cowork-observed\b)[^>]*>"
 _OBSERVED_ELEMENT = rf"(?:{_OBSERVED_SCRIPT}|{_OBSERVED_META})"
 _OBSERVED_RUN = re.compile(rf"{_OBSERVED_ELEMENT}(?:\s*{_OBSERVED_ELEMENT})*", re.S | re.I)
 
+# A bound data file pair (ENG-5509): `data/<name>.json` and its loader `.js`.
+# Matched against the casefolded path: on a case-insensitive disk (macOS,
+# Windows) `DATA/Observed.JSON` is the same file.
+_BOUND_DATA_RE = re.compile(r"data/([a-z0-9-]{1,40})\.(?:json|js)")
+
+_FOLDED_INPUTS = frozenset(name.casefold() for name in GENERATION_INPUT_FILES)
+_FOLDED_NON_CONTENT = frozenset(name.casefold() for name in NON_CONTENT_NAMES)
+_FOLDED_HOUSEKEEPING_DIRS = frozenset(name.casefold() for name in HOUSEKEEPING_DIRS)
+
+# The preview's saved page state; host-written, refused with multi-file on.
+_PAGE_STATE_FILES = frozenset({"state.json", "snapshot.json"})
+
 # Any placeholder this module writes, whichever file it came from.
 _PLACEHOLDER_RE = re.compile(r"anton:keep [a-z-]+ [0-9a-f]{8}")
+
+# An embedded image (or font, or other file) in a page: a base64 `data:` URI.
+# A page with a few screenshots or a logo carries hundreds of KB of these,
+# which the model can't use and which pushed a whole page past MAX_READ_BYTES,
+# so it could not be edited at all. Each is shown as one short placeholder,
+# inline where the URI was (in a src, an href, a CSS url() or a JS string),
+# and put back on save. Short ones stay visible: a tiny icon costs nothing.
+_DATA_URI_RE = re.compile(r"data:([a-z]+)/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}", re.I)
+DATA_URI_MASK_MIN_CHARS = 1024
+
+
+def _data_uri_masks(text: str, start: int, stop: int) -> list["_Mask"]:
+    """A mask for each long `data:` URI in `text[start:stop]`, in order."""
+    masks = []
+    for match in _DATA_URI_RE.finditer(text, start, stop):
+        uri = match.group(0)
+        if len(uri) < DATA_URI_MASK_MIN_CHARS:
+            continue
+        kind = "image" if match.group(1).lower() == "image" else "embedded-file"
+        # Named by the data alone, so the name holds across the session's
+        # edits (positions move), and two copies of one image share it: each
+        # copy is put back with the same data.
+        masks.append(_Mask(match.start(), match.end(), f"anton:keep {kind} {_digest(uri)}", "", "", optional=True))
+    return masks
 
 
 def _component_markers() -> tuple[str, str]:
@@ -262,6 +305,10 @@ class _Mask:
     # (when still there) on the way back.
     pre: str
     post: str
+    # An embedded image or font (`data:` URI): the model may drop it (the
+    # element it sat in is gone) or repeat it (the same image used twice);
+    # every copy left is restored. The other placeholders must stay exactly once.
+    optional: bool = False
 
 
 def _size(n: int) -> str:
@@ -313,6 +360,7 @@ def _masks_for(path: str, text: str) -> list[_Mask]:
     if bounds is not None:
         start, stop = bounds
         masks = []
+        program_masks = _data_uri_masks(text, start, stop)
         if start > 0:
             shell = text[:start]
             masks.append(_mask_at(text, 0, start, (
@@ -320,6 +368,7 @@ def _masks_for(path: str, text: str) -> list[_Mask]:
                 f"runtime ({_size(len(shell.encode()))}), rebuilt from the program below. Keep this line "
                 "exactly; edit only the program between the presentation markers. -->"
             )))
+        masks.extend(program_masks)
         if stop < len(text):
             tail = text[stop:]
             masks.append(_mask_at(text, stop, len(text), (
@@ -328,13 +377,17 @@ def _masks_for(path: str, text: str) -> list[_Mask]:
             )))
         return masks
     masks = []
+    cursor = 0
     for match in _OBSERVED_RUN.finditer(text):
+        masks.extend(_data_uri_masks(text, cursor, match.start()))
         block = match.group(0)
         masks.append(_mask_at(text, match.start(), match.end(), (
             f"<!-- anton:keep observed-data {_digest(block)} - {_size(len(block.encode()))} of embedded "
             "source data (window.ARTIFACT_DATA), restored on save. Keep this line exactly; read the data "
             "through window.ARTIFACT_DATA, never copy it. -->"
         )))
+        cursor = match.end()
+    masks.extend(_data_uri_masks(text, cursor, len(text)))
     return masks
 
 
@@ -353,6 +406,8 @@ def _restore_masks(path: str, masked: str, original: str, masks: list[_Mask]) ->
     """`masked` with every placeholder replaced by the block it stands for."""
     problems = []
     for mask in masks:
+        if mask.optional:
+            continue
         count = masked.count(mask.placeholder)
         if count == 0:
             problems.append(
@@ -375,6 +430,10 @@ def _restore_masks(path: str, masked: str, original: str, masks: list[_Mask]) ->
     if problems:
         raise WorkspaceError("\n".join(problems))
     for mask in masks:
+        if mask.optional:
+            # Every copy left, in place; none when the model dropped it.
+            masked = masked.replace(mask.placeholder, original[mask.start:mask.end])
+            continue
         index = masked.index(mask.placeholder)
         left = masked[:index]
         right = masked[index + len(mask.placeholder):]
@@ -613,17 +672,29 @@ class ArtifactWorkspace:
         kind: str,
         primary: str | None = None,
         sandbox: object | None = None,
+        multi_file: bool = False,
     ) -> None:
         if kind not in ARTIFACT_TYPES:
             raise ValueError(f"unknown artifact kind {kind!r}; expected one of {', '.join(ARTIFACT_TYPES)}")
-        self.folder = Path(os.path.realpath(folder))
+        if isinstance(sandbox, SeatbeltSandbox):
+            _, self.folder = artifact_io_paths(folder, sandbox)
+        else:
+            self.folder = Path(os.path.realpath(folder))
         self.kind = kind
         self.sandbox = sandbox
+        # ENG-5509: an html-app may hold text files next to its page.
+        self.multi_file = multi_file is True
         self.primary = _clean(primary) if primary else self._default_primary()
         # Why the last search was narrowed (literal fallback, caps); "" when it wasn't.
         self.search_note = ""
 
     # ── policy ───────────────────────────────────────────────────────
+
+    def _entries(self, folder: Path) -> Iterator[os.DirEntry]:
+        parts = folder.relative_to(folder.anchor).parts
+        with opened_dir_nofollow(folder.anchor, parts, list_entries=True) as fd:
+            with os.scandir(folder if fd is None else fd) as entries:
+                yield from entries
 
     def _default_primary(self) -> str | None:
         if self.kind in FULLSTACK_KINDS:
@@ -632,12 +703,17 @@ class ArtifactWorkspace:
             return None
         try:
             pages = sorted(
-                entry.name for entry in os.scandir(self.folder)
+                entry.name for entry in self._entries(self.folder)
                 if entry.is_file(follow_symlinks=False) and entry.name.lower().endswith((".html", ".htm"))
             )
         except OSError:
             pages = []
         return pages[0] if len(pages) == 1 else "index.html"
+
+    @staticmethod
+    def is_component_html(text: str) -> bool:
+        """True when ``text`` is an HTML page compiled from a CoworkPage presentation program."""
+        return _component_bounds(text) is not None
 
     def _check_read(self) -> None:
         if self.sandbox is not None and not self.sandbox.allows_read(self.folder):
@@ -689,17 +765,20 @@ class ArtifactWorkspace:
     def _non_content_reason(self, rel: str) -> str | None:
         """Why `rel` is housekeeping, an input, bytecode or a dependency, or None."""
         parts = rel.split("/")
-        top = parts[0]
+        # Casefolded: on a case-insensitive disk `METADATA.json` is metadata.json.
+        top = parts[0].casefold()
         if top == PRESENTATION_PROGRAM_FILENAME and len(parts) == 1:
             where = f" in {self.primary}" if self.primary else ""
             return (
                 f"{rel}: a saved copy of the presentation program, not the artifact. Edit the program "
                 f"between the presentation markers{where}; this copy is kept in step on save."
             )
-        if top in GENERATION_INPUT_FILES:
+        if self.multi_file and top in _PAGE_STATE_FILES and len(parts) == 1:
+            return f"{rel}: the page's saved state, written by the app preview, not part of the artifact's files"
+        if top in _FOLDED_INPUTS:
             return f"{rel}: an input the artifact was generated from, not part of the artifact"
-        if top in NON_CONTENT_NAMES:
-            what = "folder" if top in HOUSEKEEPING_DIRS else "file"
+        if top in _FOLDED_NON_CONTENT:
+            what = "folder" if top in _FOLDED_HOUSEKEEPING_DIRS else "file"
             return f"{rel}: a housekeeping {what} the artifact store manages, not part of the artifact"
         if any(is_bytecode_name(part) for part in parts):
             return f"{rel}: Python bytecode, not part of the artifact"
@@ -708,8 +787,42 @@ class ArtifactWorkspace:
                 return f"{rel}: inside {part}/, which holds dependencies, build output or history, not the artifact"
         return None
 
+    def _bound_data_reason(self, rel: str) -> str | None:
+        """Refuse the page's bound data files (`data/<name>.json` and the loader
+        generated from it, `data_files.write_data_files`): the model must not
+        retype data any more than it may edit the embedded block."""
+        match = _BOUND_DATA_RE.fullmatch(rel.casefold())
+        if match is None:
+            return None
+        try:
+            loader = self._read_raw(f"data/{match.group(1)}.js")
+        except WorkspaceError:
+            return None
+        if loader is None or not loader[0].startswith(LOADER_PREFIX.encode()):
+            return None
+        return (
+            f"{rel}: the page's source data (window.ARTIFACT_DATA), written by the host. Read the data through "
+            "window.ARTIFACT_DATA in the page; never copy, retype or edit it here. New numbers come from a "
+            "data refresh, not an edit."
+        )
+
     def _kind_reason(self, rel: str, *, create: bool) -> str | None:
         if self.kind == "html-app":
+            reason = self._bound_data_reason(rel)
+            if reason:
+                return reason
+            if create and rel != self.primary and self.multi_file:
+                # A second page would never be render-checked (the check loads
+                # the primary page), so only supporting files may be created.
+                if is_bundle_path(rel) and is_text_path(rel) and not rel.lower().endswith((".html", ".htm")):
+                    return None
+                return (
+                    f"{rel}: not a file this page's folder may hold. Next to {self.primary} you may create "
+                    "text files (.css, .js, .mjs, .json, .svg, .txt, .csv, .md) under plain folder names "
+                    "such as styles/, assets/ or data/: no hidden names, no '..', and not the store's own "
+                    "files (metadata.json, README.md, prd.md, ...). Another page, images and other binary "
+                    "files can't be created here."
+                )
             if create and rel != self.primary:
                 return (
                     f"{rel}: this artifact is a single self-contained page ({self.primary}). The preview serves "
@@ -989,7 +1102,7 @@ class ArtifactWorkspace:
         for a document package).
         """
         try:
-            fd = open_nofollow(self.folder, self._target(rel), os.O_RDONLY | _O_NONBLOCK)
+            fd = open_nofollow(self.folder.anchor, self._target(rel), os.O_RDONLY | _O_NONBLOCK)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as exc:
@@ -1010,9 +1123,17 @@ class ArtifactWorkspace:
             raise WorkspaceError(f"{rel}: too large")
         return data, stat.S_IMODE(st.st_mode)
 
+    def read_check_text(self, path: str, policy=None) -> str | None:
+        """Unmasked text for syntax checks, subject to the same file limits as edits."""
+        rel = _clean(path)
+        if policy is not None and not policy.allows_read(self._target(rel)):
+            raise WorkspaceError(f"{rel}: outside the files this conversation may read")
+        raw = self._read_raw(rel)
+        return raw[0].decode("utf-8", errors="replace") if raw is not None else None
+
     def _is_binary_file(self, rel: str) -> bool:
         try:
-            fd = open_nofollow(self.folder, self._target(rel), os.O_RDONLY | _O_NONBLOCK)
+            fd = open_nofollow(self.folder.anchor, self._target(rel), os.O_RDONLY | _O_NONBLOCK)
         except OSError:
             return False
         with os.fdopen(fd, "rb") as handle:
@@ -1039,34 +1160,32 @@ class ArtifactWorkspace:
         SKIP_DIRS at any depth and known binary suffixes, except document
         packages and PDFs, which `map()` and `pdf_files()` sort out.
         """
-        stack: list[tuple[str, str]] = [(os.fspath(self.folder), "")]
+        stack: list[tuple[Path, str]] = [(self.folder, "")]
         while stack:
             current, prefix = stack.pop()
             try:
-                with os.scandir(current) as it:
-                    entries = list(it)
+                for entry in self._entries(current):
+                    name = entry.name
+                    if not prefix and name in NON_CONTENT_NAMES:
+                        continue
+                    if is_bytecode_name(name) or name.endswith(_TMP_SUFFIX):
+                        continue
+                    rel = f"{prefix}{name}"
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if name not in SKIP_DIRS:
+                                stack.append((current / name, rel + "/"))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        suffix = os.path.splitext(name)[1].lower()
+                        if suffix in BINARY_SUFFIXES and suffix not in OOXML_SUFFIXES and suffix != PDF_SUFFIX:
+                            continue
+                        yield rel, entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
             except OSError:
                 continue
-            for entry in entries:
-                name = entry.name
-                if not prefix and name in NON_CONTENT_NAMES:
-                    continue
-                if is_bytecode_name(name) or name.endswith(_TMP_SUFFIX):
-                    continue
-                rel = f"{prefix}{name}"
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        if name not in SKIP_DIRS:
-                            stack.append((entry.path, rel + "/"))
-                        continue
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    suffix = os.path.splitext(name)[1].lower()
-                    if suffix in BINARY_SUFFIXES and suffix not in OOXML_SUFFIXES and suffix != PDF_SUFFIX:
-                        continue
-                    yield rel, entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
 
     def map(self) -> list[MapEntry]:
         """The artifact's text content files, sorted by path.
@@ -1403,7 +1522,8 @@ class ArtifactWorkspace:
     def _parent(self, rel: str, *, create: bool) -> Iterator[tuple[int | None, str]]:
         """(descriptor or None, folder path) for `rel`'s parent, opened no-follow."""
         parts = tuple(rel.split("/"))
-        with opened_dir_nofollow(self.folder, parts[:-1], create=create) as dir_fd:
+        ancestors = self.folder.relative_to(self.folder.anchor).parts
+        with opened_dir_nofollow(self.folder.anchor, ancestors + parts[:-1], create=create, create_after=len(ancestors)) as dir_fd:
             yield dir_fd, os.fspath(self.folder.joinpath(*parts[:-1]))
 
     @staticmethod
@@ -1520,8 +1640,9 @@ class ArtifactWorkspace:
     def _remove_dirs(self, dirs: list[Path]) -> None:
         for folder in dirs:
             with _quiet():
-                if os.path.isdir(folder) and not os.path.islink(folder):
-                    os.rmdir(folder)
+                rel = folder.relative_to(self.folder).as_posix()
+                with self._parent(rel, create=False) as (dir_fd, parent):
+                    os.rmdir(self._at(dir_fd, parent, folder.name), dir_fd=dir_fd)
 
 
 @contextmanager

@@ -68,7 +68,7 @@ def _check_settings_folders(*, base: Path) -> None:
 
     host_anton_home()
     protect_anton_dir(base=base)
-    for left_out in leave_out_env_files_not_own():
+    for left_out in leave_out_env_files_not_own(refresh=True):
         logger.warning(
             "Left a settings file out of the settings",
             extra={
@@ -110,6 +110,7 @@ async def build_chat_session(
         Project workspace root. None → current working directory.
     private_workspace
         Desktop hosts can opt in to user-only project permissions. Managed mounts retain their modes by default.
+        All sessions in the process must choose the same policy because they share the home and its writers.
     model
         Override planning model on the resolved settings.
     extra_tools
@@ -256,6 +257,7 @@ async def build_chat_session(
         harness=harness,
         proactive_dashboards=settings.proactive_dashboards,
         act_first=settings.act_first,
+        proactive_mode=settings.proactive_mode,
         tools=list(extra_tools) if extra_tools else [],
     )
     return ChatSession(config)

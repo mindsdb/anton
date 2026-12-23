@@ -47,8 +47,8 @@ The Windows installer additionally:
 
 Anton is also available as a desktop application wrapping the same engine:
 
-- **macOS**: [anton-latest.pkg](https://downloads.mindshub.ai/anton/mac/anton-latest.pkg)
-- **Windows**: [anton-latest.exe](https://downloads.mindshub.ai/anton/windows/anton-latest.exe)
+- **macOS**: [mindshub-cowork-latest.pkg](https://downloads.mindshub.ai/mindshub-cowork/mac/mindshub-cowork-latest.pkg)
+- **Windows**: [mindshub-cowork-latest.exe](https://downloads.mindshub.ai/mindshub-cowork/windows/mindshub-cowork-latest.exe)
 
 See [Desktop app](/use/desktop) for more.
 

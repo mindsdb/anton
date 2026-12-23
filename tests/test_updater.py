@@ -30,7 +30,7 @@ def _stub_env(monkeypatch, tmp_path, *, latest_tag, local_version, proc=None):
 
     monkeypatch.setattr(updater.shutil, "which", lambda _: "/usr/bin/uv")
     monkeypatch.setattr(updater, "_fetch_latest_release_tag", lambda: latest_tag)
-    monkeypatch.setattr(updater, "_SKIP_MARKER", tmp_path / ".update_skip_tag")
+    monkeypatch.setattr(updater, "_SKIP_MARKER", tmp_path / ".anton" / ".update_skip_tag")
 
     import anton
     monkeypatch.setattr(anton, "__version__", local_version)
@@ -47,7 +47,8 @@ def test_marked_tag_is_not_reinstalled(monkeypatch, tmp_path):
     # A newer tag exists (would normally trigger an update)...
     calls = _stub_env(monkeypatch, tmp_path, latest_tag="v9.9.9.9.9", local_version="2.0.0")
     # ...but we already recorded it as a failed attempt.
-    (tmp_path / ".update_skip_tag").write_text("v9.9.9.9.9")
+    (tmp_path / ".anton").mkdir(mode=0o700)
+    (tmp_path / ".anton" / ".update_skip_tag").write_text("v9.9.9.9.9")
 
     result: dict = {}
     updater._check_and_update(result, settings=None)
@@ -59,7 +60,8 @@ def test_marked_tag_is_not_reinstalled(monkeypatch, tmp_path):
 def test_different_tag_is_not_suppressed(monkeypatch, tmp_path):
     # Marker holds an OLD tag; a genuinely newer tag must still be attempted.
     calls = _stub_env(monkeypatch, tmp_path, latest_tag="v9.9.9.9.9", local_version="2.0.0")
-    (tmp_path / ".update_skip_tag").write_text("v1.1.1.1.1")
+    (tmp_path / ".anton").mkdir(mode=0o700)
+    (tmp_path / ".anton" / ".update_skip_tag").write_text("v1.1.1.1.1")
 
     result: dict = {}
     updater._check_and_update(result, settings=None)
@@ -81,14 +83,14 @@ def test_skip_marker_written_on_version_mismatch(monkeypatch, tmp_path):
     result: dict = {}
     updater._check_and_update(result, settings=None)
 
-    marker = tmp_path / ".update_skip_tag"
+    marker = tmp_path / ".anton" / ".update_skip_tag"
     assert marker.is_file() and marker.read_text().strip() == "v9.9.9.9.9"
     assert "new_version" not in result
 
 
 def test_skip_marker_written_even_when_its_folder_cannot_be_made_private(monkeypatch, tmp_path):
-    # The marker holds only a public release tag, so a folder that cannot be
-    # made private (a link, another owner) must not leave it unwritten.
+    # A generic OS error is distinct from an explicit PrivateFolderRefused.
+    # The public tag is still remembered if a safe write succeeds.
     class _OkProc:
         returncode = 0
         stdout = b""
@@ -103,7 +105,7 @@ def test_skip_marker_written_even_when_its_folder_cannot_be_made_private(monkeyp
 
     updater._check_and_update({}, settings=None)
 
-    marker = tmp_path / ".update_skip_tag"
+    marker = tmp_path / ".anton" / ".update_skip_tag"
     assert marker.is_file() and marker.read_text().strip() == "v9.9.9.9.9"
 
 
@@ -117,8 +119,7 @@ def test_the_skip_marker_is_written_through_no_link_at_its_name(monkeypatch, tmp
     """The marker was written by its fixed name, ``.update_skip_tag``, through whatever held that name.
 
     A link there emptied the file it points at and wrote the tag into it,
-    even when the folder's check refused the link, since the marker is
-    written anyway then.
+    so the updater replaces the link atomically after the home check passes.
     """
     _stub_env(monkeypatch, tmp_path, latest_tag="v9.9.9.9.9", local_version="2.0.0", proc=_OkProc())
     monkeypatch.setattr(updater, "_read_installed_anton_version", lambda: Version("2.0.0"))

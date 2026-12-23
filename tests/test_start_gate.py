@@ -28,7 +28,8 @@ from types import SimpleNamespace
 import pytest
 from pydantic import BaseModel, Field
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX paths and the Linux mount table")
+if sys.platform == "win32":
+    pytest.skip("POSIX paths and the Linux mount table", allow_module_level=True)
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -49,25 +50,27 @@ def _table(*lines: str) -> str:
 
 
 def _refused_on_others_fuse(*, top: Path | str, folder: Path | str) -> str:
+    command = f" (sudo umount {shlex.quote(str(top))})" if str(top).isprintable() else ""
     return (
-        f"anton won't start, because another account's FUSE mount at {top} sits at, above or inside {folder}, "
-        f"which anton keeps private to you. Unmount it (sudo umount {shlex.quote(str(top))}), or ask an "
+        f"anton won't start, because another account's FUSE mount at {_in_one_line(top)} sits at, above or inside {folder}, "
+        f"which anton keeps private to you. Unmount it{command}, or ask an "
         "administrator to, then start anton again"
     )
 
 
 def _refused_by_the_listing(*, top: Path | str, folder: Path | str, missing: Path | str | None = None) -> str:
     """The listing refusal, which also says to make ``missing``, the path the walk was about to look up, where given."""
+    command = f" (sudo umount {shlex.quote(str(top))})" if str(top).isprintable() else ""
     words = (
-        f"anton won't start, because another account's FUSE mount at {top} sits in a folder on the way to {folder}, "
+        f"anton won't start, because another account's FUSE mount at {_in_one_line(top)} sits in a folder on the way to {folder}, "
         "which anton keeps private to you, and anton could not tell from that folder's listing that the way doesn't "
-        f"lead onto it. Unmount it (sudo umount {shlex.quote(str(top))}), or ask an administrator to, then start "
+        f"lead onto it. Unmount it{command}, or ask an administrator to, then start "
         "anton again"
     )
-    if missing is None:
+    if missing is None or not str(missing).isprintable():
         return words
     return (
-        f"{words}. If {missing} isn't there yet, make it (mkdir {shlex.quote(str(missing))}) and start anton again "
+        f"{words}. If {missing} isn't there yet, make it (mkdir -m 700 {shlex.quote(str(missing))}) and start anton again "
         "instead"
     )
 
@@ -474,34 +477,26 @@ def test_a_home_reached_through_a_link_is_compared_by_its_real_path(start_here, 
     assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
 
 
-def test_the_refusal_shows_a_top_another_account_named_in_one_line_and_quotes_it_in_its_command(
-    start_here, linux_table, tmp_path
-):
-    """The top of a mount inside a gated folder is a name another account chose, and the refusal put it raw in the command it gives.
-
-    An account that can write a project's ``.anton``, as umask 002 with a
-    shared group leaves it, could name a folder there ``x$(touch pwned)``
-    with a newline in it and mount its filesystem on it. The refusal then
-    spanned two lines, and pasting the command it gave ran ``touch pwned``,
-    and whatever followed the newline, in the user's shell. The refusal
-    now shows each path in one line, each character that isn't printable
-    as ``?``, such as a tab or the escape that starts a terminal's control
-    sequence, and gives the top in the command as one shell word, as
-    ``shlex.quote`` writes it, as cowork's and cowork-server's gates do.
-    """
+@pytest.mark.parametrize("printable", [True, False])
+def test_the_refusal_quotes_only_an_exact_mount_path(start_here, linux_table, tmp_path, printable):
     from anton.utils.private_dir import StartRefused
 
     anton_dir = start_here.project / ".anton"
     top = f"{anton_dir}/x$(touch pwned)\n;y\t\x1b[2Jz\x07"
     shown = f"{anton_dir}/x$(touch pwned)?;y??[2Jz?"
+    if printable:
+        shown = top = f"{anton_dir}/someone's x$(touch pwned)"
     linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
 
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
     message = refused.value.strerror
-    assert message == _refused_on_others_fuse(top=shown, folder=anton_dir)
     assert message.isprintable()
+    if not printable:
+        assert shown in message and "sudo umount" not in message
+        return
+    assert message == _refused_on_others_fuse(top=shown, folder=anton_dir)
     command = message.split("Unmount it (", 1)[1].split("), or ask", 1)[0]
     assert shlex.split(command) == ["sudo", "umount", shown]
     pasted = subprocess.run(
@@ -541,7 +536,7 @@ def test_the_refusal_shows_the_folder_in_one_line_too(tmp_path, linux_table, mon
 
     message = refused.value.strerror
     if refusal == "on-the-mount":
-        assert message == _refused_on_others_fuse(top=f"{shown_folder}/memory", folder=shown_folder)
+        assert f"{shown_folder}/memory" in message and "sudo umount" not in message
     else:
         assert message == _refused_folder_unresolved(shown_folder)
     assert message.isprintable()
@@ -581,7 +576,7 @@ def test_a_mount_whose_top_holds_a_character_that_ends_a_line_for_python_still_r
         _gate([])
 
     assert refused.value.filename == top
-    assert refused.value.strerror == _refused_on_others_fuse(top=f"{anton_dir}/x?y", folder=anton_dir)
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=anton_dir)
     assert [mount.mount_point for mount in _parse_mount_table(table) if mount.fs_type == "fuse.sshfs"] == [top]
     assert _others_fuse_mounts() == frozenset({os.makedev(0, 40)})
 
@@ -1067,9 +1062,9 @@ def test_a_spelling_of_another_accounts_fuse_mount_its_folder_doesnt_list_byte_f
     unlisted = spelled_at == "the-name-on-the-way" and spelling not in _SPELLINGS_THAT_FOLD_TO_ONE
     # A zero-width joiner isn't printable, so the refusal shows it as "?".
     assert refused.value.strerror == _refused_by_the_listing(
-        top=_in_one_line(top),
+        top=top,
         folder=_in_one_line(on_the_way / "memory"),
-        missing=_in_one_line(on_the_way) if unlisted else None,
+        missing=on_the_way if unlisted else None,
     )
 
 
@@ -1948,7 +1943,7 @@ def test_the_refusal_beside_another_accounts_mount_says_to_make_a_dot_anton_not_
         top=top, folder=shared / ".anton", missing=shared / ".anton"
     )
     command = refused.value.strerror.rsplit("(", 1)[1].split(")", 1)[0]
-    assert shlex.split(command) == ["mkdir", str(shared / ".anton")]
+    assert shlex.split(command) == ["mkdir", "-m", "700", str(shared / ".anton")]
     subprocess.run(shlex.split(command), check=True)
 
     _gate([])
@@ -1981,7 +1976,7 @@ def test_a_users_dot_anton_link_into_tmp_that_dangles_beside_another_accounts_mo
 
     assert refused.value.strerror == _refused_by_the_listing(top=top, folder="~/.anton", missing=shared / "anton-home")
     command = refused.value.strerror.rsplit("(", 1)[1].split(")", 1)[0]
-    assert shlex.split(command) == ["mkdir", str(shared / "anton-home")]
+    assert shlex.split(command) == ["mkdir", "-m", "700", str(shared / "anton-home")]
     subprocess.run(shlex.split(command), check=True)
 
     _gate([])
@@ -2379,7 +2374,7 @@ def test_a_link_to_a_name_the_folder_doesnt_list_refuses_the_start_beside_anothe
         _gate(args)
 
     assert refused.value.strerror == _refused_by_the_listing(
-        top=way.top, folder=shown, missing=_in_one_line(way.base / "vf" / spelling)
+        top=way.top, folder=shown, missing=way.base / "vf" / spelling
     )
 
 
@@ -2430,7 +2425,7 @@ def test_a_name_the_folder_doesnt_list_refuses_the_start_whatever_filesystem_the
         _gate([])
 
     assert refused.value.strerror == _refused_by_the_listing(
-        top=way.top, folder="~/.anton", missing=_in_one_line(way.base / "vf" / "their\u200dmount")
+        top=way.top, folder="~/.anton", missing=way.base / "vf" / "their\u200dmount"
     )
 
 
