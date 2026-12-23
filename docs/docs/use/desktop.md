@@ -11,8 +11,8 @@ workspaces — behind a graphical UI.
 
 ## Download
 
-- **macOS**: [anton-latest.pkg](https://downloads.mindshub.ai/anton/mac/anton-latest.pkg)
-- **Windows**: [anton-latest.exe](https://downloads.mindshub.ai/anton/windows/anton-latest.exe)
+- **macOS**: [mindshub-cowork-latest.pkg](https://downloads.mindshub.ai/mindshub-cowork/mac/mindshub-cowork-latest.pkg)
+- **Windows**: [mindshub-cowork-latest.exe](https://downloads.mindshub.ai/mindshub-cowork/windows/mindshub-cowork-latest.exe)
 
 Run the installer and launch Anton like any other app. On first launch you
 pick an LLM provider, just like the terminal flow — see
