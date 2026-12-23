@@ -4048,6 +4048,16 @@ async def test_an_open_window_comes_in_full_on_every_step_and_the_rest_as_change
     assert '[1] button "Compose"' not in result.content
 
 
+async def test_the_page_after_a_window_closed_comes_in_full_and_names_what_went():
+    closed = {**_compose(modal=False), "elements": [el for el in COMPOSE["elements"] if not el.get("in_dialog")], "dialog": None}
+    session = make_session(FakeHost(pages=[_compose(modal=False), _compose(modal=False), closed]))
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 1}})
+    assert not _diffed(result)
+    assert "Gone since the last page you read (their numbers no longer work):" in result.content
+    assert '[167] button "Send"' in result.content and "Open window" not in result.content
+
+
 async def test_behind_a_modal_window_every_page_is_the_window_in_full():
     pages = [_compose(modal=True), _compose(modal=True), _compose(modal=True, subject="Hi")]
     session = make_session(FakeHost(pages=pages))

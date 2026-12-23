@@ -838,6 +838,11 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
     is always the full page, which is little more than the window."""
     if page.dialog is not None and page.dialog.modal:
         return None
+    # A window the model read that closed, or lost elements to another, is
+    # neither in the diff's base nor in its window: the full page names what went.
+    was_in_window = {el.id for el in before.elements if _in_window(before, el)}
+    if not was_in_window <= {el.id for el in page.elements if _in_window(page, el)}:
+        return None
     changes = _changes(_outside(before), _outside(page))
     if changes is None:
         return None
