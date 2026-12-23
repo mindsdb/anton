@@ -1143,6 +1143,30 @@ def check_file(
     )
 
 
+def check_url(url: str, *, screenshot: bool = True, timeout: float = TIMEOUT_SECONDS) -> RenderCheckOutcome:
+    """Ask the service to load a running app from its address (`POST /v1/check-url`). Never raises."""
+    base = configured_url()
+    if base is None:
+        return RenderCheckUnavailable(reason=f"no render-check service configured ({RENDER_CHECK_ENV_VAR} unset)")
+    try:
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            response = client.post(f"{base}/v1/check-url", json={"url": url, "screenshot": screenshot})
+    except httpx.TimeoutException:
+        return RenderCheckUnavailable(reason=f"the render check gave no answer within {timeout:.0f} s")
+    except httpx.HTTPError as exc:
+        return RenderCheckUnavailable(reason=f"the render-check service could not be reached ({type(exc).__name__})")
+    if response.status_code == 404:
+        return RenderCheckUnavailable(reason="the render-check service has no URL mode (an older version)")
+    if response.status_code == 403:
+        return RenderCheckUnavailable(reason="the render-check service does not allow this app's address")
+    if response.status_code != 200:
+        return RenderCheckUnavailable(reason=f"the render-check service answered HTTP {response.status_code}")
+    try:
+        return RenderCheckResult.model_validate_json(response.content)
+    except ValidationError:
+        return RenderCheckUnavailable(reason="the render-check service answered something that does not parse")
+
+
 # Opens the caption beside every render screenshot in a tool result, so
 # `drop_older_screenshots` can tell these images from one `read_image` returned.
 SCREENSHOT_CAPTION = "[render check screenshot]"
