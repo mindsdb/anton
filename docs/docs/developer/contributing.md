@@ -31,20 +31,16 @@ The standard workflow, per `CONTRIBUTING.md`:
 6. Run the tests locally.
 7. Commit with a clear commit message.
 8. Push your branch to your fork.
-9. Open a pull request.
+9. Open a pull request against `staging`.
 10. Make sure all CI checks pass.
 
 Before opening a pull request, sync your fork with the latest upstream changes.
 
 ### Which branch do PRs target?
 
-There is a known inconsistency between the two documents in the repo:
-`CONTRIBUTING.md` says to open PRs against `main`, while the root README's
-branch policy routes all non-hotfix feature work through `dev`
-(`dev → staging → main`, with `main` reserved for promotions and hotfixes).
-**When in doubt, follow the branch policy in
-[Release & versioning](/developer/release-and-versioning)** — open feature PRs
-against `dev`, and reserve `main` for production hotfixes.
+Open PRs against `staging`. `main` takes only the weekly release PR and
+production hotfixes. See
+[Release & versioning](/developer/release-and-versioning).
 
 ## Running the tests locally
 
@@ -148,9 +144,8 @@ Two ownership notes from the repo's dev guidelines:
 - Anything under `.github/` (workflows, actions, release configuration) is
   owned by `@mindsdb/infrastructure` through an organization ruleset and
   needs their review.
-- Version bumps (`__version__` in `anton/__init__.py`) only happen in
-  dedicated bump PRs as part of the release flow — don't include them in
-  feature PRs. See [Release & versioning](/developer/release-and-versioning).
+- There is no version to bump in a PR: the release workflow derives it from the
+  git tag. See [Release & versioning](/developer/release-and-versioning).
 
 ## Community
 
