@@ -27,6 +27,7 @@ import uuid
 from pydantic import BaseModel, Field, field_validator
 
 from anton.core.artifacts.geography import GeographyRequirement
+from anton.core.artifacts.page_checker import PageChecker, page_checker_of
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy, preview_policy_of
 from anton.core.artifacts.styles.brand import parse_brand
 from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
@@ -2092,6 +2093,10 @@ class ChatSessionConfig:
     # (`anton.core.artifacts.preview_policy`). None, or anything that is not a
     # PreviewPolicy, keeps the built-in default.
     preview_policy: PreviewPolicy | None = None
+    # Loads pages in a browser for anton's page checks
+    # (`anton.core.artifacts.page_checker`). None, or anything that is not a
+    # PageChecker, keeps the one the environment names.
+    page_checker: PageChecker | None = None
     # The organization's brand (ENG-5738), the shape `artifacts.styles.brand`
     # reads: colours, font, radius, logo as a `data:` URI, guidelines, house
     # style and allowed styles. Untrusted like `ui_locale`: a key of the wrong
@@ -2519,6 +2524,7 @@ class ChatSession:
         self.preview_policy = (
             config.preview_policy if isinstance(config.preview_policy, PreviewPolicy) else DEFAULT_PREVIEW_POLICY
         )
+        self.page_checker = config.page_checker
         self._user_id = _validated_account_id(config.user_id)
         self._organization_id = _validated_account_id(config.organization_id)
         # Per-turn token cost books (ENG-1288). Created and armed at each
@@ -2916,7 +2922,9 @@ class ChatSession:
             return []
         store = resolve_artifact_store(self)
         return [
-            *page_check_lines(store, checks=self._page_checks, sandboxed=sandboxed),
+            *page_check_lines(
+                store, checks=self._page_checks, sandboxed=sandboxed, page_checker=page_checker_of(self),
+            ),
             *(turn_pages.end_lines(store, checks=self._page_checks) if turn_pages is not None else []),
         ]
 

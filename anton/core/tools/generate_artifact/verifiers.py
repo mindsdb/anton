@@ -19,9 +19,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from anton.core.artifacts.web_fonts import is_font_url, is_web_font_stylesheet
-from anton.core.artifacts import html_lint, render_check
+from anton.core.artifacts import render_check
 from anton.core.artifacts.geography import GeographyRequirement, check_geography
-from anton.core.artifacts.html_lint import lint_html, lint_url
+from anton.core.artifacts.page_checker import PageChecker, PageCheckRequest, app_checker, environment_checker
 from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy, host_urls, no_host_but
 from anton.core.artifacts.render_check import RenderFinding
 from anton.core.artifacts.report_tools import shown_markup
@@ -975,6 +975,7 @@ def verify_frontend_live(
     previous_html: str | None = None,
     read_policy: ReadPolicy | None = None,
     policy: PreviewPolicy = DEFAULT,
+    page_checker: PageChecker | None = None,
 ) -> BrowserCheck:
     """Load the written page once in a browser.
 
@@ -987,7 +988,8 @@ def verify_frontend_live(
     own message (`Uncaught ReferenceError: state is not defined (line 4)`),
     which is exactly what the generator needs.
 
-    With `ANTON_RENDER_CHECK_URL` set, the render-check service loads the
+    `page_checker` loads the page; None uses the environment's. With
+    `ANTON_RENDER_CHECK_URL` set, that is the render-check service, which loads the
     page the way the app preview does, sandbox policy or not: the browser
     runs in its own container and only the page's text leaves this process.
     Otherwise the local Electron browser loads it (`html_lint`), which a
@@ -1017,11 +1019,11 @@ def verify_frontend_live(
     """
     hosts = policy.static.hosts
     read = read_policy if read_policy is not None else cell_sandbox
-    if render_check.configured_url() is not None:
-        outcome = render_check.check_file(
-            entry.resolve(), cell_sandbox=read,
-            screenshot=screenshot, previous_html=previous_html,
-        )
+    page_checker = page_checker or environment_checker()
+    if page_checker.renders_preview:
+        outcome = page_checker.check(PageCheckRequest(
+            path=entry.resolve(), read_policy=read, screenshot=screenshot, previous_html=previous_html, hosts=hosts,
+        ))
         if outcome.status == "unverified":
             found = render_check.unverified_findings(outcome)
             return BrowserCheck(
@@ -1033,10 +1035,10 @@ def verify_frontend_live(
             status="passed" if verdict.ok else "failed", verdict=verdict, screenshot=outcome.screenshot,
             coverage=outcome.coverage, views=tuple(outcome.views), comparison=outcome.comparison,
         )
-    findings = lint_html(entry.absolute(), cell_sandbox=read, hosts=hosts)
+    findings = page_checker.check(PageCheckRequest(path=entry.absolute(), read_policy=read, hosts=hosts))
     if findings is None:
         return BrowserCheck(
-            status="unverified", reason=browser_check_skip_reason(sandboxed=cell_sandbox is not None)
+            status="unverified", reason=page_checker.skip_reason(sandboxed=cell_sandbox is not None)
         )
     verdict = _browser_verdict(findings, served=False, hosts=hosts)
     # The local browser presses nothing: it saw the page as it opens.
@@ -1121,7 +1123,9 @@ def _render_verdict(findings: list[RenderFinding]) -> VerifyResult:
     return VerifyResult(errors=errors)
 
 
-def verify_app_live(url: str, *, cell_sandbox: ReadPolicy | None) -> VerifyResult | None:
+def verify_app_live(
+    url: str, *, cell_sandbox: ReadPolicy | None, page_checker: PageChecker | None = None
+) -> VerifyResult | None:
     """Load the fullstack page from its running backend in a headless browser.
 
     The counterpart of `verify_frontend_live` for `static/index.html`: served
@@ -1132,7 +1136,8 @@ def verify_app_live(url: str, *, cell_sandbox: ReadPolicy | None) -> VerifyResul
     contract as the file-based check (no browser, timeout, garbage output,
     a sandbox policy).
     """
-    findings = lint_url(url, cell_sandbox=cell_sandbox)
+    browser = app_checker(page_checker or environment_checker())
+    findings = browser.check(PageCheckRequest(url=url, read_policy=cell_sandbox))
     if findings is None:
         return None
     return _browser_verdict(findings, served=True)
@@ -1187,46 +1192,6 @@ def _browser_verdict(findings, *, served: bool, hosts: tuple[str, ...] = DEFAULT
                 "Loaded in a headless browser, the page rendered no visible text or elements."
             )
     return VerifyResult(errors=errors, warnings=warnings)
-
-
-def browser_can_load(*, sandboxed: bool) -> bool:
-    """Whether `verify_frontend_live` will try to load the page in a browser:
-    the render check is configured, or a local browser is and no sandbox
-    policy refuses it. Decides only the progress line; the check itself
-    still reports `unverified` when the load produces nothing."""
-    if render_check.configured_url() is not None:
-        return True
-    return not sandboxed and html_lint.discover_browser() is not None
-
-
-def browser_check_skip_reason(*, sandboxed: bool = False) -> str:
-    """Why the local browser (`lint_html`) loaded nothing, for the trace and
-    the result's `checks_skipped`.
-
-    `sandboxed` says the check never ran because agent code runs in a sandbox
-    on this host, which starts no browser.
-
-    `lint_html` folds every "could not check" into one None. A live trace
-    said "ANTON_HTML_LINT_BROWSER unset" for what may
-    have been a wrong path or a timeout — the three need different fixes, so
-    the trace has to tell them apart. Evaluated after the fact, so a variable
-    that changes between the check and this call could mislabel one run; the
-    environment of a generation process does not change underneath it.
-    """
-    if sandboxed:
-        return "skipped: agent code runs in a sandbox on this deployment, which starts no browser"
-    configured = os.environ.get(html_lint.BROWSER_ENV_VAR)
-    if not configured:
-        return f"no headless browser configured ({html_lint.BROWSER_ENV_VAR} unset)"
-    if html_lint.discover_browser() is None:
-        return (
-            f"{html_lint.BROWSER_ENV_VAR} names no executable "
-            f"(not a file, not on PATH): {configured!r}"
-        )
-    return (
-        "browser configured but the check produced no result "
-        f"(runner timeout of {html_lint.TIMEOUT_SECONDS}s, crash or malformed output)"
-    )
 
 
 # ---------------------------------------------------------------------------
