@@ -27,9 +27,7 @@ Anton is the default agent in **MindsHub Cowork**, the unified workspace with da
 
 ### MindsHub Cowork app
 
-- **Web** — nothing to install: open **[console.mindshub.ai](https://console.mindshub.ai/?utm_source=github&utm_medium=repo-readme&utm_campaign=anton-readme)**.
-- **macOS** — [download the desktop app](https://downloads.mindshub.ai/mindshub-cowork/mac/mindshub-cowork-latest.pkg) (`.pkg`).
-- **Windows** — [download the desktop app](https://downloads.mindshub.ai/mindshub-cowork/windows/mindshub-cowork-latest.exe) (`.exe`).
+Open it on the web at **[console.mindshub.ai](https://console.mindshub.ai/?utm_source=github&utm_medium=repo-readme&utm_campaign=anton-readme)**, or download the desktop app for [macOS](https://downloads.mindshub.ai/mindshub-cowork/mac/mindshub-cowork-latest.pkg) or [Windows](https://downloads.mindshub.ai/mindshub-cowork/windows/mindshub-cowork-latest.exe).
 
 ### Anton CLI (standalone)
 
@@ -96,30 +94,19 @@ Anton doesn't wait for someone to build a connector. It writes the integration c
 - **Credential vault** — prevents secrets from being exposed to LLMs.
 - **Isolated code execution** — protected, reproducible "show your work" environment.
 - **Multi-layer memory & continuous learning** — session, semantic, and long-term knowledge. Anton remembers what it learned and gets better at your specific workflows over time.
-- **Web search & fetch** — the agent can query the live web and retrieve URL contents. Routed natively through your LLM provider when possible (no extra setup), with a transparent fallback for third-party endpoints. See below.
+- **Web search & fetch** — the agent can query the live web and retrieve URL contents. Routed natively through your LLM provider when possible (no extra setup), with a transparent fallback for third-party endpoints.
 
 ---
 
 ## Web search & fetch
 
-Anton exposes two web tools to the agent — `web_search` and `web_fetch` — both on by default. How they execute depends on your LLM provider:
+The agent gets two web tools, `web_search` and `web_fetch`, both on by default. With an Anthropic, OpenAI or MindsHub key there is nothing to set up. On any other OpenAI-compatible endpoint, run `anton setup-search` once to pick Exa or Brave for search.
 
-| Provider | `web_search` | `web_fetch` | Setup |
-| --- | --- | --- | --- |
-| Anthropic BYOK | Anthropic native server tool | Anthropic native server tool | None — billed on your Anthropic key |
-| OpenAI BYOK | OpenAI Responses API native | covered by `web_search` | None — billed on your OpenAI key |
-| MindsHub Model Router | passthrough | passthrough | None — billed on your MindsHub API key |
-| Generic OpenAI-compatible (Together, Groq, Ollama, vLLM, …) | Exa.ai or Brave (you choose at setup) | stdlib HTTP GET (no key) | Run `anton setup-search` once |
-
-For the first three rows there's nothing to configure — the LLM provider executes the tools server-side and the results are folded directly into its response. For the fourth row, after `anton setup` finishes configuring a custom OpenAI-compatible endpoint Anton will offer to set up Exa or Brave; you can also (re)run that step at any time with `anton setup-search`. The chosen search-provider key is persisted to `~/.anton/.env` so it carries across sessions and workspaces, exactly like your LLM key.
-
-To opt out, set `ANTON_WEB_SEARCH_ENABLED=false` and/or `ANTON_WEB_FETCH_ENABLED=false`.
-
-Caveats: provider rate limits apply; `web_fetch` has a 30-second timeout and strips HTML to plain text (works best on article-style pages); paywalled and JS-heavy SPAs may return little useful content; treat fetched page bodies as untrusted input.
+To opt out, set `ANTON_WEB_SEARCH_ENABLED=false` or `ANTON_WEB_FETCH_ENABLED=false`. See [web search](docs/docs/connect/web-search.md) and [web fetch](docs/docs/connect/web-fetch.md).
 
 ---
 
-#### Connect your data and apps
+## Connect your data and apps
 Anton can connect to and interact with files, databases, applications, APIs, and more.
 
 ```powershell
@@ -150,28 +137,13 @@ For the full architecture of Anton, and the developer guide, see **[anton/README
 ---
 
 ## Workspace layout
-When you run `anton` in a directory:
 
-- `.anton/` — workspace folder containing scratchpad state, episodic memory, and local secrets.
-- `.anton/anton.md` — optional project context (Anton reads this at conversation start).
-- `.anton/.env` — workspace configuration variables file (local file).
-- `.anton/episodes/*` — episodic memories, one file per session.
-- `.anton/memory/rules.md` — behavioral rules: always/never/when rules (e.g., never hardcode credentials, how to build HTML).
-- `.anton/memory/lessons.md` — factual knowledge: things I've learned (stock API quirks, dashboard patterns, data fetching notes).
-- `.anton/memory/topics/*` — topic-specific lessons: deeper notes organized by subject (dashboard-visualization, stock-data-api, etc.).
+Anton keeps its state for a project in an `.anton/` folder where you run it: settings and local secrets, session history, and the rules and lessons it has learned. Add your own project context in `.anton/anton.md`. See [workspace files](docs/docs/reference/workspace-files.md) for every file.
 
-Override the working folder:
+To use another folder:
+
 ```bash
 anton --folder /path/to/workspace
-```
-
----
-
-### Windows scratchpad firewall
-The Windows installer can add a firewall rule so the scratchpad can reach the internet. If you skipped it, run in an elevated PowerShell:
-
-```powershell
-netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="$env:USERPROFILE\.anton\scratchpad-venv\Scripts\python.exe"
 ```
 
 ---
@@ -189,7 +161,14 @@ Anton is a *doing* agent: code is a means, not the end. Where coding agents focu
 
 ## 🤝 Contributing
 
-Anton is open source (MIT) and contributions are welcome — new capabilities, integrations, docs, and bug reports. Non-hotfix PRs target the `dev` branch (see [Dev guidelines](#dev-guidelines)). Say hi in the **#contributors** space on [Discord](https://mindshub.ai/discord).
+Anton is open source (MIT) and contributions are welcome — new capabilities, integrations, docs, and bug reports. Open PRs against `staging`; `main` takes only releases and hotfixes. Say hi in the **#contributors** space on [Discord](https://mindshub.ai/discord).
+
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to send a change
+- [Contributing guide](docs/docs/developer/contributing.md): running the tests, how CI runs them, updating dependencies
+- [Release & versioning](docs/docs/developer/release-and-versioning.md): branches, the weekly release, version numbers
+- [Host integration](docs/docs/developer/host-integration.md): running Anton as a library or in cloud turns
+- [Write check](docs/docs/developer/write-check.md): how Anton decides when to ask before a write
+- [Structured logging](docs/structured-logging.md): diagnostic settings and troubleshooting
 
 **Security:** Found a vulnerability? Please don't open a public issue — report it privately via our [security policy](https://github.com/mindsdb/anton/security).
 
@@ -205,7 +184,7 @@ We really enjoyed the show *Silicon Valley*. Gilfoyle's AI — Son of Anton — 
 
 ## Analytics
 
-Anton sends usage events with an installation ID. When you're signed in to MindsHub Cowork, completed turns also carry your account and organization IDs, so MindsDB can tie them to your account. Agent events omit messages and file contents. Browser events omit page text and visited URLs. Datasource and model names are sent as supplied, so an address or file path used as a name can appear in an event.
+Anton sends usage events with an installation ID. When you're signed in to MindsHub Cowork, completed turns also carry your account and organization IDs, so MindsDB can tie them to your account. Agent events omit messages and file contents, and browser events omit page text and visited URLs. Datasource and model names are sent as supplied, so an address or file path used as a name can appear in an event.
 
 To turn off CLI usage events, run this in your shell before starting Anton:
 
@@ -213,132 +192,4 @@ To turn off CLI usage events, run this in your shell before starting Anton:
 export ANTON_ANALYTICS_ENABLED=false
 ```
 
-If you use a config file, the CLI reads `.anton/.env` from the directory where you launch it, even with `--folder`. Global files can override it at startup. See the [configuration order](docs/docs/configure/env-vars.md#the-env-loading-chain).
-
-In Cowork desktop, turn off agent usage events in Settings and restart the app. The desktop app continues sending its own analytics.
-
----
-
-## Trace headers
-When the planning provider is openai-compatible Anton can attach `Langfuse-Session-Id`, `Langfuse-Tags`, and `Langfuse-Metadata` headers so the router can attribute traces. To enable the same headers against any other openai-compatible endpoint (e.g. a self-hosted Langfuse proxy in front of ollama or vLLM), set:
-
-```bash
-export ANTON_LANGFUSE_HEADERS=1
-```
-
-Or add it to your workspace config (`.anton/.env`):
-
-```
-ANTON_LANGFUSE_HEADERS=1
-```
-
----
-
-## Dev guidelines
-
-We use three long-lived branches: `dev` → `staging` → `main`.
-
-```
-feature/*  ──▶  dev  ──▶  staging  ──(soak ~1 day)──▶  main
-                                                        ▲
-                            hotfix/*  ──────────────────┘  (and back-merged to dev)
-```
-
-### Branch policy
-
-- Anything you're working on that you feel is ready for production gets merged into `dev`. That's the integration line.
-- **All non-hotfix PRs target `dev`.** Don't open feature PRs against `staging` or `main`.
-- `staging` is for soak — never merge feature branches into it directly. It only receives the scheduled `dev → staging` promotion.
-- `main` is the release line. The only things that land on `main` are the scheduled `staging → main` promotion and hotfixes.
-
-### Hotfixes
-
-- Production-only fixes target `main` directly.
-- Every hotfix that lands on `main` **must** also be merged back into `dev` so the branches don't drift. If `staging` is mid-soak when the hotfix ships, bring it into `staging` too — otherwise the next promotion will overwrite it.
-
-### Promotion cadence
-
-Twice a week, on a fixed schedule:
-
-1. Bump the version in `dev`, then merge `dev → staging`. Leave it for ~1 day for soak tests.
-2. The day after the soak, merge `staging → main`. The release workflow tags and publishes from `main` automatically (see [Releasing](#releasing)).
-
-Net rhythm: two `dev → staging` promotions and two `staging → main` promotions per week, each promotion offset by a soak day.
-
-## Versioning
-
-Anton versions follow a calendar-derived scheme:
-
-```
-<MAJOR>.<YY>.<MONTH>.<DAY>.<PATCH>
-```
-
-| Field | Meaning | When it bumps |
-| --- | --- | --- |
-| `MAJOR` | Milestone or breaking-change signal | Only when we hit an announced milestone (e.g. a launch, a major rewrite, a public "X.0" event) **or** ship a breaking change. Intentional and announced — never bumped automatically. |
-| `YY` | Last two digits of the calendar year | Auto-bumps on the first release of each January. |
-| `MONTH` | Month of the release (1–12) | Each release. No zero-padding. |
-| `DAY` | Day of the release (1–31) | Each release. No zero-padding. |
-| `PATCH` | Hotfix counter for the specific dated release | `0` for scheduled releases. `1`, `2`, … for hotfixes patching that release. |
-
-**Rules**
-
-- The package version is **derived from the release git tag**, not written by hand. `pyproject.toml` sets `[tool.hatch.version] source = "vcs"`, so hatch-vcs reads the version off the tag at build time; [`anton/__init__.py`](anton/__init__.py) re-exports it at runtime via `importlib.metadata`. There is no `__version__` literal to edit.
-- The tag is minted automatically on release — you never push it or bump a version file. The release workflows fill `YY`/`MONTH`/`DAY` from the ship date and derive `PATCH`; the version *is* the actual ship date.
-- Hotfix back-merges to `dev`/`staging` carry the fix only — there's no version file for them to touch.
-
-**Worked example**
-
-```
-2026-04-30   2.26.4.30.0     ← cutover release
-2026-07-15   3.26.7.15.0     ← announced milestone or breaking change → MAJOR bumps
-2026-12-20   3.26.12.20.0
-2027-01-05   3.27.1.5.0      ← YY auto-bumps; MAJOR stays
-hotfix       3.26.7.15.1     ← patches the 3.26.7.15.0 release
-```
-
-**Cutover note.** Anton was on `2.0.4` under the old SemVer scheme. The first CalVer release is `2.26.4.30.0` — keeping `MAJOR=2` (no announced milestone or break warrants a bump) and letting `YY=26` carry the year. PEP 440 sees `2.0.4 < 2.26.4.30.0` so nothing rolls backward.
-
----
-
-## Releasing
-
-Anton uses an automated release flow with two publish streams — **stable** from `main` and **release candidates** from `staging`. The package version is derived from the git tag by hatch-vcs (see [Versioning](#versioning)), so there is nothing to bump by hand.
-
-### How to ship a new version
-
-1. Merge the scheduled `staging → main` promotion (reviewed as usual). No version file to touch — the tag carries the version.
-2. That's it. On merge, [`.github/workflows/release.yml`](.github/workflows/release.yml) automatically:
-   - Computes today's CalVer version and creates the matching git tag (e.g. `v2.26.7.24.1`).
-   - Builds the wheel (hatch-vcs derives the version from that tag) and publishes it to PyPI.
-   - Publishes a GitHub release with auto-generated notes.
-   - Triggers [`tests_e2e_release.yml`](.github/workflows/tests_e2e_release.yml) to run live e2e tests against the released version.
-
-The version computation, tag push, and release creation are shared with the other
-service repos through the `calver-release.yml` reusable workflow in
-[mindsdb/github-actions](https://github.com/mindsdb/github-actions); this repo's
-workflow supplies the major component and consumes the resulting `tag`/`version` outputs.
-
-### Staging release candidates
-
-Every push to `staging` publishes a **release candidate** through [`.github/workflows/publish-staging.yml`](.github/workflows/publish-staging.yml): it cuts a PEP 440 pre-release tag (`v2.YY.M.DD.SEQrcN`), publishes a GitHub pre-release, and uploads the wheel to PyPI — so a reviewed cowork-server lock can select an immutable, versioned Anton. These never reach production: resolvers ignore pre-releases unless a specifier names one, and PyPI's `info.version` (read by the prod desktop updater) excludes them.
-
-### What you should NOT do
-
-- **Don't create GitHub releases manually.** The `v*` tag namespace is locked via a repo ruleset — only the release workflow can create them. Manual attempts will be rejected by GitHub.
-- **Don't push `v*` tags directly.** Same protection applies.
-- **Don't hand-edit a version.** There's no version file to bump — the tag is the source of truth, and both publishers derive the wheel version from it.
-
-### Editing CI / workflows
-
-Anything under [`.github/`](.github/) is owned by `@mindsdb/infrastructure` through an organization ruleset. PRs touching workflows, actions, or release configuration require their review before merge.
-
-### Hotfixes / out-of-band releases
-
-If you genuinely need to release outside the normal flow (e.g. an admin hotfix), coordinate with `@mindsdb/infrastructure` to bypass the tag ruleset. The e2e workflow's version-match guard will still verify the release tag matches `anton.__version__` and fail loudly on mismatch.
-
-## Diagnostics
-
-The CLI, cloud-turn, and resident launcher share safe diagnostic settings.
-See [structured logging](docs/structured-logging.md) for defaults, troubleshooting
-overrides, retained evidence streams and rollout requirements.
+See [Analytics](docs/docs/configure/analytics.md) for what is sent, config files and the Cowork desktop setting.
