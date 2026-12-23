@@ -3810,6 +3810,24 @@ def test_a_window_that_is_not_modal_comes_first_and_the_rest_of_the_page_stays_l
     assert "Behind the window" not in text
 
 
+def test_the_window_lists_only_its_own_elements_when_another_dialog_is_open_beside_it():
+    # The date popover holds the focus, so it is the window; the compose window is another open dialog.
+    popover = {
+        **COMPOSE,
+        "elements": [
+            *COMPOSE["elements"],
+            {"id": 200, "role": "button", "name": "28", "in_dialog": True, "box": _box(1300, 560, 40, 40)},
+        ],
+        "dialog": {"title": "", "box": _box(1290, 540, 300, 200), "modal": False},
+    }
+    text = format_page(model(popover))
+    window = text.split("Open window:\n", 1)[1]
+    assert window.startswith('[200] button "28"\n')
+    assert window.index('[200] button "28"') < window.index('[1] button "Compose"') < window.index('[160] textbox "To"')
+    assert "of the window" not in text
+    assert "[168] button <icon> (in the open dialog) (bottom-right of the screen)" in text
+
+
 def test_an_unnamed_button_is_an_icon_with_its_rough_place():
     text = format_page(model(COMPOSE))
     assert "[166] button <icon> (right of [165])" in text

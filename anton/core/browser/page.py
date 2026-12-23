@@ -342,9 +342,9 @@ def _places(page: Page) -> dict[int, str]:
         field = _right_of(el, fields) if small or is_icon(el) else None
         if field is not None:
             places[el.id] = f"right of [{field.id}]"
-        elif is_icon(el) and el.in_dialog and window is not None:
+        elif is_icon(el) and window is not None and _in_window(page, el):
             places[el.id] = f"{_where_in(el.box, window)} of the window"
-        elif is_icon(el) and not el.in_dialog and screen is not None:
+        elif is_icon(el) and not _in_window(page, el) and screen is not None:
             places[el.id] = f"{_where_in(el.box, screen)} of the screen"
     return places
 
@@ -726,12 +726,25 @@ def _page_lines(page: Page) -> list[str]:
     return _element_lines(page, shown) + _rest_lines(page, shown)
 
 
+def _in_window(page: Page, el: Element) -> bool:
+    """Whether ``el`` is in the page's open window. Hosts mark an element in
+    any open dialog, and a page can have two (a date popover beside a compose
+    window), so one with a box counts only when its centre is in the window's."""
+    if page.dialog is None or not el.in_dialog:
+        return False
+    box, frame = el.box, page.dialog.box
+    if box is None or frame is None:
+        return True
+    x, y = box.x + box.width / 2, box.y + box.height / 2
+    return frame.x <= x <= frame.x + frame.width and frame.y <= y <= frame.y + frame.height
+
+
 def in_window(page: Page) -> list[Element]:
     """The elements of the open window, every one, as the model reads them
     under the window's header: none from a page with no window."""
     if page.dialog is None:
         return []
-    return [el.model_copy(update={"in_dialog": False}) for el in page.elements if el.in_dialog]
+    return [el.model_copy(update={"in_dialog": False}) for el in page.elements if _in_window(page, el)]
 
 
 def _window_header(dialog: Dialog) -> str:
@@ -749,7 +762,7 @@ def _outside(page: Page) -> Page:
     diff read the rest of the page through it."""
     if page.dialog is None:
         return page
-    rest = [] if page.dialog.modal else [el for el in page.elements if not el.in_dialog]
+    rest = [] if page.dialog.modal else [el for el in page.elements if not _in_window(page, el)]
     return page.model_copy(update={"elements": rest, "dialog": None})
 
 
@@ -759,7 +772,7 @@ def _window_head(page: Page) -> list[str]:
     if page.dialog is None:
         return []
     lines = [_window_header(page.dialog), *_element_lines(page, in_window(page))]
-    behind = sum(1 for el in page.elements if not el.in_dialog)
+    behind = sum(1 for el in page.elements if not _in_window(page, el))
     if page.dialog.modal and behind:
         lines.append(_behind_line(behind))
     return lines
@@ -880,7 +893,7 @@ def format_gone(before: Page, page: Page, *, limit: int = 5) -> str | None:
     """What the model read on ``before`` that ``page``, a full read of the same
     document, no longer has, at most ``limit`` short lines. A full page carries
     no "Removed:" list, and a number the model still holds would point nowhere."""
-    read = {el.id: el for el in before.elements if el.in_dialog} if before.dialog is not None else {}
+    read = {el.id: el for el in before.elements if _in_window(before, el)}
     rest = _outside(before)
     if _has_zones(rest):
         zones = _Zones(rest)
