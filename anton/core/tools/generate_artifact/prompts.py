@@ -179,8 +179,8 @@ VISUAL DESIGN (for every HTML file you produce):
   these rules (Tailwind, ECharts) and, for a map or globe, the recipe
   packages under MAPS AND GLOBES, each at exactly the version shown, are the
   ONLY external resources a page may load, besides the WEB FONTS
-  stylesheets and data files from
-  `{library_base}<package>@<exact version>/...`; a request to
+  stylesheets{more_styles} and data files from
+  {data_packages}{more_scripts}{more_images}; a request to
   any other host fails once the page is published. Scripts are fetched every
   time the page opens, so a page that must work OFFLINE or without external
   resources (brief or PRD says so) skips Tailwind and styles itself with
@@ -195,8 +195,8 @@ VISUAL DESIGN (for every HTML file you produce):
 - PREVIEW POLICY: the web app preview runs the page in a sandboxed frame
   under a content security policy that blocks what it does not allow. Build
   to that policy so the page renders on every deployment: no external
-  stylesheet or web font but those under WEB FONTS, no external image or map
-  tile (embed an image as a `data:` URI), no `eval` or `new Function`, and no
+  stylesheet or web font but those under WEB FONTS{more_styles}, no external image or map
+  tile (embed an image as a `data:` URI){more_images}, no `eval` or `new Function`, and no
   web workers.
 """ + WEB_FONTS_GUIDANCE + """
 - Chart type by purpose: line for change over time, bar for comparing
@@ -262,7 +262,7 @@ step and costs a regeneration, unless the item says it is only a warning:
 - A complete HTML document with an explicit `<body>`...`</body>`.
 - `<meta name="viewport" content="width=device-width, initial-scale=1.0">`.
 - No absolute URL in any `fetch()` or `new EventSource()` call, quoted or in
-  a template literal, except a data file from `{library_base}`,
+  a template literal, except a data file from {data_bases},
   and no data service in any script: no `ws://`/`wss://` address and no URL
   of an `api.` host or with an `/api/` or `/v1/`-style path on another host
   (a data service is called from the browser otherwise).
@@ -284,8 +284,8 @@ step and costs a regeneration, unless the item says it is only a warning:
 - Significant block containers (`div`, `section`, `table`, `main`,
   `article`) carry stable `id` attributes — the host app attaches comments
   to them. A missing `id` is only a warning.
-- A script from any host but `{library_base}`, an external
-  stylesheet other than a WEB FONTS one, or an external image is only a
+- A script from any host but `{library_base}`{more_scripts}, an external
+  stylesheet other than a WEB FONTS one{more_styles}, or an external image{more_images} is only a
   warning, but the app preview does not load it: keep styles in `<style>`
   and embed images as `data:` URIs.\
 """

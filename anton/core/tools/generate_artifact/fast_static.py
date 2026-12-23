@@ -57,18 +57,22 @@ def _external_hosts_sentence(preview) -> str:
     """The prompt's line on the hosts a static page may reach.
 
     Under the default policy, which allows the library host alone, it is the
-    fixed sentence. A policy with other style, image or data hosts names them."""
+    fixed sentence. A policy that allows more names it by type."""
     page = preview.static
     others = {
-        "stylesheets": tuple(h for h in page.style_hosts if h not in page.script_hosts),
-        "images": tuple(h for h in page.img_hosts if h not in page.script_hosts),
-        "pinned data files": tuple(h for h in page.connect_hosts if h not in page.script_hosts),
+        "scripts": host_urls(page.script_hosts[1:]),
+        "stylesheets": host_urls(page.style_hosts),
+        "images": host_urls(page.img_hosts),
+        # The page checks take a data file only from an npm path.
+        "pinned data files": " or ".join(
+            f"https://{h}/npm/" for h in page.connect_hosts if h != page.script_hosts[0]
+        ),
     }
-    others = {kind: hosts for kind, hosts in others.items() if hosts}
+    others = {kind: urls for kind, urls in others.items() if urls}
     base = "scripts, data files and WEB FONTS at pinned exact versions"
     if not others:
         return f"The only external host is {preview.library_base}, for {base}"
-    extra = "; ".join(f"{kind} from {host_urls(hosts)}" for kind, hosts in others.items())
+    extra = "; ".join(f"{kind} from {urls}" for kind, urls in others.items())
     return f"The library host is {preview.library_base}, for {base}, and the policy also allows {extra}"
 
 
