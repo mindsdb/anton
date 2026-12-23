@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -20,6 +21,7 @@ from anton.core.artifacts.preview_policy import (
     JSDELIVR,
     PagePolicy,
     PreviewPolicy,
+    fill_hosts,
     parse_preview_policy,
     preview_policy_json,
 )
@@ -74,6 +76,47 @@ def test_a_live_apps_prompt_names_only_the_live_app_hosts():
     system = prompts.build_frontend_system_prompt(None, live_app=True, policy=SPLIT)
     assert f"https://{LIVE_CDN}/npm/" in system and CDN not in system and DATA not in system
     assert f"https://{IMAGES}" in system and f"https://{FONTS}" in system
+
+
+_SENT_WIDE = {"script_hosts": [CDN, "more.example.test"], "style_hosts": [CDN, FONTS],
+              "img_hosts": [CDN, IMAGES], "connect_hosts": [CDN, DATA]}
+WIDE = parse_preview_policy({"version": 1, "static": _SENT_WIDE, "live_app": _SENT_WIDE})
+
+
+def _dashboard_skill() -> str:
+    import anton.core.memory
+    skill = Path(anton.core.memory.__file__).parent / "builtin_skills" / "build-html-dashboard" / "SKILL.md"
+    return fill_hosts(skill.read_text(encoding="utf-8"), WIDE)
+
+
+@pytest.mark.parametrize("build", [
+    lambda: prompts.build_subagent_system_prompt(None, policy=WIDE),
+    lambda: prompts.build_frontend_system_prompt(None, policy=WIDE),
+    lambda: prompts.build_frontend_system_prompt(None, live_app=True, policy=WIDE),
+    _dashboard_skill,
+])
+def test_every_rule_on_hosts_names_all_the_policy_allows(build):
+    text = " ".join(build().split())
+    rules = [text[m.start():m.start() + 400] for m in re.finditer("except a data file from|besides the WEB FONTS", text)]
+    assert rules and all(f"https://{CDN}/npm/" in rule and f"https://{DATA}/npm/" in rule for rule in rules)
+    scripts = "(scripts from `https://more.example.test/` are allowed too)"
+    images = f"(images from `https://{CDN}/` or `https://{IMAGES}/` are allowed too)"
+    assert scripts in text and images in text
+    assert all(scripts in rule for rule in rules if rule.startswith("besides"))
+    assert re.search(rf"\(stylesheets from [^)]*`https://{FONTS}/` are allowed too\)", text)
+    assert not re.search(r"\{(library_base|data_\w+|more_\w+)\}", text)
+
+
+def test_the_fast_static_prompt_names_every_host_by_type():
+    sentence = fast_static._external_hosts_sentence(WIDE)
+    assert "scripts from https://more.example.test/" in sentence
+    assert f"stylesheets from https://{CDN}/ or https://{FONTS}/" in sentence
+    assert f"pinned data files from https://{DATA}/npm/" in sentence
+
+
+def test_the_tailwind_check_covers_every_script_host():
+    page = '<html><head><script src="https://more.example.test/npm/tailwindcss@4"></script></head><body></body></html>'
+    assert any("has no browser build" in e for e in verify_frontend(page, is_fullstack=False, policy=WIDE).errors)
 
 
 def test_a_live_apps_tailwind_hint_names_the_live_app_library_host():
