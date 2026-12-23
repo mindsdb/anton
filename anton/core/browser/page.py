@@ -9,7 +9,7 @@ import re
 import unicodedata
 from collections.abc import Callable
 
-from anton.core.browser.models import Element, Grid, Page, Scroll, Section
+from anton.core.browser.models import Box, Dialog, Element, Grid, Page, Scroll, Section
 
 #: Jev picks a target from at most this many elements: a choice over hundreds
 #: of options is past what one question should carry.
@@ -91,10 +91,22 @@ def number_text(value: float) -> str:
     return str(int(value)) if value == int(value) else f"{value:g}"
 
 
+#: Roles whose element with no name is drawn as an icon the model can't read.
+ICON_ROLES = frozenset({"button", "link", "menuitem", "clickable"})
+ICON_NAME = "<icon>"
+
+
+def is_icon(el: Element) -> bool:
+    """A button, link, menu item or clickable with no name: an icon."""
+    return el.role in ICON_ROLES and not el.name.strip()
+
+
 def element_line(el: Element, *, values: bool = True) -> str:
-    """One ``[17] button "Add to Cart"`` line. ``values=False`` leaves out what
-    is in the field, for a reader that needs only the page's shape."""
-    line = f"[{el.id}] {el.role} {json.dumps(el.name, ensure_ascii=False)}"
+    """One ``[17] button "Add to Cart"`` line, or ``[18] button <icon>`` for
+    one with no name. ``values=False`` leaves out what is in the field, for a
+    reader that needs only the page's shape."""
+    name = ICON_NAME if is_icon(el) else json.dumps(el.name, ensure_ascii=False)
+    line = f"[{el.id}] {el.role} {name}"
     if el.context:
         line += f" in {json.dumps(el.context, ensure_ascii=False)}"
     if el.in_dialog:
@@ -274,9 +286,72 @@ def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:
     return lines
 
 
+#: A small control is at most this many CSS pixels each way.
+SMALL_PX = 48
+#: How far past a field's right edge a control still sits right of it.
+BESIDE_PX = 40
+_FIELD_ROLES = frozenset({"textbox", "searchbox", "combobox", "spinbutton"})
+
+
+def _right_of(el: Element, fields: list[Element]) -> Element | None:
+    """The field ``el`` sits just right of, on the field's row: its box starts
+    inside the field's right end or at most BESIDE_PX past it."""
+    box = el.box
+    if box is None:
+        return None
+    middle = box.y + box.height / 2
+    for field in fields:
+        edge = field.box.x + field.box.width
+        on_row = field.box.y <= middle <= field.box.y + field.box.height
+        if field.id != el.id and on_row and edge - box.width <= box.x <= edge + BESIDE_PX:
+            return field
+    return None
+
+
+def _where_in(box: Box, frame: Box) -> str:
+    """Where ``box``'s centre is in ``frame``, in thirds: "bottom-right",
+    "top", "left", or "middle"."""
+    x = (box.x + box.width / 2 - frame.x) / frame.width if frame.width > 0 else 0.5
+    y = (box.y + box.height / 2 - frame.y) / frame.height if frame.height > 0 else 0.5
+    across = "left" if x < 1 / 3 else "right" if x > 2 / 3 else ""
+    down = "top" if y < 1 / 3 else "bottom" if y > 2 / 3 else ""
+    return "-".join(word for word in (down, across) if word) or "middle"
+
+
+def _screen_box(page: Page) -> Box | None:
+    """The screen as far as the page says: its height, and the widest box's right edge."""
+    boxes = [el.box for el in page.elements if el.box is not None]
+    if not boxes or page.scroll is None or page.scroll.viewport <= 0:
+        return None
+    return Box(x=0, y=0, width=max(b.x + b.width for b in boxes), height=page.scroll.viewport)
+
+
+def _places(page: Page) -> dict[int, str]:
+    """Rough places, by element id, for the icons and the small controls next
+    to a field: "right of [165]", else for an icon where it is in the open
+    window, or on the screen outside it. No coordinates."""
+    fields = [el for el in page.elements if el.role in _FIELD_ROLES and el.box is not None]
+    window = page.dialog.box if page.dialog is not None else None
+    screen = _screen_box(page)
+    places: dict[int, str] = {}
+    for el in page.elements:
+        if el.box is None or el.role not in ICON_ROLES:
+            continue
+        small = el.box.width <= SMALL_PX and el.box.height <= SMALL_PX
+        field = _right_of(el, fields) if small or is_icon(el) else None
+        if field is not None:
+            places[el.id] = f"right of [{field.id}]"
+        elif is_icon(el) and el.in_dialog and window is not None:
+            places[el.id] = f"{_where_in(el.box, window)} of the window"
+        elif is_icon(el) and not el.in_dialog and screen is not None:
+            places[el.id] = f"{_where_in(el.box, screen)} of the screen"
+    return places
+
+
 def _element_lines(page: Page, elements: list[Element]) -> list[str]:
     """One line per element; a grid's cells drawn as the grid, where its first
-    cell would be listed. A grid wider than MAX_GRID_COLUMNS is listed."""
+    cell would be listed. A grid wider than MAX_GRID_COLUMNS is listed. An icon
+    or a small control next to a field gets its rough place (``_places``)."""
     grids = {grid.id: grid for grid in page.grids}
     cells: dict[int, list[Element]] = {}
     for el in elements:
@@ -287,11 +362,13 @@ def _element_lines(page: Page, elements: list[Element]) -> list[str]:
         if any(el.cell.col >= MAX_GRID_COLUMNS for el in members)
         or (grid in grids and len(grids[grid].columns) > MAX_GRID_COLUMNS)
     }
+    places = _places(page)
     lines: list[str] = []
     drawn: set[int] = set()
     for el in elements:
         if el.cell is None or el.cell.grid in too_wide:
-            lines.append(element_line(el))
+            place = places.get(el.id)
+            lines.append(element_line(el) + (f" ({place})" if place else ""))
         elif el.cell.grid not in drawn:
             drawn.add(el.cell.grid)
             lines += _grid_lines(grids.get(el.cell.grid), cells[el.cell.grid])
@@ -638,18 +715,52 @@ def _head(page: Page) -> list[str]:
     return lines
 
 
+def _page_lines(page: Page) -> list[str]:
+    """The elements as the model reads them with no window open: from a host
+    that says where the rest is, the zones around the screen, else the
+    screen and a count of the rest."""
+    if _has_zones(page):
+        return _zone_lines(page)
+    shown = listed(page)
+    return _element_lines(page, shown) + _rest_lines(page, shown)
+
+
+def in_window(page: Page) -> list[Element]:
+    """The elements of the open window, every one, as the model reads them
+    under the window's header: none from a page with no window."""
+    if page.dialog is None:
+        return []
+    return [el.model_copy(update={"in_dialog": False}) for el in page.elements if el.in_dialog]
+
+
+def _window_header(dialog: Dialog) -> str:
+    return f"Open window {json.dumps(dialog.title, ensure_ascii=False)}:" if dialog.title else "Open window:"
+
+
+def _behind_line(count: int) -> str:
+    return f"Behind the window: {count} more {'element' if count == 1 else 'elements'}"
+
+
+def _window_lines(page: Page) -> list[str]:
+    """With a window open, the window first and in full; behind a modal one,
+    the rest of the page as one line, else listed as without a window."""
+    if page.dialog is None:
+        return _page_lines(page)
+    behind = [el for el in page.elements if not el.in_dialog]
+    lines = [_window_header(page.dialog), *_element_lines(page, in_window(page))]
+    if page.dialog.modal:
+        return lines + ([_behind_line(len(behind))] if behind else [])
+    return lines + _page_lines(page.model_copy(update={"elements": behind}))
+
+
 def format_page(page: Page, *, max_text: int = 3000) -> str:
     """The plain-text page the model reads: one ``[17] button "Add to Cart"``
     per line for what is on screen, grids drawn as grids, and where the page
     is scrolled; from a host that says where the rest is, the zones around
-    the screen, else a count of the rest."""
+    the screen, else a count of the rest. An open window comes first
+    (``_window_lines``)."""
     lines = [*_head(page), ""]
-    if _has_zones(page):
-        lines += _zone_lines(page)
-    else:
-        shown = listed(page)
-        lines += _element_lines(page, shown)
-        lines += _rest_lines(page, shown)
+    lines += _window_lines(page)
     text = page.text[:max_text]
     if text:
         lines += ["", PAGE_TEXT_HEADING, text]

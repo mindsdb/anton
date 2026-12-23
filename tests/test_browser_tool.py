@@ -3755,6 +3755,85 @@ async def test_an_approvals_only_elicitor_gets_no_hand_over_card():
     assert elicitor.question_ids == [] and _cards(session) == []
 
 
+# ── open windows, icons and places ─────────────────────────────────────────
+
+
+def _box(x: float, y: float, width: float, height: float) -> dict:
+    return {"x": x, "y": y, "width": width, "height": height}
+
+
+#: The GoMail compose window over the inbox: an unnamed calendar icon right of
+#: the date field, and an unnamed trash icon at the window's bottom-right.
+COMPOSE = {
+    "url": "https://mail.example/inbox",
+    "title": "Inbox",
+    "scroll": {"y": 0, "height": 800, "viewport": 800},
+    "elements": [
+        {"id": 1, "role": "button", "name": "Compose", "box": _box(16, 80, 120, 40)},
+        {"id": 2, "role": "link", "name": "Inbox", "box": _box(16, 140, 120, 32)},
+        {"id": 3, "role": "link", "name": "Weekly report", "box": _box(180, 140, 560, 48)},
+        {"id": 4, "role": "button", "name": "", "box": _box(1240, 16, 24, 24)},
+        {"id": 160, "role": "textbox", "name": "To", "in_dialog": True, "box": _box(820, 330, 420, 32)},
+        {"id": 161, "role": "textbox", "name": "Subject", "in_dialog": True, "box": _box(820, 380, 420, 32)},
+        {"id": 165, "role": "textbox", "name": "Send at", "value": "12/28/2026 09:00 AM", "in_dialog": True, "box": _box(820, 520, 300, 40)},
+        {"id": 166, "role": "button", "name": "", "in_dialog": True, "box": _box(1124, 528, 24, 24)},
+        {"id": 167, "role": "button", "name": "Send", "in_dialog": True, "box": _box(820, 700, 96, 36)},
+        {"id": 168, "role": "button", "name": "", "in_dialog": True, "box": _box(1216, 706, 24, 24)},
+    ],
+    "dialog": {"title": "New Message", "box": _box(800, 280, 460, 480), "modal": True},
+    "text": "Inbox. Weekly report. New Message.",
+}
+
+
+def test_a_modal_window_comes_first_in_full_and_the_page_behind_it_is_one_line():
+    text = format_page(model(COMPOSE))
+    window = text.index('Open window "New Message":')
+    assert window < text.index('[160] textbox "To"') < text.index("[168] button")
+    assert '[165] textbox "Send at" value="12/28/2026 09:00 AM"\n' in text
+    assert "Behind the window: 4 more elements" in text
+    assert "Compose" not in text and "Weekly report\n" not in text.split(PAGE_TEXT_HEADING)[0]
+    assert "(in the open dialog)" not in text
+
+
+def test_a_window_that_is_not_modal_comes_first_and_the_rest_of_the_page_stays_listed():
+    popover = {
+        **COMPOSE,
+        "elements": [
+            *[{**el, "in_dialog": False} for el in COMPOSE["elements"]],
+            {"id": 200, "role": "button", "name": "28", "in_dialog": True, "box": _box(900, 600, 40, 40)},
+        ],
+        "dialog": {"title": "", "box": _box(820, 560, 300, 200), "modal": False},
+    }
+    text = format_page(model(popover))
+    assert text.index("Open window:\n[200] button \"28\"") < text.index('[1] button "Compose"')
+    assert '[165] textbox "Send at"' in text
+    assert "Behind the window" not in text
+
+
+def test_an_unnamed_button_is_an_icon_with_its_rough_place():
+    text = format_page(model(COMPOSE))
+    assert "[166] button <icon> (right of [165])" in text
+    assert "[168] button <icon> (bottom-right of the window)" in text
+    assert '""' not in text.split(PAGE_TEXT_HEADING)[0]
+    # With no window, an icon is placed on the screen.
+    inbox = {**COMPOSE, "elements": [el for el in COMPOSE["elements"] if not el.get("in_dialog")], "dialog": None}
+    assert "[4] button <icon> (top-right of the screen)" in format_page(model(inbox))
+
+
+def test_a_page_from_a_host_with_no_boxes_or_window_reads_as_before():
+    older = {
+        **COMPOSE,
+        "elements": [{k: v for k, v in el.items() if k != "box"} for el in COMPOSE["elements"]],
+        "dialog": None,
+    }
+    text = format_page(model(older))
+    assert "Open window" not in text and "Behind the window" not in text
+    assert '[160] textbox "To" (in the open dialog)' in text
+    assert '[1] button "Compose"' in text
+    assert "[168] button <icon> (in the open dialog)" in text
+    assert " of the " not in text.split(PAGE_TEXT_HEADING)[0] and "right of" not in text
+
+
 # ── page diffs ─────────────────────────────────────────────────────────────
 
 
