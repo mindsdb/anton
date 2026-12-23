@@ -1079,6 +1079,14 @@ def test_step_request_asks_four_questions_plus_inputs():
     assert len(request.candidates) == 3 and request.regions == {}
 
 
+def test_a_step_picks_among_a_modal_windows_elements_only_and_among_the_whole_page_beside_another_window():
+    modal = step_request(goal="send the email", page=model(COMPOSE), inputs=None, history=[])
+    assert {el.id for el in modal.candidates} == {160, 161, 165, 166, 167, 168}
+    banner = {**COMPOSE, "dialog": {**COMPOSE["dialog"], "modal": False}}
+    beside = step_request(goal="open the weekly report", page=model(banner), inputs=None, history=[])
+    assert 3 in {el.id for el in beside.candidates}
+
+
 def test_parse_step_reads_choices_and_tolerates_junk():
     step = parse_step(jev_answers("click", target="e2"))
     assert (step.action, step.target, step.target_p) == ("click", 2, 0.95)

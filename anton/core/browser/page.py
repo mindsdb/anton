@@ -1030,11 +1030,12 @@ def _words(text: str) -> set[str]:
     return words
 
 
-def candidates(elements: list[Element]) -> list[Element]:
+def candidates(elements: list[Element], window: Dialog | None = None) -> list[Element]:
     """The elements a step could act on: enabled ones, and with a dialog open
-    only the dialog's, since the step is about it."""
+    only the dialog's, since the step is about it. A ``window`` that is not
+    modal (a popover, a cookie banner) leaves the page behind it usable."""
     usable = [el for el in elements if not el.disabled]
-    if any(el.in_dialog for el in usable):
+    if (window is None or window.modal) and any(el.in_dialog for el in usable):
         usable = [el for el in usable if el.in_dialog]
     return usable
 
