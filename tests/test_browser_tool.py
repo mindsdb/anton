@@ -4130,7 +4130,8 @@ async def test_a_screenshot_of_an_element_is_a_close_up_to_look_at_only_when_the
 
     taken = await browser_tool.handle_browser(make_session(CloseUps(echo=True)), {"action": "screenshot", "element": 168})
     assert taken.content[1]["text"].startswith("Close-up of element [168], 216x216 pixels, enlarged, without element labels.")
-    assert "act on it by its number" in taken.content[1]["text"] and "x/y" not in taken.content[1]["text"]
+    assert "act on it by its number" in taken.content[1]["text"]
+    assert "x/y from an earlier screenshot may no longer match" in taken.content[1]["text"]
     older = await browser_tool.handle_browser(make_session(CloseUps(echo=False)), {"action": "screenshot", "element": 168})
     assert older.content[1]["text"].startswith("Screenshot of the browser, 1024x640 pixels. Red labels are element ids")
     refused = await browser_tool.handle_browser(make_session(FakeHost()), {"action": "screenshot", "element": "trash"})

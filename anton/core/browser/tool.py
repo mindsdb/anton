@@ -1521,7 +1521,8 @@ async def _do_screenshot(session: "ChatSession", tc_input: dict):
     if shot.element is not None:
         caption = (
             f"Close-up of element [{shot.element}]{sized}, enlarged, without element labels. It is for looking only: "
-            f"its pixels are not page coordinates, so act on it by its number, e.g. {{\"action\":\"click\",\"element\":{shot.element}}}."
+            f"its pixels are not page coordinates, so act on it by its number, e.g. {{\"action\":\"click\",\"element\":{shot.element}}}. "
+            "The browser may have scrolled the page to show it, so x/y from an earlier screenshot may no longer match."
         )
     else:
         caption = (
