@@ -4100,6 +4100,14 @@ async def test_the_page_after_a_window_closed_comes_in_full_and_names_what_went(
     assert '[167] button "Send"' in result.content and "Open window" not in result.content
 
 
+def test_elements_the_model_read_outside_the_window_that_moved_into_it_give_the_full_page():
+    # "To" and "Send" were outside the window on the last read: as a diff they would show twice, in the window and as removed.
+    before = {**_compose(modal=False), "elements": [
+        {**el, "in_dialog": False} if el["id"] in (160, 167) else el for el in COMPOSE["elements"]
+    ]}
+    assert format_diff(model(before), model(_compose(modal=False))) is None
+
+
 async def test_behind_a_modal_window_every_page_is_the_window_in_full():
     pages = [_compose(modal=True), _compose(modal=True), _compose(modal=True, subject="Hi")]
     session = make_session(FakeHost(pages=pages))

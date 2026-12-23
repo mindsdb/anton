@@ -852,7 +852,9 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
         return None
     # A window the model read that closed, or lost elements to another, is
     # neither in the diff's base nor in its window: the full page names what went.
-    if not _window_ids(before) <= _window_ids(page):
+    # Elements read outside the window that moved into it would show twice.
+    window = _window_ids(page)
+    if not _window_ids(before) <= window or window & {el.id for el in _outside(before).elements}:
         return None
     changes = _changes(_outside(before), _outside(page))
     if changes is None:
