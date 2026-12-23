@@ -59,13 +59,12 @@ scratchpad's network calls time out. The installer offers to add the rules for
 you; if you skipped that step, run this in an elevated PowerShell:
 
 ```powershell
-netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="$env:USERPROFILE\.anton\scratchpad-venv\Scripts\python.exe"
+netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="C:\path\to\workspace\.anton\scratchpad-venvs\<name>\Scripts\python.exe"
 ```
 
-Each scratchpad gets its own virtual environment under
-`~\.anton\scratchpad-venvs\`, so if a new scratchpad's internet calls time
-out, re-run the install script or add a rule pointing at that scratchpad's
-`Scripts\python.exe`.
+Each scratchpad has its own virtual environment in the workspace's
+`.anton\scratchpad-venvs\` folder, so point the rule at the `python.exe` of the
+scratchpad whose calls time out.
 
 ## Verify the install
 

@@ -61,8 +61,11 @@ installer offers to add a firewall rule; if you skipped it, run this in an
 elevated PowerShell:
 
 ```powershell
-netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="$env:USERPROFILE\.anton\scratchpad-venv\Scripts\python.exe"
+netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="C:\path\to\workspace\.anton\scratchpad-venvs\<name>\Scripts\python.exe"
 ```
+
+Each scratchpad has its own environment, so use the path of the one that is
+blocked.
 
 ## Your responsibility
 
