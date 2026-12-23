@@ -49,6 +49,13 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from anton.core.artifact_editor.workspace import WorkspaceError
 from anton.core.artifacts.live_data_guidance import data_service_in_page
+from anton.core.artifacts.page_checker import (
+    LocalBrowserChecker,
+    PageChecker,
+    PageCheckRequest,
+    RenderServiceChecker,
+    environment_checker,
+)
 from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy, no_host_but
 
 if TYPE_CHECKING:
@@ -491,8 +498,9 @@ class RenderCheckChecker:
 
     def __init__(
         self, *, previous_html: str | None = None, screenshot: bool = True, cell_sandbox=None,
-        timeout_s: float | None = None,
+        timeout_s: float | None = None, page_checker: PageChecker | None = None,
     ) -> None:
+        self.page_checker = page_checker or RenderServiceChecker()
         self.previous_html = previous_html
         self.screenshot = screenshot
         self.cell_sandbox = cell_sandbox
@@ -502,15 +510,17 @@ class RenderCheckChecker:
         from anton.core.artifacts import render_check
 
         started = time.monotonic()
-        if render_check.configured_url() is None:
+        if not self.page_checker.can_load(sandboxed=self.cell_sandbox is not None):
             return CheckResult("unverified", self.channel, note="no render-check service configured")
         page = _entry_page(ws, changed)
         if page is None:
             return CheckResult("unverified", self.channel, note="the artifact has no page to load")
         outcome = await asyncio.to_thread(
-            render_check.check_file, Path(ws.folder) / page, cell_sandbox=self.cell_sandbox,
-            previous_html=self.previous_html, screenshot=self.screenshot,
-            timeout=self.timeout_s or render_check.TIMEOUT_SECONDS,
+            self.page_checker.check, PageCheckRequest(
+                path=Path(ws.folder) / page, read_policy=self.cell_sandbox,
+                previous_html=self.previous_html, screenshot=self.screenshot,
+                timeout=self.timeout_s or render_check.TIMEOUT_SECONDS,
+            ),
         )
         return _from_render_outcome(outcome, channel=self.channel, started=started)
 
@@ -527,17 +537,16 @@ class RenderUrlChecker:
 
     def __init__(
         self, address: Callable[[], Awaitable[str | None]], *, screenshot: bool = True, timeout_s: float = 35.0,
+        page_checker: PageChecker | None = None,
     ) -> None:
+        self.page_checker = page_checker or RenderServiceChecker()
         self.address = address
         self.screenshot = screenshot
         self.timeout_s = timeout_s
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
-        from anton.core.artifacts import render_check
-
         started = time.monotonic()
-        base = render_check.configured_url()
-        if base is None:
+        if not self.page_checker.can_load(sandboxed=False):
             return CheckResult("unverified", self.channel, note="no render-check service configured")
         try:
             url = await self.address()
@@ -547,33 +556,10 @@ class RenderUrlChecker:
                                ms=_ms(started))
         if not url:
             return CheckResult("unverified", self.channel, note="the live app is not running", ms=_ms(started))
-        outcome = await asyncio.to_thread(self._post, base, url)
+        outcome = await asyncio.to_thread(
+            self.page_checker.check, PageCheckRequest(url=url, screenshot=self.screenshot, timeout=self.timeout_s),
+        )
         return _from_render_outcome(outcome, channel=self.channel, started=started)
-
-    def _post(self, base: str, url: str):
-        import httpx2 as httpx
-        from pydantic import ValidationError
-
-        from anton.core.artifacts.render_check import RenderCheckResult, RenderCheckUnavailable
-
-        body = {"url": url, "screenshot": self.screenshot}
-        try:
-            with httpx.Client(timeout=self.timeout_s, trust_env=False) as client:
-                response = client.post(f"{base}/v1/check-url", json=body)
-        except httpx.TimeoutException:
-            return RenderCheckUnavailable(reason=f"the render check gave no answer within {self.timeout_s:.0f} s")
-        except httpx.HTTPError as exc:
-            return RenderCheckUnavailable(reason=f"the render-check service could not be reached ({type(exc).__name__})")
-        if response.status_code == 404:
-            return RenderCheckUnavailable(reason="the render-check service has no URL mode (an older version)")
-        if response.status_code == 403:
-            return RenderCheckUnavailable(reason="the render-check service does not allow this app's address")
-        if response.status_code != 200:
-            return RenderCheckUnavailable(reason=f"the render-check service answered HTTP {response.status_code}")
-        try:
-            return RenderCheckResult.model_validate_json(response.content)
-        except ValidationError:
-            return RenderCheckUnavailable(reason="the render-check service answered something that does not parse")
 
 
 # ── the desktop's browser ─────────────────────────────────────────────
@@ -586,29 +572,31 @@ class ElectronChecker:
 
     def __init__(
         self, *, read_policy: ReadPolicy | None, url: Callable[[], Awaitable[str | None]] | None = None,
-        hosts: tuple[str, ...] = DEFAULT.static.hosts,
+        hosts: tuple[str, ...] = DEFAULT.static.hosts, page_checker: PageChecker | None = None,
     ) -> None:
+        self.page_checker = page_checker or LocalBrowserChecker()
         self.read_policy = read_policy
         self.url = url
         self.hosts = hosts
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
-        from anton.core.artifacts import html_lint
-
         started = time.monotonic()
-        if html_lint.discover_browser() is None:
+        if not self.page_checker.can_load(sandboxed=False):
             return CheckResult("unverified", self.channel, note="no browser on this deployment")
         if self.url is not None:
             address = await self.url()
             if not address:
                 return CheckResult("unverified", self.channel, note="the app is not running", ms=_ms(started))
-            found = await asyncio.to_thread(html_lint.lint_url, address, cell_sandbox=self.read_policy)
+            found = await asyncio.to_thread(
+                self.page_checker.check, PageCheckRequest(url=address, read_policy=self.read_policy),
+            )
         else:
             page = _entry_page(ws, changed)
             if page is None:
                 return CheckResult("unverified", self.channel, note="the artifact has no page to load")
             found = await asyncio.to_thread(
-                html_lint.lint_html, Path(ws.folder) / page, cell_sandbox=self.read_policy, hosts=self.hosts,
+                self.page_checker.check,
+                PageCheckRequest(path=Path(ws.folder) / page, read_policy=self.read_policy, hosts=self.hosts),
             )
         if found is None:
             return CheckResult("unverified", self.channel, note="the local browser check gave no answer",
@@ -739,6 +727,7 @@ def select_checker(
     preview_staged: bool = False,
     backend: "AppBackend | None" = None,
     preview_policy: PreviewPolicy = DEFAULT,
+    page_checker: PageChecker | None = None,
 ) -> ChainChecker:
     """The checks this environment can run for an artifact of ``kind``.
 
@@ -754,24 +743,27 @@ def select_checker(
     ``read_policy`` limits the page the render check reads in this process:
     the Landlock ``cell_sandbox`` when there is one, else the desktop's
     Seatbelt sandbox, which also limits files served to the local browser. ``cell_sandbox`` alone decides which checks run.
+    ``page_checker`` loads the page in a browser; None uses the environment's.
     """
-    from anton.core.artifacts import html_lint, render_check
-
+    page_checker = page_checker or environment_checker()
+    local_browser = not page_checker.renders_preview and page_checker.can_load(sandboxed=cell_sandbox is not None)
     chain: list[Checker] = [PackageChecker(), StaticChecker(cell_sandbox=cell_sandbox, read_policy=read_policy, preview_policy=preview_policy)]
     if backend is not None:
         chain.append(BackendChecker(backend))
-    service = render_check.configured_url() is not None
+    service = page_checker.renders_preview
     if kind in FULLSTACK_KINDS:
         if service and live_app_address is not None:
-            chain.append(RenderUrlChecker(live_app_address, screenshot=screenshot))
-        elif live_app_address is not None and cell_sandbox is None and html_lint.discover_browser() is not None:
-            chain.append(ElectronChecker(read_policy=read_policy, url=live_app_address))
+            chain.append(RenderUrlChecker(live_app_address, screenshot=screenshot, page_checker=page_checker))
+        elif live_app_address is not None and local_browser:
+            chain.append(ElectronChecker(read_policy=read_policy, url=live_app_address, page_checker=page_checker))
     elif kind == "html-app":
         if service:
             chain.append(RenderCheckChecker(previous_html=previous_html, screenshot=screenshot,
-                                            cell_sandbox=read_policy if read_policy is not None else cell_sandbox))
-        elif cell_sandbox is None and html_lint.discover_browser() is not None:
-            chain.append(ElectronChecker(read_policy=read_policy, hosts=preview_policy.static.hosts))
+                                            cell_sandbox=read_policy if read_policy is not None else cell_sandbox,
+                                            page_checker=page_checker))
+        elif local_browser:
+            chain.append(ElectronChecker(read_policy=read_policy, hosts=preview_policy.static.hosts,
+                                         page_checker=page_checker))
     if preview_checker is not None and slug:
         chain.append(PreviewChecker(preview_checker, slug=slug, staged=preview_staged))
     return ChainChecker(chain)

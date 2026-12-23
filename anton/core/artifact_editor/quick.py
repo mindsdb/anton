@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from anton.core.artifact_editor.checkers import CheckResult, Checker
+from anton.core.artifacts.page_checker import PageChecker
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 
 __all__ = ["QuickEditResult", "quick_edit_llm_from_settings", "run_quick_edit"]
@@ -160,6 +161,7 @@ async def run_quick_edit(
     multi_file: bool = False,
     brand: dict | None = None,
     preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
+    page_checker: PageChecker | None = None,
 ) -> QuickEditResult:
     """Make the change MESSAGE asks for in the artifact at FOLDER, check it, fix it, or hand it back.
 
@@ -173,7 +175,8 @@ async def run_quick_edit(
     org brand (`artifacts.styles.brand.parse_brand`): the edit stays in the
     page's catalog style and the brand, and "make it <style>" restyles.
     ``preview_policy`` is the hosts the page may load from; a host that passes its
-    own ``checker`` builds it with the same policy.
+    own ``checker`` builds it with the same policy. ``page_checker`` loads the page
+    in a browser for the default ``checker``; None uses the environment's.
     """
     from anton.core.artifact_editor.checkers import select_checker
     from anton.core.artifact_editor.editor import ArtifactEditor
@@ -200,7 +203,7 @@ async def run_quick_edit(
     except (ValueError, OSError) as exc:
         return result("failed", "This artifact can't be edited from the bar.", error=str(exc))
     if checker is None:
-        checker = select_checker(kind, slug=folder.name, preview_policy=preview_policy)
+        checker = select_checker(kind, slug=folder.name, preview_policy=preview_policy, page_checker=page_checker)
     progress = _StageProgress(on_progress)
     from anton.core.artifacts.styles.brand import parse_brand
     from anton.core.artifacts.styles.render import render_for_edit

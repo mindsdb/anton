@@ -15,6 +15,7 @@ from anton.core.artifacts.bundle import multi_file_artifacts_enabled
 from anton.core.artifacts.geography_guidance import geography_guidance
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER, LIVE_DATA_PAGE
 from anton.core.artifacts.deck_fit import looks_like_deck, settle_deck_fit
+from anton.core.artifacts.page_checker import page_checker_of
 from anton.core.artifacts.preview_policy import host_urls, preview_policy_of
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
 from anton.core.artifacts.web_fonts import WEB_FONTS_GUIDANCE
@@ -783,14 +784,15 @@ async def run(state):
             else:
                 state.verify_warnings.append("The presentation recovery program could not be saved; the HTML still contains it.")
         policy = _cell_sandbox(state)
-        if verifiers.browser_can_load(sandboxed=policy is not None):
+        page_checker = page_checker_of(session)
+        if page_checker.can_load(sandboxed=policy is not None):
             state.step_started("browser_check", attempt=attempt)
         live = await asyncio.to_thread(
             verifiers.verify_frontend_live, previous, cell_sandbox=policy,
             read_policy=read_policy_of(getattr(session, "_scratchpads", None)),
             screenshot=not render_screenshots_refused(session),
             previous_html=state.previous_page[1] if state.previous_page is not None else None,
-            policy=preview,
+            policy=preview, page_checker=page_checker,
         )
         state.browser_status, state.browser_screenshot = live.status, live.screenshot
         state.browser_coverage, state.browser_page = live.coverage, primary

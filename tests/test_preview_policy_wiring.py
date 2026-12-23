@@ -204,12 +204,12 @@ def _lint_spy(seen: list):
 
 
 def test_the_generators_browser_check_holds_the_page_to_the_policys_hosts(tmp_path, monkeypatch):
-    from anton.core.artifacts import render_check
+    from anton.core.artifacts import html_lint, render_check
     from anton.core.tools.generate_artifact import verifiers
 
     seen: list = []
     monkeypatch.setattr(render_check, "configured_url", lambda: None)
-    monkeypatch.setattr(verifiers, "lint_html", _lint_spy(seen))
+    monkeypatch.setattr(html_lint, "lint_html", _lint_spy(seen))
     (tmp_path / "index.html").write_text("<html></html>")
     verifiers.verify_frontend_live(tmp_path / "index.html", cell_sandbox=None, policy=POLICY)
     assert seen == [(CDN, DATA)]

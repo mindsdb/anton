@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts import geography_pages
+from anton.core.artifacts.page_checker import PageChecker, PageCheckRequest, environment_checker, page_checker_of
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, preview_policy_of
 from anton.core.artifacts.store import normalize_artifact_name
 from anton.core.artifacts.staging import (
@@ -628,6 +629,7 @@ def _check_pages(
     held_back: frozenset[PageKey] = frozenset(),
     editor: bool = False,
     hosts: tuple[str, ...] = DEFAULT_PREVIEW_POLICY.static.hosts,
+    page_checker: PageChecker | None = None,
 ) -> ArtifactLint:
     """Load the changed artifacts' pages in a browser.
 
@@ -701,9 +703,9 @@ def _check_pages(
     the agent must not edit again.
     """
     from anton.core.artifacts import render_check
-    from anton.core.artifacts.html_lint import discover_browser, lint_html, page_check_exists
     from anton.core.artifacts.page_copies import page_order
 
+    page_checker = page_checker or environment_checker()
     held = [page for page in pages if page.edited and page.key(store) in held_back]
     held_lines = [f"{page.slug}/{page.path.name} — {_HELD_BACK}" for page in held]
     pages = [page for page in pages if page not in held]
@@ -791,7 +793,7 @@ def _check_pages(
         ]
         return held_lines + warnings + messages
 
-    if render_check.configured_url() is None:
+    if not page_checker.renders_preview:
         for page in to_check:
             label = f"{page.slug}/{page.path.name}"
             if page.key(store) in static_findings:
@@ -804,7 +806,7 @@ def _check_pages(
                 messages.append(f"{label} — {static_findings[page.key(store)]}")
                 messages.append(f"{label} — {_repairs_left_line(left, editor=editor)}")
                 continue
-            if not page_check_exists(sandboxed=cell_sandbox is not None):
+            if not page_checker.exists(sandboxed=cell_sandbox is not None):
                 messages.append(f"{label} — {_NO_PAGE_CHECK}")
                 page_checks[page.key(store)] = "unverified"
                 continue
@@ -815,10 +817,10 @@ def _check_pages(
                 )
                 page_checks[page.key(store)] = "unverified"
                 continue
-            findings = lint_html(page.path, cell_sandbox=read_policy, hosts=hosts)
+            findings = page_checker.check(PageCheckRequest(path=page.path, read_policy=read_policy, hosts=hosts))
             if findings is None:
                 reason = (
-                    "the configured browser was not found" if discover_browser() is None
+                    "the configured browser was not found" if not page_checker.can_load(sandboxed=False)
                     else "the local browser check gave no answer"
                 )
                 messages.append(f"{label} — not checked in a browser: {reason}")
@@ -874,11 +876,11 @@ def _check_pages(
                 previous_html = None
             # Read in this process, so held to the session's read policy;
             # `cell_sandbox` alone switches the local browser.
-            outcome = render_check.check_file(
-                page.path, cell_sandbox=read_policy if read_policy is not None else cell_sandbox,
+            outcome = page_checker.check(PageCheckRequest(
+                path=page.path, read_policy=read_policy if read_policy is not None else cell_sandbox,
                 screenshot=screenshot and not shot_failed,
                 timeout=min(render_check.TIMEOUT_SECONDS, remaining), previous_html=previous_html,
-            )
+            ))
         left = _repairs_left_after(page)
         removed = _removed_views(failed_views.get(key, ()), outcome)
         status: "RenderStatus" = "failed" if removed or key in static_findings else outcome.status
@@ -993,6 +995,7 @@ def lint_changed_artifact_files(
     held_back: frozenset[PageKey] = frozenset(),
     editor: bool = False,
     hosts: tuple[str, ...] = DEFAULT_PREVIEW_POLICY.static.hosts,
+    page_checker: PageChecker | None = None,
 ) -> ArtifactLint:
     """Run the format-appropriate checker on artifact folders this cell
     changed (any content file written, replaced, added or removed since
@@ -1050,7 +1053,7 @@ def lint_changed_artifact_files(
         findings_listed_earlier=findings_listed_earlier,
         failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
         geography_request=geography_request, geography_requirements=geography_requirements, held_back=held_back,
-        editor=editor, hosts=hosts,
+        editor=editor, hosts=hosts, page_checker=page_checker,
     )
     return replace(checked, messages=messages + checked.messages)
 
@@ -1190,7 +1193,9 @@ def record_render_screenshots_refused(session: "ChatSession") -> None:
     session._builder_screenshots_refused = {*getattr(session, "_builder_screenshots_refused", ()), builder}
 
 
-def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]", sandboxed: bool) -> list[str]:
+def page_check_lines(
+    store, *, checks: "dict[PageKey, RenderStatus]", sandboxed: bool, page_checker: PageChecker | None = None
+) -> list[str]:
     """One line for each artifact with a page that did not pass its last
     browser check, naming the artifact, for the end of the agent's final
     message. A failed page wins over an unverified one. An unverified page
@@ -1199,9 +1204,9 @@ def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]", sandboxed:
     by_slug: "dict[str, RenderStatus]" = {}
     for key, status in checks.items():
         by_slug[key.slug] = _worse(by_slug.get(key.slug), status)
-    from anton.core.artifacts.html_lint import page_check_exists
     from anton.core.artifacts.live_app_slots import live_apps_enabled
 
+    page_checker = page_checker or environment_checker()
     live_apps = live_apps_enabled()
     lines: list[str] = []
     for slug, status in by_slug.items():
@@ -1214,7 +1219,7 @@ def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]", sandboxed:
             lines.append(f"“{name}” was not checked in a browser: it is a live app, so open it at its address to check it.")
         elif status == "failed":
             lines.append(f"“{name}” failed the browser check, so it may not display correctly in the preview.")
-        elif page_check_exists(sandboxed=sandboxed):
+        elif page_checker.exists(sandboxed=sandboxed):
             lines.append(f"“{name}” was not verified in a browser, so it may not display correctly in the preview.")
     return lines
 
@@ -1256,7 +1261,8 @@ async def capture_turn_pages(session: "ChatSession", store) -> None:
         return
     try:
         await asyncio.to_thread(
-            turn_pages.capture, store, cell_sandbox=read_policy_of(getattr(session, "_scratchpads", None))
+            turn_pages.capture, store, cell_sandbox=read_policy_of(getattr(session, "_scratchpads", None)),
+            page_checker=page_checker_of(session),
         )
     except Exception:
         _log.warning("keeping the turn's copies of the artifacts' pages failed", exc_info=True)
@@ -1342,6 +1348,7 @@ async def _check_cell_artifacts(
             geography_request=getattr(session, "_artifact_geography_request", ""),
             geography_requirements=geography_pages.requirements_of(session), held_back=held_back,
             editor=editor_offered(session), hosts=preview_policy_of(session).static.hosts,
+            page_checker=page_checker_of(session),
         )
     except Exception:
         # Best-effort: a lint crash must never fail the cell's own result.
@@ -2740,18 +2747,16 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
         screenshot = None
     instruction_key = status
     if status == "generated" and not result.get("verified_in_browser"):
-        from anton.core.artifacts.html_lint import page_check_exists
-        from anton.core.tools.generate_artifact.verifiers import browser_check_skip_reason
-
+        page_checker = page_checker_of(session)
         sandboxed = cell_sandbox_of(getattr(session, "_scratchpads", None)) is not None
         if result.get("live_app"):
             instruction_key = "generated_live_app"
-        elif page_check_exists(sandboxed=sandboxed):
+        elif page_checker.exists(sandboxed=sandboxed):
             instruction_key = "generated_unverified"
         else:
             instruction_key = "generated_unchecked"
             # The generator's browser-skip line, bare or prefixed: relayed, it is the warning this case drops.
-            no_browser = browser_check_skip_reason(sandboxed=sandboxed)
+            no_browser = page_checker.skip_reason(sandboxed=sandboxed)
             result["checks_skipped"] = [
                 line for line in result.get("checks_skipped") or [] if not line.endswith(no_browser)
             ]
