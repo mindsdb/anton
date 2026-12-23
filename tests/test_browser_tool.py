@@ -3844,6 +3844,32 @@ def test_the_window_lists_only_its_own_elements_when_another_dialog_is_open_besi
     assert "[168] button <icon> (in the open dialog) (bottom-right of the screen)" in text
 
 
+def test_a_window_the_host_marks_lists_its_own_elements_and_the_covered_dialog_under_it_goes_behind():
+    # GoMail: the date picker over the compose window, which it covers; the host marks the picker's own elements.
+    covered = [
+        {**{k: v for k, v in el.items() if k != "box"}, "offscreen": True}
+        for el in COMPOSE["elements"] if el.get("in_dialog")
+    ]
+    picker = {
+        **COMPOSE,
+        "elements": [
+            *(el for el in COMPOSE["elements"] if not el.get("in_dialog")),
+            *covered,
+            {"id": 300, "role": "textbox", "name": "MM/DD/YYYY hh:mm aa", "value": "12/23/2026 04:43 PM",
+             "in_dialog": True, "in_window": True, "box": _box(410, 640, 220, 40)},
+            {"id": 301, "role": "button", "name": "Schedule send for the selected custom date",
+             "in_dialog": True, "in_window": True, "box": _box(635, 738, 70, 32)},
+        ],
+        "dialog": {"title": "Pick a date & time", "box": _box(394, 590, 319, 188), "modal": False},
+    }
+    text = format_page(model(picker))
+    window = text.split('Open window "Pick a date & time":\n', 1)[1].split("\n")
+    assert window[:2] == ['[300] textbox "MM/DD/YYYY hh:mm aa" value="12/23/2026 04:43 PM"', '[301] button "Schedule send for the selected custom date"']
+    assert "Send" not in "\n".join(window[:3]) and "(offscreen)" not in text
+    assert "6 more elements not visible" in text
+    assert '[1] button "Compose"' in text
+
+
 def test_an_unnamed_button_is_an_icon_with_its_rough_place():
     text = format_page(model(COMPOSE))
     assert "[166] button <icon> (right of [165])" in text

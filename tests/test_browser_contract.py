@@ -178,7 +178,8 @@ def test_the_page_fixture_carries_boxes_on_screen_and_the_open_window():
     assert window.dialog is not None
     assert (window.dialog.title, window.dialog.modal) == ("New Message", True)
     trash = next(el for el in window.elements if el.id == 15)
-    assert (trash.in_dialog, trash.name, trash.box.x, trash.box.y) == (True, "", 1216, 706)
+    assert (trash.in_dialog, trash.in_window, trash.name, trash.box.x, trash.box.y) == (True, True, "", 1216, 706)
+    assert not next(el for el in window.elements if el.id == 1).in_window
     archive = next(el for el in window.elements if el.id == 4)
     assert archive.offscreen and archive.box is None
     # A page without them, from an older host, reads as before.

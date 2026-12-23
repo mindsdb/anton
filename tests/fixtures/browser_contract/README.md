@@ -22,7 +22,7 @@ Each file is one JSON object:
 | File | Covers |
 |---|---|
 | `sessions.json` | Opening a conversation's session, and the one answer shape both hosts give |
-| `page.json` | The page snapshot: elements, `value_hidden` on secret fields, `challenges` for visible check frames, element `box` and the open `dialog`, and the screenshot's `element` close-up |
+| `page.json` | The page snapshot: elements, `value_hidden` on secret fields, `challenges` for visible check frames, element `box`, the open `dialog` and `in_window`, and the screenshot's `element` close-up |
 | `action.json` | Step requests and the action answer |
 | `control.json` | The control record (`holder`, `reason`, `since`, `seq`, `by`), the hand-over request and its answer's `watching`, and the refused take-back |
 | `tabs.json` | Tab list, open, activate and close |

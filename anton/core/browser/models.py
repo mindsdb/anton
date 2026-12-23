@@ -127,6 +127,10 @@ class Element(_Answer):
     context: str = ""
     #: Inside an open dialog, which is what a step on that page is about.
     in_dialog: bool = False
+    #: Inside the page's own ``dialog``, which is its nearest open dialog: an
+    #: element of another dialog open beside or under it has ``in_dialog`` only.
+    #: False from a host that doesn't say.
+    in_window: bool = False
     #: The focus is on it: what typing would go into now. False from a host
     #: that doesn't say.
     focused: bool = False
