@@ -696,7 +696,7 @@ def test_windows_refuses_a_folder_swapped_while_the_list_was_applied(tmp_path, i
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
 
-    def swap(*, path, user_sid):
+    def swap(*, path, user_sid, st):
         anton_dir.rename(tmp_path / "original")
         anton_dir.symlink_to(elsewhere, target_is_directory=True)
 
@@ -5001,14 +5001,28 @@ def test_windows_anton_folder_shuts_out_a_users_grant_on_its_project(users_reada
 
 
 @_windows_only
-def test_windows_existing_anton_folder_and_its_files_lose_a_users_grant(users_readable_project):
+@pytest.mark.parametrize("missing_privilege", [False, True])
+def test_windows_existing_anton_folder_and_its_files_lose_a_users_grant(
+    users_readable_project, monkeypatch, missing_privilege
+):
     """An .anton an earlier version made inherits the project's grant, and so does each file in it.
 
     Python's os.mkdir(mode=0o700) protects only a folder it creates, so this
-    case passes only when icacls replaces the existing folder's list and the
+    case passes only when Anton replaces the existing folder's list and the
     change reaches the files already inside.
     """
     anton_dir = users_readable_project / ".anton"
+    if missing_privilege:
+        from anton.utils import private_dir
+
+        run = private_dir._run_system_tool
+
+        def without_restore(argv):
+            if "/restore" in argv:
+                return subprocess.CompletedProcess(argv, 1300)
+            return run(argv)
+
+        monkeypatch.setattr(private_dir, "_run_system_tool", without_restore)
     (anton_dir / "memory").mkdir(parents=True)
     (anton_dir / ".env").write_text("ANTON_TEST_PRIVATE_KEY=value\n")
     (anton_dir / "memory" / "x.md").write_text("a note\n")
@@ -5653,3 +5667,29 @@ def test_a_hard_link_at_the_marker_cannot_certify_a_failed_walk(tmp_path, seen_w
             Workspace(tmp_path).initialize(private=True)
         assert _mode(outside) == 0o664
         assert outside.read_text() == _MARKER_BODY
+
+
+@pytest.mark.parametrize("outcome", ["applied", "refused", "unchanged"])
+def test_windows_missing_restore_privilege_requires_verified_directory_acl(tmp_path, icacls_calls, monkeypatch, outcome):
+    from anton.utils import private_dir
+
+    calls, result = icacls_calls
+    result["returncode"] = 1300
+    applied = []
+
+    def set_dacl(*, path, st, user_sid, sddl):
+        assert path == tmp_path / ".anton" and os.path.samestat(st, os.lstat(path))
+        assert user_sid == _USER and sddl == calls[0][1]["sddl"]
+        applied.append(path)
+        if outcome == "refused":
+            raise PermissionError()
+        if outcome == "applied":
+            monkeypatch.setattr(private_dir, "_read_own_list", lambda *, path: sddl)
+
+    monkeypatch.setattr(private_dir, "_set_directory_dacl", set_dacl)
+    if outcome == "applied":
+        Workspace(tmp_path).make_anton_dir_private()
+    else:
+        with pytest.raises(PermissionError, match="could not set its list|list did not change"):
+            Workspace(tmp_path).make_anton_dir_private()
+    assert applied == [tmp_path / ".anton"]

@@ -5068,6 +5068,11 @@ def _is_within(*, path: Path, root: Path) -> bool:
 # ── Windows ──────────────────────────────────────────────────────────────────
 
 _READ_CONTROL = 0x00020000
+_WRITE_DAC = 0x00040000
+_DACL_SECURITY_INFORMATION = 0x4
+_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+_ERROR_NOT_ALL_ASSIGNED = 1300
+_FILE_ATTRIBUTE_TAG_INFO = 9
 _DELETE = 0x00010000
 _FILE_READ_ATTRIBUTES = 0x0080
 _FILE_SHARE_ALL = 0x1 | 0x2 | 0x4
@@ -5188,6 +5193,18 @@ def _win32() -> _Win32:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     advapi32.GetSecurityInfo.restype = wintypes.DWORD
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL)
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.SetSecurityInfo.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+    ]
+    advapi32.SetSecurityInfo.restype = wintypes.DWORD
     advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
     advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
@@ -5334,7 +5351,9 @@ _FILE_ATTRIBUTE_DIRECTORY = 0x10
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
-def _require_handle_is_folder(*, win: _Win32, handle: int, folder: Path, st: os.stat_result) -> None:
+def _require_handle_is_folder(
+    *, win: _Win32, handle: int, folder: Path, st: os.stat_result, allow_cloud: bool = False
+) -> None:
     """Raise OSError unless the entry open at ``handle`` is the folder ``st`` describes, and no link or junction.
 
     Python's ``st_dev`` is the volume's 64-bit serial where Windows reports
@@ -5358,7 +5377,16 @@ def _require_handle_is_folder(*, win: _Win32, handle: int, folder: Path, st: os.
     if st.st_dev not in serials and st.st_dev & 0xFFFFFFFF not in serials:
         raise OSError(errno.EXDEV, "The folder is on another volume than the one anton checked", str(folder))
     attributes = information.dwFileAttributes
-    is_folder = attributes & _FILE_ATTRIBUTE_DIRECTORY and not attributes & _FILE_ATTRIBUTE_REPARSE_POINT
+    is_folder = bool(attributes & _FILE_ATTRIBUTE_DIRECTORY)
+    if attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+        # The owner probe excludes all reparse points. The ACL setter can
+        # also protect a cloud directory if its tag does not redirect names.
+        tag = (ctypes.c_uint32 * 2)()
+        is_folder = (
+            is_folder and allow_cloud
+            and win.kernel32.GetFileInformationByHandleEx(handle, _FILE_ATTRIBUTE_TAG_INFO, tag, ctypes.sizeof(tag))
+            and bool(tag[1]) and not tag[1] & _REPARSE_TAG_NAME_SURROGATE
+        )
     if not is_folder or st.st_ino not in file_ids:
         raise OSError(errno.EXDEV, "The folder changed while anton checked it", str(folder))
 
@@ -5569,7 +5597,7 @@ def _protect_windows_dir(*, path: Path, st: os.stat_result, marker: WalkMarker |
         if not _acl_is_owner_only(path=path, user_sid=user_sid):
             if marker is not None:
                 drop_tree_markers(folder=marker.folder, shown_from=marker.shown_from, marker=marker.name)
-            _apply_owner_only_acl(path=path, user_sid=user_sid)
+            _apply_owner_only_acl(path=path, user_sid=user_sid, st=st)
             applied = True
     after = os.lstat(path)
     if not os.path.samestat(after, st) or _is_name_surrogate(after) or stat.S_ISLNK(after.st_mode):
@@ -5977,7 +6005,45 @@ def _volume_keeps_acls(*, path: Path) -> bool:
     return bool(flags.value & _FILE_PERSISTENT_ACLS)
 
 
-def _apply_owner_only_acl(*, path: Path, user_sid: str) -> None:
+def _set_directory_dacl(*, path: Path, st: os.stat_result, user_sid: str, sddl: str) -> None:
+    """Set just the protected DACL as the directory owner, without a restore privilege."""
+    from ctypes import wintypes
+
+    win = _win32()
+    ctypes = win.ctypes
+    access = _READ_CONTROL | _WRITE_DAC | _FILE_READ_ATTRIBUTES
+    flags = _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT
+    handle = win.kernel32.CreateFileW(str(_long_path(path)), access, _FILE_SHARE_ALL, None, _OPEN_EXISTING, flags, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        _require_handle_is_folder(win=win, handle=handle, folder=path, st=st, allow_cloud=True)
+        if not _owner_is_accepted(owner_sid=_handle_owner_sid(win=win, handle=handle, path=path), user_sid=user_sid):
+            raise _OwnedByAnotherAccount(path=path, shown=path, uid=None)
+        descriptor = ctypes.c_void_p()
+        if not win.advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(descriptor), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            present, defaulted = wintypes.BOOL(), wintypes.BOOL()
+            dacl = ctypes.c_void_p()
+            if not win.advapi32.GetSecurityDescriptorDacl(
+                descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            # A null DACL grants everyone full access.
+            if not present.value or not dacl.value:
+                raise _list_not_applied(path=path, why="the new list is missing")
+            info = _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION
+            status = win.advapi32.SetSecurityInfo(handle, _SE_FILE_OBJECT, info, None, None, dacl, None)
+            if status:
+                raise ctypes.WinError(status)
+        finally:
+            win.kernel32.LocalFree(descriptor)
+    finally:
+        win.kernel32.CloseHandle(handle)
+
+
+def _apply_owner_only_acl(*, path: Path, user_sid: str, st: os.stat_result) -> None:
     """Replace the folder's list whole with the owner-only one for ``user_sid`` (`owner_only_sddl`), or raise PrivateFolderRefused.
 
     ``icacls /save`` writes the folder's list to a file first, for the plain
@@ -6004,14 +6070,24 @@ def _apply_owner_only_acl(*, path: Path, user_sid: str) -> None:
             if record is None:
                 raise _list_not_applied(path=path, why="its current list could not be read whole")
             name, current = record
-            restored = f"{name}\r\n{owner_only_sddl(current=current, user_sid=user_sid)}\r\n"
+            target = owner_only_sddl(current=current, user_sid=user_sid)
+            restored = f"{name}\r\n{target}\r\n"
             saved.write_bytes(restored.encode("utf-16-le"))
             result = _run_system_tool(icacls_restore_command(path=path, saved=saved))
     except PrivateFolderRefused:
         raise
     except (OSError, subprocess.SubprocessError) as exc:
         raise _list_not_applied(path=path, why="icacls did not run") from exc
-    if result.returncode:
+    if result.returncode == _ERROR_NOT_ALL_ASSIGNED:
+        # A standard user may lack the privilege icacls requests for
+        # /restore but have WRITE_DAC on the directory they just created.
+        try:
+            _set_directory_dacl(path=path, st=st, user_sid=user_sid, sddl=target)
+        except PrivateFolderRefused:
+            raise
+        except OSError as exc:
+            raise _list_not_applied(path=path, why="Windows could not set its list") from exc
+    elif result.returncode:
         raise _list_not_applied(path=path, why=f"icacls exited with status {result.returncode}")
     # Read back by its own save, as `_acl_is_owner_only` reads it: icacls can
     # exit 0 for a list it didn't set.

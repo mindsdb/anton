@@ -271,7 +271,7 @@ def backend_import_path(tmp_path, monkeypatch):
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
         # These tests check the spawn's arguments, not the folder's access list.
         # The native ACL tests in test_workspace_private.py run icacls on a real runner.
-        monkeypatch.setattr("anton.utils.private_dir._apply_owner_only_acl", lambda *, path, user_sid: None)
+        monkeypatch.setattr("anton.utils.private_dir._apply_owner_only_acl", lambda *, path, user_sid, st: None)
         return str(tmp_path / ".anton" / "anton_state_pp")
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     # Linux's runtime folder would come before the temp folder.
