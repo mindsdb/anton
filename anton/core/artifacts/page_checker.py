@@ -8,6 +8,7 @@ environment, the render-check service first, else the local browser.
 
 from __future__ import annotations
 
+import logging
 import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
     from anton.core.artifacts.html_lint import HtmlFinding
     from anton.core.artifacts.render_check import RenderCheckOutcome
     from anton.core.backends.sandbox import ReadPolicy
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -46,7 +49,7 @@ class PageCheckRequest:
 class PageChecker(ABC):
     """Loads pages in a browser. `sandboxed` says whether agent code runs under a cell sandbox."""
 
-    # True: `check` loads the page as the app preview does, compares it with
+    # True: `load` loads the page as the app preview does, compares it with
     # `previous_html` and answers a `RenderCheckOutcome`. False: it answers the
     # findings of a plain load, or None when it could not check the page.
     renders_preview: bool
@@ -60,13 +63,31 @@ class PageChecker(ABC):
         """Whether a check started now would try to load the page."""
 
     @abstractmethod
-    def check(self, request: PageCheckRequest) -> RenderCheckOutcome | list[HtmlFinding] | None:
-        """Load the page. Blocks for seconds, and never raises. A browser that runs
-        beside agent code must refuse a request whose `read_policy` is a `CellSandbox`."""
+    def load(self, request: PageCheckRequest) -> RenderCheckOutcome | list[HtmlFinding] | None:
+        """Load the page. Blocks for seconds. anton calls `check`, never this.
+
+        Agent code wrote the file at `request.path`, so a checker with
+        `renders_preview` reads it with `render_check.prepared_page`, never
+        directly. A browser that runs beside agent code must refuse a request
+        whose `read_policy` is a `CellSandbox`."""
 
     @abstractmethod
     def skip_reason(self, *, sandboxed: bool) -> str:
         """Why `check` had no answer, for the trace and the result's `checks_skipped`."""
+
+    def check(self, request: PageCheckRequest) -> RenderCheckOutcome | list[HtmlFinding] | None:
+        """`load`, never raising: a checker that fails or answers the wrong shape checked nothing."""
+        try:
+            outcome = self.load(request)
+        except Exception as exc:  # noqa: BLE001 - a host's failure must not end the turn
+            _log.warning("the page checker failed", exc_info=True)
+            outcome, reason = None, f"the page checker failed ({type(exc).__name__})"
+        else:
+            reason = "the page checker gave no answer"
+        if self.renders_preview:
+            known = isinstance(outcome, (render_check.RenderCheckResult, render_check.RenderCheckUnavailable))
+            return outcome if known else render_check.RenderCheckUnavailable(reason=reason)
+        return outcome if isinstance(outcome, list) else None
 
 
 class RenderServiceChecker(PageChecker):
@@ -81,7 +102,7 @@ class RenderServiceChecker(PageChecker):
     def can_load(self, *, sandboxed: bool) -> bool:
         return render_check.configured_url() is not None
 
-    def check(self, request: PageCheckRequest) -> RenderCheckOutcome:
+    def load(self, request: PageCheckRequest) -> RenderCheckOutcome:
         if request.url is not None:
             return render_check.check_url(request.url, screenshot=request.screenshot, timeout=request.timeout)
         return render_check.check_file(
@@ -106,7 +127,7 @@ class LocalBrowserChecker(PageChecker):
     def can_load(self, *, sandboxed: bool) -> bool:
         return not sandboxed and html_lint.discover_browser() is not None
 
-    def check(self, request: PageCheckRequest) -> list[HtmlFinding] | None:
+    def load(self, request: PageCheckRequest) -> list[HtmlFinding] | None:
         if request.url is not None:
             return html_lint.lint_url(request.url, cell_sandbox=request.read_policy)
         return html_lint.lint_html(request.path, cell_sandbox=request.read_policy, hosts=request.hosts)
@@ -142,6 +163,7 @@ def page_checker_of(session: object) -> PageChecker:
 
 
 def app_checker(checker: PageChecker) -> PageChecker:
-    """The checker that loads a generated app from its address. The render-check
-    service has no such mode yet, so where it is used the local browser does."""
+    """The checker for the generator's check of a running app, which reads only a
+    plain browser's findings. Where the session's checker renders the preview, the
+    local browser does it, as it did before checkers were replaceable."""
     return LocalBrowserChecker() if checker.renders_preview else checker

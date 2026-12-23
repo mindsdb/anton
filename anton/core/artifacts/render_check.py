@@ -1101,17 +1101,8 @@ def inline_bundle_files(html: str, folder: Path, *, cell_sandbox: ReadPolicy | N
         return html
 
 
-def check_file(
-    path: Path,
-    *,
-    cell_sandbox: ReadPolicy | None,
-    previous_html: str | None = None,
-    screenshot: bool = True,
-    timeout: float = TIMEOUT_SECONDS,
-) -> RenderCheckOutcome:
-    """Read the page at `path` and ask the service to load it. Never raises.
-
-    `previous_html` goes to the service as `check_html` sends it.
+def prepared_page(path: Path, *, cell_sandbox: ReadPolicy | None) -> str | RenderCheckUnavailable:
+    """The page at `path` as a check loads it, with its bundle's own files inlined, or why it can't be read.
 
     This process reads the file outside the sandbox, so under a policy it
     reads only what the person's own cells may read. `allows_read` approves
@@ -1122,7 +1113,6 @@ def check_file(
     refuses a FIFO, a device or a file with another hard link, and reads no
     more than the service accepts.
     """
-    started = time.monotonic()
     try:
         data = read_page_bytes(path, cell_sandbox=cell_sandbox)
     except _ReadRefused:
@@ -1133,9 +1123,28 @@ def check_file(
                 reason=f"the page is over the render check's {MAX_PAGE_BYTES // (1024 * 1024)} MB limit"
             )
         return RenderCheckUnavailable(reason=f"the page could not be read ({exc.strerror or type(exc).__name__})")
-    html = inline_bundle_files(
+    return inline_bundle_files(
         data.decode("utf-8", errors="replace"), Path(path).parent, cell_sandbox=cell_sandbox,
     )
+
+
+def check_file(
+    path: Path,
+    *,
+    cell_sandbox: ReadPolicy | None,
+    previous_html: str | None = None,
+    screenshot: bool = True,
+    timeout: float = TIMEOUT_SECONDS,
+) -> RenderCheckOutcome:
+    """Read the page at `path` and ask the service to load it. Never raises.
+
+    `previous_html` goes to the service as `check_html` sends it, and
+    `prepared_page` reads the page.
+    """
+    started = time.monotonic()
+    html = prepared_page(path, cell_sandbox=cell_sandbox)
+    if isinstance(html, RenderCheckUnavailable):
+        return html
     remaining = timeout - (time.monotonic() - started)
     return check_html(
         html, previous_html=previous_html, screenshot=screenshot,

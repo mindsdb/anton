@@ -879,7 +879,7 @@ def _check_pages(
             outcome = page_checker.check(PageCheckRequest(
                 path=page.path, read_policy=read_policy if read_policy is not None else cell_sandbox,
                 screenshot=screenshot and not shot_failed,
-                timeout=min(render_check.TIMEOUT_SECONDS, remaining), previous_html=previous_html,
+                timeout=min(render_check.TIMEOUT_SECONDS, remaining), previous_html=previous_html, hosts=hosts,
             ))
         left = _repairs_left_after(page)
         removed = _removed_views(failed_views.get(key, ()), outcome)

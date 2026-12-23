@@ -1022,7 +1022,7 @@ def verify_frontend_live(
     page_checker = page_checker or environment_checker()
     if page_checker.renders_preview:
         outcome = page_checker.check(PageCheckRequest(
-            path=entry.resolve(), read_policy=read, screenshot=screenshot, previous_html=previous_html,
+            path=entry.resolve(), read_policy=read, screenshot=screenshot, previous_html=previous_html, hosts=hosts,
         ))
         if outcome.status == "unverified":
             found = render_check.unverified_findings(outcome)

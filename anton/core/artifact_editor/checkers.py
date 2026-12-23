@@ -498,9 +498,11 @@ class RenderCheckChecker:
 
     def __init__(
         self, *, previous_html: str | None = None, screenshot: bool = True, cell_sandbox=None,
-        timeout_s: float | None = None, page_checker: PageChecker | None = None,
+        timeout_s: float | None = None, hosts: tuple[str, ...] = DEFAULT.static.hosts,
+        page_checker: PageChecker | None = None,
     ) -> None:
         self.page_checker = page_checker or RenderServiceChecker()
+        self.hosts = hosts
         self.previous_html = previous_html
         self.screenshot = screenshot
         self.cell_sandbox = cell_sandbox
@@ -519,7 +521,7 @@ class RenderCheckChecker:
             self.page_checker.check, PageCheckRequest(
                 path=Path(ws.folder) / page, read_policy=self.cell_sandbox,
                 previous_html=self.previous_html, screenshot=self.screenshot,
-                timeout=self.timeout_s or render_check.TIMEOUT_SECONDS,
+                timeout=self.timeout_s or render_check.TIMEOUT_SECONDS, hosts=self.hosts,
             ),
         )
         return _from_render_outcome(outcome, channel=self.channel, started=started)
@@ -760,7 +762,7 @@ def select_checker(
         if service:
             chain.append(RenderCheckChecker(previous_html=previous_html, screenshot=screenshot,
                                             cell_sandbox=read_policy if read_policy is not None else cell_sandbox,
-                                            page_checker=page_checker))
+                                            hosts=preview_policy.static.hosts, page_checker=page_checker))
         elif local_browser:
             chain.append(ElectronChecker(read_policy=read_policy, hosts=preview_policy.static.hosts,
                                          page_checker=page_checker))
