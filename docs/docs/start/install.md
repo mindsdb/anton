@@ -55,17 +55,19 @@ See [Desktop app](/use/desktop) for more.
 ## Windows scratchpad firewall
 
 Windows Firewall blocks new executables by default, which can make the
-scratchpad's network calls time out. The installer offers to add the rules for
-you; if you skipped that step, run this in an elevated PowerShell:
+scratchpad's network calls time out. The installer only adds a rule for
+scratchpads under `%USERPROFILE%\.anton\scratchpad-venvs`. A project outside
+your home folder keeps its scratchpads in its own `.anton\scratchpad-venvs`, so
+the installer never covers them. For those, or if you skipped the installer's
+prompt, run this in an elevated PowerShell:
 
 ```powershell
-netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="$env:USERPROFILE\.anton\scratchpad-venv\Scripts\python.exe"
+netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="C:\path\to\workspace\.anton\scratchpad-venvs\<name>\Scripts\python.exe"
 ```
 
-Each scratchpad gets its own virtual environment under
-`~\.anton\scratchpad-venvs\`, so if a new scratchpad's internet calls time
-out, re-run the install script or add a rule pointing at that scratchpad's
-`Scripts\python.exe`.
+Each scratchpad has its own virtual environment in the workspace's
+`.anton\scratchpad-venvs\` folder, so point the rule at the `python.exe` of the
+scratchpad whose calls time out.
 
 ## Verify the install
 
