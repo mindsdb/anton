@@ -3240,6 +3240,18 @@ async def test_switch_and_close_tab_return_the_active_page():
     assert unknown.ok is False and "tab_not_found" in unknown.content
 
 
+async def test_close_with_a_tab_closes_nothing_and_names_close_tab():
+    host = FakeHost()
+    host.tabs.append({"id": "t3", "url": "https://docs.example/", "title": "Docs", "active": True})
+    session = make_session(host)
+    session._browser_state.opened = True
+    result = await browser_tool.handle_browser(session, {"action": "close", "tab": "t3"})
+    assert result.ok is False and result.reason == "browser_bad_input"
+    assert 'action=close_tab with "tab":"t3"' in result.content
+    assert session._browser_state.opened is True
+    assert not [c for c in host.calls if c[0] == "DELETE"]
+
+
 async def test_tab_actions_wait_while_the_user_has_the_browser():
     session = make_session(FakeHost())
     answer_with(session, lambda request: httpx.Response(409, json={"error": "human_in_control", "message": "The person is using the browser."}))

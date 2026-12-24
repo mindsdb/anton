@@ -1836,6 +1836,12 @@ async def _do_note_login(session: "ChatSession", tc_input: dict) -> str:
 
 
 async def _do_close(session: "ChatSession", tc_input: dict) -> str:
+    tab = str(tc_input.get("tab") or "").strip()
+    if tab:
+        raise ValueError(
+            f"close closes the whole browser and takes no tab; nothing was done. "
+            f'To close tab {tab} only, use action=close_tab with "tab":"{tab}". To close the browser, leave tab out.'
+        )
     state = _state(session)
     await state.client.close_session(session_id=state.session_id)
     state.opened = False
