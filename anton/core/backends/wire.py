@@ -158,7 +158,7 @@ INJECTED_HELPER_NAMES = frozenset(
     {
         "get_llm", "agentic_loop", "classify", "classify_yes_no", "web_search",
         "generate_image", "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
-        "sample",
+        "sample", "print_to_user",
     }
 )
 # The list the boot binds in the cell namespace for the data helpers to
