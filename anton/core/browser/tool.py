@@ -917,13 +917,18 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
 
 def _slider_line(body: dict, slid: Element | None) -> str:
     """What a slider shows after a select, and where it stopped when that is not
-    the number asked for: a slider that moves in steps can stop beside it."""
+    the number asked for: a slider that moves in steps can stop beside it. A
+    value given as it shows ("9:00") that the text doesn't hold is named too."""
     if slid is None or slid.range is None:
         return ""
-    line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}."
+    shows = json.dumps(slid.value or "", ensure_ascii=False)
+    line = f" It now shows {shows}."
+    asked = str(body.get("value", "")).strip()
     try:
-        wanted = float(str(body.get("value", "")).strip())
+        wanted = float(asked)
     except ValueError:
+        if asked and asked.casefold() not in (slid.value or "").casefold():
+            return f" {asked} isn't on this slider: it now shows {shows}."
         return line
     scale = slid.range
     # A host can report a float with rounding error for a fractional step.
@@ -2462,7 +2467,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - When the user wants links to the results, give each result its own link. Open the result (its details, its select button, its card), take the address from that step's answer, then go back to the results. The results address isn't a link to one result. If opening the result left the address the same, say the site has no link for that result and give the results address, marked as such.
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
-- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A range filter has two sliders, its minimum and its maximum: set each one.
+- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A slider whose value shows a time of day also takes that time, "value":"9:00". A range filter has two sliders, its minimum and its maximum: set each one.
 - After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
 - A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.
 - The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.

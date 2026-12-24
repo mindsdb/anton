@@ -1651,9 +1651,23 @@ async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
     assert host.posted("/action")[-1]["value"] == "180"
 
 
+@pytest.mark.parametrize(("asked", "shows", "first_line_end"), [
+    ("9:00", "Fri 10:06 AM", '. 9:00 isn\'t on this slider: it now shows "Fri 10:06 AM".'),
+    ("9:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
+    ("180", "3h 0m", '. It now shows "3h 0m".'),
+])
+async def test_a_select_by_time_on_a_slider_says_when_the_time_is_not_on_it(asked, shows, first_line_end):
+    """A take-off scale has 8:40 and 10:06 but no 9:00."""
+    host = FakeHost(pages=[_slider_page(1420, "Fri 12:00 AM"), _slider_page(180, shows)])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": asked}})
+    assert result.content.split("\n", 1)[0].endswith(first_line_end)
+
+
 def test_the_prompt_says_how_to_set_a_slider():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
+    assert 'A slider whose value shows a time of day also takes that time, "value":"9:00".' in prompt
     assert "A range filter has two sliders, its minimum and its maximum: set each one." in prompt
 
 
