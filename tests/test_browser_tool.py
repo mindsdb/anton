@@ -1001,6 +1001,7 @@ def test_the_prompt_says_to_link_each_result_to_its_own_page():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert "give each result its own link. Open the result (its details, its select button, its card)" in prompt
     assert "The results address isn't a link to one result." in prompt
+    assert "if it opened a new tab, take that tab's address and close it (action=close_tab)" in prompt
     assert "say the site has no link for that result and give the results address, marked as such" in prompt
 
 
