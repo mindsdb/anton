@@ -732,7 +732,8 @@ PRINT_TO_USER_RULE = (
     "answer, show it: short output (up to about 15 lines) goes in your reply; for longer output call "
     '`print_to_user(text, format="text")` in the cell. `text` keeps it as is (trees, logs, command output), '
     "`md` renders tables and formatting. The user sees it above your reply, so mention it in a line and "
-    "don't repeat it. Never refer to `print()` output as if they can see it. Don't show checks or debug output."
+    "don't repeat it: what it lists counts as given in full. Never refer to `print()` output as if they "
+    "can see it. Don't show checks or debug output."
 )
 
 
