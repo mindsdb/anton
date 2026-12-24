@@ -70,7 +70,12 @@ from anton.core.llm.liveness import (
     arm_turn_tracker,
     disarm_turn_tracker,
 )
-from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext, renders_chart_blocks
+from anton.core.llm.prompt_builder import (
+    INLINE_PAGES_SKILL,
+    ChatSystemPromptBuilder,
+    SystemPromptContext,
+    renders_chart_blocks,
+)
 from anton.core.memory.acc import AnteriorCingulate
 from anton.core.root_cause import RootCauseLedger
 from anton.core.root_cause import classify as classify_root_cause
@@ -172,6 +177,7 @@ from anton.core.tools.tool_defs import (
     scratchpad_tool as _scratchpad_tool_def,
     ToolDef,
     without_display,
+    without_inline_pages_skill,
 )
 from anton.core.interaction.elicit import Elicitor, asks_approvals
 from anton.core.interaction.emitter import TurnEmitter
@@ -3680,6 +3686,7 @@ class ChatSession:
             ui_locale_context=ui_locale_line(getattr(self, "_ui_locale", None)),
             # ENG-4684. Declared by the host and fixed for the session.
             chart_blocks=renders_chart_blocks(self),
+            inline_pages_skill=self._skill_available(INLINE_PAGES_SKILL),
             volatile_marker=True,
         )
 
@@ -4016,6 +4023,8 @@ class ChatSession:
             inline_pages = renders_chart_blocks(self)
             if not inline_pages:
                 create, update, listing = (without_display(t) for t in (create, update, listing))
+            elif not self._skill_available(INLINE_PAGES_SKILL):
+                create = without_inline_pages_skill(create)
             self.tool_registry.register_tool(create)
             self.tool_registry.register_tool(listing)
             if inline_pages:

@@ -8,6 +8,8 @@ import pytest
 from anton.config.settings import AntonSettings
 from anton.core.llm.identity import DeploymentIdentity, product_lines
 from anton.core.memory import skills as skills_module
+from anton.core.tools import tool_defs
+from anton.core.tools.tool_handlers import handle_create_artifact
 
 SHIPPED = Path(skills_module.__file__).parent / "builtin_skills"
 HOST_SKILLS = ("cowork-product", "inline-pages")
@@ -77,3 +79,45 @@ async def test_the_answer_is_kept_for_the_whole_session(host_session, tmp_path):
     finally:
         await session.close()
     assert 'recall_skill("cowork-product")' in before and 'recall_skill("cowork-product")' in after
+
+
+_WIDGET = {"name": "Pick", "description": "d", "type": "html-app", "primary": "index.html", "display": "widget"}
+
+
+@pytest.mark.parametrize("over", [{}, {"proactive_dashboards": True}, {"app_backends_reachable": False}])
+async def test_a_missing_inline_pages_skill_is_never_named(host_session, over):
+    session = host_session("cowork-product", **over)
+    try:
+        taught = await _taught(session)
+        created = await handle_create_artifact(session, _WIDGET)
+    finally:
+        await session.close()
+    assert created.ok is True
+    assert "inline-pages" not in taught and "inline-pages" not in created.content
+    # Widgets stay on offer, with the page skill anton keeps.
+    assert 'display="widget"' in taught and "`build-html-dashboard` and write" in taught
+    assert "build-html-dashboard" in created.content
+
+
+async def test_an_inline_pages_skill_from_the_host_is_named(host_session):
+    session = host_session("inline-pages")
+    try:
+        taught = await _taught(session)
+        created = await handle_create_artifact(session, _WIDGET)
+    finally:
+        await session.close()
+    assert "Uses `anton` API (`inline-pages` skill)." in taught
+    assert taught.count("`inline-pages` + `build-html-dashboard` and write") == 2
+    assert "inline-pages" in created.content
+
+
+@pytest.mark.parametrize("tool", [
+    tool_defs.CREATE_ARTIFACT_TOOL,
+    tool_defs.STATIC_CREATE_ARTIFACT_TOOL,
+    tool_defs.CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
+    tool_defs.STATIC_CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
+])
+def test_every_create_artifact_variant_can_drop_the_name(tool):
+    bare = tool_defs.without_inline_pages_skill(tool)
+    assert bare.description == tool.description.replace("`inline-pages` + ", "")
+    assert bare.input_schema == tool.input_schema
