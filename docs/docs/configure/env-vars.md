@@ -75,6 +75,7 @@ see [Search providers](/configure/search-providers).
 | `ANTON_POSTHOG_HOST` | `https://us.i.posthog.com` | Destination for events Anton sends directly to PostHog. |
 | `ANTON_POSTHOG_KEY` | built-in | Project key for events sent directly to PostHog. Set an empty key to disable those events. |
 | `ANTON_DEPLOYMENT_ENV` | unset | A short deployment label, such as `staging`, sent as `environment` on direct PostHog events. See [Analytics](/configure/analytics). |
+| `ANTON_MODEL_CALL_IDLE_TIMEOUT_S` | `600` | Seconds a model call may send nothing before Anton stops it. `0` or less turns the limit off. See [Model-call deadline](/developer/host-integration#model-call-deadline) |
 | `ANTON_LANGFUSE_HEADERS` | unset | Set to `1` to attach Langfuse trace headers on any OpenAI-compatible endpoint — see [Trace headers](/configure/trace-headers) |
 | `ANTON_PROACTIVE_DASHBOARDS` | `false` | When `true`, Anton builds HTML dashboards proactively; when `false`, CLI output only |
 | `ANTON_MAX_IMAGES_PER_TURN` | `8` | Most images one turn makes, the `generate_image` tool and the scratchpad's `generate_image()` together |

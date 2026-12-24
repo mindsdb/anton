@@ -338,6 +338,16 @@ _SHOWN_TAG = re.compile(
     re.I)
 
 
+# `<link>` relations that name an address and load nothing from it.
+_NAMING_RELS = frozenset({"alternate", "author", "canonical", "help", "license"})
+
+
+def _only_names_an_address(rel: str | None) -> bool:
+    """`canonical` does; `alternate stylesheet` loads, so every relation must be a naming one."""
+    rels = set((rel or "").lower().split())
+    return bool(rels) and rels <= _NAMING_RELS
+
+
 class _Reader(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -347,7 +357,7 @@ class _Reader(HTMLParser):
         self.shown_tags, self._code = [], 0
 
     def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
+        a = dict(reversed(attrs))  # a browser keeps the first of a repeated attribute
         if "id" in a:
             self.ids.append(a["id"])
         if tag == "html":
@@ -356,6 +366,8 @@ class _Reader(HTMLParser):
             self.viewport = a.get("content")
         elif tag == "a" and a.get("href") is not None:
             self.links.append(a["href"])
+        elif tag == "link" and _only_names_an_address(a.get("rel")):
+            pass
         elif tag in ("script", "link", "img", "iframe") and (a.get("src") or (tag == "link" and a.get("href"))):
             self.resources.append((tag, a.get("src") or a.get("href")))
         elif tag in ("script", "style"):

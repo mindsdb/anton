@@ -10,8 +10,8 @@ the copy when no earlier edit this turn changed it (`TurnPages.write_back`).
 What the turn broke, blanked, removed, shrank or put back closes the
 agent's final message (`TurnPages.end_lines`).
 
-Copies are kept only with the render-check service configured: without it
-nothing compares them. A page out of repair cells is also kept as its last
+Copies are kept only where the page checker compares pages (the render-check
+service): elsewhere nothing reads them. A page out of repair cells is also kept as its last
 check left it, with or without the service, and a later change to it is
 written back (`TurnPages.hold`, `TurnPages.put_held_back`). `ChatSession`
 holds one `TurnPages` per turn.
@@ -28,6 +28,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, NamedTuple
 
 from anton.core.artifacts import render_check
+from anton.core.artifacts.page_checker import PageChecker, environment_checker
 from anton.core.artifacts.render_check import (
     Comparison,
     ComparisonNotes,
@@ -178,15 +179,15 @@ class TurnPages:
         # that left it so found it (`hold`).
         self._held: dict[PageKey, bytes] = {}
 
-    def capture(self, store, *, cell_sandbox: ReadPolicy | None) -> None:
+    def capture(self, store, *, cell_sandbox: ReadPolicy | None, page_checker: PageChecker | None = None) -> None:
         """Keep the main page of every artifact but a fullstack app, the
         first time this turn something may change one. Later calls keep
         nothing, so a page made this turn has no copy and every copy is the
         page as the turn found it. Newest pages first, up to
         `MAX_TURN_COPY_BYTES`; a page that can't be read the way the check
-        reads it, or isn't UTF-8, gets none. Nothing without the render-check
-        service. Blocks on file reads: call it off the event loop."""
-        if render_check.configured_url() is None:
+        reads it, or isn't UTF-8, gets none. Nothing where the page checker
+        compares nothing. Blocks on file reads: call it off the event loop."""
+        if not (page_checker or environment_checker()).renders_preview:
             return
         with self._capture_lock:
             if self._captured:

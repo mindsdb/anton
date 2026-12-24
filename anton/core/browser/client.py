@@ -72,6 +72,19 @@ def cut_reason(reason: str) -> str:
 _Model = TypeVar("_Model", bound=BaseModel)
 
 
+@dataclass(frozen=True)
+class Screenshot:
+    """A JPEG from the browser.
+
+    ``size`` is its (width, height) when the host says: the space the model's
+    x/y coordinates are in. ``element`` is the element a close-up shows, when
+    the host echoed it; None for a full screenshot."""
+
+    image: bytes
+    size: tuple[int, int] | None = None
+    element: int | None = None
+
+
 @dataclass
 class BrowserError(Exception):
     """A non-2xx answer from the browser, an answer it can't read, or none at all."""
@@ -174,16 +187,21 @@ class BrowserClient:
     async def act(self, *, session_id: str, step: dict) -> ActionResult:
         return await self._read(ActionResult, "POST", f"/sessions/{quote(session_id)}/action", json=step)
 
-    async def screenshot(self, *, session_id: str, annotate: bool = True) -> tuple[bytes, tuple[int, int] | None]:
-        """The JPEG and its (width, height), when the host says: the space the
-        model's x/y coordinates are in."""
-        params = {"annotate": "true" if annotate else "false", "format": "jpeg", "quality": 70}
+    async def screenshot(self, *, session_id: str, annotate: bool = True, element: int | None = None) -> Screenshot:
+        """The full screenshot, or with ``element`` a close-up of that element.
+        A host that doesn't know close-ups answers a full one, and the answer's
+        ``element`` is None then."""
+        params: dict = {"annotate": "true" if annotate else "false", "format": "jpeg", "quality": 70}
+        if element is not None:
+            params["element"] = element
         response = await self._request("GET", f"/sessions/{quote(session_id)}/screenshot", params=params)
         try:
             size = (int(response.headers["x-image-width"]), int(response.headers["x-image-height"]))
         except (KeyError, ValueError):
             size = None
-        return response.content, size
+        echoed = response.headers.get("x-image-element")
+        shown = element if element is not None and echoed == str(element) else None
+        return Screenshot(response.content, size, shown)
 
     async def sites(self, *, session_id: str) -> list[Site]:
         return (await self._read(SitesAnswer, "GET", f"/sessions/{quote(session_id)}/sites")).sites
