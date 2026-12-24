@@ -7,6 +7,7 @@ Cowork / Core Four sessions never import or activate this mode.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from collections import deque
 from collections.abc import Callable
@@ -93,27 +94,76 @@ CYCLIC_LOOP_MAX_NUDGES = 2
 
 # A data file fetched over the network: the run can then tune its choices to data the
 # task is not checked with (for example, picking input scaling by accuracy on it).
-_NET_FETCH_BIN_RE = re.compile(r"\b(?:curl|wget|aria2c|urlretrieve|urlopen|requests\.get|hf_hub_download)\b")
 _DATA_URL_RE = re.compile(
     r"https?://\S+?\.(?:gz|zip|tgz|tar|bz2|xz|npz|npy|csv|tsv|parquet|jsonl|h5|hdf5|pkl|pt|pth)\b"
     r"|https?://\S*?-ubyte\b",
     re.IGNORECASE,
 )
-_DATASET_DOWNLOAD_RE = re.compile(r"\bdownload\s*=\s*True\b|\bload_dataset\s*\(")
+_PYTHON_STDIN_RE = re.compile(
+    r"""(?:\S*/)?python(?:\d+(?:\.\d+)?)?\s+(?:-\s+)?<<-?\s*['"]?(\w+)['"]?\s*\n"""
+    r"(.*)\n\1\s*$", re.DOTALL,
+)
 SWE_DATA_DOWNLOAD_NOTE = (
-    "\n[note: this command fetched data from the network. That data is not what the task is "
-    "checked with. Do not choose formats, preprocessing, or parameters by how well they score on "
-    "it. Follow the task's words and the reference code and files in the workspace. Where they say "
+    "\n[note: if you downloaded a dataset, do not assume the task is checked against it. "
+    "Do not choose formats, preprocessing, or parameters by how well they score on that data. "
+    "Follow the task's words and the reference code and files in the workspace. Where they say "
     "nothing, use the library's standard convention.]"
 )
 
 
+def _python_fetches_dataset(source: str) -> bool:
+    """Look for calls in inline Python, ignoring comments and string literals."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif isinstance(func, ast.Attribute):
+            name = func.attr
+        else:
+            continue
+        if name in ("load_dataset", "hf_hub_download") or any(
+            kw.arg == "download" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in node.keywords
+        ):
+            return True
+        if name in ("urlopen", "urlretrieve") or (
+            name == "get" and isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name) and func.value.id in ("requests", "httpx")
+        ):
+            urls = [*node.args[:1], *(kw.value for kw in node.keywords if kw.arg == "url")]
+            if any(
+                isinstance(v, ast.Constant) and isinstance(v.value, str) and _DATA_URL_RE.match(v.value)
+                for v in urls
+            ):
+                return True
+    return False
+
+
 def _fetches_dataset(command: str) -> bool:
-    """True when a bash command downloads a data file or a library dataset over the network."""
-    stripped = command or ""
-    if _DATASET_DOWNLOAD_RE.search(stripped):
-        return True
-    return bool(_NET_FETCH_BIN_RE.search(stripped) and _DATA_URL_RE.search(stripped))
+    """Recognize likely downloads in a successful shell command, never in text being written."""
+    if "<<" in command:
+        match = _PYTHON_STDIN_RE.fullmatch(command.strip())
+        return bool(match and _python_fetches_dataset(match[2]))
+    # Only the final command's exit status is available. Do not infer a successful
+    # fetch from a failed earlier command followed by a successful fallback.
+    segments = _split_shell_segments(command)
+    if not segments or "||" in command:
+        return False
+    base, args = _extract_segment_cmd_and_args(segments[-1])
+    if base in ("curl", "wget", "aria2c"):
+        if any(a in ("--head", "--spider", "--dry-run") or re.fullmatch(r"-[^-]*I\w*", a) for a in args):
+            return False
+        return any(_DATA_URL_RE.match(arg) for arg in args)
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", base) and "-c" in args:
+        code = args[args.index("-c") + 1:]
+        return bool(code and _python_fetches_dataset(code[0]))
+    return False
 
 
 # Legitimately 0-byte manifest/sentinel files exempted from empty_deliverable holds.
@@ -313,8 +363,10 @@ _DELIVERABLE_INPUT_ONLY_RE = re.compile(
 _DELIVERABLE_PATH_RE = re.compile(
     r"""(?:`([^`\s]{3,160})`|\"([^\"]{3,160})\"|'([^']{3,160})'|"""
     r"(?<![A-Za-z0-9_./:-])(/(?:app|workspace|output|results|data|root|home|srv|var|etc|tmp)"
-    r"/[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,10}))"
+    r"/[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,10})|"
+    r"(?<!\S)(?P<relative>(?:\./)?[\w-][\w./-]*\.[A-Za-z0-9]{1,9})(?=[.,:;)]?(?:\s|$)))"
 )
+_OUTPUT_LOCATION_RE = re.compile(r"(?i)\b(?:to|into|as|at|in|named|called|file)\s*[:=]?\s*$")
 _SYSTEM_PATH_PREFIXES = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/dev/", "/proc/", "/sys/")
 
 
@@ -658,15 +710,20 @@ def _self_process_cmdline_and_comm() -> tuple[str, str]:
     return cmd, comm
 
 
-# Stages a PID-producing pipeline may hold for the guard to run it ahead of the real command.
+# Only inspect simple process lookups and text filters. Programs that can also write
+# files or run code need a positive argument check below.
 _PID_PROBE_SAFE_BINS = frozenset({
-    "ps", "pgrep", "pidof", "grep", "egrep", "fgrep", "awk", "gawk", "mawk", "sed",
-    "cut", "head", "tail", "sort", "uniq", "tr", "cat", "echo", "printf", "wc",
+    "ps", "pgrep", "pidof", "grep", "egrep", "fgrep", "cut", "head", "tail",
+    "tr", "cat", "echo", "printf", "wc",
 })
 _PID_PROBE_TIMEOUT_S = 3.0
 # GNU `-i`/`-l`/`-e` take their argument attached, so they are not listed here.
 _XARGS_OPTS_WITH_ARG = frozenset({"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a"})
-_KILL_SUBST_RE = re.compile(r"""\bkill\s+(?:-[\w-]+\s+)*["']?(?:\$\(([^()]+)\)|`([^`]+)`)""")
+_KILL_SUBST_RE = re.compile(
+    r"""^(?:(?:command|builtin)\s+)?(?:/(?:usr/)?bin/)?kill\s+"""
+    r"""(?P<flags>(?:(?:-s|-n|--signal)\s+\w+\s+|-[\w-]+\s+)*)"""
+    r'"?(?:\$\((?P<dollar>[^()]+)\)|`(?P<ticks>[^`]+)`)'
+)
 
 
 def _unquoted_text(segment: str) -> str:
@@ -701,53 +758,88 @@ def _unquoted_text(segment: str) -> str:
     return "".join(out)
 
 
-def _is_safe_pid_producer(pipeline: str) -> bool:
-    """True when every stage only reads process lists or filters text (no writes, no exec)."""
-    stages = _split_shell_segments(pipeline)
-    if not stages:
-        return False
-    for stage in stages:
+def _pid_probe_argv(pipeline: str) -> list[list[str]]:
+    """Validate every stage before starting any of them. Never pass the input to a shell."""
+    commands = []
+    for stage in _split_shell_segments(pipeline):
         bare = _unquoted_text(stage)
-        if any(tok in bare for tok in (">", "<", "$(", "`", "&")):
-            return False
-        base, args = _extract_segment_cmd_and_args(stage)
-        if base not in _PID_PROBE_SAFE_BINS:
-            return False
-        if base == "sed" and any(a.startswith("-i") or a == "--in-place" for a in args):
-            return False
-        if base in ("awk", "gawk", "mawk") and re.search(r"system\s*\(|\|\s*\"|>\s*\"|getline", stage):
-            return False
-    return True
+        if any(tok in bare for tok in (">", "<", "$", "`", "&", "(", ")")):
+            return []
+        try:
+            argv = shlex.split(stage)
+        except ValueError:
+            return []
+        if not argv:
+            return []
+        base, args = argv[0], argv[1:]
+        if base in ("awk", "gawk", "mawk"):
+            if len(args) != 1 or not re.fullmatch(r"\s*\{\s*print\s*\$\d+\s*;?\s*\}\s*", args[0]):
+                return []
+        elif base in ("sort", "uniq"):
+            # sort -o and uniq's second positional argument both write files.
+            options = r"-[nru]+" if base == "sort" else r"-[cdu]+"
+            if any(not re.fullmatch(options, a) for a in args):
+                return []
+        elif base not in _PID_PROBE_SAFE_BINS:
+            return []
+        # Do not run a similarly named workspace script or unwrap env/sudo.
+        binary = shutil.which(base, path=os.defpath)
+        if not binary:
+            return []
+        commands.append([binary, *args])
+    return commands
 
 
-def _run_pid_producer(pipeline: str) -> str | None:
-    """Run a read-only PID-producing pipeline, returning its stdout (None on any failure)."""
+def _run_pid_producer(commands: list[list[str]], cwd: Path | None) -> str | None:
+    """Pipe validated filters directly, bounding runtime and buffered output."""
+    deadline = time.monotonic() + _PID_PROBE_TIMEOUT_S
+    env = _bash_env()
+    data = bytearray()
     try:
-        res = subprocess.run(
-            [_bash_executable(), "-c", pipeline],
-            capture_output=True,
-            text=True,
-            timeout=_PID_PROBE_TIMEOUT_S,
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
+        with contextlib.ExitStack() as stack:
+            stream = None
+            for argv in commands:
+                proc = stack.enter_context(subprocess.Popen(
+                    argv, cwd=cwd, env=env, stdin=stream or subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                ))
+                # Stop each live stage before Popen.__exit__ waits, including on timeout.
+                stack.callback(proc.kill)
+                if stream is not None:
+                    stream.close()
+                stream = proc.stdout
+            assert stream is not None
+            while len(data) <= _EXACT_BUFFER_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+                    return None
+                chunk = os.read(stream.fileno(), 65536)
+                if not chunk:
+                    return data.decode(errors="replace")
+                data.extend(chunk)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return res.stdout
+    return None
+
+
+def _is_liveness_check(args: list[str]) -> bool:
+    return args[:1] == ["-0"] or (
+        len(args) >= 2 and args[0] in ("-s", "-n", "--signal") and args[1] == "0"
+    )
 
 
 def _kill_pid_producers(statement: str) -> list[str]:
     """Pipelines whose output becomes `kill` arguments: `... | xargs kill`, `kill $(...)`."""
-    producers: list[str] = [
-        (m.group(1) or m.group(2) or "").strip() for m in _KILL_SUBST_RE.finditer(statement)
-    ]
+    producers = []
+    match = _KILL_SUBST_RE.match(statement)
+    if match and not _is_liveness_check(match["flags"].split()):
+        producers.append((match["dollar"] or match["ticks"]).strip())
     stages = _split_shell_segments(statement)
     for idx, stage in enumerate(stages):
         base, args = _extract_segment_cmd_and_args(stage)
         if base == "xargs" and idx > 0:
             skip_next = False
-            target = ""
-            for a in args:
+            for pos, a in enumerate(args):
                 if skip_next:
                     skip_next = False
                     continue
@@ -756,16 +848,16 @@ def _kill_pid_producers(statement: str) -> list[str]:
                     continue
                 if a.startswith("-"):
                     continue
-                target = os.path.basename(a)
+                if os.path.basename(a) == "kill" and not _is_liveness_check(args[pos + 1:]):
+                    producers.append(" | ".join(stages[:idx]))
                 break
-            if target == "kill":
-                producers.append(" | ".join(stages[:idx]))
     return [p for p in producers if p]
 
 
 def check_self_kill_guard(
     command: str,
     *,
+    cwd: Path | None = None,
     protected_pids: set[int] | None = None,
     self_cmdline: str | None = None,
     self_comm: str | None = None,
@@ -796,18 +888,17 @@ def check_self_kill_guard(
         ancestor_procs = {
             pid: _proc_cmdline_and_comm(pid) for pid in sorted(ancestors) if pid != own
         }
-    probe = _run_pid_producer if pid_probe is None else pid_probe
-
     for statement in _split_shell_segments(stripped, split_pipes=False):
         if not re.search(r"\bkill\b", statement):
             continue
         for producer in _kill_pid_producers(statement):
-            if not _is_safe_pid_producer(producer):
+            commands = _pid_probe_argv(producer)
+            if not commands:
                 continue
-            out = probe(producer)
+            out = pid_probe(producer) if pid_probe is not None else _run_pid_producer(commands, cwd)
             if not out:
                 continue
-            hit = sorted({int(t) for t in re.findall(r"\b\d+\b", out)} & ancestors)
+            hit = sorted({int(t) for t in re.findall(r"\b\d{1,10}\b", out)} & ancestors)
             if hit:
                 who = ancestor_procs.get(hit[0], ("", ""))[0] or self_cmdline
                 return (
@@ -822,7 +913,7 @@ def check_self_kill_guard(
         base, args = _extract_segment_cmd_and_args(seg)
         if base == "kill":
             # Signal 0 (`kill -0 <pid>`) is a harmless liveness probe.
-            if args and (args[0] == "-0" or (len(args) >= 2 and args[0] in ("-s", "-n", "--signal") and args[1] == "0")):
+            if _is_liveness_check(args):
                 continue
             skip_next = False
             for a in args:
@@ -1866,7 +1957,8 @@ async def _execute_swe_bash_on_state(
         )
 
     # Off the event loop: the guard may run a short read-only `ps | grep` producer.
-    self_kill_block = await asyncio.to_thread(check_self_kill_guard, command)
+    prev_cwd = state.current_cwd()
+    self_kill_block = await asyncio.to_thread(check_self_kill_guard, command, cwd=prev_cwd)
     if self_kill_block is not None:
         _log_pacing_event("self_kill_blocked", cmd=command.strip()[:80])
         return (
@@ -1888,7 +1980,6 @@ async def _execute_swe_bash_on_state(
     else:
         timeout_s = requested_timeout
 
-    prev_cwd = state.current_cwd()
     shell = _bash_executable()
 
     fd, cwd_tmp = tempfile.mkstemp(prefix="anton-swe-cwd-", suffix=".txt")
@@ -1974,7 +2065,7 @@ async def _execute_swe_bash_on_state(
             "\n[note: a background process kept stdout/stderr open; redirect stdio "
             "(e.g. >/tmp/out.log 2>&1 </dev/null &) when launching daemons]"
         )
-    if record_state and not state.data_download_note_emitted and _fetches_dataset(command):
+    if record_state and rc == 0 and not state.data_download_note_emitted and _fetches_dataset(command):
         state.data_download_note_emitted = True
         _log_pacing_event("data_download_note", cmd=command.strip()[:80])
         output += SWE_DATA_DOWNLOAD_NOTE
@@ -3606,9 +3697,14 @@ def extract_required_deliverable_paths(instruction: str, workspace: Path) -> lis
             if not _is_candidate_deliverable_path(raw):
                 continue
             prefix = s[: m.start()]
-            if not _DELIVERABLE_VERB_RE.search(prefix):
+            verb = _DELIVERABLE_VERB_RE.search(prefix)
+            if not verb:
                 continue
             if _DELIVERABLE_INPUT_ONLY_RE.search(prefix[-60:]):
+                continue
+            # Bare filenames can also be inputs ("write a summary of input.csv").
+            # Require an adjacent output verb or an explicit destination.
+            if m["relative"] and prefix[verb.end():].strip(" \t:=") and not _OUTPUT_LOCATION_RE.search(prefix):
                 continue
             p = Path(raw)
             if not p.is_absolute():

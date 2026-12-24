@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 
@@ -450,7 +450,90 @@ def test_v33_self_kill_guard_covers_the_launcher_and_kill_pipelines():
     assert guard("ps aux | grep \"$(touch /tmp/x)\" | xargs kill") is None
     assert guard("cat /tmp/pids > /tmp/copy | xargs kill") is None
     assert guard("ps aux | awk '{system(\"id\")}' | xargs kill") is None
+    assert guard("echo 'kill $(echo 400)'") is None
+    assert guard("kill '$(echo 400)'") is None
+    assert guard("printf '%s' 'kill $(sort -o out in)'") is None
+    assert guard("sort -o out in | xargs kill") is None
+    assert guard("kill $(uniq in out)") is None
+    assert guard("ps aux | sed 'w out' | xargs kill") is None
+    assert guard("ps aux | awk -f script.awk | xargs kill") is None
+    assert guard("./pgrep foo | xargs kill") is None
+    assert guard("kill -0 $(echo 400)") is None
+    assert guard("kill -s 0 $(echo 400)") is None
+    assert guard("echo 400 | xargs -n 1 kill -0") is None
+    assert guard("echo 400 | xargs -r kill --signal 0") is None
     assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_pid_probe_uses_session_cwd_and_filtered_environment(tmp_path, monkeypatch):
+    from anton.core.tools import swe_bash
+
+    state = SweBashState.create(tmp_path)
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "worker.pid").write_text("400\n")
+    rc, _, _ = await swe_bash._execute_swe_bash_on_state(state, {"command": "cd sub"})
+    assert rc == 0
+    monkeypatch.setenv("ANTON_PRIVATE_TEST", "must not reach probe")
+    monkeypatch.setattr(swe_bash, "_self_ancestor_pids", lambda: {400})
+    # Never send a signal, even if the guard regresses.
+    monkeypatch.setattr(swe_bash, "_run_bash_blocking", lambda **kw: pytest.fail("unguarded kill"))
+    popen = swe_bash.subprocess.Popen
+
+    def check_env(*args, **kwargs):
+        assert kwargs["env"] == swe_bash._bash_env()
+        assert "ANTON_PRIVATE_TEST" not in kwargs["env"]
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr(swe_bash.subprocess, "Popen", check_env)
+    for command in ('kill "$(cat worker.pid)"', "cat worker.pid | xargs kill"):
+        _, outcome, _ = await swe_bash._execute_swe_bash_on_state(state, {"command": command})
+        assert outcome.reason == "self_kill_blocked" and "PID 400" in outcome.content
+
+
+def test_pid_probe_streams_filters_without_running_the_kill(tmp_path):
+    from anton.core.tools.swe_bash import _EXACT_BUFFER_BYTES, check_self_kill_guard
+
+    rows = "other 733\n" * (_EXACT_BUFFER_BYTES // 10 + 1) + "worker 400\n"
+    (tmp_path / "workers").write_text(rows)
+    options = dict(cwd=tmp_path, protected_pids={400}, ancestor_procs={})
+    command = "cat workers | grep worker | awk '{print $2}' | xargs kill"
+    assert "PID 400" in check_self_kill_guard(command, **options)
+    assert check_self_kill_guard("kill $(cat workers)", **options) is None
+    assert check_self_kill_guard("echo 'kill $(sort -o out workers)'", **options) is None
+    assert check_self_kill_guard("sort -o out workers | xargs kill", **options) is None
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", ["Write output.txt", "Save the result to reports/results.csv."])
+async def test_short_qa_recognizes_relative_output_in_prompt(tmp_path, prompt):
+    from anton.core.session import ChatSession
+
+    session = SimpleNamespace(
+        _swe_bash_state=SweBashState.create(tmp_path),
+        _extract_swe_original_task_prompt=lambda history: prompt,
+        _ensure_swe_workspace_guard=AsyncMock(return_value=None),
+    )
+    await ChatSession._run_swe_qa_breaker(
+        session, turn_rounds=2, diff_info={"has_changes": True}, elapsed_s=1, budget_s=1800,
+    )
+    session._ensure_swe_workspace_guard.assert_awaited_once_with(prompt)
+
+
+def test_relative_deliverables_do_not_treat_inputs_or_versions_as_outputs(tmp_path):
+    from anton.core.tools.swe_bash import extract_required_deliverable_paths
+
+    prompt = "Write ./output.txt from input.csv. Save the result to reports/results.csv."
+    assert extract_required_deliverable_paths(prompt, tmp_path) == [
+        tmp_path / "output.txt", tmp_path / "reports/results.csv",
+    ]
+    for prompt in (
+        "Do not write old.txt", "Write a summary of input.csv", "Update to v2.1",
+        "Save data from https://example.org/input.csv", "Write a call to read_csv()",
+    ):
+        assert extract_required_deliverable_paths(prompt, tmp_path) == []
 
 
 def test_v33_named_deliverables_get_blind_qa_on_short_runs():
@@ -504,7 +587,7 @@ def test_v33_contract_keeps_agent_on_the_stated_spec(tmp_path):
     assert "is a FAIL" in qa_prompt
 
 
-def test_v33_dataset_download_gets_one_note_per_turn(tmp_path):
+def test_v33_dataset_download_gets_one_note_per_turn(tmp_path, monkeypatch):
     import asyncio
 
     from anton.core.tools import swe_bash
@@ -516,6 +599,15 @@ def test_v33_dataset_download_gets_one_note_per_turn(tmp_path):
     assert _fetches_dataset("curl -sS -O https://example.org/mnist/t10k-images-idx3-ubyte.gz")
     assert _fetches_dataset("wget https://example.org/data/train.csv -O /tmp/train.csv")
     assert _fetches_dataset("python3 -c 'datasets.MNIST(\"/tmp\", download=True)'")
+    assert _fetches_dataset("python - <<'PY'\nload_dataset('example')\nPY")
+    assert _fetches_dataset("python -c 'requests.get(\"https://example.org/data.csv\")'")
+    assert not _fetches_dataset("cat > run.py <<'PY'\nload_dataset('example')\nPY")
+    assert not _fetches_dataset("python -c 'print(\"load_dataset()\")'")
+    assert not _fetches_dataset("python -c 'cache.get(\"https://example.org/data.csv\")'")
+    assert not _fetches_dataset("true || curl https://example.org/data.csv")
+    assert not _fetches_dataset("echo curl https://example.org/data.csv")
+    assert not _fetches_dataset("curl -sI https://example.org/data.csv")
+    assert not _fetches_dataset("echo ok # wget https://example.org/data.csv")
     assert not _fetches_dataset("curl -sI https://example.org/")
     assert not _fetches_dataset("pip install numpy")
     assert not _fetches_dataset("cat /app/data.csv.gz | gunzip | head")
@@ -527,10 +619,18 @@ def test_v33_dataset_download_gets_one_note_per_turn(tmp_path):
         _, outcome, _ = asyncio.run(swe_bash._execute_swe_bash_on_state(st, {"command": cmd}))
         return outcome.content
 
-    # `echo` keeps the test offline: the note reads the command, not the network.
-    first = run("echo curl -sS -O https://example.org/mnist/t10k-images-idx3-ubyte.gz")
+    # Use a local stand-in so success and failure exercise the real shell without a network.
+    curl = tmp_path / "curl"
+    curl.write_text('#!/bin/sh\nexit 1\n')
+    curl.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    assert note not in run("printf '%s' 'load_dataset()' > example.py")
+    assert note not in run("curl https://example.org/data.csv")
+    assert not st.data_download_note_emitted
+    curl.write_text('#!/bin/sh\nexit 0\n')
+    first = run("curl -sS -O https://example.org/mnist/t10k-images-idx3-ubyte.gz")
     assert note in first
-    second = run("echo wget https://example.org/data/train.csv -O /tmp/train.csv")
+    second = run("curl https://example.org/data.csv")
     assert note not in second
     st.reset_turn_pacing(started_monotonic=0.0)
     assert st.data_download_note_emitted is False
