@@ -3609,6 +3609,7 @@ class ChatSession:
             cleanup_qa_test_files,
             compute_swe_qa_budget,
             evaluate_swe_qa_wakeup,
+            extract_required_deliverable_paths,
             is_qa_test_command,
             log_swe_qa_event,
             parse_swe_qa_verdict,
@@ -3622,6 +3623,13 @@ class ChatSession:
         orig_prompt = self._extract_swe_original_task_prompt(getattr(self, "_history", []))
         has_mod = bool(diff_info.get("has_changes") or diff_info.get("modified_paths"))
         peak_pt = int(getattr(self, "_swe_peak_prompt_tokens", 0) or 0)
+        # A task that names its output files gets blind QA even on a short run: a short
+        # run is where a self-written check restates a required string slightly wrong.
+        _qa_state = getattr(self, "_swe_bash_state", None)
+        has_explicit_deliverables = bool(
+            _qa_state is not None
+            and extract_required_deliverable_paths(orig_prompt, _qa_state.initial_cwd)
+        )
         should_run, skip_reason = should_run_swe_qa_breaker(
             qa_runs=getattr(self, "_swe_qa_runs", 0),
             turn_rounds=turn_rounds,
@@ -3630,6 +3638,7 @@ class ChatSession:
             has_prompt=bool(orig_prompt.strip()),
             has_modified_files=has_mod,
             peak_prompt_tokens=peak_pt,
+            has_explicit_deliverables=has_explicit_deliverables,
         )
         if not should_run:
             log_swe_qa_event(
