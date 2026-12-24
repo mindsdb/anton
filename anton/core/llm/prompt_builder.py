@@ -39,6 +39,7 @@ from .prompts import (
     VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
     MARKDOWN_OUTPUT_DISPLAY,
     in_reply_visuals,
+    with_print_to_user,
 )
 
 if TYPE_CHECKING:
@@ -460,6 +461,7 @@ class ChatSystemPromptBuilder:
         chart_blocks: bool = False,
         app_backends_reachable: bool = True,
         lean: bool = False,
+        print_to_user: bool = False,
         volatile_marker: bool = False,
     ) -> str:
         """``fullstack_offered`` False (`live_app_slots.fullstack_offered`)
@@ -477,6 +479,8 @@ class ChatSystemPromptBuilder:
         artifacts, which only the Cowork chat draws.
         ``app_backends_reachable`` False (`ChatSessionConfig.app_backends_reachable`)
         leaves out the instruction to hand out a running backend's URL.
+        ``print_to_user`` True (`ChatSession.offers_user_text`) tells the agent to show
+        long output with the scratchpad's print_to_user() instead of repeating it.
         ``proactive_mode`` (ENG-5349) adds the PROACTIVE NEXT STEPS rules to
         the stable part; ``progress_context`` (`proactive.progress_line`) is
         the per-turn WHERE THIS PERSON IS line, in the volatile tail."""
@@ -543,7 +547,8 @@ class ChatSystemPromptBuilder:
         identity_lead = "You are an AI coworker" if deployment_identity is not None else "You are Anton"
         if lean:
             # Only the opening differs; everything from the geography guidance on is shared.
-            prompt += LEAN_PROMPT_HEADER.format(
+            header = with_print_to_user(LEAN_PROMPT_HEADER) if print_to_user else LEAN_PROMPT_HEADER
+            prompt += header.format(
                 identity_lead=identity_lead,
                 conversation_started=conversation_started,
                 discipline_line=LEAN_ACT_FIRST_LINE if act_first else LEAN_ASK_FIRST_LINE,
@@ -563,6 +568,8 @@ class ChatSystemPromptBuilder:
             else:
                 chat_prompt = (NO_INTERNET_CHAT_SYSTEM_PROMPT if classify
                                else NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
+            if print_to_user:
+                chat_prompt = with_print_to_user(chat_prompt)
             prompt += chat_prompt.format(
                 identity_lead=identity_lead,
                 runtime_identity_section=runtime_identity_section,

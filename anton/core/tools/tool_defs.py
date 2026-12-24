@@ -123,6 +123,9 @@ NO_INTERNET_SCRATCHPAD_TOOL = replace(
 
 
 
+_PRINT_TO_USER_HELPER = "print_to_user(text, format) (shows long output to the user)"
+
+
 def _without_classify(tool: ToolDef) -> ToolDef:
     """``tool`` with classify() and classify_yes_no() left out of its description."""
     text = tool.description
@@ -138,9 +141,15 @@ NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL = _without_classify(NO_INTERNET_SCRATCHP
 
 
 def scratchpad_tool(
-    *, internet_research: bool = True, classify: bool = True, web_search: bool = True
+    *, internet_research: bool = True, classify: bool = True, web_search: bool = True, print_to_user: bool = False
 ) -> ToolDef:
-    """The scratchpad tool for a session with or without internet research, classify() and web_search()."""
+    """The scratchpad tool for a session with or without internet research, classify(), web_search() and
+    print_to_user()."""
+    if print_to_user:
+        tool = scratchpad_tool(internet_research=internet_research, classify=classify, web_search=web_search)
+        return replace(tool, description=cut_spans(
+            tool.description, ("progress(msg).", None, f"progress(msg), {_PRINT_TO_USER_HELPER}."),
+        ))
     if not internet_research:
         return NO_INTERNET_SCRATCHPAD_TOOL if classify else NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL
     if not web_search:
@@ -225,7 +234,7 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
 
 
 def lean_scratchpad_description(*, internet_research: bool = True, classify: bool = True,
-                                web_search: bool = True) -> str:
+                                web_search: bool = True, print_to_user: bool = False) -> str:
     """The scratchpad's short description for the lean prompt; it offers only the helpers the session has."""
     helpers = ["get_llm() (system=, messages=)",
                "agentic_loop(system=, user_message=, tools=, handle_tool=)"]
@@ -234,6 +243,8 @@ def lean_scratchpad_description(*, internet_research: bool = True, classify: boo
     if internet_research and web_search:
         helpers.append("web_search(query)")
     helpers.append("sample(var)")
+    if print_to_user:
+        helpers.append(_PRINT_TO_USER_HELPER)
     text = (
         "Persistent Python scratchpad (set estimated_execution_time_seconds). Printed output over "
         "12,000 chars is cut to its first 6,000 and last 4,000 (only its start when lines are very long); "

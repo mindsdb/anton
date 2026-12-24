@@ -725,6 +725,22 @@ def without_web_search(prompt: str) -> str:
     return cut_spans(prompt, ("  - `web_search(query)`:", "  - classify(texts, categories", ""))
 
 
+# In place of the cell output rule where the scratchpad's print_to_user()
+# reaches the user (`ChatSession.offers_user_text`).
+PRINT_TO_USER_RULE = (
+    "- The user does not see what a cell prints. When they asked for output or need it to follow your "
+    "answer, show it: short output (up to about 15 lines) goes in your reply; for longer output call "
+    '`print_to_user(text, format="text")` in the cell. `text` keeps it as is (trees, logs, command output), '
+    "`md` renders tables and formatting. The user sees it above your reply, so mention it in a line and "
+    "don't repeat it. Never refer to `print()` output as if they can see it. Don't show checks or debug output."
+)
+
+
+def with_print_to_user(prompt: str) -> str:
+    """``prompt``, full or lean, with `PRINT_TO_USER_RULE` as its cell output rule."""
+    return cut_spans(prompt, ("- The user does not see what a cell prints.", "\n- ", PRINT_TO_USER_RULE))
+
+
 NO_CLASSIFY_CHAT_SYSTEM_PROMPT = without_classify(CHAT_SYSTEM_PROMPT)
 NO_WEB_SEARCH_CHAT_SYSTEM_PROMPT = without_web_search(CHAT_SYSTEM_PROMPT)
 NO_WEB_SEARCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT = without_classify(NO_WEB_SEARCH_CHAT_SYSTEM_PROMPT)
