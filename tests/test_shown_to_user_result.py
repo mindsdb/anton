@@ -46,6 +46,14 @@ def test_the_verifier_reads_that_the_text_was_shown_and_why_a_cell_failed(error)
         assert "OSError: libodbc.so.2 is missing" in transcript
 
 
+def test_a_short_result_reaches_the_verifier_unchanged_with_the_label_once():
+    text = format_cell_result(_cell(stdout="ok"), shown_to_user="1 lines")
+    assert _render_tool_result_content(text, 400) == text
+    transcript = _verify(text)
+    assert transcript.count("[shown to user]") == 1
+    assert "TOOL RESULT: [output]\nok\n[shown to user]\n1 lines" in transcript
+
+
 def test_a_result_with_a_screenshot_keeps_the_line_too():
     text = format_cell_result(_cell(stdout="line\n" * 500), shown_to_user="2 lines. The user sees this text.\nx")
     blocks = [{"type": "text", "text": text}, {"type": "image"}]
