@@ -32,7 +32,14 @@ from anton.core.artifacts.styles.brand import parse_brand
 from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
-from anton.core.backends.user_text import shown_line
+from anton.core.backends.user_text import (
+    PRINT_TO_USER,
+    UserText,
+    merge_user_texts,
+    shown_line,
+    shown_note,
+    user_text_message,
+)
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
 from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
@@ -139,6 +146,7 @@ from anton.core.llm.tracing import (
     set_trace_context,
 )
 from anton.core.backends.manager import ScratchpadManager
+from anton.core.tools.progress import renders_tool_messages
 from anton.core.tools.registry import ToolOutcome, ToolRegistry
 from anton.core.turn_cost import UNKNOWN_ROLE, TurnCost
 from anton.core.tools.run_command import RUN_COMMAND_TOOL
@@ -3669,6 +3677,7 @@ class ChatSession:
             reading_files_offered=self._reading_files_offered(),
             direct_reports=self._direct_reports_enabled(),
             lean=self._lean_prompt_enabled(),
+            print_to_user=self.offers_user_text,
             proactive_dashboards=self._proactive_dashboards,
             act_first=self._act_first,
             proactive_mode=self._proactive_mode,
@@ -3865,12 +3874,14 @@ class ChatSession:
             internet_research=getattr(self, "_internet_research_enabled", True),
             classify=getattr(self, "_classify_enabled", True),
             web_search=getattr(self, "_scratchpad_web_search_enabled", True),
+            print_to_user=self.offers_user_text,
         ))
         if self._lean_prompt_enabled():
             scratchpad_tool.description = lean_scratchpad_description(
                 internet_research=getattr(self, "_internet_research_enabled", True),
                 classify=getattr(self, "_classify_enabled", True),
                 web_search=getattr(self, "_scratchpad_web_search_enabled", True),
+                print_to_user=self.offers_user_text,
             )
         pkg_list = self._scratchpads.available_packages
         if pkg_list:
@@ -4060,6 +4071,19 @@ class ChatSession:
             from anton.core.computer.tool import build_computer_tool
 
             self.tool_registry.register_tool(build_computer_tool(self._computer_config.platform))
+
+    @property
+    def offers_user_text(self) -> bool:
+        """Whether the agent is told of the scratchpad's print_to_user().
+
+        A scheduled run's result also goes where only the answer is delivered,
+        such as Teams, so its answer has to hold everything.
+        """
+        return (
+            bool(getattr(self, "tool_messages", False))
+            and not getattr(self, "_scheduled_run", False)
+            and getattr(getattr(self, "_scratchpads", None), "pads_show_user_text", False) is True
+        )
 
     def _image_tool(self) -> ToolDef:
         """`generate_image`, advertising the pad's helper only where the pad
@@ -8286,6 +8310,10 @@ class ChatSession:
                                 )
 
                                 cell = None
+                                user_texts: list[UserText] = []
+                                # Only where the message below reaches the user:
+                                # turn() has no emitter and drops its events.
+                                shows_text = self.offers_user_text and renders_tool_messages(self)
                                 # Closed with the turn, so a turn closed at its
                                 # own yield closes the pad's stream at once,
                                 # and the runtime records the cell it stopped.
@@ -8294,6 +8322,7 @@ class ChatSession:
                                     description=description,
                                     estimated_time=estimated_time,
                                     estimated_seconds=estimated_seconds,
+                                    **({"user_text": True} if shows_text else {}),
                                 )
                                 try:
                                     async for item in run:
@@ -8304,10 +8333,13 @@ class ChatSession:
                                             yield StreamTaskProgress(
                                                 phase="scratchpad", message=scrub_output(item), id=tc.id,
                                             )
+                                        elif isinstance(item, UserText):
+                                            user_texts.append(item)
                                         elif isinstance(item, Cell):
                                             cell = item
                                 finally:
                                     await run.aclose()
+                                user_texts = merge_user_texts(user_texts)
                                 _sp_elapsed = _time.monotonic() - _sp_t0
                                 yield StreamTaskProgress(
                                     phase="scratchpad_done",
@@ -8316,7 +8348,9 @@ class ChatSession:
                                     id=tc.id,
                                 )
                                 result_text = (
-                                    format_cell_result(cell)
+                                    format_cell_result(cell, shown_to_user=shown_note(
+                                        user_texts, failed=bool((cell.error or "").strip()),
+                                    ))
                                     if cell
                                     else "No result produced."
                                 )
@@ -8387,6 +8421,14 @@ class ChatSession:
                                         content=json.dumps(asdict(cell)),
                                         id=tc.id,
                                     )
+                                    # Under its own name: hosts read a message
+                                    # named "scratchpad" as the cell's result.
+                                    for user_text in user_texts:
+                                        if user_text.text.strip():
+                                            yield StreamToolResult(
+                                                name=PRINT_TO_USER, action="message",
+                                                content=user_text_message(user_text), id=tc.id,
+                                            )
                                 if self._episodic is not None and cell is not None:
                                     self._episodic.log_turn(
                                         self._turn_count + 1,

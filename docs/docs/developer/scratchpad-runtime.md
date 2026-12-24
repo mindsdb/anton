@@ -14,7 +14,8 @@ the LLM drives like a notebook. The code lives in `anton/core/backends/`:
 | `local.py` | `LocalScratchpadRuntime` — per-name venv + subprocess (the CLI default) |
 | `remote.py` | `RemoteScratchpadRuntime` — same ABC, delegates execution over REST + SSE |
 | `manager.py` | `ScratchpadManager` — lifecycle of named runtimes |
-| `scratchpad_boot.py` | The boot script that runs *inside* the subprocess: REPL loop, `get_llm()`, `progress()`, `sample()`, `agentic_loop()`, `web_search()`, `generate_image()` |
+| `scratchpad_boot.py` | The boot script that runs *inside* the subprocess: REPL loop, `get_llm()`, `progress()`, `sample()`, `agentic_loop()`, `web_search()`, `generate_image()`, `print_to_user()` |
+| `user_text.py` | What `print_to_user()` sends, on the host: cleaned, scrubbed, capped, and as a chat message |
 | `wire.py` | Protocol markers (cell delimiter, progress marker, result delimiters) |
 | `sandbox.py` | `CellSandbox`, the per-session Landlock policy, and the launcher call each spawn goes through when a policy is set |
 | `landlock_launcher.py` | The launcher: locks itself with Landlock, then execs the target in place (standard library only) |
@@ -92,6 +93,17 @@ under `<workspace>/.anton/scratchpad-venvs/<name>/` (falling back to
   so are its stderr, logs, error text and any output recovered after a timeout.
   This cut is the only limit on stdout: `format_cell_result` passes it on
   unchanged.
+- **Text for the user**: `print_to_user(text, format)` shows text in the chat
+  without the agent repeating it. `ChatSession` allows it per cell, with
+  `execute_streaming(user_text=True)`, only where the host shows tool messages
+  and the run is not a scheduled one. The pad then sends each text on a
+  `USER_TEXT_MARKER` line under the cell's token, at most 50,000 characters per
+  cell, and `UserTextReader` removes terminal sequences, control characters and
+  secrets. The session sends the texts after the cell's result, as tool
+  messages named `print_to_user`. `merge_user_texts` first joins calls in a row
+  of one format and scrubs the result again, since a loop can show a secret line
+  by line. The model reads the first 1,000 characters under `[shown to user]`.
+  Elsewhere the helper prints the text with a note that the user can't see it.
 - **Timeouts**: `compute_timeouts(estimated_seconds)` derives a total timeout
   (roughly 2x the LLM's `estimated_execution_time_seconds`) and an inactivity
   timeout (default 30s, extended by `progress()` calls). On timeout the whole
