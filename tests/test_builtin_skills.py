@@ -849,6 +849,7 @@ class TestPipelineContractMirrored:
             template = text.split("```python", 1)[1].split("```", 1)[0]
             assert "app = FastAPI()" in template
             assert "cors" not in template.lower()
+            assert "access-control" not in template.lower()
             assert "Do NOT add `CORSMiddleware`" in text
 
     def test_dashboard_skill_states_the_verifier_contract(self, store):
