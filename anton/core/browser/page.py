@@ -935,35 +935,6 @@ def format_gone(before: Page, page: Page, *, limit: int = 5) -> str | None:
     return "\n".join([heading, *lines])
 
 
-def _short_line(el: Element) -> str:
-    """``[17] button "Add to Cart"``, the name cut: enough to tell which number went."""
-    name = el.name if len(el.name) <= GONE_NAME_CHARS else el.name[: GONE_NAME_CHARS - 1] + "…"
-    return f"[{el.id}] {el.role} {json.dumps(name, ensure_ascii=False)}"
-
-
-def format_gone(before: Page, page: Page, *, limit: int = 5) -> str | None:
-    """What the model read on ``before`` that ``page``, a full read of the same
-    document, no longer has, at most ``limit`` short lines. A full page carries
-    no "Removed:" list, and a number the model still holds would point nowhere."""
-    if _has_zones(before):
-        zones = _Zones(before)
-        read = {**zones.in_full, **{el.id: el for side in ("above", "below") for el in zones.numbered(side)}}
-    else:
-        read = {el.id: el for el in listed(before)}
-    present = {el.id for el in page.elements}
-    gone = [el for el in read.values() if el.id not in present]
-    if not gone:
-        return None
-    lines = _gone_lines(before, gone, _short_line)
-    if len(lines) > limit:
-        lines = [*lines[:limit], f"and {len(lines) - limit} more"]
-    if before.truncated or page.truncated:
-        heading = "No longer listed since the last page you read (their numbers may no longer work):"
-    else:
-        heading = "Gone since the last page you read (their numbers no longer work):"
-    return "\n".join([heading, *lines])
-
-
 def _id_runs(ids: list[int]) -> str:
     """``[9]–[16], [20]``: ids in their order, consecutive runs joined."""
     runs: list[list[int]] = []
