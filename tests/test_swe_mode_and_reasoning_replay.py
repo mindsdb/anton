@@ -394,3 +394,143 @@ async def test_v32_swe_stream_timeout_recovery(monkeypatch):
     assert len(events) == 1 and isinstance(events[0], StreamComplete)
     assert len(fake_sess._history) == 1  # strict alternation preserved (no duplicate user message)
     assert "Stream timeout:" in fake_sess._history[-1]["content"]
+
+
+def test_v33_self_kill_guard_covers_the_launcher_and_kill_pipelines():
+    from anton.core.tools.swe_bash import check_self_kill_guard
+
+    protected = {500, 400}
+    launcher = (
+        (
+            "bash -c printf '%s' '{\"input\": \"Rewrite analysis.R as /app/pystan_analysis.py\"}' "
+            "> /tmp/anton-request.json; python -m anton.cloud_turn"
+        ),
+        "bash",
+    )
+    common = {
+        "protected_pids": protected,
+        "self_cmdline": "/root/.local/share/uv/tools/anton-agent/bin/python -m anton.cloud_turn",
+        "self_comm": "python",
+        "ancestor_procs": {400: launcher},
+    }
+    ps_out = "  PID CMD\n  400 bash -c ... pystan_analysis.py ...\n  733 python3 /app/pystan_analysis.py\n"
+    seen: list[str] = []
+
+    def probe(pipeline: str) -> str:
+        seen.append(pipeline)
+        if "^python3" in pipeline:
+            return "733\n"
+        return ps_out if "ystan_analysis" in pipeline else ""
+
+    def guard(cmd: str) -> str | None:
+        return check_self_kill_guard(cmd, pid_probe=probe, **common)
+
+    # The DeepSeek rstan-to-pystan exit 137: the grep also matched the launcher shell.
+    blocked = guard("ps aux | grep '[p]ystan_analysis.py' | awk '{print $2}' | xargs -r kill -9")
+    assert blocked is not None and "PID 400" in blocked
+    assert seen[-1] == "ps aux | grep '[p]ystan_analysis.py' | awk '{print $2}'"
+    assert guard("kill -9 $(pgrep -f pystan_analysis.py)") is not None
+    assert guard("kill `pgrep -f pystan_analysis.py`") is not None
+    # pkill -f with a task-named script also reaches the launcher.
+    blocked = guard("pkill -9 -f pystan_analysis.py")
+    assert blocked is not None and "launched Anton" in blocked
+    assert guard("killall bash") is not None
+
+    # Anchored to the program the agent started: allowed.
+    assert guard("pkill -f '^python3 /app/pystan_analysis.py'") is None
+    assert guard("kill -9 $(pgrep -f '^python3 /app/pystan_analysis.py')") is None
+    # A pattern nothing protected matches, and plain kills of child PIDs: allowed.
+    assert guard("pkill -f my_server.py") is None
+    assert guard("kill -9 733") is None
+    # `killall` of an unrelated name: allowed (and no longer a NameError on `sys`).
+    assert guard("killall node") is None
+
+    # A producer that could write or run anything is never executed by the guard.
+    seen.clear()
+    assert guard("ps aux | grep \"$(touch /tmp/x)\" | xargs kill") is None
+    assert guard("cat /tmp/pids > /tmp/copy | xargs kill") is None
+    assert guard("ps aux | awk '{system(\"id\")}' | xargs kill") is None
+    assert seen == []
+
+
+def test_v33_named_deliverables_get_blind_qa_on_short_runs():
+    from anton.core.tools.swe_bash import should_run_swe_qa_breaker
+
+    short = {
+        "qa_runs": 0, "turn_rounds": 14, "elapsed_s": 200.0, "budget_s": 1800.0,
+        "has_prompt": True, "has_modified_files": True, "peak_prompt_tokens": 20_000,
+    }
+    # Unchanged default: a short, cheap run with no named outputs still skips.
+    assert should_run_swe_qa_breaker(**short) == (False, "below_min_complexity")
+    # The instruction named its output files, so complexity alone no longer gates QA.
+    assert should_run_swe_qa_breaker(**short, has_explicit_deliverables=True) == (True, "")
+
+    # Time gates still win over the new signal.
+    late = dict(short, elapsed_s=1500.0)
+    assert should_run_swe_qa_breaker(**late, has_explicit_deliverables=True) == (
+        False,
+        "elapsed_over_70pct",
+    )
+    thin = dict(short, elapsed_s=1700.0, budget_s=1800.0)
+    assert should_run_swe_qa_breaker(**thin, has_explicit_deliverables=True)[0] is False
+    assert should_run_swe_qa_breaker(
+        qa_runs=1, turn_rounds=14, elapsed_s=200.0, budget_s=1800.0,
+        has_prompt=True, has_modified_files=True, has_explicit_deliverables=True,
+    ) == (False, "already_ran")
+    assert should_run_swe_qa_breaker(
+        qa_runs=0, turn_rounds=14, elapsed_s=200.0, budget_s=1800.0,
+        has_prompt=True, has_modified_files=False, has_explicit_deliverables=True,
+    ) == (False, "no_modified_files")
+
+
+def test_v33_contract_keeps_agent_on_the_stated_spec(tmp_path):
+    from anton.core.tools.swe_bash import (
+        build_swe_qa_system_prompt,
+        build_swe_system_prompt,
+    )
+
+    sys_prompt = build_swe_system_prompt(tmp_path)
+    # Reference implementation in the workspace is the contract, not a starting point.
+    assert "in the workspace is the contract" in sys_prompt
+    assert "a benchmark you chose yourself" in sys_prompt
+    # prepare_finish asks for a check of the instruction's own strings.
+    from anton.core.tools.swe_bash import SWE_PREPARE_FINISH_TOOL
+
+    verify = SWE_PREPARE_FINISH_TOOL.input_schema["properties"]["verify_command"]["description"]
+    assert "not your own restatement" in verify
+
+    qa_prompt = build_swe_qa_system_prompt()
+    assert "literal wording, not a paraphrase" in qa_prompt
+    assert "is a FAIL" in qa_prompt
+
+
+def test_v33_dataset_download_gets_one_note_per_turn(tmp_path):
+    import asyncio
+
+    from anton.core.tools import swe_bash
+
+    note = swe_bash.SWE_DATA_DOWNLOAD_NOTE
+    _fetches_dataset = swe_bash._fetches_dataset
+
+    # What counts as fetching a dataset.
+    assert _fetches_dataset("curl -sS -O https://example.org/mnist/t10k-images-idx3-ubyte.gz")
+    assert _fetches_dataset("wget https://example.org/data/train.csv -O /tmp/train.csv")
+    assert _fetches_dataset("python3 -c 'datasets.MNIST(\"/tmp\", download=True)'")
+    assert not _fetches_dataset("curl -sI https://example.org/")
+    assert not _fetches_dataset("pip install numpy")
+    assert not _fetches_dataset("cat /app/data.csv.gz | gunzip | head")
+
+    st = swe_bash.SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st.reset_turn_pacing(started_monotonic=0.0)
+
+    def run(cmd: str) -> str:
+        _, outcome, _ = asyncio.run(swe_bash._execute_swe_bash_on_state(st, {"command": cmd}))
+        return outcome.content
+
+    # `echo` keeps the test offline: the note reads the command, not the network.
+    first = run("echo curl -sS -O https://example.org/mnist/t10k-images-idx3-ubyte.gz")
+    assert note in first
+    second = run("echo wget https://example.org/data/train.csv -O /tmp/train.csv")
+    assert note not in second
+    st.reset_turn_pacing(started_monotonic=0.0)
+    assert st.data_download_note_emitted is False
