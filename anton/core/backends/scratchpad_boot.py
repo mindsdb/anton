@@ -2008,8 +2008,10 @@ _inject_helper("progress", progress)
 
 
 # The last cell's print_to_user() allowance: its result token if its text reaches
-# the user, else None, and the characters it can still send. A thread that calls
-# between cells sends that token, and the host drops its text.
+# the user, else None, and the characters it can still send. print_to_user() reads
+# it when called, so a thread left running by an earlier cell sends the current
+# cell's token and its text shows under that cell, as print() does. Between cells
+# it sends the last cell's token, and the host drops its text.
 _cell_user_text = {"token": None, "left": 0}
 _pad_pid = os.getpid()
 

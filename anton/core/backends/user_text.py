@@ -77,7 +77,9 @@ class UserTextReader:
     def read(self, line: str) -> UserText | None:
         """The text on `line`, or None when there is nothing to show or report."""
         if not line.startswith(self._prefix):
-            # A thread an earlier cell left running still sends that cell's token.
+            # A thread an earlier cell left running sends the token that is current when
+            # it calls, so its text reaches whichever cell is running then. A line with
+            # any other token, such as one sent between cells, is dropped here.
             return None
         try:
             payload = json.loads(line[len(self._prefix):])
