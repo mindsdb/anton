@@ -4,6 +4,7 @@ from pathlib import Path
 
 from pydantic import PrivateAttr, ValidationInfo, field_validator, model_validator
 
+from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.settings import CoreSettings
 
 
@@ -166,16 +167,25 @@ class AntonSettings(CoreSettings):
     # inline instead of stopping to ask. False = cautious ask-first discipline.
     act_first: bool = True
 
+    # Proactive mode (ENG-5349): after real work, end with one short offer of
+    # the obvious next step, and steer a new person toward making something.
+    # Off here (standalone anton, benchmarks); cowork-server turns it on.
+    proactive_mode: bool = False
+
     # False drops the DIRECT REPORTS path from the prompts and tool texts, so
     # every web artifact goes through `generate_artifact`.
     direct_reports: bool = True
+
+    # True sends the lean system prompt and short tool descriptions: general
+    # guidance cut to a short header, the artifact sections and every tool kept.
+    lean_prompt: bool = False
 
     disable_autoupdates: bool = False
 
     terms_consent: bool = False
     first_run_done: bool = False
 
-    # Analytics — anonymous usage events (set ANTON_ANALYTICS_ENABLED=false to opt out)
+    # Set ANTON_ANALYTICS_ENABLED=false to stop the agent's usage events.
     analytics_enabled: bool = True
     analytics_url: str = "https://x6nik28qi6.execute-api.us-east-2.amazonaws.com/default/zoomInfoCollector"
 
@@ -231,8 +241,15 @@ class AntonSettings(CoreSettings):
         return v
 
     def model_post_init(self, __context) -> None:
-        """Derive openai vars from minds credentials when appropriate, then the decisions model."""
+        """Derive openai vars from minds credentials when appropriate, move MindsHub URLs to https, then the decisions model."""
         self._derive_openai_from_minds()
+        # Both URLs move together, because _resolve_openai_compatible_flavor
+        # (anton/core/llm/client.py) compares openai_base_url with minds_url,
+        # scheme included.
+        if self.minds_url:
+            self.minds_url = mindshub_url_over_https(url=self.minds_url)
+        if self.openai_base_url:
+            self.openai_base_url = mindshub_url_over_https(url=self.openai_base_url)
         if self.decisions_model is None:
             from anton.core.llm.jev import default_decisions_model
 

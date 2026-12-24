@@ -7,9 +7,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import pytest
 
 from anton.core.memory.episodes import Episode, EpisodicMemory
+from anton.memory.manage import MemoryManage
 
 
 @pytest.fixture()
@@ -316,3 +320,20 @@ class TestWorkspaceIsolation:
         em_a.log_turn(1, "user", "secret project A data")
 
         assert em_b.recall("secret") == []
+
+
+class TestDeleteFromTheMemoryCommand:
+    async def test_rewrites_the_session_history_and_moves_its_generation(self, em: EpisodicMemory):
+        em.start_session()
+        em.log_turn(1, "user", "hello")
+        em.log_turn(1, "assistant", "hi")
+        rebuilt = [{"role": "user", "content": "rebuilt"}]
+        history_store = MagicMock()
+        history_store.rebuild_from_episodic.return_value = rebuilt
+        manage = MemoryManage(MagicMock(), MagicMock(), None, episodic=em, history_store=history_store)
+        history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
+        manage.session = SimpleNamespace(_history=history, history_generation=0)
+        await manage.episodes("delete", "1")
+        assert manage.session._history is history and history == rebuilt
+        assert manage.session.history_generation == 1
+

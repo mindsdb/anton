@@ -50,6 +50,7 @@ def _store(tmp_path: Path) -> SkillStore:
 def _session(store=None) -> AsyncMock:
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session.question_count = 0
     if store is not None:
         session._skill_store = store
@@ -173,7 +174,7 @@ async def test_each_step_builds_its_prompt_with_the_run_skills(
     )
 
     with pytest.raises(_Built):
-        await getattr(orchestrator, step)(state)
+        await getattr(orchestrator, step)(state=state)
 
     assert seen["artifact_skills"] == "SKILLS"
 

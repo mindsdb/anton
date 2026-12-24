@@ -586,6 +586,11 @@ def _described_call(i: int, description: str) -> LLMResponse:
     return call
 
 
+def _refused_reply() -> LLMResponse:
+    """A reply Anthropic refused: it has text, but the text is the refusal, not an answer."""
+    return _small(LLMResponse(content=_REFUSAL, tool_calls=[], stop_reason="refusal"))
+
+
 def _filter_every_handback(session) -> list[dict]:
     """Route each hand-back call (it sends no tools) to Azure's filtered refusal.
 
@@ -651,13 +656,15 @@ async def test_filtered_handback_in_the_tool_loop_sends_anton_s_own_report(works
     assert events[-1] == StreamTurnEnded(ended_by="content_filter")
 
 
-async def test_filtered_handback_at_the_continuation_gate_sends_anton_s_own_report(workspace):
-    """The gate's hand-back has no answer before it when the reply was empty."""
+@pytest.mark.parametrize("refused", [False, True], ids=["empty_reply", "refused_reply"])
+async def test_filtered_handback_at_the_continuation_gate_sends_anton_s_own_report(workspace, refused):
+    """The gate's hand-back has no answer before it when the reply was empty or refused."""
     # An empty reply small enough not to read as an output-budget truncation.
     empty = LLMResponse(content="", tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5),
                         stop_reason="end_turn")
+    reply = _refused_reply() if refused else empty
     session = _session(workspace, per_call=300_000,
-                       responses=[_described_call(1, "Query page 1"), empty, empty, empty])
+                       responses=[_described_call(1, "Query page 1"), reply, reply, reply])
     session._llm.generate_object_code = AsyncMock(
         return_value=_VerifierVerdict(status="INCOMPLETE", reason="not done"))
     handbacks = _filter_every_handback(session)

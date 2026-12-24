@@ -354,6 +354,66 @@ async def test_failures_come_back_as_messages_to_relay(status, body, headers, co
     assert phrase in str(caught.value)
 
 
+@pytest.mark.parametrize("detail, phrase", [
+    ("model_restricted", "restricted the model"),
+    ("zdr_restricted", "Zero data retention"),
+    ("workspace_read_only", "can no longer use"),
+])
+async def test_a_gateway_model_rule_keeps_its_own_code(detail, phrase):
+    """An admin's rule and zero data retention each keep their code, and neither is retried."""
+    body = {"error": {"code": "permission_denied", "message": "refused", "deny_detail": detail}}
+    gateway = Gateway(status=403, body=body, headers={"X-MindsHub-Deny-Detail": detail})
+    with pytest.raises(images.ImageGenerationError) as caught:
+        await _client(gateway).generate_image(prompt="x")
+    assert caught.value.code == detail
+    assert phrase in str(caught.value)
+    assert "No image was made" in str(caught.value)
+    assert th._IMAGE_FAILURE_REASONS[detail] == "image_unavailable"
+
+
+async def test_a_credits_refusal_tells_the_model_to_give_the_billing_link():
+    """An image request never recalls the product skill, so the tool's message
+    is all the model sees. Without these words, replies dropped the link and
+    blamed the image service rather than the user's own account."""
+    gateway = Gateway(status=402, body={"error": {"code": "wallet_empty", "message": "refused"}})
+    with pytest.raises(images.ImageGenerationError) as caught:
+        await _client(gateway).generate_image(prompt="x")
+    message = str(caught.value)
+    assert "https://console.mindshub.ai/settings/organization/billing to continue" in message
+    assert "No image was made" in message
+    assert "their own MindsHub account, not a fault in Cowork" in message
+    assert "image generation uses credits" in message
+    assert "give them the link in this message exactly as written" in message
+
+
+async def test_a_budget_refusal_points_at_the_budget_not_at_credits():
+    """Credits do not lift a spent budget, so the model must not say they do."""
+    gateway = Gateway(status=402, body={"error": {"code": "budget_exceeded", "message": "refused"}})
+    with pytest.raises(images.ImageGenerationError) as caught:
+        await _client(gateway).generate_image(prompt="x")
+    message = str(caught.value)
+    assert "https://console.mindshub.ai/settings/organization/billing?tab=budgets&from=budget_denial" in message
+    assert "spending budget, not a fault in Cowork, that an owner or admin can raise it" in message
+    assert "uses credits" not in message
+    assert "give them the link in this message exactly as written" in message
+
+
+async def test_a_refusal_from_the_users_own_openai_key_says_nothing_about_mindshub_billing():
+    """With the user's own OpenAI key, OpenAI bills the image; MindsHub credits
+    do not pay for it, so the message must not send them to MindsHub billing,
+    even when the body carries MindsHub's own billing code."""
+    gateway = Gateway(status=402, body={"error": {"code": "wallet_empty", "message": "Billing hard limit reached"}})
+    client = _client(gateway, base_url="https://api.openai.com/v1", flavor=OpenAIProvider.FLAVOR_OPENAI)
+    with pytest.raises(images.ImageGenerationError) as caught:
+        await client.generate_image(prompt="x")
+    message = str(caught.value)
+    assert caught.value.status_code == 402
+    assert "No image was made" in message or "no image was" in message
+    assert "console.mindshub.ai" not in message
+    assert "MindsHub" not in message
+    assert "credits" not in message
+
+
 async def test_an_image_call_is_sent_once_even_where_the_sdk_would_retry():
     """A retried 5xx/429/timeout would draw, and bill, the picture again."""
     gateway = Gateway(status=503, body={"error": {"message": "busy"}})
@@ -679,13 +739,23 @@ def test_every_image_failure_reason_has_a_tier():
         assert th._IMAGE_FAILURE_REASONS[code] == "image_unavailable"
 
 
-def test_a_reference_image_over_20_mib_is_refused_unread(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nofollow", [False, True])
+def test_a_reference_image_over_20_mib_is_refused_unread(tmp_path, monkeypatch, nofollow):
     big = tmp_path / "big.png"
     with big.open("wb") as handle:
         handle.truncate(20 * 1024 * 1024 + 1)
     monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("read"))
     with pytest.raises(ValueError, match="larger than 20 MiB"):
-        images.load_reference_image(big)
+        images.load_reference_image(big.resolve(), nofollow=nofollow)
+
+
+def test_confined_reference_read_uses_the_already_approved_path(tmp_path, monkeypatch):
+    path = (tmp_path / "reference.png").resolve()
+    data = b"\x89PNG\r\n\x1a\n" + bytes(24)
+    path.write_bytes(data)
+    with monkeypatch.context() as patch:
+        patch.setattr(images.os.path, "realpath", lambda *args, **kwargs: pytest.fail("resolved twice"))
+        assert images.load_reference_image(path, nofollow=True).data == data
 
 
 async def test_a_too_large_reference_uses_no_turn_image(tmp_path):

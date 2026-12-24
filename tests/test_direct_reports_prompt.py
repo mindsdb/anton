@@ -42,6 +42,12 @@ def test_the_block_is_short():
     assert len(_direct_reports_block()) < 2800
 
 
+def test_the_reply_rule_does_not_invite_a_missing_browser():
+    """On a deployment with no browser check, "no browser was used" reads to
+    the user as a warning that the report may be broken."""
+    assert "browser" not in _direct_reports_block().lower()
+
+
 _NO_DIRECT_TEXTS = (
     llm_prompts.NO_DIRECT_REPORTS_ARTIFACTS_PROMPT,
     llm_prompts.NO_DIRECT_REPORTS_STATIC_ARTIFACTS_PROMPT,

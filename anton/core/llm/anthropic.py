@@ -7,7 +7,8 @@ from typing import NoReturn
 import anthropic
 
 from .effort import LONGEST_SILENCE_S
-from .prompt_builder import SESSION_CONTEXT_MARKER
+from .transport import model_http_client
+from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
 from .provider import register_provider, safe_parse_tool_input, unregister_provider
 from .provider import (
     ContextOverflowError,
@@ -86,12 +87,14 @@ def _raise_for_status_error(
     - 401 → ProviderAuthError (canonical provider-credential refusal).
     - 402/429 with an M3 gate billing code (``wallet_empty`` /
       ``included_allowance_exhausted`` / ``free_air_daily_spend_fuse_exceeded`` /
-      ``budget_exceeded``, body or X-MindsHub-Reason header) → the matching TokenLimitExceeded
+      ``budget_exceeded`` / ``window_allowance_exhausted``, body or X-MindsHub-Reason
+      header), and a 403 ``model_not_in_tier`` → the matching TokenLimitExceeded
       subclass from ``mindshub_billing_stop`` (ENG-1169). Code-exact: BYOK
       402s stay generic.
     - 403 with the gateway's ``model_restricted`` deny detail
       (``X-MindsHub-Deny-Detail`` header or ``error.deny_detail``)
-      → ModelRestrictedError from ``mindshub_model_restriction``. A 403
+      → ModelRestrictedError from ``mindshub_model_restriction`` (``zdr_restricted`` and
+      ``workspace_read_only`` get their own types there). A 403
       ``permission_denied`` without the detail stays generic.
     - 404 → ModelUnavailableError or EndpointConfigurationError via the
       shared ``classify_404`` (ENG-1139) — permanent, non-duplicated copy
@@ -230,19 +233,47 @@ _UNMARKABLE_BLOCKS = frozenset({"thinking", "redacted_thinking"})
 
 
 def _cached_system(system: str) -> str | list[dict]:
-    """The system prompt as text blocks that each end in a cache mark.
+    """The system prompt as text blocks with cache marks on universal and
+    project-static boundaries.
 
-    Split at the session marker so the shared part stays cached when the
-    per-conversation tail (memory, workspace listing) changes.
+    Split at `SESSION_CONTEXT_MARKER` (universal cross-project cache) and
+    `VOLATILE_CONTEXT_MARKER` (project-static cross-conversation cache), leaving
+    the volatile per-conversation tail unmarked to stay within Anthropic's
+    4-mark limit.
     """
     if not system:
         return system
+    blocks: list[dict] = []
     if system.count(SESSION_CONTEXT_MARKER) == 1:
-        static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-        parts = [static, SESSION_CONTEXT_MARKER + session]
+        static, rest = system.split(SESSION_CONTEXT_MARKER, 1)
+        if rest.count(VOLATILE_CONTEXT_MARKER) == 1:
+            project_part, volatile_part = rest.split(VOLATILE_CONTEXT_MARKER, 1)
+            if static:
+                blocks.append({"type": "text", "text": static, "cache_control": _CACHE_CONTROL})
+            if project_part.strip():
+                blocks.append({
+                    "type": "text",
+                    "text": SESSION_CONTEXT_MARKER + project_part,
+                    "cache_control": _CACHE_CONTROL,
+                })
+                blocks.append({"type": "text", "text": VOLATILE_CONTEXT_MARKER + volatile_part})
+            else:
+                blocks.append({
+                    "type": "text",
+                    "text": SESSION_CONTEXT_MARKER + project_part + VOLATILE_CONTEXT_MARKER + volatile_part,
+                })
+        else:
+            for p in (static, SESSION_CONTEXT_MARKER + rest):
+                if p:
+                    blocks.append({"type": "text", "text": p, "cache_control": _CACHE_CONTROL})
+    elif system.count(VOLATILE_CONTEXT_MARKER) == 1:
+        static, volatile_part = system.split(VOLATILE_CONTEXT_MARKER, 1)
+        if static:
+            blocks.append({"type": "text", "text": static, "cache_control": _CACHE_CONTROL})
+        blocks.append({"type": "text", "text": VOLATILE_CONTEXT_MARKER + volatile_part})
     else:
-        parts = [system]
-    return [{"type": "text", "text": p, "cache_control": _CACHE_CONTROL} for p in parts if p]
+        blocks.append({"type": "text", "text": system, "cache_control": _CACHE_CONTROL})
+    return blocks
 
 
 def _cached_messages(messages: list[dict]) -> list[dict]:
@@ -295,6 +326,10 @@ class AnthropicProvider(LLMProvider):
     def accepts_large_output(self) -> bool:
         return True
 
+    @property
+    def supports_streamed_summarize(self) -> bool:
+        return True
+
     def native_web_tools(self) -> set[str]:
         # Anthropic's Messages API ships both server-side web_search and
         # web_fetch tools; we route both through the provider when enabled.
@@ -314,7 +349,11 @@ class AnthropicProvider(LLMProvider):
         kwargs = {}
         if api_key:
             kwargs["api_key"] = api_key
-        self._client = anthropic.AsyncAnthropic(**kwargs, timeout=_SDK_TIMEOUT)
+        self._client = anthropic.AsyncAnthropic(
+            **kwargs,
+            timeout=_SDK_TIMEOUT,
+            http_client=model_http_client(anthropic.DefaultAsyncHttpxClient),
+        )
         register_provider(self)
 
     def export_connection_info(self) -> ProviderConnectionInfo:
@@ -436,14 +475,26 @@ class AnthropicProvider(LLMProvider):
         native_web_tools: set[str] | None = None,
         reasoning_effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        web_entries, beta_headers = _build_native_web_tools(native_web_tools)
-        merged_tools = list(tools or []) + web_entries
+        from .tracing import get_call_role
 
+        web_entries, beta_headers = _build_native_web_tools(native_web_tools)
+        # Without the flag Anthropic buffers a tool argument until the whole
+        # value is generated, so a large argument (a file body) arrives as one
+        # burst after a long silence. Server tools do not accept it.
+        streamed_tools = [
+            {**tool, "eager_input_streaming": True} if "input_schema" in tool else tool
+            for tool in tools or []
+        ]
+        merged_tools = streamed_tools + web_entries
+
+        # One-off compaction calls (`router` role) never resend the same
+        # transcript, so skip message-level cache breakpoints (matching `complete`).
+        is_router_call = (get_call_role() or self.trace_role) == "router"
         kwargs: dict = {
             "model": model,
             "max_tokens": max_tokens,
             "system": _cached_system(system),
-            "messages": _cached_messages(messages),
+            "messages": messages if is_router_call else _cached_messages(messages),
         }
         if merged_tools:
             kwargs["tools"] = merged_tools
@@ -473,7 +524,11 @@ class AnthropicProvider(LLMProvider):
         usage_seen = False
 
         try:
-            async with self._client.messages.stream(**kwargs) as stream:
+            # Raw events, not `messages.stream()`: that helper re-parses the
+            # partial tool JSON on every event and raises on malformed input,
+            # which eager input streaming can produce. The loop below collects
+            # and repairs arguments itself.
+            async with await self._client.messages.create(**kwargs, stream=True) as stream:
                 stream_started = True
                 async for event in stream:
                     if event.type == "message_start":

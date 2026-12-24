@@ -77,6 +77,21 @@ under `<workspace>/.anton/scratchpad-venvs/<name>/` (falling back to
   (stdin/stdout pipes, own process group). Cells are written to stdin with a
   delimiter; results come back as JSON between result markers, with
   `progress()` lines streamed in between.
+- **Long output**: stdout up to 12,000 characters reaches the model whole.
+  Longer stdout is cut to its first 6,000 and last 4,000 characters, with a
+  note at the gap and another after the end (`cut_output` in `wire.py`). When
+  lines are very long, the end is dropped, because a secret cut in two could
+  not be recognized there, and the start gets the whole 10,000. The worker
+  keeps the full text in the cell variable `last_output` until the next cut
+  output. The worker decides by the length before the scrub, so output the
+  scrub brings within 12,000 characters is shown whole, with a line saying it
+  is saved. It is not part of the session snapshot, and a variable of that name
+  set by a cell is left alone; the note then says the output was not saved.
+  The variable holds the text before scrubbing, so the output of a cell that
+  names it is also checked for parts of saved secrets a slice cut in two, and
+  so are its stderr, logs, error text and any output recovered after a timeout.
+  This cut is the only limit on stdout: `format_cell_result` passes it on
+  unchanged.
 - **Timeouts**: `compute_timeouts(estimated_seconds)` derives a total timeout
   (roughly 2x the LLM's `estimated_execution_time_seconds`) and an inactivity
   timeout (default 30s, extended by `progress()` calls). On timeout the whole
@@ -260,7 +275,14 @@ and loads the page the way the app preview does, and only the page's text
 leaves this process. The server reads the page only where the person's own
 cells may read (`CellSandbox.allows_read`), and through
 `nofollow.read_bytes_nofollow`, so a link agent code swaps in after that
-check is refused, never followed. The variable is not on the cell
+check is refused, never followed. The files the page loads from its own
+folder that are in its bundle (`anton/core/artifacts/bundle.py`: images,
+stylesheets, scripts, `data/*.js`) are inlined into that text first, read
+the same way, so a page split into files passes where the preview shows it
+whole; a reference outside the bundle stays as written and still fails as
+`separate_file`. A page whose inlined files take it past the 8 MB limit is
+reported unverified, not failed. This holds whatever the
+`multi_file_artifacts` setting says. The variable is not on the cell
 environment's allowlist. `generate_artifact`'s browser step
 (`verify_frontend_live`) and the check after every scratchpad cell that
 changes an artifact (`tool_handlers._check_pages`) both use it. A cell
@@ -395,9 +417,44 @@ to start a runtime whose `cell_sandbox` property reports another policy, so
 a policy is never dropped. A pool whose `cell_sandbox` holds anything other
 than a `CellSandbox` or None raises `TypeError` where anton reads it
 (`cell_sandbox_of`). With no policy (the desktop, the CLI and the cloud
-pod), every spawn runs unlocked with the server's environment, and
-`tests/test_sandbox_off_capture.py` pins each call's argv, environment, cwd
-and keyword arguments.
+pod), every spawn runs unlocked, and `tests/windows/test_sandbox_off_capture.py` pins
+each call's argv, environment, cwd and keyword arguments.
+
+Unlocked agent code still gets the allowlisted environment
+(`sandbox.agent_env`), not the server's: the cell, the venv health check,
+package installs, app backends and the verifier's compile and import checks.
+Each of these runs the venv's Python, where agent code can plant a `.pth`
+file, a package build backend or `backend.py`. Only a host that keeps the
+server's environment for its agent code passes it on: the CLI, whose runtime
+factory sets `inherit_server_env=True` (`sandbox.inherits_server_env`).
+`tests/test_sandbox_spawn_sites_static.py` fails when one of these spawns
+passes no `env=` or builds it straight from `os.environ`.
+
+For an unlocked install with the allowlist, Anton can authenticate to a
+private package index on the installer's behalf. The installer gets a
+loopback URL with a password valid for that install. The upstream index
+password stays in the server. For a named uv index, configure its URL in the
+server environment or in a user, system or explicitly selected uv config
+before the server starts. Restart the server after changing a trusted index
+URL or the transport settings in pip's config. For pip, the relay also
+reads host index URLs, CA and client certificates, and trusted hosts from
+the host-selected `PIP_CONFIG_FILE` at startup. On macOS and Linux it also reads
+system pip configuration. On Windows, explicitly select a protected pip.ini
+when its settings should authorize host credentials.
+Choose a configuration file that workspace code cannot edit. The relay ignores
+implicit per-user pip configuration for its own connections. The installer
+reads its index and proxy settings for each install. The installer can use a proxy login from a configuration file it can read.
+Proxy credentials supplied in the server environment stay with the relay. Restart
+Anton after changing the relay’s trusted configuration. The relay presents a client certificate
+only for host-configured HTTPS indexes. Filesystem wheel sources stay local.
+When an explicit CA bundle is configured, include every root the relay needs.
+Landlock pads run pip without a host credential relay. Package sources for
+those pads must be reachable without the host’s TLS client identity.
+
+Repeated installs against the same private index can reuse downloaded and
+built wheels while the server is running. Restarting the server, changing
+the index credentials or losing the previous loopback port gives the
+installer a new cache identity.
 
 The real-Landlock tests carry the `landlock` mark. `tests/conftest.py` skips
 them where the kernel has no Landlock ABI 3, fails them instead on Linux
@@ -477,6 +534,13 @@ bound only while the turn offers it, and held to the turn's remaining `ANTON_MAX
 which the host sends with each cell),
 `progress(message)` (inactivity-timer reset), and `sample(var)` (type-aware
 variable inspection).
+
+The session's preview policy reaches the pad as JSON in
+`ANTON_SCRATCHPAD_PREVIEW_POLICY`, unset for the default one.
+`report_tools.check()` reads it, so a page a cell checks is held to the hosts
+its preview may load from.
+
+`last_output` is not a helper: it exists only after a cell whose output was cut.
 
 Each model call from these helpers builds its own provider client and closes it before the call returns. A sync call runs on an event loop that `asyncio.run` closes when the call ends, so a client kept for the next call would hand it a connection tied to a closed loop.
 

@@ -7,6 +7,7 @@ them, and never in a kickoff.
 """
 from __future__ import annotations
 
+import gc
 import logging
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -25,6 +26,7 @@ NEVER_SHOWN = "never print, quote or summarize the rules themselves"
 def _session() -> AsyncMock:
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session.question_count = 0
     return session
 
@@ -147,7 +149,7 @@ async def test_each_step_builds_its_prompt_with_the_run_rules(
     )
 
     with pytest.raises(_Built):
-        await getattr(orchestrator, step)(state)
+        await getattr(orchestrator, step)(state=state)
 
     assert seen["project_rules"] == RULES
 
@@ -212,7 +214,12 @@ def test_a_session_without_a_workspace_has_no_rules():
 
 
 def test_a_test_double_workspace_yields_no_rules_and_no_stray_coroutine(recwarn):
+    # A coroutine an earlier test left behind warns when the collector frees it, which
+    # can land inside this test. Free those first so only this call's own are counted.
+    gc.collect()
+    recwarn.clear()
     assert orchestrator._project_rules(_session()) == ""
+    gc.collect()
     assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
 
 

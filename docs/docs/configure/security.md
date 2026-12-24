@@ -46,13 +46,7 @@ Three things, and only three:
 1. **Prompts to your LLM provider.** Whatever you type, plus the context
    Anton assembles, goes to the provider you configured (Anthropic, OpenAI,
    Minds, or your own endpoint) and is governed by that provider's terms.
-2. **Pseudonymous analytics**, to MindsDB and to PostHog Inc. (a US analytics
-   processor). Event names, timestamps, and for some events anonymous
-   measurements of the action — token counts, model names, durations, opaque
-   ids. Never query content. Inside MindsHub Cowork, the per-turn event also
-   carries your opaque MindsHub account and organisation ids; never your
-   email or name. Opt out any time: see
-   [Analytics](/configure/analytics).
+2. **Agent usage events** go to MindsDB and PostHog Inc., a US analytics processor. Events include an installation ID and can include token counts, model names, and durations. When you're signed in to MindsHub Cowork, the per-turn event also carries your account and organization IDs so MindsDB can tie it to your account. Agent events omit messages and file contents. Browser events omit page text and visited URLs. Datasource and model names are sent as supplied and can contain an address or file path. See [Analytics](/configure/analytics) for the event details and opt-out setting.
 3. **Whatever you ask Anton to send.** Emails, API calls, published
    dashboards — actions you request.
 
@@ -63,12 +57,18 @@ model. See [Web fetch](/connect/web-fetch).
 ## Windows firewall
 
 On Windows, the scratchpad's Python needs outbound network access. The
-installer offers to add a firewall rule; if you skipped it, run this in an
-elevated PowerShell:
+installer offers to add a firewall rule, but it only covers scratchpads under
+`%USERPROFILE%\.anton\scratchpad-venvs`. A project outside your home folder keeps
+its scratchpads in its own `.anton\scratchpad-venvs`, which the installer never
+covers. For those, or if you skipped the prompt, run this in an elevated
+PowerShell:
 
 ```powershell
-netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="$env:USERPROFILE\.anton\scratchpad-venv\Scripts\python.exe"
+netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="C:\path\to\workspace\.anton\scratchpad-venvs\<name>\Scripts\python.exe"
 ```
+
+Each scratchpad has its own environment, so use the path of the one that is
+blocked.
 
 ## Your responsibility
 

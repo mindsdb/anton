@@ -33,8 +33,8 @@ STEP_LABELS: dict[str, str] = {
     "verify_backend": "Verifying the backend",
     "generate_frontend": "Writing the frontend",
     "verify_frontend": "Verifying the frontend",
-    # Announced only when a browser will load the page (`verifiers.
-    # browser_can_load`), so no line claims a browser check that never runs.
+    # Announced only when a browser will load the page (`PageChecker.
+    # can_load`), so no line claims a browser check that never runs.
     "browser_check": "Loading the page in a browser",
     "run_app": "Starting the application",
     "verify_fullstack": "Checking the running application",
@@ -171,9 +171,6 @@ PEEK_PREFIX = "\x00peek:"
 PEEK_LINES = 4
 PEEK_INTERVAL = 0.3
 PEEK_LINE_MAX = 100
-# Lines carrying the file-body protocol markers (`sub_tools.FILE_*_MARKER`)
-# are protocol, not content, and stay out of the tail.
-_MARKER_PREFIX = "<<<ANTON_FILE_"
 # The heading a group gets when more than one stream is live at once — the
 # fullstack generators write in parallel — keyed by the node that streams.
 PEEK_GROUPS: dict[str, str] = {
@@ -215,14 +212,14 @@ class LivePeek:
 
     def feed(self, group: str, delta: str) -> None:
         raw = (self._buffers.get(group, "") + delta).split("\n")
-        # Keep some slack over the tail length: blank and marker lines are
-        # dropped below and must not shorten what is shown.
+        # Keep some slack over the tail length: blank lines are dropped below
+        # and must not shorten what is shown.
         raw = raw[-(self._lines * 3 + 1):]
         self._buffers[group] = "\n".join(raw)
         tail: list[str] = []
         for line in raw:
             text = line.rstrip()
-            if not text.strip() or text.lstrip().startswith(_MARKER_PREFIX):
+            if not text.strip():
                 continue
             if len(text) > PEEK_LINE_MAX:
                 text = text[: PEEK_LINE_MAX - 1] + "\u2026"

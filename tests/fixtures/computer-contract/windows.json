@@ -1,0 +1,11 @@
+{
+ "frontmost": {"app": "Terminal", "bundle": "com.apple.Terminal", "pid": 662, "own": false},
+ "pointer": {"x": 640.0, "y": 410.0},
+ "windows": [{"pid": 662, "app": "Terminal", "title": "", "own": false, "x": 0.0, "y": 25.0, "width": 1512.0, "height": 917.0}],
+ "running": [
+  {"app": "Terminal", "bundle": "com.apple.Terminal", "pid": 662, "hidden": false},
+  {"app": "Google Chrome", "bundle": "com.google.Chrome", "pid": 710, "hidden": false},
+  {"app": "Slack", "bundle": "com.tinyspeck.slackmacgap", "pid": 812, "hidden": false},
+  {"app": "Notes", "bundle": "com.apple.Notes", "pid": 901, "hidden": true}
+ ]
+}

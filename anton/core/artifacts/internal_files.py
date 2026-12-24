@@ -52,10 +52,29 @@ GENERATION_INPUT_FILES = frozenset({
 })
 
 
+# An inline artifact's saved page state: the Cowork preview shim writes what
+# the page passes to `anton.setState` here (JSON, at most 32 KB), and the agent
+# reads it for the user's latest selections. Content, not housekeeping: it is
+# the user's work on the artifact, so it is not in NON_CONTENT_NAMES.
+INLINE_STATE_FILENAME = "state.json"
+INLINE_STATE_MAX_BYTES = 32 * 1024
+# What the Cowork preview shim captures from an inline page on its own, even
+# when the page never calls `anton.setState`: its form controls and visible
+# text, as {"controls": [{"label", "name", "type", "value"}], "text": "..."}.
+# Content like state.json, so not in NON_CONTENT_NAMES. `inspect_artifact`
+# reads both files.
+INLINE_SNAPSHOT_FILENAME = "snapshot.json"
+
 METADATA_FILENAME = "metadata.json"
 README_FILENAME = "README.md"
 PUBLISHED_FILENAME = ".published.json"
 BACKEND_LOG_FILENAME = "backend.log"
+# The launcher's record of the backend it last started for this folder, so a
+# later launch from any session can stop it (backend_record.py).
+BACKEND_RECORD_FILENAME = ".anton_backend.json"
+# replace_text_nofollow writes here first and renames; a crash in between
+# would otherwise leave it in the folder as content.
+BACKEND_RECORD_TMP_FILENAME = f"{BACKEND_RECORD_FILENAME}.tmp"
 # The local STATE driver's SQLite database; -wal/-shm carry the freshest writes.
 STATE_DB_FILENAME = ".anton_state.db"
 STATE_SNAPSHOT_FILENAME = ".state_manifest.published.json"
@@ -69,6 +88,8 @@ HOUSEKEEPING_FILES = frozenset({
     README_FILENAME,
     PUBLISHED_FILENAME,
     BACKEND_LOG_FILENAME,
+    BACKEND_RECORD_FILENAME,
+    BACKEND_RECORD_TMP_FILENAME,
     STATE_DB_FILENAME,
     f"{STATE_DB_FILENAME}-wal",
     f"{STATE_DB_FILENAME}-shm",

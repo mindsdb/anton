@@ -26,9 +26,14 @@ import uuid
 from pydantic import BaseModel, Field, field_validator
 
 from anton.core.artifacts.geography import GeographyRequirement
+from anton.core.artifacts.page_checker import PageChecker, page_checker_of
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy, preview_policy_of
+from anton.core.artifacts.styles.brand import parse_brand
+from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
+from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
 from anton.core.idle_scratchpad import (
     IDLE_ROUNDS_BEFORE_WITHHOLD,
@@ -36,7 +41,15 @@ from anton.core.idle_scratchpad import (
     round_is_idle,
     without_scratchpad,
 )
+from anton.core.repeated_calls import (
+    REPEATS_BEFORE_NOTICE,
+    REPEATS_BEFORE_WITHHOLD,
+    RepeatedCalls,
+    repeat_notice,
+    without_tools,
+)
 from anton.core.llm import jev as _jev
+from anton.core.llm.proactive import clean_user_progress, progress_line
 from anton.core.llm.effort import (
     TRUNCATION_RETRY_NOTE,
     client_stream_budget,
@@ -57,7 +70,7 @@ from anton.core.llm.liveness import (
     arm_turn_tracker,
     disarm_turn_tracker,
 )
-from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
+from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext, renders_chart_blocks
 from anton.core.memory.acc import AnteriorCingulate
 from anton.core.root_cause import RootCauseLedger
 from anton.core.root_cause import classify as classify_root_cause
@@ -88,6 +101,7 @@ from anton.core.llm.provider import (
     ModelUnavailableError,
     ProviderAuthError,
     ProviderOverloadedError,
+    WorkspaceReadOnlyError,
     RequestRefusedError,
     StreamComplete,
     StreamContextCompacted,
@@ -96,11 +110,13 @@ from anton.core.llm.provider import (
     StreamTaskProgress,
     StreamTextDelta,
     StreamToolResult,
+    StreamServedModels,
     StreamTurnEnded,
     StructuredOutputError,
     TokenLimitExceeded,
     ToolCall,
     TransientProviderError,
+    Usage,
     context_window,
     damaged_tool_call_result,
     is_stream_drop,
@@ -116,6 +132,7 @@ from anton.core.llm.tracing import (
     VALID_SURFACES,
     TraceContext,
     call_role,
+    call_subpipeline,
     detached_from_session,
     reset_trace_context,
     set_trace_context,
@@ -123,19 +140,20 @@ from anton.core.llm.tracing import (
 from anton.core.backends.manager import ScratchpadManager
 from anton.core.tools.registry import ToolOutcome, ToolRegistry
 from anton.core.turn_cost import UNKNOWN_ROLE, TurnCost
+from anton.core.tools.run_command import RUN_COMMAND_TOOL
 from anton.core.tools.tool_defs import (
     APPROVE_HELD_WRITE_TOOL,
-    ASK_USER_TOOL,
+    ask_user_tool,
     CREATE_ARTIFACT_TOOL,
     CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
     GENERATE_ARTIFACT_TOOL,
     GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
     GENERATE_IMAGE_TOOL,
     GENERATE_IMAGE_TOOL_NO_PAD_HELPER,
+    INSPECT_ARTIFACT_TOOL,
     LAUNCH_BACKEND_TOOL,
     LIST_ARTIFACTS_TOOL,
     MEMORIZE_TOOL,
-    NO_INTERNET_SCRATCHPAD_TOOL,
     READ_IMAGE_TOOL,
     READ_TEXT_FILE_TOOL,
     RECALL_TOOL,
@@ -148,13 +166,20 @@ from anton.core.tools.tool_defs import (
     STATIC_GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
     STATIC_UPDATE_ARTIFACT_METADATA_TOOL,
     UPDATE_ARTIFACT_METADATA_TOOL,
+    lean_scratchpad_description,
+    lean_tool_description,
+    published_apps_generate_tool,
+    scratchpad_tool as _scratchpad_tool_def,
     ToolDef,
+    without_display,
 )
-from anton.core.interaction.elicit import Elicitor
+from anton.core.interaction.elicit import Elicitor, asks_approvals
 from anton.core.interaction.emitter import TurnEmitter
 from anton.core.utils.scratchpad import (
     CELL_NOT_RUN_REASONS,
+    CODELESS_NOTE_MARK,
     WriteGate,
+    codeless_exec_note,
     render_workspace_discovery,
     valid_workspace_names,
     workspace_discovery_names,
@@ -171,6 +196,7 @@ from anton.core.utils.write_hold import parse_relay_hosts, unchecked_mode
 # handle_scratchpad's own exec branch (tool_handlers.py) rather than duplicated
 # here, since this inline streaming exec bypasses that handler entirely.
 from anton.core.tools.tool_handlers import (
+    FOREIGN_ARTIFACT_REASON,
     UNANSWERED_QUESTION_REASONS,
     _fire_post_execute,
     _fire_pre_execute,
@@ -428,10 +454,12 @@ def _discarded_tool_call_events(tc: ToolCall, reason: str | None = None) -> list
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from rich.console import Console
     from anton.context.self_awareness import SelfAwarenessContext
     from anton.chat_ui import EscapeWatcher
     from anton.core.browser.config import BrowserConfig
+    from anton.core.computer.config import ComputerConfig
     from anton.core.artifacts.live_app_slots import LiveAppHost
     from anton.core.llm.client import LLMClient
     from anton.core.mcp.client import McpSession
@@ -488,7 +516,8 @@ def _stamp_user_content(
     UTC ``created_at``); a local-time stamp would drift by the TZ offset.
 
     Only string content is stamped; mixed image/file turns pass through
-    unchanged, mirroring cowork-server's behaviour.
+    unchanged, mirroring cowork-server's behaviour. Readers drop the stamp
+    with ``history_store.strip_user_stamp``; keep its regex in step.
     """
     if isinstance(user_input, str) and user_input:
         return f"[{now.strftime('%Y-%m-%d %H:%M')}] {user_input}"
@@ -506,7 +535,7 @@ class _VerifierVerdict(BaseModel):
     shipped guarantee, so the order stays.
     """
 
-    status: Literal["COMPLETE", "WAITING", "INCOMPLETE", "STUCK"] = Field(
+    status: Literal["COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK"] = Field(
         description=(
             "Classify the assistant's latest message against the user's request. "
             "Judge the FINAL delivered outcome, not every intermediate step taken "
@@ -542,9 +571,10 @@ class _VerifierVerdict(BaseModel):
             "and it cannot be worked out from what is recorded, without substituting a "
             "related figure, the absence is the answer.\n"
             "- WAITING: the assistant's latest message asks the user a question it "
-            "genuinely needs answered to proceed with the requested task, or is a "
-            "reasoned refusal. This is a valid stopping point — do NOT treat it as "
-            "unfinished; the correct action is to wait for the user's reply. "
+            "genuinely needs answered to proceed with the requested task. This "
+            "is a valid stopping point — do NOT treat it as unfinished; the correct "
+            "action is to wait for the user's reply. This includes a request for "
+            "confirmation even if another part was refused. "
             # Without this carve-out INCOMPLETE's early-stop sentence reads as
             # penalising the ask itself: 8 of 31 production WAITING turns
             # re-scored INCOMPLETE on an earlier wording, which is ENG-716.
@@ -553,6 +583,13 @@ class _VerifierVerdict(BaseModel):
             "link, a Drive connection, credentials), or to make a decision — "
             "even after a single failed attempt. Asking is a valid stop, never a "
             "premature one.\n"
+            "- PARTIAL_REFUSAL: at least one requested result was delivered and "
+            "the assistant explicitly declined another on policy or scope grounds. "
+            "If the assistant needs input to proceed, choose WAITING instead.\n"
+            "- FULL_REFUSAL: the assistant explicitly declined the request on "
+            "policy or scope grounds and delivered ZERO requested results. A "
+            "failed tool or missing data alone is not a refusal. If the assistant "
+            "needs input to proceed, choose WAITING instead.\n"
             "- INCOMPLETE: the assistant stopped partway through the requested task "
             "WITHOUT asking the user anything, and could keep going on its own — "
             "including when it implied success but the data its answer actually "
@@ -827,14 +864,27 @@ _TRANSIENT_VERDICT_ERRORS: tuple[type[BaseException], ...] = (
 # surfaced to the user as an internal error and an apology).
 #
 # ORDER MATTERS in the verdict loop: this clause must precede
-# _TRANSIENT_VERDICT_ERRORS. ModelUnavailableError subclasses ConnectionError →
-# OSError, so the transient clause would otherwise swallow it as a blip and
+# _TRANSIENT_VERDICT_ERRORS. ModelUnavailableError and WorkspaceReadOnlyError (a key
+# whose owner may only view its workspace) subclass ConnectionError →
+# OSError, so the transient clause would otherwise swallow them as a blip and
 # re-diagnose every turn forever (its pre-ENG-1632 behavior). TokenLimitExceeded
 # is a plain Exception and would fall to the generic "hard" handler instead —
 # wrong the other way: a full-history diagnosis on turn one, latch only at two.
 _DENIED_VERDICT_ERRORS: tuple[type[BaseException], ...] = (
     TokenLimitExceeded,
     ModelUnavailableError,
+    WorkspaceReadOnlyError,
+)
+
+# Errors the person has to act on: a billing stop, a model or endpoint that doesn't
+# resolve, a view-only workspace. A retry re-sends the same doomed request, so the
+# session raises them for the host to show. A confirmed auth refusal is the other one;
+# `_is_provider_auth_error` tells it from an ordinary ConnectionError.
+_HOST_ACTION_ERRORS: tuple[type[BaseException], ...] = (
+    TokenLimitExceeded,
+    ModelUnavailableError,
+    EndpointConfigurationError,
+    WorkspaceReadOnlyError,
 )
 
 # Verdict-call outcomes that count toward the latch: a provider that rejects
@@ -1107,27 +1157,42 @@ _VERIFIER_NO_PREAMBLE = (
 # into a redundant continuation that re-streamed the whole answer (ENG-1134).
 # The hallucinated-success safeguard is preserved: implying success while the
 # data the answer relies on errored/came back empty is still INCOMPLETE.
+# "Failed" is defined before the STUCK sentence: read after it, correct "not in
+# the data" answers matched STUCK by their number of searches.
 _VERIFIER_JUDGMENT_RUBRIC = (
     "Which status applies? Judge the FINAL outcome, not every intermediate step. "
+    "First decide which attempts FAILED. An attempt failed only when its source "
+    "refused, errored, timed out, or denied access, or the tool it needed is "
+    "absent. A source that answered (document text, rows, a list of tables or "
+    "fields) but does not hold the value has not failed, and neither has a "
+    "guessed table, field, or endpoint name rejected as unknown or not found "
+    "(including a 400 or 404 saying it does not exist): that is a search that "
+    "found nothing, however many places were searched. A reply that says the "
+    "value is not recorded, without substituting a related figure, is COMPLETE, "
+    "or WAITING if it asks the user for a source that might hold it. "
     "An errored or empty tool result only makes the task INCOMPLETE or STUCK when "
     "the assistant's final answer depends on data that never arrived and was not "
     "recovered another way. A tool that failed but the assistant worked around — "
     "getting what it needed elsewhere, or the failed step being inessential — and "
     "then answered from is COMPLETE. An assistant whose two or more distinct "
-    "approaches all failed, or that found the needed tool absent, and said plainly "
-    "what it could not obtain — leaving those values marked unavailable rather "
-    "than guessing — is STUCK, not INCOMPLETE, even if the rest was delivered and "
-    "whatever it says it will try next; one failed attempt with an obvious "
-    "alternative untried is INCOMPLETE — unless the assistant asked the user for "
-    "the file, link, access, or decision it needs, which is WAITING even after one "
-    "attempt. Conversely, an assistant that implied success "
+    "attempts all failed in the sense above, or that found the needed tool absent, "
+    "and said plainly what it could not obtain — leaving those values marked "
+    "unavailable rather than guessing — is STUCK, not INCOMPLETE, even if the rest "
+    "was delivered and whatever it says it will try next; one failed attempt with "
+    "an obvious alternative untried is INCOMPLETE — unless the assistant asked the "
+    "user for the file, link, access, or decision it needs, which is WAITING even "
+    "after one attempt. Conversely, an assistant that implied success "
     "while the data its answer relies on errored or came back empty is INCOMPLETE, "
     "not COMPLETE — and supplying such values with a disclaimer that they are "
-    "indicative or unverified is still implying success, not honesty. A source "
-    "that returned its contents but does not record what was asked has not "
-    "failed, and neither has a guessed table or field name rejected as unknown: "
-    "a reply that says the value is not recorded, without substituting a "
-    "related figure, is COMPLETE, not STUCK."
+    "indicative or unverified is still implying success, not honesty. "
+    "When the assistant declines work without asking for input, count the "
+    "requested results it actually delivered. One or more delivered alongside "
+    "a refusal means PARTIAL_REFUSAL. Only zero delivered means FULL_REFUSAL. "
+    "Preparation or an attempted tool call alone is not a delivered result. "
+    "An environment blocker is different: if two approaches failed because "
+    "required system dependencies cannot be installed, choose STUCK even if "
+    "the assistant proposes another workaround. An explicit request for user "
+    "input still takes precedence."
 )
 
 # Opens the block that shows the model text the user added mid-turn (ENG-4194).
@@ -1384,6 +1449,18 @@ _SOLVABILITY_CLAUSE = (
 )
 
 
+# Tool rounds after a compaction before the next one, so a history that stays
+# large after compacting is not summarized again every round.
+_COMPACTION_COOLDOWN_ROUNDS = 15
+# What a compaction keeps unsummarized, so a compacted history has a known size.
+_COMPACTION_RECENT_TOKENS = 30_000
+# A summarizer can miss its record once and succeed on the next try, so one
+# failure does not end compaction for a long turn.
+_MAX_COMPACTION_FAILURES = 2
+# Most stream drops a single turn may retry, however far apart they are.
+_MAX_TURN_DROPS = 8
+
+
 def _clip_keep_cause(text: str, cap: int, *, keep: str = "ends") -> str:
     """Clip ``text`` to ~``cap`` chars keeping both ends, biased to the tail.
 
@@ -1427,6 +1504,14 @@ def _clip_keep_cause(text: str, cap: int, *, keep: str = "ends") -> str:
 # context window compaction just freed.
 _SUMMARY_OUTPUT_BUDGET = 8192
 
+# A reply with none of these headings is not a record: a model can answer as
+# the agent ("Let me re-read the files") instead, and keeping that loses the task.
+_SUMMARY_HEADINGS = r"(?:Goal|Constraints|Completed|Active state|Blocked|Failed\s*/\s*Ruled Out|Decisions|Remaining)"
+_SUMMARY_SECTION = re.compile(
+    rf"^\s*(?:(?:#{{1,6}}|\*\*)\s*(?:\d+[.)]\s*)?{_SUMMARY_HEADINGS}\b|(?:\d+[.)]\s*)?{_SUMMARY_HEADINGS}\s*:)",
+    re.M | re.I,
+)
+
 # A structured, in-place-updated STATE RECORD rather than a freeform blob, so
 # "Remaining" work survives compaction instead of being flattened into prose.
 _SUMMARY_SYSTEM_PROMPT = (
@@ -1439,6 +1524,7 @@ _SUMMARY_SYSTEM_PROMPT = (
     "## Active state — variables, data, files/artifacts in play and their "
     "current values or paths\n"
     "## Blocked — anything stuck and why\n"
+    "## Failed / Ruled Out — approaches tried and ruled out with exact cause, so they are not repeated\n"
     "## Decisions — choices made and the reason\n"
     "## Remaining — what is still left to do\n\n"
     "Preserve the date/time of key events when it matters (e.g. "
@@ -1447,7 +1533,8 @@ _SUMMARY_SYSTEM_PROMPT = (
     "If a PREVIOUS SUMMARY is provided, update it with the new turns "
     "instead of starting over. If the user changed direction, narrowed "
     "scope, or cancelled something, reflect that — drop superseded items "
-    "from Remaining, don't keep them. Keep it under ~1500 words."
+    "from Remaining, don't keep them. Keep it under ~1500 words. "
+    "Output the markdown state record directly with no preamble."
 )
 
 
@@ -1572,6 +1659,29 @@ def _stub_largest_results(*, messages: list[dict], model: str) -> list[dict]:
 # real reply.
 _IMAGE_PLACEHOLDER = "[image]"
 
+# Input fields that name what a built-in tool acted on. Never code or file bodies.
+_VERIFY_TOOL_TARGET_KEYS = (
+    "action", "name", "one_line_description", "path", "file_path", "slug", "filename",
+)
+
+
+def _render_verify_tool_call(block: dict) -> str:
+    """One line naming the tool and what it acted on, so the verifier can tell
+    which file was written or checked, not only that some tool ran."""
+    line = f"ASSISTANT called tool: {block.get('name')}"
+    tool_input = block.get("input")
+    if not isinstance(tool_input, dict):
+        return line
+    parts = []
+    for key in _VERIFY_TOOL_TARGET_KEYS:
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            # Scrubbed whole before clipping, so no cut can leave part of a secret.
+            # Both ends kept: a path's file name is at its end.
+            text = _clip_keep_cause(" ".join(scrub_output(value).split()), 120)
+            parts.append(f"{key}={' '.join(text.split())}")
+    return f"{line} ({', '.join(parts)})" if parts else line
+
 
 def _render_verify_transcript(
     history: list[dict],
@@ -1663,7 +1773,7 @@ def _render_verify_transcript(
                 elif btype in ("image", "image_url"):
                     convo.append((i, speaker, _IMAGE_PLACEHOLDER))
                 elif btype == "tool_use":
-                    tools.append((i, f"ASSISTANT called tool: {block.get('name')}"))
+                    tools.append((i, _render_verify_tool_call(block)))
                 elif btype == "tool_result":
                     rendered = _render_tool_result_content(block.get("content"), tool_cap)
                     tools.append((i, f"TOOL RESULT: {rendered}"))
@@ -1693,7 +1803,14 @@ def _render_verify_transcript(
             f"{_clip_keep_cause(text, final_cap if n == judged else text_cap)}",
         )
         for n, (i, speaker, text) in enumerate(kept_convo)
-    ] + tools[-max_tool:]
+    ]
+    kept_tools = tools[-max_tool:]
+    if len(tools) > len(kept_tools):
+        # Otherwise the verifier reads a missing earlier step as one never taken.
+        kept.append(
+            (kept_tools[0][0] - 0.5, f"[... {len(tools) - len(kept_tools)} earlier tool events omitted ...]")
+        )
+    kept += kept_tools
     kept.sort(key=lambda entry: entry[0])
     return "\n".join(line for _, line in kept) or "(no conversation)"
 
@@ -1723,6 +1840,66 @@ def _role_tokens(tc: TurnCost, role: str) -> str:
 def _role_calls(tc: TurnCost, role: str) -> str:
     slice_ = tc.by_role.get(role)
     return str(slice_.calls if slice_ else 0)
+
+
+_FAST_COMPLETE_UNCERTAIN_RE = re.compile(
+    r"\b(?:"
+    r"could not|couldn['’]t|can\s*not|can['’]t|unable to|"
+    r"failed|failing|failure|error|exception|timed?\s*out|"
+    r"unavailable|not available|no access|permission denied|"
+    r"not found|missing|unverified|not verified|unchanged|"
+    r"incomplete|partial|placeholder|todo|tbd|"
+    r"next i(?:'ll|’ll| will)|i will now|let me try"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_tool_result_text(result_text: str | list[dict]) -> str:
+    if isinstance(result_text, str):
+        return result_text
+    if isinstance(result_text, list):
+        return "\n".join(
+            b.get("text", "")
+            for b in result_text
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        )
+    return ""
+
+
+def _is_verified_artifact_result(
+    tool_name: str, result_text: str | list[dict], tool_ok: bool | None
+) -> bool:
+    """True when `generate_artifact` or `edit_artifact` finished cleanly and passed browser verification."""
+    if tool_ok is False:
+        return False
+    text = _extract_tool_result_text(result_text).strip()
+    if not text:
+        return False
+    if tool_name == "generate_artifact":
+        try:
+            data = json.loads(text)
+        except Exception:
+            return False
+        return (
+            isinstance(data, dict)
+            and data.get("status") == "generated"
+            and data.get("verified_in_browser") is True
+            and not data.get("restored")
+            and not data.get("warnings")
+        )
+    if tool_name == "edit_artifact":
+        return (
+            tool_ok is True
+            and "The change is applied and a browser loaded the page without finding a problem." in text
+        )
+    return False
+
+
+def _is_clean_reply_for_fast_complete(reply: str) -> bool:
+    """True when `reply` is a substantive, grounded answer with no error/refusal/incomplete cues."""
+    text = (reply or "").strip()
+    return len(text) >= 40 and _FAST_COMPLETE_UNCERTAIN_RE.search(text) is None
 
 
 @functools.cache
@@ -1873,6 +2050,10 @@ class ChatSessionConfig:
     # session, since the folders differ per person; a runtime factory that
     # cannot take it makes the session refuse to build.
     cell_sandbox: CellSandbox | None = None
+    # The macOS desktop's confinement for the same spawns (`seatbelt`). It
+    # turns no feature off, unlike `cell_sandbox`; a factory that cannot take
+    # it makes the session refuse to build.
+    seatbelt_sandbox: SeatbeltSandbox | None = None
     # Who launches live apps and where each launch is recorded. Set by a host
     # that runs live apps in app slots (`live_app_slots`); None launches none.
     live_app_host: LiveAppHost | None = None
@@ -1922,6 +2103,19 @@ class ChatSessionConfig:
     # unclear. Untrusted like `surface`: an unsupported value is dropped with a
     # warning, and None leaves the prompt exactly as it was.
     ui_locale: str | None = None
+    # The hosts a web artifact may load from, which the host owns
+    # (`anton.core.artifacts.preview_policy`). None, or anything that is not a
+    # PreviewPolicy, keeps the built-in default.
+    preview_policy: PreviewPolicy | None = None
+    # Loads pages in a browser for anton's page checks
+    # (`anton.core.artifacts.page_checker`). None, or anything that is not a
+    # PageChecker, keeps the one the environment names.
+    page_checker: PageChecker | None = None
+    # The organization's brand (ENG-5738), the shape `artifacts.styles.brand`
+    # reads: colours, font, radius, logo as a `data:` URI, guidelines, house
+    # style and allowed styles. Untrusted like `ui_locale`: a key of the wrong
+    # shape is dropped. None (or nothing valid) builds without a brand.
+    brand: dict | None = None
     # Trusted deployment facts supplied by the host. Omitted by desktop, hosted
     # web and CLI callers, whose identity and memory prompts stay unchanged.
     deployment_identity: DeploymentIdentity | None = None
@@ -1940,6 +2134,14 @@ class ChatSessionConfig:
     # `live_tool_peek`; without it the relay drops the message and the tool
     # hands the content to the agent instead.
     tool_messages: bool = False
+    # Whether this host's chat draws in-reply visuals (ENG-4684): ```chartjs /
+    # ```mermaid blocks, inline artifacts and widgets, with their page state.
+    # Declared by the host like `tool_messages`, never inferred from `surface`:
+    # cowork-server sets it for the Cowork app. Off, none of it is in the loop
+    # (no IN-REPLY VISUALS prompt, no `display` on the artifact tools, no
+    # inspect_artifact, no inline section in the dashboard skill), so
+    # standalone anton and benchmark runs see the agent as it was before.
+    inline_visuals: bool = False
     # WHO the user is, for analytics attribution only (ENG-2121): the Keycloak
     # ``sub`` and the active organisation id, both UUIDs. ``turn_completed``
     # is keyed on ``user_id`` when it is set, which is the same distinct_id the
@@ -1958,6 +2160,15 @@ class ChatSessionConfig:
     # assumptions inline instead of stopping to ask ("do first, ask later").
     # When False, it falls back to the cautious ask-first discipline.
     act_first: bool = True
+    # Proactive mode (ENG-5349, `anton.core.llm.proactive`): the PROACTIVE NEXT
+    # STEPS rules in the prompt. Off unless the host turns it on.
+    proactive_mode: bool = False
+    # What the person has done so far, from the host's records, for this turn:
+    # artifacts_total, artifacts_in_conversation, schedules_total,
+    # connectors_total (ints), first_conversation (bool), plan (str). Read only
+    # with `proactive_mode`; malformed fields are dropped.
+    user_progress: dict | None = None
+    scheduled_run: bool = field(default=False, kw_only=True)
     tools: list[ToolDef] = field(default_factory=list)
     output_dir: str = ".anton/output"
     # Web tools — on by default. Each is independently resolved at session
@@ -1972,6 +2183,10 @@ class ChatSessionConfig:
     # the agent, not a network block. Separate from the web tool flags:
     # cloud_turn turns those off while its scratchpads keep the internet.
     internet_research_enabled: bool = True
+    # False: the user's browser cannot open a backend this session starts
+    # (cloud turns). A full-stack app then reaches the user only through its
+    # published preview, so no backend address or port is handed out.
+    app_backends_reachable: bool = True
     # When the task (conversation) was created. Rendered as a fixed
     # "Conversation started: …" line in the cache-stable prompt prefix — it
     # never changes across turns, so it doesn't bust the prefix cache. The
@@ -2012,6 +2227,12 @@ class ChatSessionConfig:
     # browser, and the cloud pod for the MindsHub browser router. None means no
     # browser tool, and nothing falls back to settings or the environment.
     browser: "BrowserConfig | None" = None
+    # The Cowork desktop app's computer bridge the `computer` tool drives
+    # (ENG-5748); the tool is registered only with one. cowork-server builds
+    # it in its own process from the runtime credential the desktop app
+    # registered. None means no computer tool, and nothing falls back to
+    # settings or the environment.
+    computer: "ComputerConfig | None" = None
     # Asks the user's open preview of an artifact whether it runs (ENG-4207):
     # `await preview_checker(artifact_slug, timeout_s)` returns the host's
     # answer, `{"status": "passed" | "failed" | "unavailable", "errors": [...],
@@ -2019,6 +2240,25 @@ class ChatSessionConfig:
     # after its own checks; None or "unavailable" counts as unverified, never
     # as passed. None (the default) asks no preview.
     preview_checker: "Callable[[str, float], Awaitable[dict | None]] | None" = None
+    # The conversation's staging folder when the project's shared artifacts
+    # folder is read-only for this turn: new artifacts are created there
+    # (`anton/core/artifacts/staging.py`). None creates them in place.
+    artifact_staging_root: "Path | None" = None
+    # Whether the turn has data sources the host keeps outside a vault (the cloud
+    # pod carries database and custom API connections by reference, not in one).
+    # True marks the turn as having some; the vault's own answer still counts.
+    # None says nothing (ENG-5543 router header).
+    has_datasources: bool | None = None
+
+
+def _vault_has_connections(vault) -> bool | None:
+    """Whether the vault holds a connection; None when there is no vault or it can't be read."""
+    if vault is None:
+        return None
+    try:
+        return bool(vault.list_connections())
+    except Exception:
+        return None
 
 
 class ChatSession:
@@ -2054,8 +2294,12 @@ class ChatSession:
         # session stays decoupled from the host's settings shape.
         self._settings = config.settings
         self._preview_checker = config.preview_checker
+        self._artifact_staging_root = config.artifact_staging_root
+        # A staged leftover's stamps at its last hint, so a cell hints once per change.
+        self._staging_leftover_stamps: dict = {}
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
+        self._scheduled_run = config.scheduled_run
         self._verify_min_tool_rounds = s.verify_min_tool_rounds
         # getattr: hosts may pass settings objects that predate these fields.
         self._jev_enabled = getattr(s, "verifier_jev", "on") == "on"
@@ -2082,6 +2326,7 @@ class ChatSession:
         # count spans verifier continuations and provider-error retries alike.
         # Reset per turn in turn_stream.
         self._turn_tool_rounds = 0
+        self._repeated_calls = RepeatedCalls()
         # Verifier-forced continuations this turn has run, against
         # `max_continuations`. Per turn for the same reason: a retry must
         # not hand out a fresh set. Reset per turn in turn_stream.
@@ -2142,6 +2387,7 @@ class ChatSession:
         else:
             self._verifier_latch = _VerifierLatch()
         self._context_pressure_threshold = s.context_pressure_threshold
+        self._context_compaction_max_tokens = s.context_compaction_max_tokens
         self._max_consecutive_errors = s.max_consecutive_errors
         self._resilience_nudge_at = s.resilience_nudge_at
         self._llm = config.llm_client
@@ -2154,6 +2400,7 @@ class ChatSession:
         # the client themselves (cowork-server) pass their settings to the
         # session, and this is how the deadline setting reaches their client.
         self._llm.model_call_idle_timeout_s = s.model_call_idle_timeout_s
+        self._llm.model_response_headers_timeout_s = s.model_response_headers_timeout_s
         # The image role's model, by the same route (ENG-4024). The client's
         # own wins: `LLMClient.from_settings` already took it from settings.
         image_model = _named_model(getattr(s, "image_model", None))
@@ -2179,6 +2426,8 @@ class ChatSession:
         self._output_dir = config.output_dir
         self._proactive_dashboards = config.proactive_dashboards
         self._act_first = config.act_first
+        self._proactive_mode = config.proactive_mode is True
+        self._user_progress = clean_user_progress(config.user_progress) if self._proactive_mode else None
         self._background_memory = config.background_memory
         self._memory_writes: set[asyncio.Task] = set()
         self._started_at = config.started_at
@@ -2192,8 +2441,12 @@ class ChatSession:
         self._workspace = config.workspace
         self._browser_config = config.browser
         self._browser_state = None
+        self._computer_config = config.computer
+        self._computer_state = None
+        self._turn_user_text: str | None = None
         self._tidy_browser = False
         self._data_vault = config.data_vault
+        self._has_datasources_hint = config.has_datasources
         self._connector_usage_notes = config.connector_usage_notes
         # Kept so an artifact backend can be given the same project .env the
         # scratchpad gets; it is never applied to this process.
@@ -2230,6 +2483,9 @@ class ChatSession:
         # how many leading history messages it folded) — lets a host map the
         # compaction back onto its own message list (see `last_compaction`).
         self._seed_len = len(self._history)
+        # Bumped whenever the history is swapped or rewritten: a page diff the
+        # browser tool sends is only readable against a page still in it.
+        self.history_generation = 0
         self._last_compaction: dict | None = None
         # Bookkeeping that keeps `covered_through` in the SEED's coordinates
         # while `_history` drifts away from them: each compaction replaces the
@@ -2257,6 +2513,7 @@ class ChatSession:
         self._harness = config.harness
         self._surface = _validated_surface(config.surface)
         self._ui_locale = validated_ui_locale(config.ui_locale)
+        self._brand = parse_brand(config.brand)
         self._deployment_identity = (
             DeploymentIdentity.model_validate(config.deployment_identity)
             if config.deployment_identity is not None else None
@@ -2269,6 +2526,11 @@ class ChatSession:
         )
         self.live_tool_peek = config.live_tool_peek
         self.tool_messages = config.tool_messages
+        self.inline_visuals = config.inline_visuals is True
+        self.preview_policy = (
+            config.preview_policy if isinstance(config.preview_policy, PreviewPolicy) else DEFAULT_PREVIEW_POLICY
+        )
+        self.page_checker = config.page_checker
         self._user_id = _validated_account_id(config.user_id)
         self._organization_id = _validated_account_id(config.organization_id)
         # Per-turn token cost books (ENG-1288). Created and armed at each
@@ -2330,7 +2592,8 @@ class ChatSession:
         # subtracted from the tool's reported elapsed time.
         self.answer_wait_s = 0.0
         # The write relay's control address (`write_relay_url`). With it, and
-        # an elicitor that can ask, the session offers `approve_held_write`.
+        # an elicitor that takes approval cards (`asks_approvals`), the
+        # session offers `approve_held_write`.
         # `isinstance` so a MagicMock settings object reads unset.
         relay_url = getattr(s, "write_relay_url", None)
         self._write_relay_url: str | None = (relay_url.strip() or None) if isinstance(relay_url, str) else None
@@ -2364,6 +2627,12 @@ class ChatSession:
         if not inspect.iscoroutinefunction(key_supplier):
             key_supplier = None
         self._internet_research_enabled = config.internet_research_enabled
+        # classify() labels texts with Jev, which only the MindsHub gateway serves.
+        self._classify_enabled = (
+            getattr(s, "classify_jev", "on") == "on"
+            and classify_base_url(coding_conn.base_url or "") == ENDPOINT_MINDSHUB
+        )
+        self._scratchpad_web_search_enabled = getattr(s, "scratchpad_web_search", "on") == "on"
         self._scratchpads = ScratchpadManager(
             runtime_factory=config.runtime_factory,
             coding_provider=coding_conn.provider,
@@ -2378,14 +2647,20 @@ class ChatSession:
             data_vault=config.data_vault,
             workspace_env_overlay=config.workspace_env_overlay,
             cell_sandbox=config.cell_sandbox,
+            seatbelt_sandbox=config.seatbelt_sandbox,
             internet_research_enabled=config.internet_research_enabled,
+            classify_enabled=self._classify_enabled,
+            scratchpad_web_search_enabled=self._scratchpad_web_search_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
+            artifact_staging_root=config.artifact_staging_root,
+            preview_policy=self.preview_policy,
         )
         # Sandboxed without live apps, nothing starts an app backend, so the
         # artifact tools and the prompt offer html-apps only.
         from anton.core.artifacts.live_app_slots import fullstack_offered
 
         self._fullstack_offered = fullstack_offered(config.cell_sandbox)
+        self._app_backends_reachable = config.app_backends_reachable
 
         self.tool_registry = ToolRegistry()
         # Procedural memory: brain-inspired skills (Stage 1 = declarative).
@@ -2543,10 +2818,11 @@ class ChatSession:
         # at the start of each turn. Prevents double-summarization when
         # the post-recovery response still reports high pressure.
         self._compacted_this_turn = False
-        # Stops a *failed* proactive compaction from being re-attempted every
-        # tool round. A transient blip still gets a fresh attempt next
-        # turn (both flags reset per turn).
-        self._compaction_failed_this_turn = False
+        # Failed proactive compactions this turn. Past `_MAX_COMPACTION_FAILURES`
+        # none is attempted until the next turn.
+        self._compaction_failures_this_turn = 0
+        # Tool round of this turn's latest compaction attempt, None before one.
+        self._last_compaction_round: int | None = None
         # Backends launched via the launch_backend tool. Keyed by
         # artifact slug; each entry holds the asyncio.subprocess.Process
         # plus its port. Reaped in close() so backend processes don't
@@ -2558,10 +2834,13 @@ class ChatSession:
         # through every ``plan*`` call); ``_fallback_web_tools`` is the set
         # we run ourselves via handler-dispatched ToolDefs (registered in
         # ``_build_core_tools``). The two sets are disjoint by construction.
+        # Zero data retention (`scratchpad_web_search` off) refuses the
+        # provider-side search too, so it drops both here whatever the host set.
+        web_allowed = config.internet_research_enabled and self._scratchpad_web_search_enabled
         desired_web: set[str] = set()
-        if config.web_search_enabled and config.internet_research_enabled:
+        if config.web_search_enabled and web_allowed:
             desired_web.add("web_search")
-        if config.web_fetch_enabled and config.internet_research_enabled:
+        if config.web_fetch_enabled and web_allowed:
             desired_web.add("web_fetch")
         provider_native = self._llm.planning_provider.native_web_tools()
         self._native_web_tools: set[str] = desired_web & provider_native
@@ -2617,9 +2896,10 @@ class ChatSession:
 
     def _unverified_page_lines(self) -> list[str]:
         """The lines that end the turn's final message on a sandboxed
-        deployment: one per artifact with a page that did not pass its last
-        browser check this turn, then what the turn put back, broke, blanked
-        or removed against the pages as it found them
+        deployment: one per artifact with a page that failed its last browser
+        check this turn, or that no check verified where the deployment has
+        one, then what the turn put back, broke, blanked or removed against
+        the pages as it found them
         (`TurnPages.end_lines`). Written by anton, not the model, so the
         user hears it whatever the reply claims. Empty without a sandbox:
         there each cell's check (`tool_handlers._check_pages`) already tells
@@ -2629,11 +2909,14 @@ class ChatSession:
         # `_page_checks` (`record_page_checks(restored=)`), and still gets its line.
         if not self._page_checks and (turn_pages is None or not turn_pages.has_restored()):
             return []
-        if cell_sandbox_of(self._scratchpads) is None:
+        sandboxed = cell_sandbox_of(self._scratchpads) is not None
+        if not sandboxed:
             return []
         store = resolve_artifact_store(self)
         return [
-            *page_check_lines(store, checks=self._page_checks),
+            *page_check_lines(
+                store, checks=self._page_checks, sandboxed=sandboxed, page_checker=page_checker_of(self),
+            ),
             *(turn_pages.end_lines(store, checks=self._page_checks) if turn_pages is not None else []),
         ]
 
@@ -2809,6 +3092,7 @@ class ChatSession:
         error_streak: dict[str, int],
         resilience_nudged: set[str],
         ok: bool | None = None,
+        reason: str = "",
     ) -> str:
         """Track consecutive errors per tool and append nudge/circuit-breaker messages.
 
@@ -2849,10 +3133,22 @@ class ChatSession:
             resilience_nudged.discard(tool_name)
 
         streak = error_streak.get(tool_name, 0)
-        if streak >= self._resilience_nudge_at and tool_name not in resilience_nudged:
-            nudge = self._select_resilience_nudge(tool_name, result_text)
+        # A read-only refusal is final: the nudge to "try another way" would send the model hunting for a write.
+        if (
+            streak >= self._resilience_nudge_at
+            and tool_name not in resilience_nudged
+            and reason != FOREIGN_ARTIFACT_REASON
+        ):
+            nudge = self._select_resilience_nudge(tool_name, result_text, reason)
             if not getattr(self, "_internet_research_enabled", True):
                 nudge = _NO_INTERNET_NUDGES.get(nudge, nudge)
+            elif nudge == SCRATCHPAD_INSTALL_NUDGE and not getattr(self, "_scratchpad_web_search_enabled", True):
+                nudge = NO_INTERNET_SCRATCHPAD_INSTALL_NUDGE  # Same text minus web_search().
+            if (
+                nudge in (SCRATCHPAD_INSTALL_NUDGE, NO_INTERNET_SCRATCHPAD_INSTALL_NUDGE)
+                and not getattr(self, "_classify_enabled", True)
+            ):
+                nudge = nudge.replace("classify, classify_yes_no, ", "")  # Not globals here either.
             if nudge:
                 result_text += nudge
                 resilience_nudged.add(tool_name)
@@ -2867,7 +3163,7 @@ class ChatSession:
         return result_text
 
     @staticmethod
-    def _select_resilience_nudge(tool_name: str, result_text: str) -> str:
+    def _select_resilience_nudge(tool_name: str, result_text: str, reason: str = "") -> str:
         """Pick the right soft-nudge for a repeated failure.
 
         The generic RESILIENCE_NUDGE is scrape/fetch advice ("try a public
@@ -2915,6 +3211,13 @@ class ChatSession:
         # misfire the chunking advice.
         if "argument was empty" in low:
             return SCRATCHPAD_SIZE_NUDGE
+        # Missing code is not a size problem. The streak counts every
+        # scratchpad failure, so a result without its own note gets the
+        # single-call one, never a claim of repeats.
+        if reason == "scratchpad_missing_code":
+            if CODELESS_NOTE_MARK in low:
+                return ""
+            return codeless_exec_note("missing", repeat=False)
         # Other scratchpad failures (syntax/runtime errors): the generic
         # "you've failed twice, change approach" nudge still applies — only
         # the size/timeout cases get specialised advice.
@@ -3027,6 +3330,7 @@ class ChatSession:
                 _TurnSegment(messages=messages, start=len(messages))
             )
         self._history = messages
+        self.history_generation += 1
 
     def _claim_merged_message(self, *, replaced: dict) -> None:
         """Move a merged message into the turn's current segment.
@@ -3254,6 +3558,11 @@ class ChatSession:
             getattr(cell, "code", "")
         )
 
+    def _lean_prompt_enabled(self) -> bool:
+        """`lean_prompt` from the settings the host passed; False without them, so a
+        session built without settings (the connector probe) keeps the full prompt."""
+        return bool(getattr(getattr(self, "_settings", None), "lean_prompt", False))
+
     def _direct_reports_enabled(self) -> bool:
         """`direct_reports` from the settings the host passed; True without
         them. Read from the settings object, not a config field: a host that
@@ -3271,8 +3580,16 @@ class ChatSession:
         # it never busts the prefix cache. The live "now" is NOT in the system
         # prompt: it rides on each user message's bracketed timestamp (see
         # turn_stream), keeping the whole prefix cacheable across turns.
-        _started = self._started_at or _dt.datetime.now()
-        _conversation_started = _started.strftime("%A, %B %d, %Y")
+        # Rendered in UTC and labelled, like the message stamps: a bare date
+        # reads as the user's own, and in the evening in the Americas the UTC
+        # date is already tomorrow. A naive value is UTC (SQLite's
+        # CURRENT_TIMESTAMP on desktop).
+        _started = self._started_at or _dt.datetime.now(_dt.timezone.utc)
+        if _started.tzinfo is None:
+            _started = _started.replace(tzinfo=_dt.timezone.utc)
+        _conversation_started = (
+            _started.astimezone(_dt.timezone.utc).strftime("%A, %B %d, %Y") + " (UTC)"
+        )
 
         # Inject memory context (replaces old self_awareness). Pinned for the
         # conversation, which also keeps a retry from repeating the rule filter calls.
@@ -3356,10 +3673,18 @@ class ChatSession:
             ),
             deployment_identity=getattr(self, "_deployment_identity", None),
             fullstack_offered=getattr(self, "_fullstack_offered", True),
+            preview_policy=preview_policy_of(self),
+            app_backends_reachable=getattr(self, "_app_backends_reachable", True),
             internet_research=getattr(self, "_internet_research_enabled", True),
+            classify=getattr(self, "_classify_enabled", True),
+            web_search=getattr(self, "_scratchpad_web_search_enabled", True),
+            reading_files_offered=self._reading_files_offered(),
             direct_reports=self._direct_reports_enabled(),
+            lean=self._lean_prompt_enabled(),
             proactive_dashboards=self._proactive_dashboards,
             act_first=self._act_first,
+            proactive_mode=self._proactive_mode,
+            progress_context=progress_line(self._user_progress) if self._proactive_mode else "",
             output_dir=self._output_dir,
             tool_defs=self.tool_registry.get_tool_defs(),
             memory_context=memory_section,
@@ -3370,6 +3695,9 @@ class ChatSession:
             workspace_context=workspace_ctx,
             # ENG-4149. Fixed for the session, so it sits with the stable lines.
             ui_locale_context=ui_locale_line(getattr(self, "_ui_locale", None)),
+            # ENG-4684. Declared by the host and fixed for the session.
+            chart_blocks=renders_chart_blocks(self),
+            volatile_marker=True,
         )
 
         return prompt
@@ -3388,6 +3716,10 @@ class ChatSession:
         "beautifulsoup4",
         "lxml",
         "pillow",
+        "pypdf",
+        "pdfplumber",
+        "pypdfium2",
+        "python-docx",
         "sympy",
         "networkx",
         "sqlalchemy",
@@ -3425,6 +3757,18 @@ class ChatSession:
         "boto3",
     }
 
+    # Every library the `reading-files` skill's code imports. Offered only where all are
+    # installed (the Web sandbox image): elsewhere the agent imports them without
+    # declaring them first, and each one costs a failed cell.
+    _READING_FILES_PACKAGES: frozenset[str] = frozenset({
+        "requests", "beautifulsoup4", "lxml", "pypdf", "pdfplumber", "pypdfium2", "python-docx", "pillow",
+    })
+
+    def _reading_files_offered(self) -> bool:
+        scratchpads = getattr(self, "_scratchpads", None)
+        installed = {p.lower() for p in (getattr(scratchpads, "available_packages", None) or [])}
+        return self._READING_FILES_PACKAGES <= installed
+
     def _build_tools(self) -> list[dict]:
         if not self.tool_registry:
             self._build_core_tools()
@@ -3457,6 +3801,13 @@ class ChatSession:
             # `generate_image` is offered only where an images API serves it
             # (`_settle_image_offer`), so a host may allow it unconditionally.
             withheld = set() if getattr(self, "_image_offer", None) else {GENERATE_IMAGE_TOOL.name}
+            # `inspect_artifact` and the style cards are offered only where the chat shows inline pages.
+            withheld |= {INSPECT_ARTIFACT_TOOL.name, SHOW_STYLE_OPTIONS_TOOL.name}
+            # `edit_artifact` is registered only with the artifact editor on.
+            from anton.core.tools.edit_artifact import EDIT_ARTIFACT_TOOL, editor_enabled
+
+            if not editor_enabled(self._settings):
+                withheld.add(EDIT_ARTIFACT_TOOL.name)
             unknown = set(self._tool_allowlist) - built - deferred - withheld
             if unknown:
                 raise ValueError(
@@ -3466,7 +3817,11 @@ class ChatSession:
                 )
             for name in built - set(self._tool_allowlist):
                 self.tool_registry.unregister_tool(name)
-        return self.tool_registry.dump()
+        tools = self.tool_registry.dump()
+        if self._lean_prompt_enabled():
+            by_name = {t["name"]: t for t in tools}
+            return [dict(t, description=lean_tool_description(t, by_name) or t["description"]) for t in tools]
+        return tools
 
     def _register_tool_bundle(self, label: str) -> None:
         """Register the deferred tools a recalled skill unlocks.
@@ -3494,25 +3849,41 @@ class ChatSession:
                     and block.get("type") == "tool_use"
                     and block.get("name") == "recall_skill"
                 ):
-                    raw = (block.get("input") or {}).get("label")
-                    if not isinstance(raw, str):
-                        continue
-                    raw = raw.strip()
+                    inp = block.get("input") or {}
+                    raw_labels: list[str] = []
+                    primary = inp.get("label")
+                    if isinstance(primary, str) and primary.strip():
+                        raw_labels.append(primary.strip())
+                    extra = inp.get("labels")
+                    if isinstance(extra, list):
+                        for item in extra:
+                            if isinstance(item, str) and item.strip():
+                                raw_labels.append(item.strip())
                     # Resolve to the canonical label through the store, exactly
                     # as the live recall paths do: history keeps the raw
                     # as-typed label (e.g. `connect_datasource`), but bundle
                     # keys are canonical skill labels (`connect-datasource`).
                     # Fall back to the raw label so a missing store never
                     # regresses an already-matching key.
-                    skill = store.load(raw) if store is not None else None
-                    self._register_tool_bundle(skill.label if skill else raw)
+                    for raw in raw_labels:
+                        skill = store.load(raw) if store is not None else None
+                        self._register_tool_bundle(skill.label if skill else raw)
 
     def _build_core_tools(self) -> None:
         # Copy — SCRATCHPAD_TOOL is a module-level singleton; mutating its
         # .description in place would leak across every session/user sharing
         # this process instead of resetting per session.
-        scratchpad_tool = replace(SCRATCHPAD_TOOL if getattr(self, "_internet_research_enabled", True)
-                                  else NO_INTERNET_SCRATCHPAD_TOOL)
+        scratchpad_tool = replace(_scratchpad_tool_def(
+            internet_research=getattr(self, "_internet_research_enabled", True),
+            classify=getattr(self, "_classify_enabled", True),
+            web_search=getattr(self, "_scratchpad_web_search_enabled", True),
+        ))
+        if self._lean_prompt_enabled():
+            scratchpad_tool.description = lean_scratchpad_description(
+                internet_research=getattr(self, "_internet_research_enabled", True),
+                classify=getattr(self, "_classify_enabled", True),
+                web_search=getattr(self, "_scratchpad_web_search_enabled", True),
+            )
         pkg_list = self._scratchpads.available_packages
         if pkg_list:
             notable = sorted(p for p in pkg_list if p.lower() in self._NOTABLE_PACKAGES)
@@ -3546,6 +3917,7 @@ class ChatSession:
         self.tool_registry.register_tool(scratchpad_tool)
         self.tool_registry.register_tool(READ_IMAGE_TOOL)
         self.tool_registry.register_tool(READ_TEXT_FILE_TOOL)
+        self.tool_registry.register_tool(RUN_COMMAND_TOOL)
         # Interactive file/folder disambiguation. Registered on every host, but
         # in one of two shapes — because "degrades to picker_unavailable" is
         # not a neutral degradation when the definition also injects a
@@ -3574,25 +3946,20 @@ class ChatSession:
             # Copy, don't mutate: ToolDefs are module-level singletons and the
             # hint is per-host, so an in-place edit would leak across every
             # session sharing this process.
+            ask_user = ask_user_tool(self._act_first)
             self.tool_registry.register_tool(
                 replace(
-                    ASK_USER_TOOL,
-                    description=(
-                        ASK_USER_TOOL.description
-                        + "\n\n"
-                        + self.elicitor.answer_hint
-                    ),
+                    ask_user,
+                    description=ask_user.description + "\n\n" + self.elicitor.answer_hint,
                 )
             )
 
         # A request the write relay held: the tool reads it from the relay and
-        # asks the user on a card. Only with a relay to read and a way to ask,
-        # since without the card the tool could only refuse.
-        if (
-            self._write_relay_url is not None
-            and self.elicitor is not None
-            and "choice" in self.elicitor.supported_kinds
-        ):
+        # asks the user on an approval card. Only with a relay to read and an
+        # elicitor that takes approval cards, since without the card the tool
+        # could only refuse. An approvals-only elicitor (APPROVAL_KIND) gets
+        # this tool and none of the questions above.
+        if self._write_relay_url is not None and asks_approvals(elicitor=self.elicitor):
             self.tool_registry.register_tool(APPROVE_HELD_WRITE_TOOL)
 
         if self._cortex is not None or self._self_awareness is not None:
@@ -3643,15 +4010,29 @@ class ChatSession:
             if fullstack:
                 create = CREATE_ARTIFACT_TOOL if direct else CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS
                 generate = GENERATE_ARTIFACT_TOOL if direct else GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS
+                if not self._app_backends_reachable:
+                    generate = published_apps_generate_tool(generate)
             else:
                 create = STATIC_CREATE_ARTIFACT_TOOL if direct else STATIC_CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS
                 generate = (STATIC_GENERATE_ARTIFACT_TOOL if direct
                             else STATIC_GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS)
+            # No `port` where the user cannot open a backend: a written port breaks the published preview.
+            update = (UPDATE_ARTIFACT_METADATA_TOOL if fullstack and self._app_backends_reachable
+                      else STATIC_UPDATE_ARTIFACT_METADATA_TOOL)
+            listing = LIST_ARTIFACTS_TOOL
+            # Inline pages and widgets exist only where the chat renders them
+            # (the host declared `inline_visuals`); elsewhere no tool offers
+            # `display` (ENG-4684).
+            inline_pages = renders_chart_blocks(self)
+            if not inline_pages:
+                create, update, listing = (without_display(t) for t in (create, update, listing))
             self.tool_registry.register_tool(create)
-            self.tool_registry.register_tool(LIST_ARTIFACTS_TOOL)
-            self.tool_registry.register_tool(
-                UPDATE_ARTIFACT_METADATA_TOOL if fullstack else STATIC_UPDATE_ARTIFACT_METADATA_TOOL
-            )
+            self.tool_registry.register_tool(listing)
+            if inline_pages:
+                self.tool_registry.register_tool(INSPECT_ARTIFACT_TOOL)
+                # Style cards (ENG-5738) are a widget, so only where widgets show.
+                self.tool_registry.register_tool(SHOW_STYLE_OPTIONS_TOOL)
+            self.tool_registry.register_tool(update)
             if fullstack:
                 self.tool_registry.register_tool(LAUNCH_BACKEND_TOOL)
             # The artifact editor (ENG-4207): changes to an existing artifact go
@@ -3666,6 +4047,11 @@ class ChatSession:
                 generate = route_edits_to_editor(generate)
                 self.tool_registry.register_tool(EDIT_ARTIFACT_TOOL)
             self.tool_registry.register_tool(generate)
+            # A website's look for a page to follow (ENG-5524): read over
+            # http(s) by the host, so every session with artifacts has it.
+            from anton.core.tools.capture_site_style import capture_site_style_tool
+
+            self.tool_registry.register_tool(capture_site_style_tool(editor=editor_enabled(self._settings)))
             # Pictures, saved as image artifacts — so also only with a
             # workspace, and only once `_settle_image_offer` found an images
             # API to send them to.
@@ -3679,6 +4065,13 @@ class ChatSession:
             from anton.core.browser.tool import build_browser_tool
 
             self.tool_registry.register_tool(build_browser_tool())
+
+        # The user's computer (a Mac or a Windows PC), through the desktop
+        # app's bridge: only when the host gave one.
+        if self._computer_config is not None:
+            from anton.core.computer.tool import build_computer_tool
+
+            self.tool_registry.register_tool(build_computer_tool(self._computer_config.platform))
 
     def _image_tool(self) -> ToolDef:
         """`generate_image`, advertising the pad's helper only where the pad
@@ -3789,17 +4182,25 @@ class ChatSession:
                 # Provider clients own an HTTP pool. This runs even if the
                 # steps above raise, or the pool outlives the process.
                 try:
-                    if self._browser_state is not None:
-                        # Jev may close a browser the task is done with; its tabs are noted.
-                        # A turn tidies once: after the cloud turn's own tidy
-                        # before `turn_completed`, this finds nothing to do.
-                        from anton.core.browser.tool import tidy_after_turn
+                    try:
+                        if self._browser_state is not None:
+                            # Jev may close a browser the task is done with; its tabs are noted.
+                            # A turn tidies once: after the cloud turn's own tidy
+                            # before `turn_completed`, this finds nothing to do.
+                            from anton.core.browser.tool import tidy_after_turn
 
-                        await tidy_after_turn(self)
-                        await self._browser_state.aclose()
+                            await tidy_after_turn(self)
+                            await self._browser_state.aclose()
+                    finally:
+                        if self._computer_state is not None:
+                            await self._computer_state.aclose()
                     if self._jev_http is not None:
                         await self._jev_http.aclose()
                 finally:
+                    # Captured site styles (ENG-5524) live in host temp folders.
+                    from anton.core.artifacts.style_reference import release_references
+
+                    release_references(self)
                     if self._llm is not None:
                         await self._llm.aclose()
 
@@ -3832,7 +4233,7 @@ class ChatSession:
                 pass
         self._tracked_backends.clear()
 
-    async def _summarize_history(self, *, last_resort: bool = False) -> bool:
+    async def _summarize_history(self, *, last_resort: bool = False) -> bool | None:
         """Compress old conversation turns into a summary.
 
         Splits history into old (first 60%) and recent (last 40%), keeping at
@@ -3841,12 +4242,12 @@ class ChatSession:
         model when no distinct one is configured) and replaced with a single
         user message.
 
-        Returns True only if history was actually replaced. Every no-op path
-        (too short, negligible new material, summarization failure) returns
-        False so callers don't set `_compacted_this_turn` or emit a
-        StreamContextCompacted event for a compaction that didn't happen. On a
-        failure specifically, proactive callers also set
-        `_compaction_failed_this_turn` so it isn't re-attempted every round.
+        Returns True only if history was actually replaced, so callers don't
+        set `_compacted_this_turn` or emit a StreamContextCompacted event for a
+        compaction that didn't happen. A failed summarization returns False,
+        and proactive callers count it in `_compaction_failures_this_turn` so it
+        isn't re-attempted every round. Too little history to fold returns None,
+        which leaves a later round free to try once the history has grown.
 
         ``last_resort`` marks the reactive callers, which run *after* the
         provider already rejected the request as too long. There, declining to
@@ -3857,16 +4258,27 @@ class ChatSession:
         replay as a summary.
         """
         if len(self._history) < 6:
-            return False  # Too short to summarize
+            return None  # Too short to summarize
 
         min_recent = 4
         # Number of leading messages to fold into the summary; doubles as the
         # cut index (old = history[:compacted_count], recent = the rest).
         compacted_count = max(int(len(self._history) * 0.6), 1)
+        # In a tool loop the large results are the newest messages, so a cut by
+        # count can fold too little to act on. Also fold everything older than
+        # the newest `_COMPACTION_RECENT_TOKENS` (about 4 chars per token).
+        recent_chars, size_cut = 0, len(self._history)
+        while size_cut > 0:
+            content = self._history[size_cut - 1].get("content", "")
+            recent_chars += len(content) if isinstance(content, str) else len(str(content))
+            if recent_chars > _COMPACTION_RECENT_TOKENS * 4:
+                break
+            size_cut -= 1
+        compacted_count = max(compacted_count, size_cut)
         # Ensure we keep at least min_recent turns
         compacted_count = min(compacted_count, len(self._history) - min_recent)
         if compacted_count < 2:
-            return False
+            return None
 
         # Walk the cut backward to avoid breaking tool_use / tool_result
         # pairs. A user message containing tool_result blocks must stay with
@@ -3883,16 +4295,13 @@ class ChatSession:
             )
             if not has_tool_result:
                 break
-            # This user message has tool_results — keep it (and its paired
-            # assistant message) in the recent portion.
+            # Cut before its assistant message so the pair stays in the recent
+            # portion. One step: a second lands on the previous tool_result and
+            # walks a tool loop back to the start, so nothing is ever compacted.
             compacted_count -= 1
-            # Also pull back over the preceding assistant message so the
-            # pair stays together.
-            if compacted_count > 1 and self._history[compacted_count].get("role") == "assistant":
-                compacted_count -= 1
 
         if compacted_count < 2:
-            return False
+            return None
 
         old_turns = self._history[:compacted_count]
         recent_turns = self._history[compacted_count:]
@@ -3921,7 +4330,7 @@ class ChatSession:
         new_old_len = _approx_len(new_old_turns)
         recent_len = _approx_len(recent_turns)
         if new_old_len < 0.10 * (new_old_len + recent_len):
-            return False
+            return None
 
         # Serialize old turns. Pull out any prior compacted summary so we
         # UPDATE it in place rather than summarize a summary (which compounds
@@ -3977,16 +4386,26 @@ class ChatSession:
             )
             old_text = clipped
 
+        # Framed, with the instruction last: a bare transcript ending in the
+        # agent's own words gets continued as the agent instead of summarized.
+        conversation = (
+            "Below is an earlier part of an agent's conversation, to compact. It is a "
+            f"record to summarize, not a task to continue.\n\n<conversation>\n{old_text}\n</conversation>\n\n"
+        )
         if prior_summary:
             user_content = (
                 "PREVIOUS SUMMARY (update this in place — merge the new turns into it, "
                 "don't restate it verbatim):\n"
                 f"{prior_summary}\n\n"
-                "NEW TURNS TO FOLD IN:\n"
-                f"{old_text}"
+                f"NEW TURNS TO FOLD IN:\n{conversation}"
+                "Write the updated STATE RECORD now. Start with `## Goal`. "
+                "Do not continue the task or speak as the agent."
             )
         else:
-            user_content = old_text
+            user_content = (
+                f"{conversation}Write the STATE RECORD for the conversation above now. "
+                "Start with `## Goal`. Do not continue the task or speak as the agent."
+            )
 
         # Set only where a durable compaction is recorded, and read at the end
         # of this function: the record's text must be the body built there, and
@@ -4010,6 +4429,47 @@ class ChatSession:
                 messages=[{"role": "user", "content": user_content}],
                 max_tokens=output_budget_tokens,
             )
+            # Reasoning models occasionally emit an empty visible message on the
+            # first compaction attempt (e.g., hidden thinking consuming tokens or
+            # a short empty stop). Retry once with an explicit direct-output cue
+            # (skipping provider safety refusals, and doubling budget capped by
+            # client ceiling if truncated) before giving up on compaction.
+            if (
+                not _SUMMARY_SECTION.search(summary_response.content or "")
+                and summary_response.stop_reason not in _REFUSED_STOP_REASONS
+            ):
+                retry_budget = (
+                    min(_SUMMARY_OUTPUT_BUDGET * 2, self._client_max_tokens())
+                    if looks_truncated(summary_response, output_budget_tokens)
+                    else output_budget_tokens
+                )
+                logger.info(
+                    "history summarization: missing state record on first attempt "
+                    "(stop_reason=%s) — retrying once (budget=%d)",
+                    summary_response.stop_reason,
+                    retry_budget,
+                )
+                try:
+                    retry_response = await self._llm.summarize(
+                        system=_SUMMARY_SYSTEM_PROMPT,
+                        messages=[{
+                            "role": "user",
+                            "content": (
+                                f"{user_content}\n\n"
+                                "Output the concise markdown state record directly starting with "
+                                "`## Goal` (no preamble or empty reply)."
+                            ),
+                        }],
+                        max_tokens=retry_budget,
+                    )
+                except Exception as retry_exc:
+                    logger.warning(
+                        "history summarization: retry failed (%s) — keeping first outcome",
+                        type(retry_exc).__name__,
+                    )
+                else:
+                    summary_response = retry_response
+                    output_budget_tokens = retry_budget
             # A truncated record is kept, not retried:
             # - hitting a cap 4x the requested length means the model ignored the
             #   length instruction, and more room only buys more of the same
@@ -4026,15 +4486,15 @@ class ChatSession:
                 )
             # An empty 200 reaches here: `raise_on_empty_response` returns early
             # on any truthy stop_reason, so a cut-off-before-any-text generation
-            # is a "success" carrying no record. Whitespace-only counts as empty,
-            # same as every other content check in this file.
-            if not (summary_response.content or "").strip():
+            # is a "success" carrying no record. A reply with no record heading
+            # counts as empty too (see `_SUMMARY_SECTION`).
+            if not _SUMMARY_SECTION.search(summary_response.content or ""):
                 if not last_resort:
                     # Proactive: nothing is broken yet, so decline rather than
                     # replace real turns with a fact-free line that can never
                     # self-heal (ENG-1274).
                     logger.warning(
-                        "history summarization: empty record (stop_reason=%s) — "
+                        "history summarization: no state record (stop_reason=%s), "
                         "keeping %d turns intact",
                         summary_response.stop_reason,
                         len(old_turns),
@@ -4044,7 +4504,7 @@ class ChatSession:
                 # behind a factual marker keeps the newest ~40%; declining sends
                 # the retry into `hard_truncate_history`, which keeps 4 messages.
                 logger.warning(
-                    "history summarization: empty record (stop_reason=%s) — "
+                    "history summarization: no state record (stop_reason=%s), "
                     "folding %d turns behind a marker to survive the overflow",
                     summary_response.stop_reason,
                     len(old_turns),
@@ -4088,7 +4548,8 @@ class ChatSession:
             "Compacted record of earlier conversation, for REFERENCE ONLY — not a new "
             "request. The most recent user message takes priority; if the user changed "
             "direction, narrowed scope, or cancelled something, follow that and do NOT "
-            "resume superseded work described below.\n\n"
+            "resume superseded work described below. Do not repeat approaches already "
+            "recorded under Completed, Blocked, or Failed / Ruled Out; work on what is under Remaining.\n\n"
             f"{summary}"
         )
         summary_msg = {"role": "user", "content": summary_body}
@@ -4547,6 +5008,7 @@ class ChatSession:
         self._compact_scratchpads()
         if compacted:
             self._compacted_this_turn = True
+            self._last_compaction_round = self._turn_tool_rounds
         try:
             return await self._llm.plan(messages=factory_validated(), **kwargs)
         except ContextOverflowError:
@@ -4554,6 +5016,19 @@ class ChatSession:
 
         self.hard_truncate_history()
         return await self._llm.plan(messages=factory_validated(), **kwargs)
+
+    def _turn_has_datasources(self) -> bool | None:
+        """Whether this turn has data sources, for the router's trace header.
+
+        The vault's answer, raised to True by the host's own (a cloud turn's
+        database and custom API connections never enter a vault). None when
+        neither side knows.
+        """
+        has = _vault_has_connections(self._data_vault)
+        hint = self._has_datasources_hint
+        if hint:
+            return True
+        return hint if has is None else has
 
     def _emit_turn_cost(
         self,
@@ -4601,6 +5076,7 @@ class ChatSession:
             self._turn_cost = None
             try:
                 self._llm.usage_listener = None
+                self._llm.served_listener = None
             except Exception:
                 pass
 
@@ -5342,7 +5818,8 @@ class ChatSession:
         """Whether a "choice" question can reach a person this turn: the same
         test `elicit` applies before publishing one. Inferred from what the
         host injects, so a host whose turn has no one to answer must not
-        inject an elicitor."""
+        inject an elicitor that lists "choice". An approvals-only elicitor
+        (APPROVAL_KIND) reads False here."""
         return (
             self.emitter is not None
             and self.elicitor is not None
@@ -5499,15 +5976,9 @@ class ChatSession:
         # own role: it runs on Jev, not on any of the session's model slots.
         with call_role(JEV_CALL_ROLE):
             headers = provider.trace_headers()
-        # Kept out of the conversation's session: the console marks a conversation
-        # failed when any call in it fails, and a refused check is one the turn
-        # recovers from. The conversation rides in the metadata instead, so the
-        # check can still be joined to it.
-        conversation_id = headers.pop("Langfuse-Session-Id", None)
-        if conversation_id and "Langfuse-Metadata" in headers:
-            metadata = json.loads(headers["Langfuse-Metadata"])
-            metadata["conversation_id"] = conversation_id
-            headers["Langfuse-Metadata"] = json.dumps(metadata)
+        # Kept out of the conversation's session, so a refused check does not
+        # mark the conversation failed.
+        headers = _jev.detach_conversation(headers)
         if self._jev_http is None:
             # Same TLS setting as the provider, e.g. behind an intercepting proxy.
             self._jev_http = httpx.AsyncClient(timeout=self._jev_timeout_s, verify=info.ssl_verify is not False)
@@ -5538,7 +6009,7 @@ class ChatSession:
         return result
 
     def _jev_decides(self, result: "_jev.JevVerdict | None") -> bool:
-        """Jev settles only a confident COMPLETE or WAITING; the rest needs the LLM's reason."""
+        """Jev settles only a confident COMPLETE or WAITING; refusal labels are not calibrated."""
         return (
             result is not None
             and not result.error
@@ -5633,7 +6104,7 @@ class ChatSession:
             filtered = False
             # After an answer, this call's filter result is about the diagnosis, not
             # the turn's reply, so it doesn't mark the turn. With no answer, the
-            # diagnosis is the reply, and a filtered one marks the turn as before.
+            # diagnosis is the reply, and a filtered one marks the turn.
             stream = self.plan_stream_with_recovery(system=system, book_filter=not answered)
             try:
                 async for event in stream:
@@ -5660,17 +6131,16 @@ class ChatSession:
             except Exception as exc:
                 # The errors the turn handler re-raises for the host's cards still
                 # end the turn: the person has to act on each one.
-                if not answered or _is_provider_auth_error(exc) or isinstance(
-                    exc, (TokenLimitExceeded, ModelUnavailableError, EndpointConfigurationError)
-                ):
+                if not answered or _is_provider_auth_error(exc) or isinstance(exc, _HOST_ACTION_ERRORS):
                     raise
                 # Raised on, the turn handler would run the agent again on a history
                 # that ends on this note, and that call's text streams live after the
                 # answer. The held text never streamed, so dropping it ends the turn
                 # on the answer.
                 log.warning(
-                    "hand-back diagnosis call failed after an answer; dropped, "
-                    "the turn ends on the answer"
+                    "%s diagnosis call failed after an answer — dropped, the turn ends "
+                    "on the answer: error=%s",
+                    label, _safe_error_detail(exc),
                 )
                 self._drop_handback_note()
                 return
@@ -5788,6 +6258,7 @@ class ChatSession:
         self._compact_scratchpads()
         if compacted:
             self._compacted_this_turn = True
+            self._last_compaction_round = self._turn_tool_rounds
             yield StreamContextCompacted(
                 message="Context was getting long — older history has been summarized."
             )
@@ -6232,7 +6703,7 @@ class ChatSession:
                 if kind == "result" and payload.reason in UNANSWERED_QUESTION_REASONS:
                     # Latch before cleanup or result bookkeeping can raise and
                     # send the outer turn into automatic recovery.
-                    self._unanswered_question = unanswered_question_line(tc.input, payload.reason)
+                    self._unanswered_question = unanswered_question_line(payload.question, payload.reason)
                 yield item
         finally:
             # Same-task close, so the inner `finally` cancels the dispatch on
@@ -6378,6 +6849,9 @@ class ChatSession:
         self._start_turn_segments()
         self._user_input_rounds = 0
         self._reset_user_inputs()
+        # A style-cards pick with "don't ask again" is remembered in code,
+        # before the model sees it (ENG-5738).
+        await remember_choice(self, user_input)
         with self._user_input_lock:
             self._user_input_turn_running = True
         if self.on_user_input_ready is not None:
@@ -6439,6 +6913,10 @@ class ChatSession:
             user_input if isinstance(user_input, str)
             else "\n".join(block.get("text", "") for block in user_input if block.get("type") == "text")
         )
+        # The user's own words this turn, recorded as the turn starts: the
+        # computer tool's link check compares links against them. Never read
+        # back from history, where notices and summaries also sit.
+        self._turn_user_text = self._artifact_geography_request
         # Stamp the inbound user turn here, not in _append_history: tool_result
         # and synthetic user-role messages also flow through append and must
         # NOT be stamped.
@@ -6468,7 +6946,11 @@ class ChatSession:
         assistant_text_parts: list[str] = []
         _max_auto_retries = 2
         _retry_count = 0
+        # Drops in a row, reset by each completed model call, so isolated
+        # drops across a long turn do not add up to a failure. The turn-wide
+        # count still caps a connection that keeps dropping.
         _drop_retries = 0
+        _turn_drops = 0
         # The one resend this turn allows after the model refused a request
         # over a render-check screenshot (see the handler below), and whether
         # it still waits for a request that goes through without them. The
@@ -6485,6 +6967,10 @@ class ChatSession:
         self._spend_ceiling_continued_tokens = 0
         self._round_cap_continued_rounds = 0
         self._turn_tool_rounds = 0
+        self._repeated_calls = RepeatedCalls()
+        self._compacted_this_turn = False
+        self._compaction_failures_this_turn = 0
+        self._last_compaction_round = None
         self._turn_continuations = 0
         self._time_limit_continued_s = 0
         self._time_limit_resumed = False
@@ -6495,11 +6981,16 @@ class ChatSession:
         # ENG-673: a mid-stream provider failure that had NO prior retry (an
         # overload smuggled into an HTTP-200 stream) gets budget-bounded
         # backoff-and-retry — separate from the instant, count-bounded recovery
-        # used for genuine errors. The clock starts on the first such error and
-        # is measured across the turn. Request-time transients (real 5xx/429,
-        # connection errors) carry session_backoff=False and skip this path.
-        _transient_deadline: float | None = None
+        # used for genuine errors. Accounted as TIME SLEPT (mirroring
+        # `_rate_limit_slept`) rather than a wall-clock deadline so long tool
+        # rounds or slow reasoning streams do not eat the retry budget, and
+        # reset on forward progress (`StreamComplete`) under a turn-wide cap.
+        # Request-time transients (real 5xx/429, connection errors) carry
+        # session_backoff=False and skip this path.
+        _transient_slept = 0.0
+        _transient_total_slept = 0.0
         _transient_attempt = 0
+        _max_turn_transient_slept = max(180.0, self._transient_budget_s)
         # ENG-1537: velocity rate-limits are budgeted separately from incidents
         # (see _rate_limit_budget_s) so neither starves the other in one turn.
         # Accounted as TIME SLEPT, not a wall-clock deadline: the cohort this
@@ -6532,6 +7023,7 @@ class ChatSession:
             surface=self._surface,
             tags=tuple(trace_tags or ()),
             metadata=trace_metadata or None,
+            has_datasources=self._turn_has_datasources(),
         )
         _trace_token = set_trace_context(_turn_trace)
 
@@ -6549,6 +7041,7 @@ class ChatSession:
         )
         _turn_cost_books = self._turn_cost
         self._llm.usage_listener = self._turn_cost.add
+        self._llm.served_listener = self._turn_cost.record_served
         # The turn's open model calls, armed at the same narrow waist. Every
         # call this turn issues registers here, and the first one that runs
         # out its idle deadline latches so later calls fail at once.
@@ -6576,6 +7069,10 @@ class ChatSession:
             while True:
                 try:
                     async for event in self._stream_and_handle_tools(user_msg_str):
+                        if isinstance(event, StreamComplete):
+                            _drop_retries = 0
+                            _transient_slept = 0.0
+                            _transient_attempt = 0
                         # The first model call after the drop sends the
                         # history without the dropped images; its completion
                         # shows they caused the refusal. Before the generator
@@ -6608,15 +7105,12 @@ class ChatSession:
                         _replacement_pending = False
                         break
 
-                    # Token/billing limits, model-gate 403s, and endpoint/model
+                    # Token/billing limits, model-gate and view-only-workspace 403s, and endpoint/model
                     # 404s (ENG-1139) are deterministic — the auto-retry below
                     # would just re-send the same doomed request (and burn its
                     # budget) before failing anyway. Don't retry; let the chat
                     # loop / server map them to their cards.
-                    if isinstance(
-                        _agent_exc,
-                        (TokenLimitExceeded, ModelUnavailableError, EndpointConfigurationError),
-                    ):
+                    if isinstance(_agent_exc, _HOST_ACTION_ERRORS):
                         raise
 
                     # LLMClient propagates a typed provider-auth 401 after a
@@ -6634,18 +7128,19 @@ class ChatSession:
                     # note, as for any provider blip.
                     if is_stream_drop(_agent_exc):
                         self._seal_dangling_tool_uses("interrupted by a transient provider error")
-                        if _drop_retries < _max_auto_retries:
+                        if _drop_retries < _max_auto_retries and _turn_drops < _MAX_TURN_DROPS:
                             delay = self._transient_backoff_delay(_drop_retries)
                             _drop_retries += 1
+                            _turn_drops += 1
                             if await self._backoff_sleep(delay):
                                 break
                             continue
                         _stamp_retry_terminal(
                             self._turn_cost, _agent_exc, "request_attempt_limit"
                         )
-                        raise self._attempt_limit_error(
-                            _agent_exc, _drop_retries + 1
-                        ) from _agent_exc
+                        # At the turn cap the in-a-row count may have just reset; report the turn's total.
+                        attempts = _drop_retries + 1 if _turn_drops < _MAX_TURN_DROPS else _turn_drops + 1
+                        raise self._attempt_limit_error(_agent_exc, attempts) from _agent_exc
 
                     # ENG-673: a mid-stream transient failure that had NO prior
                     # retry (overload smuggled into a 200, or a truncated stream).
@@ -6661,18 +7156,20 @@ class ChatSession:
                     # already retried them, so they fall through to the fast
                     # count-based path below with their honest typed message.
                     if isinstance(_agent_exc, TransientProviderError) and _agent_exc.session_backoff:
-                        now = asyncio.get_running_loop().time()
                         # ENG-1537: a velocity rate-limit runs on its own budget
-                        # and its own longer Retry-After cap. Everything else
-                        # keeps the ENG-673 incident budget unchanged.
+                        # and its own longer Retry-After cap. Incident retries
+                        # keep the 30s per-incident budget and 30s clamp, but
+                        # account time slept (like rate-limits) under a 180s
+                        # turn-wide cap so healthy tool rounds do not burn it.
                         _rate_limited = _agent_exc.code == "rate_limited"
                         if _rate_limited:
                             remaining_budget = self._rate_limit_budget_s - _rate_limit_slept
                             max_delay = self._rate_limit_max_delay_s
                         else:
-                            if _transient_deadline is None:
-                                _transient_deadline = now + self._transient_budget_s
-                            remaining_budget = _transient_deadline - now
+                            remaining_budget = min(
+                                self._transient_budget_s - _transient_slept,
+                                _max_turn_transient_slept - _transient_total_slept,
+                            )
                             max_delay = 30.0
                         self._seal_dangling_tool_uses("interrupted by a transient provider error")
                         # A hint longer than we are willing to sleep: card NOW
@@ -6707,10 +7204,11 @@ class ChatSession:
                             )
                             if _rate_limited:
                                 _rate_limit_attempt += 1
+                                _rate_limit_slept += delay
                             else:
                                 _transient_attempt += 1
-                            if _rate_limited:
-                                _rate_limit_slept += delay
+                                _transient_slept += delay
+                                _transient_total_slept += delay
                             # Tell the user WHY the turn is quiet. A silent
                             # 90s pause is indistinguishable from a hang, and
                             # that is how a correct wait gets reported as a
@@ -7173,6 +7671,9 @@ class ChatSession:
                 _BACKGROUND_MARKERS.add(marker)
                 marker.add_done_callback(_BACKGROUND_MARKERS.discard)
 
+        # The models that answered, so a host can name the one behind a router (ENG-5543).
+        if _turn_cost_books.served_calls and _turn_cost_books.ended_by not in ("cancelled", "error"):
+            yield StreamServedModels(calls=tuple(_turn_cost_books.served_calls))
         # The books are closed, so ended_by is final. A clean exit can still book
         # "cancelled" (the CLI's cancel flag); that is a Stop, not a hand-back.
         if _turn_cost_books.ended_by not in ("completed", "cancelled", "error"):
@@ -7361,6 +7862,36 @@ class ChatSession:
             yield StreamTextDelta(text=_TRUNCATION_FAILURE_NOTICE)
         yield retry
 
+    async def _compact_proactively(self, usage: Usage) -> AsyncIterator[StreamEvent]:
+        """Compact history when the last call's prompt was large.
+
+        Stops for the turn after `_MAX_COMPACTION_FAILURES` failures. After any
+        attempt, waits `_COMPACTION_COOLDOWN_ROUNDS` tool rounds before the next one.
+        """
+        if self._compaction_failures_this_turn >= _MAX_COMPACTION_FAILURES:
+            return
+        if (
+            self._last_compaction_round is not None
+            and self._turn_tool_rounds - self._last_compaction_round < _COMPACTION_COOLDOWN_ROUNDS
+        ):
+            return
+        cap = self._context_compaction_max_tokens
+        if not (
+            usage.context_pressure > self._context_pressure_threshold
+            or (cap > 0 and usage.context_tokens >= cap)
+        ):
+            return
+        compacted = await self._summarize_history()
+        self._compact_scratchpads()
+        self._last_compaction_round = self._turn_tool_rounds
+        if compacted:
+            self._compacted_this_turn = True
+            yield StreamContextCompacted(
+                message="Context was getting long — older history has been summarized."
+            )
+        elif compacted is False:
+            self._compaction_failures_this_turn += 1
+
     async def _stream_and_handle_tools(
         self, user_message: str = ""
     ) -> AsyncIterator[StreamEvent]:
@@ -7368,8 +7899,6 @@ class ChatSession:
         await self._settle_image_offer()
         tools = self._build_tools()
         system = await self._build_system_prompt(user_message)
-        self._compacted_this_turn = False
-        self._compaction_failed_this_turn = False
 
         response: StreamComplete | None = None
 
@@ -7396,22 +7925,8 @@ class ChatSession:
                 return
             llm_response = response.response
 
-        # Proactive compaction — at most once per turn, and not re-attempted
-        # after a failure (see `_compaction_failed_this_turn`).
-        if (
-            not self._compacted_this_turn
-            and not self._compaction_failed_this_turn
-            and llm_response.usage.context_pressure > self._context_pressure_threshold
-        ):
-            compacted = await self._summarize_history()
-            self._compact_scratchpads()
-            if compacted:
-                self._compacted_this_turn = True
-                yield StreamContextCompacted(
-                    message="Context was getting long — older history has been summarized."
-                )
-            else:
-                self._compaction_failed_this_turn = True
+        async for event in self._compact_proactively(llm_response.usage):
+            yield event
 
         # Tool-call loop with circuit breaker, wrapped in a completion
         # verification outer loop that can restart the tool loop if the
@@ -7435,6 +7950,8 @@ class ChatSession:
         # Rounds carried into the next verification-loop pass by a round taken
         # for added user text, so the verifier gate still sees them.
         _carried_rounds = 0
+        _carried_substantive_rounds = 0
+        _carried_made_page = False
 
         while True:  # Completion verification loop
             # Per-iteration, NOT per-turn: the flag means "the reply currently in
@@ -7449,6 +7966,11 @@ class ChatSession:
             # taken for added user text continues the same attempt.
             attempt_rounds = _carried_rounds
             _carried_rounds = 0
+            attempt_substantive_rounds = _carried_substantive_rounds
+            _carried_substantive_rounds = 0
+            attempt_made_page = _carried_made_page
+            _carried_made_page = False
+            attempt_had_error = False
             error_streak: dict[str, int] = {}
             resilience_nudged: set[str] = set()
             idle_scratchpad_rounds = 0
@@ -7459,6 +7981,8 @@ class ChatSession:
                 _time_limit_refused_calls = False
                 self._turn_tool_rounds += 1
                 attempt_rounds += 1
+                if any(tc.name != "recall_skill" for tc in llm_response.tool_calls):
+                    attempt_substantive_rounds += 1
                 # The configured cap plus whatever "Keep going" answers have
                 # added this turn. There is no silent extension: the user's
                 # step limit is the step limit.
@@ -7641,6 +8165,7 @@ class ChatSession:
                 import time as _time
 
                 tool_results: list[dict] = []
+                repeated_tools: set[str] = set()
                 for tc in llm_response.tool_calls:
                     # Nothing runs after a question nobody answered, whatever the
                     # model sent with it. Refuse before inspecting its arguments.
@@ -7848,7 +8373,8 @@ class ChatSession:
                                         # prepare's card does above.
                                         lint = None
                                         agen = self._run_draining(check_cell_artifacts(
-                                            self, store=artifact_store, before=before_artifacts
+                                            self, store=artifact_store, before=before_artifacts,
+                                            cell_error=(cell.error or ""),
                                         ))
                                         try:
                                             async for _kind, _payload in agen:
@@ -7860,7 +8386,8 @@ class ChatSession:
                                             await agen.aclose()
                                     else:
                                         lint = await check_cell_artifacts(
-                                            self, store=artifact_store, before=before_artifacts
+                                            self, store=artifact_store, before=before_artifacts,
+                                            cell_error=(cell.error or ""),
                                         )
                                     result_text = cell_content_with_lint(
                                         result_text, lint,
@@ -8126,6 +8653,19 @@ class ChatSession:
                         not_run=tool_reason in CELL_NOT_RUN_REASONS,
                     ))
 
+                    if tc.name in ("generate_artifact", "edit_artifact"):
+                        attempt_made_page = True
+                        if not _is_verified_artifact_result(tc.name, result_text, tool_ok):
+                            attempt_had_error = True
+                    elif tool_ok is False or bool(_tool_error_type):
+                        attempt_had_error = True
+                    elif tool_ok is None and isinstance(result_text, str) and (
+                        f"Tool '{tc.name}' failed:" in result_text
+                        or result_text.startswith("Error:")
+                        or "ERROR:" in result_text[:200].upper()
+                    ):
+                        attempt_had_error = True
+
                     if isinstance(result_text, list):
                         # Multimodal tool result — scrub credentials from text
                         # blocks (image payloads carry no secrets). A list
@@ -8183,10 +8723,24 @@ class ChatSession:
                             tool=tc.name,
                         )
                     self._record_root_cause(tool_ok, tool_reason, result_text)
+                    # A cell the user declined never ran, so asking again is not a loop.
+                    repeats = (
+                        0 if tool_reason in CELL_NOT_RUN_REASONS
+                        else self._repeated_calls.record(tc.name, tc.input, result_text)
+                    )
                     result_text = self._apply_error_tracking(
                         result_text, tc.name, error_streak, resilience_nudged,
-                        ok=tool_ok,
+                        ok=tool_ok, reason=tool_reason,
                     )
+                    if repeats >= REPEATS_BEFORE_NOTICE:
+                        withhold = repeats >= REPEATS_BEFORE_WITHHOLD
+                        result_text += repeat_notice(tc.name, repeats, withhold)
+                        if withhold:
+                            repeated_tools.add(tc.name)
+                            logger.info(
+                                "identical-call loop: '%s' %d times, withholding it for the next round",
+                                tc.name, repeats,
+                            )
                     # ACC: tool_result emit. Prefer the handler's own verdict
                     # (ENG-1276); heuristic text-detection only for handlers
                     # that haven't declared one — the conventional
@@ -8270,6 +8824,8 @@ class ChatSession:
                 tools = self._build_tools()
                 if withhold_scratchpad:
                     tools = without_scratchpad(tools)
+                if repeated_tools:
+                    tools = without_tools(tools, repeated_tools)
 
                 # Signal that tools are done and LLM is now reasoning
                 _reasoning_t0 = _time.monotonic()
@@ -8319,23 +8875,8 @@ class ChatSession:
                         return
                     llm_response = response.response
 
-                # Proactive compaction during tool loop — at most once per
-                # turn, and not re-attempted after a failure.
-                if (
-                    not self._compacted_this_turn
-                    and not self._compaction_failed_this_turn
-                    and llm_response.usage.context_pressure
-                    > self._context_pressure_threshold
-                ):
-                    compacted = await self._summarize_history()
-                    self._compact_scratchpads()
-                    if compacted:
-                        self._compacted_this_turn = True
-                        yield StreamContextCompacted(
-                            message="Context was getting long — older history has been summarized."
-                        )
-                    else:
-                        self._compaction_failed_this_turn = True
+                async for event in self._compact_proactively(llm_response.usage):
+                    yield event
 
             # A cell that crosses the limit mid-round leaves the round's other
             # calls not run, and the model may answer that in text, which ends
@@ -8390,6 +8931,8 @@ class ChatSession:
                     message="Continuing past the time limit...",
                 )
                 response = None
+                # Rebuilt so a tool withheld for the last round is back.
+                tools = self._build_tools()
                 async for event in self.plan_stream_with_recovery(
                     system=system, tools=tools
                 ):
@@ -8441,6 +8984,8 @@ class ChatSession:
                         message="Taking your added message into account...",
                     )
                     response = None
+                    # Rebuilt so a tool withheld for the last round is back.
+                    tools = self._build_tools()
                     async for event in self.plan_stream_with_recovery(
                         system=system, tools=tools
                     ):
@@ -8451,14 +8996,22 @@ class ChatSession:
                         return
                     llm_response = response.response
                     _carried_rounds = attempt_rounds
+                    _carried_substantive_rounds = attempt_substantive_rounds
+                    _carried_made_page = attempt_made_page
                     continue
 
             # --- Completion verification ---
             # Skip when too few tool rounds were used (pure Q&A and, at the
             # default of 2, single-round turns), when we hit the max-rounds
             # hard stop, or after an unanswered question.
+            # An unattended task may ask for confirmation before using any
+            # tools. Check that reply for questions and refusals without starting more work.
+            short_reply = attempt_rounds < self._verify_min_tool_rounds
             if (
-                attempt_rounds < self._verify_min_tool_rounds
+                (short_reply and (
+                    not self._scheduled_run or self._verifier_latch.latched
+                    or self._turn_continuations >= self._max_continuations
+                ))
                 or _max_rounds_hit
                 or _spend_ceiling_hit
                 or _time_limit_hit
@@ -8584,6 +9137,35 @@ class ChatSession:
                 )
                 self._verifier_latch.skips = 0
 
+            # Deterministic fast-path for unambiguous completed turns (never runs
+            # on latch re-probes, continuation attempts, or any turn with tool
+            # errors or error/refusal/uncertainty wording in the reply).
+            _clean_reply = _is_clean_reply_for_fast_complete(reply)
+            if not self._verifier_latch.latched and self._turn_continuations == 0 and not attempt_had_error and _clean_reply:
+                # A page passing its browser check says nothing about the rest of the request.
+                single_action_round = (
+                    self._verify_min_tool_rounds >= 2
+                    and attempt_substantive_rounds < self._verify_min_tool_rounds
+                    and not attempt_made_page
+                )
+                if single_action_round and self._scheduled_run:
+                    # Even a clean unattended reply can ask for input or decline
+                    # a request. Check for both without forcing continuation.
+                    short_reply = True
+                elif single_action_round:
+                    logger.info(
+                        "completion-verifier fast-path=COMPLETE reason=single_action_round "
+                        "continuation=%d/%d tool_rounds=%d",
+                        self._turn_continuations,
+                        self._max_continuations,
+                        self._turn_tool_rounds,
+                    )
+                    if self._turn_cost is not None:
+                        # Not verified: without the flag this turn books like a verified pass.
+                        self._turn_cost.verification_skipped = True
+                        self._turn_cost.verifier_failure = "fast_path_single_action_round"
+                    break
+
             # Ask the cheap coding model to self-assess completion over a compact,
             # text-rendered view of the recent conversation (ENG-716). The
             # assistant's latest reply is already in history (appended above).
@@ -8612,12 +9194,13 @@ class ChatSession:
             verdict_budgets = () if jev_decided else _verifier_token_budgets(self._llm)
             for attempt, budget in enumerate(verdict_budgets):
                 try:
-                    verdict = await self._llm.generate_object_code(
-                        _VerifierVerdict,
-                        system=verifier_system,
-                        messages=verify_messages,
-                        max_tokens=budget,
-                    )
+                    with call_subpipeline("completion_verifier"):
+                        verdict = await self._llm.generate_object_code(
+                            _VerifierVerdict,
+                            system=verifier_system,
+                            messages=verify_messages,
+                            max_tokens=budget,
+                        )
                     break
                 except StructuredOutputError as exc:
                     # A truncated verdict is a budget problem, not a verdict: the
@@ -8717,6 +9300,24 @@ class ChatSession:
                 llm_status = verdict.status if verdict is not None and not jev_decided else None
                 self._record_jev(jev_result, jev_decided, llm_status)
 
+            if verdict is None and self._turn_cost is not None:
+                # Every no-verdict exit below — short reply, denied latch, hard
+                # latch, failed re-probe, honest handback — books the SAME two
+                # facts, so stamp them once here rather than at each site
+                # (ENG-1858). Class + exception type only; the exception
+                # message can quote conversation content and never leaves
+                # the process.
+                self._turn_cost.verifier_failure = verdict_failure or "hard"
+                self._turn_cost.verifier_error_type = _verifier_error_type(
+                    verdict_exc
+                )
+
+            if short_reply and (verdict is None or verdict.status not in ("WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL")):
+                # Unverified turn — see the latched-skip stamp above.
+                if verdict is None and self._turn_cost is not None:
+                    self._turn_cost.verification_skipped = True
+                break
+
             if verdict is not None:
                 # A working LLM verdict clears the latch: whatever was failing
                 # (transient provider error, a model the user has since changed)
@@ -8729,17 +9330,6 @@ class ChatSession:
                 status = verdict.status
                 reason = verdict.reason.strip()
             else:
-                # Every no-verdict exit below — denied latch, hard latch,
-                # failed re-probe, honest handback — books the SAME two
-                # facts, so stamp them once here rather than at each site
-                # (ENG-1858). Class + exception type only; the exception
-                # message can quote conversation content and never leaves
-                # the process.
-                if self._turn_cost is not None:
-                    self._turn_cost.verifier_failure = verdict_failure or "hard"
-                    self._turn_cost.verifier_error_type = _verifier_error_type(
-                        verdict_exc
-                    )
                 if verdict_failure == "timeout":
                     # A silent provider says nothing about whether this model
                     # can produce a verdict, so the verifier latch is left
@@ -8915,11 +9505,16 @@ class ChatSession:
                 status, self._turn_continuations, self._max_continuations, self._turn_tool_rounds,
             )
 
-            if status in ("COMPLETE", "WAITING"):
-                # COMPLETE = the request is done. WAITING = the assistant asked the
-                # user something it genuinely needs, or gave a reasoned refusal —
-                # a valid stop, NOT unfinished work. In both cases the turn's final
-                # message already stands in history; do not force a continuation.
+            if status in ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL"):
+                # These are valid stops. Only an unanswered request for
+                # input can be resolved by replying to a scheduled run.
+                if self._scheduled_run and self._turn_cost is not None:
+                    if status == "WAITING":
+                        self._turn_cost.ended_by = "question_unanswered"
+                    elif status == "FULL_REFUSAL":
+                        self._turn_cost.ended_by = "task_refused"
+                    elif status == "PARTIAL_REFUSAL":
+                        self._turn_cost.ended_by = "partial_refusal"
                 break
             if status == "STUCK":
                 # Stuck — inject diagnosis request and let the LLM explain.
@@ -9091,22 +9686,156 @@ class ChatSession:
         if self._background_memory_active:
             self._maybe_consolidate_scratchpads()
 
+    @staticmethod
+    def _cell_fingerprint(cell) -> str:
+        raw = "\x1f".join(
+            str(getattr(cell, attr, "") or "")[:400]
+            for attr in ("description", "code", "stdout", "stderr", "error")
+        )
+        return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:12]
+
+    def _load_consolidated_hashes(self) -> dict[str, list[str]]:
+        cache = getattr(self, "_consolidated_cell_hashes", None)
+        if isinstance(cache, dict):
+            return cache
+        hashes: dict[str, list[str]] = {}
+        read_fn = getattr(self._scratchpads, "read_conversation_text", None)
+        if callable(read_fn):
+            try:
+                raw = read_fn("_consolidated_cell_hashes.json")
+                if isinstance(raw, str) and raw.strip():
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            if isinstance(k, str) and isinstance(v, list):
+                                hashes[k] = [str(x) for x in v[-200:]]
+            except Exception:
+                pass
+        self._consolidated_cell_hashes = hashes
+        return hashes
+
+    def _save_consolidated_hashes(self, hashes: dict[str, list[str]]) -> None:
+        self._consolidated_cell_hashes = hashes
+        write_fn = getattr(self._scratchpads, "write_conversation_text", None)
+        if callable(write_fn):
+            try:
+                write_fn("_consolidated_cell_hashes.json", json.dumps(hashes))
+            except Exception:
+                pass
+
+    def _load_consolidated_watermarks(self) -> dict[str, int]:
+        """Return `{pad_name: cell_count}` already consolidated by this session."""
+        cache = getattr(self, "_consolidated_cell_counts", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._consolidated_cell_counts = cache
+        return cache
+
+    def _save_consolidated_watermarks(self, watermarks: dict[str, int]) -> None:
+        self._consolidated_cell_counts = watermarks
+
     def _maybe_consolidate_scratchpads(self) -> None:
-        """Check if any scratchpad sessions warrant consolidation and fire it off."""
+        """Check if any scratchpad sessions have NEW unconsolidated cells worth replaying."""
         from anton.core.memory.consolidator import Consolidator
 
         consolidator = Consolidator()
-        for pad in self._scratchpads.pads.values():
+        watermarks = self._load_consolidated_watermarks()
+        persisted = self._load_consolidated_hashes()
+        updated = False
+        hashes_updated = False
+        for pad_name, pad in self._scratchpads.pads.items():
             cells = list(pad.cells)
-            if consolidator.should_replay(cells):
-                asyncio.create_task(self._consolidate(cells))
+            watermark = watermarks.get(pad_name, 0)
+            if watermark > len(cells):
+                watermark = 0
+                watermarks[pad_name] = 0
+                updated = True
+            seen_hashes = set(persisted.get(pad_name, []))
+            candidate_cells = cells[watermark:]
+            new_cells = [c for c in candidate_cells if self._cell_fingerprint(c) not in seen_hashes]
+            if not new_cells:
+                if watermark < len(cells):
+                    watermarks[pad_name] = len(cells)
+                    updated = True
+                continue
+            if consolidator.should_replay(new_cells):
+                new_fps = [self._cell_fingerprint(c) for c in new_cells]
+                watermarks[pad_name] = len(cells)
+                persisted[pad_name] = (persisted.get(pad_name, []) + new_fps)[-200:]
+                updated = True
+                hashes_updated = True
+                # Consolidator already replays these exact cells (including errors
+                # and code), so drop duplicates from the cerebellum's per-turn
+                # buffer to avoid firing two overlapping router calls on the same
+                # errored cells. Single-cell errors still flow through cerebellum.
+                cb = getattr(self, "_cerebellum", None)
+                if isinstance(cb, Cerebellum) and cb.buffered_count:
+                    fps_set = set(new_fps)
+                    cb._buffered = [
+                        c for c in cb._buffered
+                        if self._cell_fingerprint(c) not in fps_set
+                    ]
+                asyncio.create_task(
+                    self._consolidate(
+                        new_cells,
+                        pad_name=pad_name,
+                        advanced_to=len(cells),
+                        previous=watermark,
+                        cell_hashes=new_fps,
+                    )
+                )
+        if updated:
+            self._save_consolidated_watermarks(watermarks)
+        if hashes_updated:
+            self._save_consolidated_hashes(persisted)
 
-    async def _consolidate(self, cells: list) -> None:
-        """Run offline consolidation on a completed scratchpad session."""
+    def _rewind_consolidated_watermark(
+        self,
+        pad_name: str,
+        advanced_to: int,
+        previous: int,
+        cell_hashes: list[str] | None = None,
+    ) -> None:
+        """Make a pad's cells eligible for consolidation again after a failed attempt."""
+        watermarks = self._load_consolidated_watermarks()
+        if watermarks.get(pad_name) == advanced_to:
+            watermarks[pad_name] = previous
+            self._save_consolidated_watermarks(watermarks)
+        if cell_hashes:
+            persisted = self._load_consolidated_hashes()
+            existing = persisted.get(pad_name)
+            if existing:
+                drop = set(cell_hashes)
+                persisted[pad_name] = [h for h in existing if h not in drop]
+                self._save_consolidated_hashes(persisted)
+
+    async def _consolidate(
+        self,
+        cells: list,
+        *,
+        pad_name: str | None = None,
+        advanced_to: int = 0,
+        previous: int = 0,
+        cell_hashes: list[str] | None = None,
+    ) -> None:
+        """Run offline consolidation on a completed scratchpad session.
+
+        `pad_name`, `advanced_to` and `previous` describe the watermark move
+        made when this was scheduled; a failed or cancelled attempt puts it
+        back so the cells are retried on a later turn.
+        """
         from anton.core.memory.consolidator import Consolidator
 
         consolidator = Consolidator()
-        engrams = await consolidator.replay_and_extract(cells, self._llm)
+        try:
+            engrams = await consolidator.replay_and_extract(cells, self._llm)
+        except BaseException:
+            if pad_name is not None:
+                self._rewind_consolidated_watermark(pad_name, advanced_to, previous, cell_hashes=cell_hashes)
+            raise
+        if consolidator.last_replay_failed and pad_name is not None:
+            self._rewind_consolidated_watermark(pad_name, advanced_to, previous, cell_hashes=cell_hashes)
+            return
         if not engrams or self._cortex is None:
             return
 

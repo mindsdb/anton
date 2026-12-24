@@ -26,6 +26,7 @@ from anton.core.llm.provider import close_live_providers, install_asyncgen_noise
 
 from anton.utils.prompt import prompt_or_cancel
 from anton.core.llm.openai import build_chat_completion_kwargs, _is_azure_endpoint
+from anton.core.llm.endpoints import ENDPOINT_LOCAL, classify_base_url
 
 from anton.chat import ChatSession
 from anton.chat_session import get_runtime_factory
@@ -67,13 +68,14 @@ def _build_scratchpad_manager(
     llm_client = llm_client or LLMClient.from_settings(settings)
     coding_conn = llm_client.coding_provider.export_connection_info()
     return ScratchpadManager(
-        runtime_factory=get_runtime_factory(settings, cancel_ends_turn=False),
+        runtime_factory=get_runtime_factory(settings, cancel_ends_turn=False, inherit_server_env=True),
         coding_provider=coding_conn.provider,
         coding_model=llm_client.coding_model,
         coding_api_key=coding_conn.api_key or "",
         coding_base_url=coding_conn.base_url or "",
         coding_flavor=coding_conn.flavor,
         image_model=llm_client.image_model,
+        scratchpad_web_search_enabled=settings.scratchpad_web_search == "on",
         workspace_path=settings.workspace_path,
         # Without a vault the manager cannot derive a pad's DS_* and the pad
         # falls back to inheriting the whole process env.
@@ -281,9 +283,14 @@ _TERMS_SUMMARY = (
     "[bold]What you should know[/]\n\n"
     "  • Anton runs on your machine. Your code, files, and queries\n"
     "    stay local unless you explicitly ask Anton to send them.\n\n"
-    "  • Anton sends anonymous usage events (e.g. session started)\n"
-    "    to MindsDB to help us improve. No code or query content is\n"
-    "    included. Disable with [anton.cyan]ANTON_ANALYTICS_ENABLED=false[/].\n\n"
+    "  • Anton sends usage events with an installation ID. In Cowork,\n"
+    "    signed-in turns also carry your account and organization IDs,\n"
+    "    so MindsDB can tie them to your account. Events omit messages\n"
+    "    and file contents. Browser events omit page text and visited URLs.\n"
+    "    Anton sends datasource and model names as entered, including\n"
+    "    any address or file path used as a name. To opt out, export\n"
+    "    [anton.cyan]ANTON_ANALYTICS_ENABLED=false[/] in your shell before starting\n"
+    "    or restarting Anton.\n\n"
     "  • When Anton uses an LLM provider you configure (OpenAI,\n"
     "    Anthropic, Minds, etc.), the prompts you send go to that\n"
     "    provider and are governed by their own terms.\n\n"
@@ -1175,12 +1182,12 @@ def _setup_other_provider(settings, ws) -> None:
 def _validate_with_spinner(console, label: str, fn) -> None:
     """Run a validation function with a spinner, print result."""
     with Live(
-        Spinner("dots", text=f"  Validating {label}...", style="anton.cyan"),
+        Spinner("dots", text=f"  Validating {escape(label)}...", style="anton.cyan"),
         console=console,
         transient=True,
     ):
         fn()
-    console.print(f"  [anton.success]Validated[/] [anton.muted]{label}[/]")
+    console.print(f"  [anton.success]Validated[/] [anton.muted]{escape(label)}[/]")
 
 
 def _normalize_probe_text(text: str | None) -> str:
@@ -1407,6 +1414,25 @@ def _strip_to_azure_endpoint(raw_url: str) -> str:
     return f"{scheme}://{host}"
 
 
+def _endpoint_url_with_scheme(*, typed: str) -> str:
+    """Return the endpoint URL the user typed, with a scheme added when it has none.
+
+    A typed ``http://`` or ``https://`` (any case) is kept as typed. Without
+    one, a host that ``classify_base_url`` calls local gets ``http://``,
+    since local servers such as Ollama and LM Studio usually serve plain
+    HTTP. Every other host gets ``https://``, so the API key does not cross
+    the internet in clear text. A string whose host cannot be parsed also
+    gets ``https://``.
+    """
+    if typed.lower().startswith(("http://", "https://")):
+        return typed
+    # The "//" marks where the host starts. Without it, ``classify_base_url``
+    # reads a typed URL that holds "//" (``localhost:11434//v1``) as it
+    # stands and finds no host.
+    scheme = "http" if classify_base_url(f"//{typed}") == ENDPOINT_LOCAL else "https"
+    return f"{scheme}://{typed}"
+
+
 def _setup_custom_openai(settings, ws) -> None:
     """Set up a custom OpenAI-compatible endpoint (Ollama, vLLM, Together, Groq, LM Studio, Azure, etc.)."""
     console.print()
@@ -1416,12 +1442,15 @@ def _setup_custom_openai(settings, ws) -> None:
     console.print()
 
     while True:
-        base_url = _setup_prompt("Base URL (e.g. http://localhost:11434/v1)").strip()
-        if base_url:
+        typed_url = _setup_prompt("Base URL (e.g. http://localhost:11434/v1)").strip()
+        if typed_url:
             break
         console.print("  [anton.warning]Base URL is required.[/]")
-    if not base_url.startswith("http://") and not base_url.startswith("https://"):
-        base_url = "http://" + base_url
+    base_url = _endpoint_url_with_scheme(typed=typed_url)
+    if base_url == f"https://{typed_url}":
+        console.print(
+            f"  [anton.muted]Using {escape(base_url)}. Type http:// or https:// to choose the scheme.[/]"
+        )
 
     api_key = _setup_prompt(
         "API key (Enter to skip if not needed)", is_password=True
@@ -1788,38 +1817,45 @@ def setup_search(ctx: typer.Context) -> None:
 
 
 @app.command("dashboard")
-def dashboard() -> None:
+def dashboard(ctx: typer.Context) -> None:
     """Show the Anton status dashboard."""
     from anton.channel.branding import render_dashboard
 
-    render_dashboard(console)
+    render_dashboard(console, _get_settings(ctx))
+
+
+# Same limit cowork uses for a task title built from the first message.
+_SESSION_TASK_CHARS = 80
 
 
 @app.command("sessions")
 def list_sessions(ctx: typer.Context) -> None:
-    """List recent sessions."""
-    from anton.memory.store import SessionStore
+    """List recent chat sessions of this workspace."""
+    from anton.memory.history_store import HistoryStore, format_local_time
 
-    settings = _get_settings(ctx)
-    memory_dir = Path(settings.memory_dir)
-    store = SessionStore(memory_dir)
-
-    sessions = store.list_sessions()
+    sessions = HistoryStore.for_workspace(_get_settings(ctx).workspace_path).list_sessions()
     if not sessions:
         console.print("[dim]No sessions found.[/]")
         return
 
-    table = Table(title="Recent Sessions")
-    table.add_column("ID", style="anton.cyan")
-    table.add_column("Task")
-    table.add_column("Status")
-    table.add_column("Summary")
+    # One line per session. Task takes the width the other columns leave and
+    # is the one cut; without expand + ratio Rich shrinks every column, ID too.
+    table = Table(title="Recent Sessions", expand=True)
+    id_width = max(len(s["session_id"]) for s in sessions)
+    table.add_column("ID", style="anton.cyan", no_wrap=True, min_width=id_width)
+    table.add_column("Started", no_wrap=True)
+    table.add_column("Last", no_wrap=True)
+    table.add_column("Turns", justify="right", no_wrap=True)
+    table.add_column("Task", no_wrap=True, overflow="ellipsis", ratio=1)
 
     for s in sessions:
-        preview = s.get("summary_preview") or ""
-        if len(preview) > 60:
-            preview = preview[:60] + "..."
-        table.add_row(s["id"], s.get("task", "")[:50], s.get("status", ""), preview)
+        table.add_row(
+            s["session_id"],
+            s["date"],
+            format_local_time(s["last_at"]),
+            str(s["turns"]),
+            escape(s["first_message"]),
+        )
 
     console.print(table)
 
@@ -1829,25 +1865,23 @@ def show_session(
     ctx: typer.Context,
     session_id: str = typer.Argument(..., help="Session ID to display"),
 ) -> None:
-    """Show session details and summary."""
-    from anton.memory.store import SessionStore
+    """Show one chat session: start and last message time, turns, task."""
+    from anton.memory.history_store import HistoryStore, format_local_time, truncate
 
-    settings = _get_settings(ctx)
-    memory_dir = Path(settings.memory_dir)
-    store = SessionStore(memory_dir)
-
+    store = HistoryStore.for_workspace(_get_settings(ctx).workspace_path)
     session = store.get_session(session_id)
     if session is None:
-        console.print(f"[red]Session {session_id} not found.[/]")
+        console.print(f"[red]Session {escape(session_id)} not found.[/]")
         raise typer.Exit(1)
 
-    console.print(f"[bold]Session:[/] {session['id']}")
-    console.print(f"[bold]Task:[/] {session.get('task', 'N/A')}")
-    console.print(f"[bold]Status:[/] {session.get('status', 'N/A')}")
+    task = truncate(session["first_message"], _SESSION_TASK_CHARS)
 
-    summary = session.get("summary")
-    if summary:
-        console.print(f"\n[bold]Summary:[/]\n{summary}")
+    console.print(f"[bold]Session:[/]  {session['session_id']}")
+    console.print(f"[bold]Started:[/]  {session['date']}")
+    console.print(f"[bold]Last:[/]     {format_local_time(session['last_at'])}")
+    console.print(f"[bold]Turns:[/]    {session['turns']}")
+    console.print()
+    console.print(f"[bold]Task:[/] {escape(task)}")
 
 
 @app.command("learnings")
@@ -1903,7 +1937,7 @@ def connect_data_source(
     scratchpads = _build_scratchpad_manager(settings, llm_client)
     session = ChatSession(ChatSessionConfig(
         llm_client=llm_client,
-        runtime_factory=get_runtime_factory(settings, cancel_ends_turn=False),
+        runtime_factory=get_runtime_factory(settings, cancel_ends_turn=False, inherit_server_env=True),
     ))
 
     async def _run() -> None:
@@ -1941,7 +1975,7 @@ def edit_data_source(
     scratchpads = _build_scratchpad_manager(settings, llm_client)
     session = ChatSession(ChatSessionConfig(
         llm_client=llm_client,
-        runtime_factory=get_runtime_factory(settings, cancel_ends_turn=False),
+        runtime_factory=get_runtime_factory(settings, cancel_ends_turn=False, inherit_server_env=True),
     ))
 
     async def _run() -> None:

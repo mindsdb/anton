@@ -7,6 +7,7 @@ reuse `engine._run_loop`; verification uses `verifiers`.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import json
 import logging
@@ -17,6 +18,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from anton.core.artifacts.bundle import multi_file_artifacts_enabled
+from anton.core.artifacts.file_io import artifact_io_paths, write_artifact_text
 from anton.core.artifacts.internal_files import (
     API_SPEC_FILENAME,
     PRD_FILENAME,
@@ -24,12 +27,19 @@ from anton.core.artifacts.internal_files import (
 )
 from anton.core.artifacts import live_app_slots
 from anton.core.llm.client import asked_model
+from anton.core.llm.tracing import in_subpipeline
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
-from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, CellSandbox, cell_sandbox_of
+from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, CellSandbox, cell_sandbox_of, read_policy_of
+from anton.core.utils.scratchpad import WriteGate
 from anton.utils.datasources import scrub_output
-from anton.utils.nofollow import read_text_nofollow, write_text_nofollow
+from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
-from . import attachments, engine, prompts, verifiers
+from anton.core.artifacts.deck_fit import is_component_page, looks_like_deck, settle_deck_fit
+from anton.core.artifacts.presentation_guidance import is_presentation_request
+from anton.core.artifacts.page_checker import app_checker, page_checker_of
+from anton.core.artifacts.preview_policy import preview_policy_of
+from anton.core.artifacts.staging import owned_artifact_roots
+from . import attachments, design, engine, prompts, style, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
 from .discovery.notes import (  # noqa: F401  (EXEC_* re-exported: tests import them from here)
@@ -46,11 +56,14 @@ from .state import (
     GEN_VERIFY_MAX_RETRIES,
     NOT_ENOUGH_DATA_PREFIX,
     RUNAPP_MAX_RETRIES,
+    SKIPPED_READ_ONLY_PREFIX,
     BrowserCheck,
     BrowserCheckFailed,
+    FetchOutcome,
     FetchVerdict,
     GenState,
     RequiredData,
+    SkippedStep,
     VerifyResult,
     known_data_usable,
     settled_artifact_type,
@@ -88,15 +101,19 @@ async def _decide(state: GenState, schema, prompt_pair, node: str) -> object:
     return result
 
 
-async def _fetch_data_sample(state: GenState, required_text: str = "") -> tuple[str, bool]:
+async def _fetch_data_sample(*, state: GenState, required_text: str = "") -> FetchOutcome:
     """Run a scratchpad loop that pulls a data sample.
 
-    Returns the notes for `data_notes` and whether the loop ran at least one
-    cell that succeeded — the only evidence the data loop accepts that data
-    was read.
+    Returns the notes for `data_notes`, whether the loop ran at least one
+    cell that succeeded, and whether the write gate refused every cell it
+    tried because the page builder only reads (`FetchOutcome`). The notes
+    name each step this loop skipped, so the next steps don't take its
+    source as read.
     """
     if state.public_sources is None:
         state.public_sources = _public_data_sources_skill(state.session)
+    # The steps this loop adds to the run's list are the ones after this mark.
+    first_skipped = len(state.skipped_steps)
     try:
         result = await engine._run_loop(
             on_text=state.peek_for("fetch_data_sample"),
@@ -108,6 +125,7 @@ async def _fetch_data_sample(state: GenState, required_text: str = "") -> tuple[
                 project_rules=state.project_rules,
                 artifact_skills=state.artifact_skills,
                 user_language=state.user_language,
+                read_only=isinstance(getattr(state.session, "_write_gate", None), WriteGate),
             ),
             kickoff=prompts.build_fetch_data_kickoff(state, required_text),
             artifact_path=state.artifact_path,
@@ -115,17 +133,19 @@ async def _fetch_data_sample(state: GenState, required_text: str = "") -> tuple[
             node_label="fetch_data_sample",
             trace=state.trace_log,
             spend=state.spend,
+            skipped_steps=state.skipped_steps,
         )
     finally:
         state.peek_done("fetch_data_sample")
+    skipped = state.skipped_steps[first_skipped:]
     if isinstance(result, str):
         # Loop failed — surface as a note so the next define / can-fetch decision sees it.
-        return f"(data fetch step reported: {result})", False
+        return FetchOutcome(notes=f"(data fetch step reported: {result})", ok=False)
     if result.get("over_budget"):
         # The guard is sticky, so the caller's next `winding_down()` check is
         # what stops the pipeline. Said plainly rather than folded into a
         # summary, which would read as a fetch that completed.
-        return "(data fetch stopped: the turn's budget ran out mid-fetch)", False
+        return FetchOutcome(notes="(data fetch stopped: the turn's budget ran out mid-fetch)", ok=False)
     summary = result.get("summary") or "(fetch produced no summary)"
     execs = result.get("scratchpad_execs") or []
     exec_notes = _render_exec_notes(execs)
@@ -134,7 +154,15 @@ async def _fetch_data_sample(state: GenState, required_text: str = "") -> tuple[
     ok = any(e.get("ok", True) for e in execs)
     if not ok:
         summary += "\n\n(the fetch step ran no cell that succeeded)"
-    return summary, ok
+    if skipped:
+        # Beside a cell that ran, the summary may still say the skipped step's source was read.
+        summary += "\n\n" + "\n".join(
+            "(not read: the page builder skipped this step, which would have needed the user's approval: "
+            f"{phrase})"
+            for phrase in _skipped_step_phrases(steps=skipped)
+        )
+    # `execs` holds only the cells that ran: every cell was refused when none ran and one was.
+    return FetchOutcome(notes=summary, ok=ok, all_refused=bool(skipped) and not execs)
 
 
 def _absorb_discovery_notes(state: GenState) -> None:
@@ -213,13 +241,36 @@ def _mark_data_covered(state: GenState) -> None:
     state.gathering_complete = True
 
 
-def _not_enough_data(state: GenState, reasoning: str, required: RequiredData | None) -> str:
-    """The "not enough data" error. After a forced fetch it names where the
-    fetch looked: the connections the required data mentions (or the first
-    few when it mentions none), then where each item was expected."""
-    message = f"{NOT_ENOUGH_DATA_PREFIX} {reasoning.strip()}"
+# The last line of a data stop for an html-app, whose page embeds a
+# snapshot (`_known_data_line`).
+_KNOWN_DATA_STANDS_IN = (
+    "Data passed in `known_data` can stand in for these reads: if the data the artifact needs is already in "
+    "this chat, call generate_artifact again and pass it in `known_data`, naming the scratchpad and cell it "
+    "lives in."
+)
+# The last line of a data stop for any other type (`_known_data_line`).
+_KNOWN_DATA_CANNOT_STAND_IN = (
+    "Data passed in `known_data` can't stand in for these reads: this artifact's backend reads its data at "
+    "run time, so tell the user which data the page builder couldn't read."
+)
+
+
+def _known_data_line(*, state: GenState) -> str:
+    """The last line of a data stop, chosen by the settled artifact type:
+    whether data passed in `known_data` can stand in for the reads the
+    builder couldn't make. Only an html-app's page embeds a snapshot; any
+    other type's backend reads its source at run time (`known_data_usable`)."""
+    return _KNOWN_DATA_STANDS_IN if settled_artifact_type(state) == "html-app" else _KNOWN_DATA_CANNOT_STAND_IN
+
+
+def _missing_data_reason(*, state: GenState, reasoning: str, required: RequiredData | None) -> str:
+    """Why the data isn't there, as the agent quotes it to the user. After a
+    forced fetch it names where the fetch looked: the connections the
+    required data mentions (or the first few when it mentions none), then
+    where each item was expected."""
+    reason = reasoning.strip()
     if not state.forced_fetch_used:
-        return message
+        return reason
     wheres = [it.where for it in (required.items if required else []) if it.where.strip()]
     catalog = state.datasource_catalog
     connections = list(catalog.connections) if catalog is not None else []
@@ -228,12 +279,59 @@ def _not_enough_data(state: GenState, reasoning: str, required: RequiredData | N
     mentioned = [c.slug for c in connections if prompts.is_declared(c, lowered)]
     looked = list(dict.fromkeys((mentioned or [c.slug for c in connections[:5]]) + wheres))
     if not looked:
-        return message
+        return reason
     # The agent quotes this to the user, so the reasoning ends as a sentence.
-    base = message if message.endswith((".", "!", "?")) else message + "."
+    base = reason if reason.endswith((".", "!", "?")) else reason + "."
     return f"{base} Looked in: {', '.join(looked)}."
 
 
+def _not_enough_data(*, state: GenState, reasoning: str, required: RequiredData | None) -> str:
+    """The "not enough data" error: why the data isn't there and where the
+    fetch looked (`_missing_data_reason`), then whether `known_data` can
+    stand in for it (`_known_data_line`)."""
+    reason = _missing_data_reason(state=state, reasoning=reasoning, required=required)
+    return f"{NOT_ENOUGH_DATA_PREFIX} {reason}\n{_known_data_line(state=state)}"
+
+
+def _skipped_step_phrases(*, steps: Sequence[SkippedStep]) -> list[str]:
+    """Each distinct step the page builder skipped: its own description,
+    when it gave one, and what it would have changed."""
+    return [
+        f"{step.description} (it would {step.change})" if step.description else f"a step that would {step.change}"
+        for step in dict.fromkeys(steps)
+    ]
+
+
+def _skipped_steps_list(*, state: GenState) -> str:
+    """The run's skipped steps as a text list under `Skipped steps:`."""
+    steps = "\n".join(f"- {phrase}" for phrase in _skipped_step_phrases(steps=state.skipped_steps))
+    return f"Skipped steps:\n{steps}"
+
+
+def _read_only_stop(*, state: GenState, reasoning: str, required: RequiredData | None) -> str:
+    """The error the data loop stops with once the page builder skipped
+    steps that would have needed the user's approval: why the data isn't
+    there and where the fetch looked, as `_not_enough_data` says it, then
+    each step it skipped, then whether `known_data` can stand in for the
+    reads. Another define, can-fetch and fetch would be refused the same
+    way."""
+    lead = _missing_data_reason(state=state, reasoning=reasoning, required=required)
+    if lead and not lead.endswith((".", "!", "?")):
+        lead += "."
+    return f"{SKIPPED_READ_ONLY_PREFIX} {lead}\n{_skipped_steps_list(state=state)}\n{_known_data_line(state=state)}"
+
+
+def _data_stop(*, state: GenState, reasoning: str, required: RequiredData | None) -> str:
+    """The error the data loop stops with: the read-only text once the
+    page builder skipped a step that would have needed the user's approval,
+    since that step may be why the data isn't there; else "not enough
+    data"."""
+    if state.skipped_steps:
+        return _read_only_stop(state=state, reasoning=reasoning, required=required)
+    return _not_enough_data(state=state, reasoning=reasoning, required=required)
+
+
+# Unlabelled, like the specs below: the router reads each call's own prompt, as before.
 async def _data_phase(state: GenState) -> str | None:
     """The emergency data loop: define -> can-fetch -> fetch, bounded.
 
@@ -316,21 +414,28 @@ async def _data_phase(state: GenState) -> str | None:
                 state.record("is_possible_to_fetch", "no_but_trying", can.reasoning)
             else:
                 state.record("is_possible_to_fetch", "no", can.reasoning)
-                state.error = _not_enough_data(state, can.reasoning, required)
+                state.error = _data_stop(state=state, reasoning=can.reasoning, required=required)
                 return state.error
         else:
             state.record("is_possible_to_fetch", "yes", can.reasoning)
 
         state.step_started("fetch_data_sample", attempt=state.data_iterations)
-        notes, ok = await _fetch_data_sample(state, required_text)
+        fetched = await _fetch_data_sample(state=state, required_text=required_text)
         state.data_iterations += 1
-        state.data_notes = (state.data_notes + "\n\n" + notes).strip()
-        if not ok:
+        state.data_notes = (state.data_notes + "\n\n" + fetched.notes).strip()
+        if fetched.all_refused:
+            # Every cell the fetch tried would have needed the user's
+            # approval, and the page builder only reads: the next fetch
+            # would be refused the same way.
+            state.record("fetch_data_sample", "refused_read_only", fetched.notes)
+            state.error = _read_only_stop(state=state, reasoning=last_reasoning, required=last_required)
+            return state.error
+        if not fetched.ok:
             # The sources stay unverified; the next iteration reads the
             # failure in the notes.
-            state.record("fetch_data_sample", "fail", notes[:200])
+            state.record("fetch_data_sample", "fail", fetched.notes)
             continue
-        state.record("fetch_data_sample", "done", notes[:200])
+        state.record("fetch_data_sample", "done", fetched.notes[:200])
         fetched_ok = True
         if forced:
             # The decisions said the data was not there; the next define
@@ -342,15 +447,18 @@ async def _data_phase(state: GenState) -> str | None:
         _mark_data_covered(state)
         return None
 
-    state.error = _not_enough_data(
-        state,
-        f"the data loop did not converge within {DATA_LOOP_MAX} iterations. "
+    state.error = _data_stop(
+        state=state,
+        reasoning=f"the data loop did not converge within {DATA_LOOP_MAX} iterations. "
         f"Last assessment: {last_reasoning}",
-        last_required,
+        required=last_required,
     )
     return state.error
 
 
+# Unlabelled on purpose: continuing the gathering conversation, the router detects its
+# prompt as discovery (same model, warm cache); on a cold start it stays main planning.
+# A writer label would move the spec every code generator follows to the cheaper model.
 async def _write_tech_spec(state: GenState) -> str | None:
     state.step_started("make_tech_spec")
     if state.messages:
@@ -387,7 +495,7 @@ async def _write_tech_spec(state: GenState) -> str | None:
     if not body:
         state.error = "make_tech_spec: model returned an empty specification."
         return state.error
-    (state.artifact_path / TECH_SPEC_FILENAME).write_text(body, encoding="utf-8")
+    _write_artifact_file(state, TECH_SPEC_FILENAME, body)
     if messages is not None:
         # Into the shared history, as the PRD step's reply is: the API-spec
         # step continues this history and copies its paths from the spec.
@@ -396,6 +504,20 @@ async def _write_tech_spec(state: GenState) -> str | None:
         state.internal_files.append(TECH_SPEC_FILENAME)
     state.record("make_tech_spec", "done", "wrote spec.md")
     return None
+
+
+def _write_artifact_file(state: GenState, name: str, text: str) -> None:
+    write_artifact_text(state.artifact_path, name, text, getattr(state.session, "_scratchpads", None))
+
+
+def _read_spec(state: GenState) -> str | None:
+    """spec.md as written, or None when there is none."""
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
+    try:
+        return read_artifact_text(state.artifact_path, TECH_SPEC_FILENAME, getattr(state.session, "_scratchpads", None))
+    except OSError:
+        return None
 
 
 def _spec_context(state: GenState) -> str:
@@ -421,9 +543,12 @@ def _spec_context(state: GenState) -> str:
     attached = attachments.render_for_generation(state.attachments)
     if attached:
         parts.append(attached)
-    spec_path = state.artifact_path / TECH_SPEC_FILENAME
-    if spec_path.is_file():
-        parts.append("## Technical specification\n" + spec_path.read_text(encoding="utf-8"))
+    styled = style.section(state)
+    if styled:
+        parts.append(styled)
+    spec = _read_spec(state)
+    if spec is not None:
+        parts.append("## Technical specification\n" + spec)
     # After spec.md: the agent's markdown may carry a `## Backend` of its own,
     # and `engine._declared_api_paths` reads the first one in this context.
     known = prompts.known_data_section(state)
@@ -435,6 +560,7 @@ def _spec_context(state: GenState) -> str:
     return "\n\n".join(parts)
 
 
+# Unlabelled, like the tech spec.
 async def _make_api_spec(state: GenState) -> str | None:
     state.step_started("make_api_spec")
     stateless = state.artifact_type == "fullstack-stateless-app"
@@ -457,7 +583,7 @@ async def _make_api_spec(state: GenState) -> str | None:
         state.error = f"make_api_spec: {spec_or_err}"
         return state.error
     state.api_spec = spec_or_err
-    (state.artifact_path / API_SPEC_FILENAME).write_text(spec_or_err, encoding="utf-8")
+    _write_artifact_file(state, API_SPEC_FILENAME, spec_or_err)
     if API_SPEC_FILENAME not in state.internal_files:
         state.internal_files.append(API_SPEC_FILENAME)
     state.record("make_api_spec", "done", "wrote openapi.json")
@@ -675,7 +801,9 @@ def _map_datasources(session, ds_keys: list[str]) -> tuple[list, list[str]]:
     """Map DS_* env keys used by backend.py to vault `DatasourceRef`s.
 
     Returns `(refs, unmapped)`. A key maps when some connection's
-    `DS_<ENGINE>_<NAME>` prefix matches `DS_..._<FIELD>`. Mirrors the vault
+    `DS_<ENGINE>_<NAME>` prefix matches `DS_..._<FIELD>`, to the longest such
+    prefix: postgres/prod--db builds DS_POSTGRES_PROD__DB, which also starts
+    with postgres/prod's DS_POSTGRES_PROD__. Mirrors the vault
     lookup already used by `handle_update_artifact` (tool_handlers.py): the
     session attribute is `_data_vault`, falling back to `LocalDataVault()`.
     """
@@ -694,9 +822,10 @@ def _map_datasources(session, ds_keys: list[str]) -> tuple[list, list[str]]:
     refs: list = []
     unmapped: list[str] = []
     for key in ds_keys:
-        match = next(
+        match = max(
             ((e, n) for (e, n) in conns if key.startswith(_slug_env_prefix(e, n) + "__")),
-            None,
+            key=lambda conn: len(_slug_env_prefix(*conn)),
+            default=None,
         )
         if match is None:
             unmapped.append(key)
@@ -783,6 +912,7 @@ def _terminal_error(
     )
 
 
+@in_subpipeline("artifact_writer")
 async def _gen_verify_backend(state: GenState, extra_context: str = "") -> str | None:
     stateless = state.artifact_type == "fullstack-stateless-app"
     system = prompts.build_backend_system_prompt(
@@ -832,7 +962,7 @@ async def _gen_verify_backend(state: GenState, extra_context: str = "") -> str |
                 artifact_path=state.artifact_path,
                 node_label="generate_backend", attempt=attempt, trace=state.trace_log,
                 step_injections=injections, spend=state.spend,
-                on_text=state.peek_for("generate_backend"),
+                on_text=state.peek_for("generate_backend"), skipped_steps=state.skipped_steps,
             )
         finally:
             state.peek_done("generate_backend")
@@ -937,7 +1067,8 @@ def _read_frontend_html(state: GenState, written: list[str]) -> str | None:
 
 
 def _adopt_entry_as_primary(state: GenState, entry_file: Path) -> None:
-    """Point the html-app's primary at the page its build wrote and checked.
+    """Point the artifact's primary at the page its build wrote and checked
+    (an html-app's page, or a full-stack app's static/index.html).
 
     The model may have named the file differently — bring metadata in line
     with the fact, or the renderer opens the wrong file. Only for the page
@@ -964,6 +1095,7 @@ class _AttemptCheck(NamedTuple):
     entry: Path
 
 
+@in_subpipeline("artifact_writer")
 async def _gen_verify_frontend(
     state: GenState, extra_context: str = ""
 ) -> "str | BrowserCheckFailed | None":
@@ -975,6 +1107,8 @@ async def _gen_verify_frontend(
     browser check ends with `BrowserCheckFailed`: that build's page stays
     on disk, and the agent repairs it. Every other failure ends with the
     terminal error string."""
+    design.choose(state, _read_spec(state))
+    look = design.system_section(state)
     if state.is_fullstack:
         system = prompts.build_frontend_system_prompt(
             state.artifact_path,
@@ -982,6 +1116,8 @@ async def _gen_verify_frontend(
             user_language=state.user_language,
             project_rules=state.project_rules,
             artifact_skills=state.artifact_skills,
+            design=look,
+            policy=preview_policy_of(state.session),
         )
     else:
         system = prompts.build_subagent_system_prompt(
@@ -990,6 +1126,9 @@ async def _gen_verify_frontend(
             user_language=state.user_language,
             project_rules=state.project_rules,
             artifact_skills=state.artifact_skills,
+            presentation=is_presentation_request(state.user_request, state.agent_understanding),
+            design=look,
+            policy=preview_policy_of(state.session),
         )
     verdict = None  # guards the terminal message when no attempt ever verified
     # The loop's failure reason (round budget, no tool calls) is kept separately:
@@ -1044,6 +1183,8 @@ async def _gen_verify_frontend(
             kickoff = _kickoff_with_screenshot(
                 state, text=prompts.build_user_kickoff(_spec_context(state)) + extra, screenshot=failed_shot,
             )
+            # The site whose look the page follows, when the call named one (ENG-5524).
+            kickoff = style.with_kickoff_image(state, kickoff)
         failed_shot = None
         try:
             result = await engine._run_loop(
@@ -1051,7 +1192,7 @@ async def _gen_verify_frontend(
                 artifact_path=state.artifact_path,
                 node_label="generate_frontend", attempt=attempt, trace=state.trace_log,
                 spend=state.spend,
-                on_text=state.peek_for("generate_frontend"),
+                on_text=state.peek_for("generate_frontend"), skipped_steps=state.skipped_steps,
             )
         finally:
             state.peek_done("generate_frontend")
@@ -1091,6 +1232,8 @@ async def _gen_verify_frontend(
             # embedded asset can grow to tens of megabytes.
             from anton.core.artifacts.geography_pages import generated_requirement
 
+            if not state.is_fullstack:
+                await asyncio.to_thread(_fit_deck, state, entry_file)
             verdict = await asyncio.to_thread(
                 verifiers.verify_frontend,
                 entry_file.read_text(encoding="utf-8"), is_fullstack=state.is_fullstack,
@@ -1098,7 +1241,10 @@ async def _gen_verify_frontend(
                     verifiers.contract_operations(state.api_spec)
                 ) if state.is_fullstack else None,
                 live_app=state.is_fullstack and _runs_live_apps(state),
+                presentation=not state.is_fullstack
+                and is_presentation_request(state.user_request, state.agent_understanding),
                 geography=generated_requirement(state, entry_file),
+                policy=preview_policy_of(state.session),
             )
             if verdict.ok and not state.is_fullstack:
                 # Second gate, only once the text checks pass and only for the
@@ -1108,12 +1254,15 @@ async def _gen_verify_frontend(
                 from anton.core.tools.tool_handlers import render_screenshots_refused
 
                 policy = _cell_sandbox(state)
-                if verifiers.browser_can_load(sandboxed=policy is not None):
+                page_checker = page_checker_of(state.session)
+                if page_checker.can_load(sandboxed=policy is not None):
                     state.step_started("browser_check", attempt=attempt)
                 live = await asyncio.to_thread(
                     verifiers.verify_frontend_live, entry_file, cell_sandbox=policy,
+                    read_policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
                     screenshot=not render_screenshots_refused(state.session),
                     previous_html=state.previous_page[1] if state.previous_page is not None else None,
+                    policy=preview_policy_of(state.session), page_checker=page_checker,
                 )
                 state.browser_status = live.status
                 state.comparison = live.comparison
@@ -1142,10 +1291,14 @@ async def _gen_verify_frontend(
             errors=list(verdict.errors), warnings=list(verdict.warnings),
         )
         if verdict.ok:
-            if not state.is_fullstack:
-                _adopt_entry_as_primary(state, entry_file)
+            # A full-stack app's too: one registered as a page keeps the
+            # page's "index.html", which names nothing beside static/.
+            _adopt_entry_as_primary(state, entry_file)
             state.record("verify_frontend", "ok", "; ".join(verdict.warnings))
             state.verify_warnings.extend(f"frontend: {w}" for w in verdict.warnings)
+            # Compared with the site it should look like, and repaired once
+            # through the editor when it clearly differs (ENG-5524).
+            await style.check_and_repair(state)
             return None
         state.record("verify_frontend", "fail", "; ".join(verdict.errors))
         verify_failures += 1
@@ -1244,14 +1397,26 @@ def _probe_problem(health: int, routes: Sequence[live_app_slots.ProbeResult]) ->
 
 
 async def _tail_log(state: GenState, limit: int = 2000) -> str:
-    log = state.artifact_path / BACKEND_LOG_FILENAME
-    if not log.is_file():
-        return ""
-    # Scrubbed before the cut, so a cut between a key and its token cannot strip the
-    # key; in a thread, since the whole log is read and it grows across relaunches.
-    return await asyncio.to_thread(
-        lambda: scrub_output(log.read_text(encoding="utf-8", errors="replace"))[-limit:]
-    )
+    from anton.core.artifacts.backend_launcher import LOG_TAIL_WINDOW, read_artifact_text
+
+    pool = getattr(state.session, "_scratchpads", None)
+
+    def _read() -> str:
+        # Under a read policy the log is read as the sandbox would, so a link
+        # agent code planted at it can't bring a denied file into the tail.
+        try:
+            text = read_artifact_text(
+                state.artifact_path, BACKEND_LOG_FILENAME, pool, errors="replace",
+                tail_bytes=max(LOG_TAIL_WINDOW, 4 * limit),
+            )
+        except OSError:
+            return ""
+        # Scrubbed before the cut, so a cut between a key and its token cannot strip the
+        # key.
+        return scrub_output(text)[-limit:] if text else ""
+
+    # Keep the file read and redaction off the event loop.
+    return await asyncio.to_thread(_read)
 
 
 def _launch_datasource_env(state: GenState) -> dict[str, str]:
@@ -1291,6 +1456,7 @@ def _launch_datasource_env(state: GenState) -> dict[str, str]:
     )
 
 
+@in_subpipeline("artifact_writer")
 async def _run_and_verify_app(state: GenState) -> "str | object | None":
     if _runs_live_apps(state):
         return await _run_and_verify_app_in_slot(state)
@@ -1326,12 +1492,15 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
             port = launch["port"]
             state.app_port = port
             state.app_url = launch.get("url") or f"http://127.0.0.1:{port}"
+            from anton.core.artifacts.backend_launcher import app_backends_reachable
             from anton.core.tools.tool_handlers import resolve_artifact_store
 
+            reachable = app_backends_reachable(state.session)
             store = resolve_artifact_store(state.session)
-            if store is not None:
+            # A pod-local port in metadata makes org-mode cowork-server refuse the preview.
+            if store is not None and reachable:
                 store.update(state.slug, port=port)
-            state.record("run_app", "done", f"port {port}")
+            state.record("run_app", "done", f"port {port}" if reachable else "started in the pod")
             state.step_started("verify_fullstack", attempt=attempt)
             probe_err = await _probe_app(state, port)
             if probe_err is None:
@@ -1342,7 +1511,7 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
                 if live_err is not None:
                     state.error = live_err
                     return live_err
-                state.record("verify_fullstack", "ok", f"port {port}")
+                state.record("verify_fullstack", "ok", f"port {port}" if reachable else "in the pod")
                 return None
             state.record("verify_fullstack", "fail", probe_err)
             problem = probe_err
@@ -1554,10 +1723,14 @@ async def _verify_app_in_browser(state: GenState) -> "str | None | object":
 
     target = prompts.FULLSTACK_FRONTEND_TARGET
     policy = _cell_sandbox(state)
+    browser_policy = read_policy_of(getattr(state.session, "_scratchpads", None)) or policy
+    page_checker = page_checker_of(state.session)
     for attempt in range(RUNAPP_MAX_RETRIES + 1):
-        live = await asyncio.to_thread(verifiers.verify_app_live, state.app_url, cell_sandbox=policy)
+        live = await asyncio.to_thread(
+            verifiers.verify_app_live, state.app_url, cell_sandbox=browser_policy, page_checker=page_checker,
+        )
         if live is None:
-            reason = verifiers.browser_check_skip_reason(sandboxed=policy is not None)
+            reason = app_checker(page_checker).skip_reason(sandboxed=policy is not None)
             state.trace_log.node("verify_fullstack", "browser_skipped", reason)
             _note_skipped(state, f"browser load of {target} via the running backend: {reason}")
             state.browser_status = "unverified"
@@ -1607,7 +1780,12 @@ def _stage_attachments(state: GenState) -> None:
     if not state.attachments:
         return
     written = attachments.stage_assets(
-        state.attachments, state.artifact_path, static=bool(state.is_fullstack)
+        state.attachments,
+        state.artifact_path,
+        static=bool(state.is_fullstack),
+        owned_roots=owned_artifact_roots(state.session),
+        policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
+        into_assets=multi_file_artifacts_enabled(state.session),
     )
     for rel in written:
         if rel not in state.files_written:
@@ -1628,13 +1806,21 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
     The fullstack frontend keeps its references: its backend serves
     `static/`. The page is read and rewritten refusing a link below the
     artifact folder, since agent code can write there. A page that cannot be
-    rewritten keeps its references, which the checks then report."""
-    if not state.attachments:
+    rewritten keeps its references, which the checks then report.
+
+    With multi-file artifacts on (ENG-5509) the assets sit in `assets/` and
+    the page links them: nothing is embedded."""
+    staged = [*state.attachments, *state.style_assets, *state.brand_assets]
+    if not staged or multi_file_artifacts_enabled(state.session):
         return
     try:
-        html = read_text_nofollow(state.artifact_path, entry_file)
+        policy = read_policy_of(getattr(state.session, "_scratchpads", None))
+        root, folder = artifact_io_paths(state.artifact_path, policy)
+        entry_file = folder.joinpath(*relative_parts(state.artifact_path, entry_file))
+        html = read_text_nofollow(root, entry_file)
         embedded = attachments.embed_assets(
-            html, state.attachments, state.artifact_path, cell_sandbox=_cell_sandbox(state)
+            html, staged, state.artifact_path,
+            cell_sandbox=policy,
         )
         if embedded != html:
             # The thread this runs in outlives a cancelled run: once the
@@ -1642,9 +1828,33 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
             with state.page_lock:
                 if state.abandoned.is_set():
                     return
-                write_text_nofollow(state.artifact_path, entry_file, embedded)
+                write_text_nofollow(root, entry_file, embedded)
     except (OSError, ValueError):
         state.trace_log.node("verify_frontend", "embed_skipped", "the page could not be rewritten")
+
+
+def _fit_deck(state: GenState, entry_file: Path) -> None:
+    """Give a deck's page the host's fit script (ENG-5521), before its checks.
+
+    A deck by the request, or by the page (an existing deck rebuilt from a
+    request that did not say "slides"). The model's own scale-and-centre
+    code kept running the slide off the window; the script owns that now.
+    Written the way `_embed_attachments` writes, for the same reasons."""
+    try:
+        policy = read_policy_of(getattr(state.session, "_scratchpads", None))
+        root, folder = artifact_io_paths(state.artifact_path, policy)
+        target = folder.joinpath(*relative_parts(state.artifact_path, entry_file))
+        html = read_text_nofollow(root, target)
+        deck = not is_component_page(html) and (
+            is_presentation_request(state.user_request, state.agent_understanding) or looks_like_deck(html))
+        fitted = settle_deck_fit(html, deck)
+        if fitted != html:
+            with state.page_lock:
+                if state.abandoned.is_set():
+                    return
+                write_text_nofollow(root, target, fitted)
+    except (OSError, ValueError):
+        state.trace_log.node("verify_frontend", "deck_fit_skipped", "the page could not be rewritten")
 
 
 def _note_skipped(state: GenState, text: str) -> None:
@@ -1657,7 +1867,65 @@ def _note_skipped(state: GenState, text: str) -> None:
         state.checks_skipped.append(text)
 
 
-def _result_shell(state: GenState) -> dict:
+def _skipped_steps_warning(*, state: GenState, built: bool) -> str:
+    """The warning that names the steps the page builder skipped because
+    they would have needed the user's approval. Only a result that `built`
+    a page says the page uses the data the builder could read."""
+    skipped = "; ".join(_skipped_step_phrases(steps=state.skipped_steps))
+    uses = " The page uses the data it could read." if built else ""
+    return (
+        "The page builder only reads data, so it skipped these steps, which would have needed the user's "
+        f"approval: {skipped}.{uses} Don't run these steps yourself unless the user asked for them."
+    )
+
+
+def _result_warnings(*, state: GenState, built: bool) -> list[str]:
+    """The result's warnings: the checks' own, then, when the page builder
+    skipped steps that would have needed the user's approval, one line that
+    names them (`_skipped_steps_warning`). The line goes on the result only;
+    the state keeps its own list."""
+    if not state.skipped_steps:
+        return state.verify_warnings
+    return [*state.verify_warnings, _skipped_steps_warning(state=state, built=built)]
+
+
+def with_skipped_steps(
+    *, state: GenState, result: "dict | str | BrowserCheckFailed",
+) -> "dict | str | BrowserCheckFailed":
+    """The run's outcome as the tool handler gets it, naming the steps the
+    page builder skipped on every ending: a failure's text ends with the
+    list, unless it is the data loop's read-only stop, which already lists
+    them (`SKIPPED_READ_ONLY_PREFIX`); a page left for a browser repair, or
+    a result with no warnings of its own (`cancelled`,
+    `needs_confirmation`), carries the warning (`_skipped_steps_warning`).
+    A result built on `_result_shell` already carries it."""
+    if not state.skipped_steps:
+        return result
+    if isinstance(result, str):
+        if result.startswith(SKIPPED_READ_ONLY_PREFIX):
+            return result
+        return f"{result}\n{_skipped_steps_list(state=state)}"
+    warning = _skipped_steps_warning(state=state, built=False)
+    if isinstance(result, BrowserCheckFailed):
+        return dataclasses.replace(result, warnings=(warning,))
+    if "warnings" not in result:
+        return {**result, "warnings": [warning]}
+    return result
+
+
+# Outcomes where a step went wrong; only their detail goes back to the agent, for the repair.
+_STEP_FAILURES = frozenset({
+    "fail", "failed", "error", "no", "nothing_missing_rejected", "refused_read_only",
+    "stopped_over_budget", "truncated", "unconfirmed",
+})
+
+
+def _result_shell(state: GenState, *, built: bool = False) -> dict:
+    """The fields a generated, not-launched or budget-stopped result
+    carries. `built` is true only for a result that built a page
+    (`_finish`)."""
+    from anton.core.artifacts.backend_launcher import app_backends_reachable
+
     shell = {
         "files_written": state.files_written,
         # Generation input, not output: it physically sits in the artifact folder
@@ -1666,13 +1934,24 @@ def _result_shell(state: GenState) -> dict:
         # Always present, empty lists included: the agent's instruction
         # branches on them, and an absent key reads as "nothing to say"
         # only if the agent knows the key exists (S-03).
-        "warnings": state.verify_warnings,
+        "warnings": _result_warnings(state=state, built=built),
         "checks_skipped": state.checks_skipped,
         # True only when a browser loaded the page and found nothing wrong.
         # The handler picks the agent's instruction by it.
         "verified_in_browser": state.browser_status == "passed",
         "summary": "; ".join(f"{s.node}:{s.outcome}" for s in state.trace),
-        "trace": [{"node": s.node, "outcome": s.outcome, "detail": s.detail} for s in state.trace],
+        "trace": [
+            {
+                "node": s.node,
+                "outcome": s.outcome,
+                **(
+                    {"detail": s.detail}
+                    if s.detail and s.outcome in _STEP_FAILURES
+                    else {}
+                ),
+            }
+            for s in state.trace
+        ],
     }
     # Beside a pass: the views the check measured and the tabs and toggles it
     # did not press. The agent's instruction lets it call only the views
@@ -1691,7 +1970,7 @@ def _result_shell(state: GenState) -> dict:
     # entry point of a fullstack app: the
     # port was in the trace, the URL nowhere, and the system prompt's "prefer
     # the url the launch step returned" had nothing to prefer.
-    if state.app_url:
+    if state.app_url and app_backends_reachable(state.session):
         shell["url"] = state.app_url
         if state.app_port is not None:
             shell["port"] = state.app_port
@@ -1737,7 +2016,9 @@ def _save_checkpoint(state: GenState, stage: str) -> None:
             attachments=[a.to_dict() for a in state.attachments],
             known_data=state.known_data,
             known_data_verified=list(state.known_data_verified),
+            skipped_steps=[step.model_dump() for step in state.skipped_steps],
         ),
+        policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )
 
 
@@ -1775,9 +2056,31 @@ def _brief_fields(state: GenState) -> dict:
     return {}
 
 
+def _mark_presentation(state: GenState) -> None:
+    """Record in metadata whether this build was a slide deck.
+
+    The same test that gave the build the deck rules and the deck check, so
+    the flag names what was built. Written on every successful build, so a
+    deck later rebuilt as something else loses it.
+    """
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    deck = not state.is_fullstack and is_presentation_request(
+        state.user_request, state.agent_understanding
+    )
+    store = resolve_artifact_store(state.session)
+    if store is None:
+        return
+    current = store.read_metadata(state.slug)
+    if current is not None and current.presentation != deck:
+        store.update(state.slug, presentation=deck)
+
+
 def _finish(state: GenState) -> dict:
+    _mark_presentation(state)
+    design.mark(state)
     _save_checkpoint(state, cp.STAGE_GENERATED)
-    return {"status": "generated", **_result_shell(state), **_brief_fields(state)}
+    return {"status": "generated", **_result_shell(state, built=True), **_brief_fields(state)}
 
 
 def _not_launched(state: GenState) -> dict:
@@ -1847,6 +2150,8 @@ async def run(state: GenState, *, entry: str = cp.ENTRY_FULL) -> "dict | str | B
 
 async def _run(state: GenState, *, entry: str) -> "dict | str | BrowserCheckFailed":
     state.entry = entry
+    # Before the spec step, which writes the chosen style into spec.md (ENG-5738).
+    design.settle(state)
     if state.is_fullstack and (refusal := _fullstack_refusal(state)) is not None:
         # A fullstack artifact is done only once its backend runs: refuse
         # before any question or brief when nothing here can run it. With
@@ -1873,10 +2178,14 @@ async def _run(state: GenState, *, entry: str) -> "dict | str | BrowserCheckFail
             # second has to mention the budget or the user never learns why
             # the work stopped short.
             if state.winding_down():
-                return _stopped_over_budget(
+                result = _stopped_over_budget(
                     state, "budget reached at the brief"
                 )
-            return _needs_confirmation(state)
+            else:
+                result = _needs_confirmation(state)
+            if state.unanswered_question:
+                result["unanswered_question"] = state.unanswered_question
+            return result
         _invalidate_specs(state)
         _save_checkpoint(state, cp.STAGE_PRD_WRITTEN)
 
@@ -1924,6 +2233,8 @@ async def _run(state: GenState, *, entry: str) -> "dict | str | BrowserCheckFail
         )
 
     _stage_attachments(state)
+    style.stage(state)
+    design.stage_logo(state)
 
     if not state.is_fullstack:
         err = await _gen_verify_frontend(state)

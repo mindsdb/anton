@@ -13,6 +13,15 @@ CELL_DELIM = "__ANTON_CELL_END__"
 CELL_TRACE_MARKER = "__ANTON_CELL_TRACE__"
 RESULT_START = "__ANTON_RESULT__"
 RESULT_END = "__ANTON_RESULT_END__"
+# Optional first line of a cell, host to pad: a token the host makes for the
+# cell, which the pad writes after the start and end lines of the cell's
+# result (`result_markers`). A child process the cell starts writes to the
+# pad's stdout too, so the host reads only the result block that carries
+# the cell's token: a block a child prints, or the one the pad wrote for an
+# earlier cell, can't end the cell's read early or stand in for its result,
+# whose error and `stopped_at` the write check reads. Code that reads the
+# token out of the pad's own process can still write one.
+CELL_TOKEN_MARKER = "__ANTON_CELL_TOKEN__"
 PROGRESS_MARKER = "__ANTON_PROGRESS__"
 HEARTBEAT_MARKER = "__ANTON_HEARTBEAT__"
 STDOUT_CHUNK_MARKER = "__ANTON_STDOUT_CHUNK__"
@@ -24,6 +33,13 @@ USAGE_MARKER_ENV = "ANTON_SCRATCHPAD_USAGE"
 # "off" when the session has internet research turned off: the pad's
 # web_search() then raises instead of searching.
 INTERNET_RESEARCH_ENV = "ANTON_SCRATCHPAD_INTERNET_RESEARCH"
+# "off" when the session does not label texts with Jev: the pad's classify()
+# and classify_yes_no() then raise instead of calling it.
+CLASSIFY_ENV = "ANTON_SCRATCHPAD_CLASSIFY"
+# "off" when the organization has zero data retention: the pad's web_search()
+# then raises. Other internet access from the pad stays allowed. Named apart from
+# the `scratchpad_web_search` setting's env, which a nested Anton would inherit.
+WEB_SEARCH_ENV = "ANTON_SCRATCHPAD_WEB_SEARCH_HELPER"
 # The image model the pad's generate_image() asks for (ENG-4024). Unset: the
 # pad resolves it itself, from ANTON_IMAGE_MODEL or the MindsHub catalogue.
 IMAGE_MODEL_ENV = "ANTON_SCRATCHPAD_IMAGE_MODEL"
@@ -36,21 +52,75 @@ IMAGE_MARKER = "__ANTON_IMAGE__"
 # The project's artifacts folder when it is not <workspace>/.anton/artifacts
 # (a cloud pod's mount), where generate_image() saves an image by default.
 ARTIFACTS_ROOT_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_ROOT"
-# A cell's stdout limit, and how much more the worker sends for the parent to
-# scrub before it cuts, so a secret across the limit can still match whole.
+# The conversation's staging folder when a cloud turn creates new artifacts
+# there: `.anton/artifacts/<slug>` of a slug staged there maps into it.
+ARTIFACTS_STAGING_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_STAGING"
+# The session's preview policy as JSON, for the pad's report_tools.check().
+# Unset: the session has the default policy.
+PREVIEW_POLICY_ENV = "ANTON_SCRATCHPAD_PREVIEW_POLICY"
+# Cell stdout up to this length is shown whole. It is above `MAX_OUTPUT` so that
+# output barely over the limit is not cut, and so that a printed slice of
+# `MAX_OUTPUT` characters and its line break never is.
+WHOLE_OUTPUT_MAX = 12_000
+# What is left of longer stdout. The end often holds the traceback or the test
+# summary, so it is kept too.
 MAX_OUTPUT = 10_000
+TAIL_OUTPUT = 4_000
+# How much more than it keeps the worker sends for the parent to scrub before it
+# cuts, so a secret across a cut can still match whole.
 STDOUT_SCRUB_MARGIN = 4_096
+# The cell variable that holds the whole text of the last stdout that was cut.
+LAST_OUTPUT_NAME = "last_output"
 
 
-# How every truncation note starts, so a cut is recognized wherever scrubbing left it.
-TRUNCATION_PREFIX = "\n\n... (truncated, "
+# How the note at a cut and the one after the kept end start. cowork-server
+# drops both notes from what a cell printed by this text, and links a slice back
+# to its query by "available in the variable `last_output`" in the pointer
+# `cut_output` writes and in `SAVED_WHOLE_NOTE`, so rewording that phrase breaks
+# the link (cowork/harnesses/anton_harness/figure_sources.py).
+TRUNCATION_PREFIX = "Attention! The output has been truncated because it reached the "
+TRUNCATION_END_PREFIX = "Attention! The output was truncated because it reached the "
+# After output the pad saved by its length that the scrub then shortened to
+# within `WHOLE_OUTPUT_MAX`: it is shown whole, but `LAST_OUTPUT_NAME` changed.
+SAVED_WHOLE_NOTE = (
+    f"(This output is also saved and available in the variable `{LAST_OUTPUT_NAME}` until other output is cut.)\n"
+)
 
 
-def truncation_note(total: int) -> str:
-    """Appended where printed output is cut. The model tends to re-run code to
-    print the rest in slices; this points it at the tool that returns files whole."""
-    return (f"{TRUNCATION_PREFIX}{total} chars total) Printed output stops at {MAX_OUTPUT:,} characters: "
-            "read text files with read_text_file (end_line=-1 returns a whole file), or print only the part you need.")
+def cut_output(head: str, tail: str, *, omitted: int, rest: tuple[int, int] | None, partial: bool = False) -> str:
+    """Join the kept start and end of stdout, with a note at the gap and another after the end.
+
+    `omitted` is how many characters are left out. `rest` is the slice of
+    `LAST_OUTPUT_NAME` that shows them, or their start when there are many;
+    None when the pad did not save the output, because the agent's code keeps
+    a value of its own under that name. `partial` says that slice ends before
+    the omitted text does.
+    """
+    if rest is not None:
+        pointer = (
+            f"The full output is saved and available in the variable `{LAST_OUTPUT_NAME}` until other output is "
+            f"cut: search it or print a slice, e.g. print({LAST_OUTPUT_NAME}[{rest[0]}:{rest[1]}])"
+        )
+        if partial:
+            pointer += f"; that slice shows only part of the omitted text, so go on from {rest[1]}"
+    else:
+        pointer = (
+            f"The full output is not saved: `{LAST_OUTPUT_NAME}` holds a value your code set. "
+            "Filter the data or print it in parts."
+        )
+    limit = f"{MAX_OUTPUT:,}-character limit."
+    if not tail:
+        return (
+            f"{head}\n...\n{TRUNCATION_PREFIX}{limit} Only the first {len(head):,} characters are shown above "
+            f"this message. {omitted:,} characters after them have been omitted. {pointer}\n"
+        )
+    return (
+        f"{head}\n...\n{TRUNCATION_PREFIX}{limit} The first {len(head):,} characters are shown above this "
+        f"message, and the last {len(tail):,} characters are below it. {omitted:,} characters between them "
+        f"have been omitted. {pointer}\n...\n{tail}\n\n"
+        f"{TRUNCATION_END_PREFIX}{limit} Only the first {len(head):,} characters and the last {len(tail):,} "
+        f"characters are shown. {omitted:,} characters between them have been omitted. {pointer}\n"
+    )
 
 
 # Dead: the worker no longer auto-installs on a missing import, so nothing
@@ -75,7 +145,11 @@ MISSING_MODULE_HINT = (
 # cell runs, by name. The host's write check reads a call to one as a call
 # to a name the pad binds.
 INJECTED_HELPER_NAMES = frozenset(
-    {"get_llm", "agentic_loop", "web_search", "generate_image", "query_minds_data", "call_minds_api", "progress", "sample"}
+    {
+        "get_llm", "agentic_loop", "classify", "classify_yes_no", "web_search",
+        "generate_image", "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
+        "sample",
+    }
 )
 # The list the boot binds in the cell namespace for the data helpers to
 # record their queries in.
@@ -95,6 +169,15 @@ BOOT_IMPORTS = frozenset({"anton", "contextlib", "dill", "io", "json", "logging"
 # line, so the host's write check (`_Reader.ran_before_stop`) reads none of
 # its names as bound, nor those of a cell that doesn't compile.
 NOTHING_KEPT = 1
+
+
+def result_markers(token: str | None) -> tuple[str, str]:
+    """The start and end lines of a cell's result block: each with the
+    cell's `token` after it (`CELL_TOKEN_MARKER`), or bare for a cell sent
+    without one."""
+    if not token:
+        return RESULT_START, RESULT_END
+    return f"{RESULT_START} {token}", f"{RESULT_END} {token}"
 
 
 def cell_stopped_at(tb: TracebackType | None, code: CodeType | None) -> int | None:

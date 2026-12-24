@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import logging
 import os
 import re
@@ -34,6 +35,7 @@ from typing import Any, NamedTuple
 import openai
 
 from .provider import (
+    BudgetExceededError,
     ProviderAuthError,
     ProviderErrorBody,
     Usage,
@@ -235,24 +237,34 @@ def image_title(name: str | None, prompt: str) -> str:
     return title[:80] or "Generated image"
 
 
-def load_reference_image(path: Path) -> ReferenceImage:
+def load_reference_image(path: Path, *, nofollow: bool = False) -> ReferenceImage:
     """Read one reference image for an edit. Raises ValueError with the reason.
+
+    ``nofollow`` reads it without following a link at ``path``, for a caller
+    whose check of the path can be raced by code it confines.
 
     The format is read from the bytes, not the name: the edit is sent as
     multipart with the media type, and a JPEG named ``.png`` must not go out
     labelled PNG.
     """
+    oversized = f"{path.name} is larger than {MAX_REFERENCE_BYTES // (1024 * 1024)} MiB"
     try:
-        size = path.stat().st_size
+        if nofollow:
+            from anton.utils.nofollow import read_bytes_nofollow
+
+            # The caller already approved this absolute path. Open exactly its
+            # components and check the size on the opened descriptor.
+            data = read_bytes_nofollow(path.anchor, path, limit=MAX_REFERENCE_BYTES)
+        else:
+            size = path.stat().st_size
+            if not path.is_file():
+                raise ValueError(f"{path} is not a file")
+            if size > MAX_REFERENCE_BYTES:
+                raise ValueError(oversized)
+            data = path.read_bytes()
     except OSError as exc:
-        raise ValueError(f"cannot read {path}: {exc.strerror or exc}") from exc
-    if not path.is_file():
-        raise ValueError(f"{path} is not a file")
-    if size > MAX_REFERENCE_BYTES:
-        raise ValueError(f"{path.name} is larger than {MAX_REFERENCE_BYTES // (1024 * 1024)} MiB")
-    try:
-        data = path.read_bytes()
-    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise ValueError(oversized) from exc
         raise ValueError(f"cannot read {path}: {exc.strerror or exc}") from exc
     fmt = sniff_image(data)[0]
     if fmt not in _REFERENCE_FORMATS:
@@ -527,12 +539,27 @@ def image_call_error(exc: "openai.APIStatusError", model: str) -> Exception:
         )
     billing = mindshub_billing_stop(exc=exc, body=body, status_code=status)
     if billing is not None:
+        # An image request never recalls the product skill, so this message is
+        # the only guidance the model has here. Without it, replies dropped the
+        # link and blamed "the image service" instead of the user's account.
+        # Only MindsHub's gateway produces a billing stop (it is origin-gated),
+        # so this never speaks about another provider's billing.
+        if isinstance(billing, BudgetExceededError):
+            what = ("this is their organization's MindsHub spending budget, not a fault in "
+                    "Cowork, that an owner or admin can raise it")
+        else:
+            what = ("this is their own MindsHub account, not a fault in Cowork, that image "
+                    "generation uses credits (the free Air allowance does not cover it)")
         return ImageGenerationError(
-            f"{billing} No image was made.", code=billing.reason, status_code=status,
+            f"{billing} No image was made. Tell the user {what}, and give them the link in "
+            "this message exactly as written.",
+            code=billing.reason, status_code=status,
         )
     restriction = mindshub_model_restriction(exc=exc, body=body, status_code=status, model=model)
     if restriction is not None:
-        return ImageGenerationError(str(restriction), code="model_restricted", status_code=status)
+        return ImageGenerationError(
+            f"{restriction} No image was made. Tell the user.", code=restriction.code, status_code=status
+        )
     if status == 403 and code in ("model_access_denied", "model_disabled") and not origin_is_known_third_party(exc):
         return ImageGenerationError(
             f"The image model '{model}' isn't available on the user's MindsHub plan, or is "

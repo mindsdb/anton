@@ -72,8 +72,10 @@ Events written back on stdout (JSONL):
       failure too: the next turn re-seeds the same history and compacts it
       again.
   {"kind": "ask_user", "id", "prompt", "options": [{"value", "label",
-      "detail"}], "select", "allow_custom", "timeout_s"}  - interactive turns
-      only: a question the turn is now blocked on. Never rate limited.
+      "detail"}], "select", "allow_custom", "timeout_s", "summary"?}  -
+      interactive turns only: a question the turn is now blocked on. Never
+      rate limited. `summary` is present only on an approval card that has
+      one: the card's change in one line.
   {"kind": "ask_user_answered", "id", "status", "values", "text",
       "answer_id"}  - retires that question. `answer_id` names the stdin answer
       that closed it (a Skip too, with status "cancelled"); null on timeout or
@@ -116,6 +118,12 @@ Events written back on stdout (JSONL):
       by one `check_result` stdin line (below); no answer within timeout_s is
       "unverified". The controller must relay it (as a `turn_step`, step
       "artifact_check", like the ask_user kinds).
+  {"kind": "host_tool_call", "call_id": "htool:<32 hex>", "tool": "...",
+   "input": {...}}  - only for a tool the request listed in `host_tools`, and
+      only when stdin is open: the turn asks the host to run that tool.
+      Answered by `host_tool_progress` and `host_tool_result` stdin lines
+      (below). The controller relays it as a `turn_step` (step
+      "host_tool_call"). The host runs each call_id at most once.
   {"kind": "browser", "session_id": "..."}  - the browser tool opened (or
       reopened) the person's browser session. cowork shows the browser beside
       the chat, with a viewer link it mints with the person's own credential.
@@ -139,21 +147,53 @@ Events written back on stdout (JSONL):
       `error` is "TypeName: message", so a consumer reads the failure's kind
       off the class name. A MindsHub billing stop that knows when its limit
       lifts adds `"reset_at": "<ISO-8601 instant with a UTC offset>"`; every
-      other failure omits the key.
+      other failure omits the key. A spent-budget stop whose gateway named the
+      budget adds `"budget_scope": "<org|workspace|api_key|team|user|all_members|...>"`
+      the same way, `"budget_period": "<day|month|year>"` when it named one, and
+      `"budget_model": "<alias>"` for a budget on one model. A spent plan
+      window (`WindowAllowanceExhaustedError`) adds `"window": "<5h|7d>"` when
+      the gateway named it, and a model outside the plan's tier
+      (`ModelNotInTierError`) adds `"required_tier": "<plus|pro|...>"` likewise.
+      Either of those two adds `"balance_use": "off"` when the subscriber turned
+      off using their balance beyond the plan.
 
 The tool/round step kinds the controller relays unchanged as `turn_step` are
 not spelled out above: `tool_start`, `tool_end`, `tool_result`, `compacted`,
-`round_end`, and `turn_ended` ({"ended_by": "..."}, sent before the terminal
-event when a turn handed back early). A `heartbeat` only resets the
-controller's stall timer.
+`round_end`, `turn_ended` ({"ended_by": "..."}, sent before the terminal
+event when a turn handed back early) and `served_models`
+({"kind": "served_models", "calls": [[role, requested, served], ...]}, ENG-5543:
+the model each call asked for and the one that answered, oldest first and a
+repeated triple kept once, sent before `turn_ended` or the terminal event; left
+out when no call named an answering model and after a cancelled or failed turn).
+A `heartbeat` only resets the controller's stall timer.
 A `tool_result` with `action: "message"` is a tool's message to the user,
 rendered as an agent message; the pod sends it only when the request set
 `tool_messages`.
+A request with `inline_visuals` set to true teaches the agent chart blocks,
+inline artifacts and widgets, which the cowork UI draws in the reply.
+A request with `proactive_mode` set to true adds the PROACTIVE NEXT STEPS rules
+(ENG-5349); its optional `user_progress` object (artifacts_total,
+artifacts_in_conversation, schedules_total, connectors_total, first_conversation,
+plan) tells the agent what the person has done so far.
 A request with `jev_decisions` set to false never asks Jev, MindsHub's
 decision model, whether the agent finished: the organization opted out.
+A request with `jev_classify` set to false gives the agent no scratchpad
+classify() or classify_yes_no(), which label texts with Jev.
+A request with `web_search` set to false gives the agent no scratchpad
+web_search(): the organization has zero data retention.
 A request with `ui_locale` (a tag in `anton.core.llm.ui_locale.UI_LOCALE_NAMES`:
 en, es, pt-BR, de, fr, it, ja, ko, zh-CN) tells the agent which
 language the user's app is set to (ENG-4149); absent or unsupported adds nothing.
+A request with `preview_policy` ({"version": 1, "static": {...}, "live_app":
+{...}}, host lists per resource type) sets the hosts a web artifact may load
+from; absent or malformed keeps the built-in jsDelivr policy. The first host in
+`static.script_hosts` is the library host: it must serve jsDelivr's
+`/npm/<package>@<version>/` layout, because every library URL, the deck
+runtime and the pinned-data check are written against it.
+A request with `brand` (an object: name, accent, background_light,
+background_dark, font, radius, logo_data_uri, guidelines, house_style,
+allowed_styles; all optional) builds artifacts in the organization's brand and
+within its allowed styles (ENG-5738); a malformed key is dropped.
 
 Answer lines on stdin (interactive turns only), one JSON object per line,
 at most 64 KB:
@@ -177,6 +217,15 @@ Check lines on stdin (requests with `preview_checks`, same 64 KB bound), ENG-422
       "unavailable" (no preview open, timed out) reads as unverified. A line for
       no pending check is ignored; pending checks resolve as unanswered when
       stdin closes or the turn ends.
+Host tool lines on stdin (requests with `host_tools`, same 64 KB bound):
+  {"kind": "host_tool_progress", "call_id", "entry_id", "text"}  - one step of
+      a running call, shown on the tool's line; text at most 500 characters.
+  {"kind": "host_tool_result", "call_id", "entry_id", "seq", "last", "ok",
+   "text"}  - one part of the call's result; parts join in seq order once the
+      `last` part and every part before it arrived. No complete result within
+      the tool's timeout_s, stdin closing, or the turn ending reads as ok false
+      with "The host did not answer. The call may have been applied; check
+      its effect before retrying." A line for no pending call is ignored.
 A stdin line of any other kind, or a malformed one, is logged and skipped.
 """
 
@@ -184,12 +233,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict
 
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy, parse_preview_policy
 from anton.core.browser.config import BrowserConfig
 from anton.core.tools.skill_format import validate_name
 
@@ -207,11 +258,62 @@ MAX_CUSTOM_API_CONNECTIONS = 25
 _CUSTOM_CONNECTOR_ID = re.compile(r"[a-z][a-z0-9_]{1,40}")
 _CUSTOM_NAME_MAX = 128
 _REQUIRED_REF_KEYS = frozenset({"connection_id", "credential_version"})
-# Names only, for the prompt. cowork-server's queue check allows the same two.
-_OPTIONAL_REF_KEYS = frozenset({"label", "engine"})
+# For the prompt only. cowork-server's queue check allows the same three.
+_OPTIONAL_REF_KEYS = frozenset({"label", "engine", "shared"})
 _ENGINE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,31}")
 #: Auth caps a connection's name at this many characters; the prompt keeps the same bound.
 MAX_CONNECTION_LABEL_LEN = 128
+
+CUSTOM_MCP_PROTOCOL_VERSION = 1
+#: The most custom MCP connections one turn carries; auth holds the same cap per member.
+MAX_CUSTOM_MCP_CONNECTIONS = 25
+#: auth's published limits on one stored tool definition (custom-mcp-limits-v1.json).
+#: A definition past any of them did not come from auth's usable rule.
+CUSTOM_MCP_MAX_TOOL_NAME_LENGTH = 42
+CUSTOM_MCP_MAX_SCHEMA_DEPTH = 32
+CUSTOM_MCP_MAX_TOOL_BYTES = 16384
+#: auth's limits on a whole block: tools across every connection, and the UTF-8 bytes of their stored texts.
+#: Past either, the provider can refuse every request in the turn.
+CUSTOM_MCP_MAX_SWITCHED_ON_TOOLS = 100
+CUSTOM_MCP_MAX_MEMBER_CEILING_BYTES = 262144
+#: auth draws every custom MCP connection name in this form.
+_CUSTOM_MCP_CONNECTION_NAME = re.compile(r"cm-[0-9a-f]{32}")
+_CUSTOM_MCP_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_CUSTOM_MCP_CONNECTION_KEYS = frozenset({"connection_id", "name", "label", "credential_version", "tools"})
+_CUSTOM_MCP_DEFINITION_KEYS = frozenset({"name", "description", "input_schema"})
+# auth's refused default-ignorable, format and control characters: text the member cannot see but a model reads.
+_CUSTOM_MCP_INVISIBLE = re.compile(
+    r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u061c\u17b4\u17b5\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f"
+    r"\u3164\ufeff\uffa0\ufff0-\ufffb"
+    r"\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+    r"\U000e0000-\U000e00ff\U000e01f0-\U000e0fff]"
+)
+# auth's other invisible marks, used in emoji and writing systems. Each must follow a character outside the
+# group, so marks cannot pile up into a hidden run; the one pair allowed is a selector then a joiner.
+_CUSTOM_MCP_JOINERS = r"\u200c\u200d"
+_CUSTOM_MCP_SELECTORS = r"\u180b-\u180d\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef"
+_CUSTOM_MCP_OTHER_MARKS = r"\u00ad\u034f\u115f\u1160\u180e"
+_CUSTOM_MCP_MARKS = _CUSTOM_MCP_JOINERS + _CUSTOM_MCP_SELECTORS + _CUSTOM_MCP_OTHER_MARKS
+_CUSTOM_MCP_MARK_OUT_OF_PLACE = re.compile(
+    rf"^[{_CUSTOM_MCP_MARKS}]"
+    rf"|[{_CUSTOM_MCP_JOINERS}{_CUSTOM_MCP_OTHER_MARKS}][{_CUSTOM_MCP_MARKS}]"
+    rf"|[{_CUSTOM_MCP_SELECTORS}][{_CUSTOM_MCP_SELECTORS}{_CUSTOM_MCP_OTHER_MARKS}]"
+)
+# A supplementary variation selector names a form of a unified CJK ideograph and must follow one:
+# Unicode 18.0's Unified_Ideograph code points, so an unassigned or compatibility character is no base.
+_CUSTOM_MCP_UNIFIED_IDEOGRAPHS = (
+    r"\u3400-\u4dbf\u4e00-\u9fff\ufa0e\ufa0f\ufa11\ufa13\ufa14\ufa1f\ufa21\ufa23\ufa24\ufa27-\ufa29"
+    r"\U00020000-\U0002a6df\U0002a700-\U0002b81e\U0002b820-\U0002cead\U0002ceb0-\U0002ebe0"
+    r"\U0002ebf0-\U0002ee5d\U00030000-\U0003134a\U00031350-\U00033479"
+)
+_CUSTOM_MCP_STRAY_IDEOGRAPH_SELECTOR = re.compile(rf"(?<![{_CUSTOM_MCP_UNIFIED_IDEOGRAPHS}])[\U000e0100-\U000e01ef]")
+# A Korean filler standing for the missing part of a syllable that shows a letter reads as that letter:
+# U+115F before a vowel jamo, and U+115F U+1160 before a final consonant jamo.
+_CUSTOM_MCP_HANGUL_FILLED = re.compile(
+    r"\u115f(?=[\u1161-\u11a7\ud7b0-\ud7c6])|\u115f\u1160(?=[\u11a8-\u11ff\ud7cb-\ud7fb])"
+)
+_JSON_SCHEMA_TYPES = frozenset({"array", "boolean", "integer", "null", "number", "object", "string"})
 
 # The `turn_completed` key that names the artifact folders the turn touched.
 # scratchpad-controller's `scratchpad_controller/anton_turn.py` relays it and
@@ -242,6 +344,8 @@ class DatasourceConnectionRefV1:
     label: str | None = None
     #: Auth's connector id for the connection, such as ``postgres``.
     engine: str | None = None
+    #: Another member manages it and shared it with this person, who can only read it.
+    shared: bool = False
 
 
 @dataclass(frozen=True)
@@ -272,6 +376,9 @@ def _parse_datasource_block(value: object) -> DatasourceBlockV1 | None:
             raise ValueError("datasource connection reference is invalid")
         connection_id = connection.get("connection_id")
         credential_version = connection.get("credential_version")
+        # Only a JSON true is sent; any other value means a writer we do not know.
+        if "shared" in connection and connection["shared"] is not True:
+            raise ValueError("datasource connection reference is invalid")
         if (
             isinstance(connection_id, bool)
             or not isinstance(connection_id, int)
@@ -289,6 +396,7 @@ def _parse_datasource_block(value: object) -> DatasourceBlockV1 | None:
                 credential_version,
                 label=_usable_label(connection.get("label")),
                 engine=_usable_engine(connection.get("engine")),
+                shared="shared" in connection,
             )
         )
     return DatasourceBlockV1(DATASOURCE_PROTOCOL_VERSION, tuple(refs))
@@ -374,6 +482,255 @@ def _parse_custom_api_block(value: object, conversation_id: str) -> CustomApiBlo
         )
         return None
     return CustomApiBlockV1(CUSTOM_API_PROTOCOL_VERSION, refs)
+
+
+@dataclass(frozen=True)
+class CustomMcpToolV1:
+    """One switched-on tool of a member's custom MCP server, as auth stored its definition."""
+
+    name: str
+    description: str
+    input_schema: dict
+
+
+@dataclass(frozen=True)
+class CustomMcpConnectionV1:
+    """One custom MCP connection the turn may call, by auth id, with its switched-on tools.
+
+    ``label`` is the member's name for the server, cleaned for one line, and is
+    used in error messages only. No token or server address crosses.
+    """
+
+    connection_id: int
+    name: str
+    label: str | None
+    credential_version: int
+    tools: tuple[CustomMcpToolV1, ...]
+
+
+@dataclass(frozen=True)
+class CustomMcpBlockV1:
+    """The member's custom MCP connections for this turn."""
+
+    protocol_version: int
+    connections: tuple[CustomMcpConnectionV1, ...]
+
+
+def _within_depth(text: str, limit: int) -> bool:
+    """Whether no JSON object or array in ``text`` nests deeper than ``limit``.
+
+    Counts brackets outside strings without parsing, so a text nested past any
+    parser's recursion limit is refused before it reaches one. No side effects.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > limit:
+                return False
+        elif ch in "}]":
+            depth -= 1
+    return True
+
+
+def _refuse_constant(name: str) -> float:
+    """Refuse ``NaN`` and ``Infinity``, which no strict JSON text holds."""
+    raise ValueError("not a finite number")
+
+
+def _finite_float(text: str) -> float:
+    """A JSON number as a float, refused when it overflows to infinity."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("not a finite number")
+    return value
+
+
+def _holds_unclean_text(value: object) -> bool:
+    """Whether any string or key inside ``value`` breaks auth's text rule.
+
+    That is: it holds ``\\u0000``, a refused or misplaced invisible mark, or does not
+    encode as UTF-8. An escaped lone surrogate passes the size step as ASCII and
+    decodes to text no request can encode. The parser has bounded the depth.
+    """
+    if isinstance(value, str):
+        if "\x00" in value or _CUSTOM_MCP_INVISIBLE.search(value):
+            return True
+        if _CUSTOM_MCP_MARK_OUT_OF_PLACE.search(_CUSTOM_MCP_HANGUL_FILLED.sub("\u1100", value)):
+            return True
+        if _CUSTOM_MCP_STRAY_IDEOGRAPH_SELECTOR.search(value):
+            return True
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return True
+        return False
+    if isinstance(value, dict):
+        return any(_holds_unclean_text(key) or _holds_unclean_text(item) for key, item in value.items())
+    if isinstance(value, list):
+        return any(_holds_unclean_text(item) for item in value)
+    return False
+
+
+def _known_schema_type(value: object) -> bool:
+    """Whether ``value`` is a JSON Schema ``type``: one type name, or a non-empty list of distinct ones."""
+    if isinstance(value, str):
+        return value in _JSON_SCHEMA_TYPES
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(item, str) and item in _JSON_SCHEMA_TYPES for item in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def _misshapen_schema(schema: object) -> bool:
+    """Whether ``schema``, or a schema under its ``properties`` or ``items``, is not a schema or names an unknown type.
+
+    A narrow part of auth's metaschema check, which needs a JSON Schema validator
+    anton does not declare. The parser has bounded the depth. No side effects.
+    """
+    if isinstance(schema, bool):
+        return False
+    if not isinstance(schema, dict):
+        return True
+    if "type" in schema and not _known_schema_type(schema["type"]):
+        return True
+    properties = schema.get("properties", {})
+    if not isinstance(properties, dict):
+        return True
+    subschemas = list(properties.values())
+    if "items" in schema:
+        subschemas.append(schema["items"])
+    return any(_misshapen_schema(subschema) for subschema in subschemas)
+
+
+def _custom_mcp_tool(text: object) -> CustomMcpToolV1 | None:
+    """One stored definition parsed from its text, or None when it breaks a published limit.
+
+    Size in UTF-8 bytes first, then depth by a bracket scan, and only then the
+    parse, so no parse recurses past the depth limit. The text wraps the schema
+    in one more object, hence one more level than the schema's own limit. A text
+    that does not encode, or does not parse, raises ``ValueError`` or
+    ``RecursionError`` and reads as unusable either way. After the parse, the
+    name and the schema's shape are held to auth's usable rule. No side effects.
+    """
+    if not isinstance(text, str):
+        return None
+    try:
+        if len(text.encode("utf-8")) > CUSTOM_MCP_MAX_TOOL_BYTES:
+            return None
+        if not _within_depth(text, CUSTOM_MCP_MAX_SCHEMA_DEPTH + 1):
+            return None
+        definition = json.loads(text, parse_constant=_refuse_constant, parse_float=_finite_float)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(definition, dict) or set(definition) != _CUSTOM_MCP_DEFINITION_KEYS:
+        return None
+    name, description, schema = definition["name"], definition["description"], definition["input_schema"]
+    # auth validates the whole schema against the 2020-12 metaschema before storing it;
+    # this is a second line on the top level, properties and items only.
+    if (
+        not isinstance(name, str)
+        or not _CUSTOM_MCP_TOOL_NAME.fullmatch(name)
+        or name.startswith("_")
+        or "__" in name
+        or len(name) > CUSTOM_MCP_MAX_TOOL_NAME_LENGTH
+        or not isinstance(description, str)
+        or not isinstance(schema, dict)
+        or schema.get("type") != "object"
+        or not isinstance(schema.get("properties", {}), dict)
+        or {"anyOf", "oneOf", "allOf"} & set(schema)
+        or _misshapen_schema(schema)
+        or _holds_unclean_text(definition)
+    ):
+        return None
+    return CustomMcpToolV1(name, description, schema)
+
+
+def _custom_mcp_connection(connection: object) -> CustomMcpConnectionV1 | None:
+    """One connection with its parsed tools, or None when any part is not the producer's shape."""
+    if not isinstance(connection, dict) or set(connection) != _CUSTOM_MCP_CONNECTION_KEYS:
+        return None
+    texts = connection["tools"]
+    if (
+        not _positive_int(connection["connection_id"])
+        or not _positive_int(connection["credential_version"])
+        or not isinstance(connection["name"], str)
+        or not _CUSTOM_MCP_CONNECTION_NAME.fullmatch(connection["name"])
+        or not isinstance(connection["label"], str)
+        or not isinstance(texts, list)
+        or not texts
+    ):
+        return None
+    tools = [_custom_mcp_tool(text) for text in texts]
+    if None in tools or len({tool.name for tool in tools}) != len(tools):
+        return None
+    return CustomMcpConnectionV1(
+        connection["connection_id"],
+        connection["name"],
+        _usable_label(connection["label"]),
+        connection["credential_version"],
+        tuple(tools),
+    )
+
+
+def _custom_mcp_connections(value: object) -> tuple[CustomMcpConnectionV1, ...] | str:
+    """The block's connections, or a fixed phrase that names why ``value`` is not a version 1 block."""
+    if not isinstance(value, dict):
+        return "not an object"
+    if set(value) != {"protocol_version", "connections"}:
+        return "missing or unsupported top-level keys"
+    if not _is_version(value["protocol_version"], CUSTOM_MCP_PROTOCOL_VERSION):
+        return "unsupported protocol version"
+    connections = value["connections"]
+    if not isinstance(connections, list) or not connections or len(connections) > MAX_CUSTOM_MCP_CONNECTIONS:
+        return "invalid connection list"
+    parsed = [_custom_mcp_connection(connection) for connection in connections]
+    if (
+        None in parsed
+        or len({ref.connection_id for ref in parsed}) != len(parsed)
+        or len({ref.name for ref in parsed}) != len(parsed)
+    ):
+        return "invalid connection or tool definition"
+    texts = [text for connection in connections for text in connection["tools"]]
+    if len(texts) > CUSTOM_MCP_MAX_SWITCHED_ON_TOOLS:
+        return "too many tools"
+    if sum(len(text.encode("utf-8")) for text in texts) > CUSTOM_MCP_MAX_MEMBER_CEILING_BYTES:
+        return "tool definitions too large"
+    return tuple(parsed)
+
+
+def _parse_custom_mcp_block(value: object, conversation_id: str) -> CustomMcpBlockV1 | None:
+    """Parse the optional ``custom_mcp`` block, or drop it whole.
+
+    Input: the raw block and the request's conversation id. Output: the parsed block,
+    or None when it is absent or any part of it is unusable. A rejected block logs one
+    line naming the reason and the conversation id, never a definition, and the turn
+    goes on exactly as if the block were absent. No other side effects.
+    """
+    if value is None:
+        return None
+    connections = _custom_mcp_connections(value)
+    if isinstance(connections, str):
+        logger.warning(
+            "custom_mcp block dropped: %s",
+            connections,
+            extra={"event": "custom_mcp_dropped", "reason": connections, "conversation_id": conversation_id},
+        )
+        return None
+    return CustomMcpBlockV1(CUSTOM_MCP_PROTOCOL_VERSION, connections)
 
 
 def _usable_label(value: object) -> str | None:
@@ -517,6 +874,94 @@ def _parse_limits(value: object, conversation_id: str) -> dict[str, int]:
     return limits
 
 
+#: A host tool's name; cowork-server and the controller hold the same rule.
+_HOST_TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+DEFAULT_HOST_TOOL_TIMEOUT_S = 60
+MAX_HOST_TOOL_TIMEOUT_S = 120
+
+
+@dataclass(frozen=True)
+class HostToolSpecV1:
+    """One tool the host runs for this turn; the pod only forwards its calls."""
+
+    name: str
+    description: str
+    input_schema: dict
+    #: Added to the system prompt the way ``ToolDef.prompt`` is.
+    prompt: str | None = None
+    timeout_s: int = DEFAULT_HOST_TOOL_TIMEOUT_S
+    #: The tool waits until the agent recalls this skill, as ``ToolDef.unlock_skill``.
+    #: The host sends that skill in the turn's ``skills`` block, under this
+    #: slug and with this frontmatter ``name``: the recall unlocks by the name.
+    unlock_skill: str | None = None
+
+
+def _host_tool_spec(entry: object) -> HostToolSpecV1 | str:
+    """One ``host_tools`` entry as a spec, or a fixed phrase naming why it is malformed."""
+    if not isinstance(entry, dict):
+        return "entry_not_an_object"
+    name = entry.get("name")
+    if not isinstance(name, str) or not _HOST_TOOL_NAME.fullmatch(name):
+        return "invalid_name"
+    description = entry.get("description")
+    if not isinstance(description, str) or not description.strip():
+        return "invalid_description"
+    input_schema = entry.get("input_schema")
+    if not isinstance(input_schema, dict) or input_schema.get("type") != "object":
+        return "invalid_input_schema"
+    prompt = entry.get("prompt")
+    if prompt is not None and not isinstance(prompt, str):
+        return "invalid_prompt"
+    timeout_s = entry.get("timeout_s")
+    if timeout_s is None:
+        timeout_s = DEFAULT_HOST_TOOL_TIMEOUT_S
+    if not _positive_int(timeout_s) or timeout_s > MAX_HOST_TOOL_TIMEOUT_S:
+        return "invalid_timeout"
+    unlock_skill = entry.get("unlock_skill")
+    if unlock_skill is not None and not _is_skill_name(unlock_skill):
+        return "invalid_unlock_skill"
+    return HostToolSpecV1(name, description, input_schema, prompt or None, timeout_s, unlock_skill)
+
+
+def parse_host_tools(value: object, conversation_id: str) -> tuple[HostToolSpecV1, ...]:
+    """The usable entries of a request's ``host_tools`` block, in order.
+
+    Absent, null or empty means no host tools and logs nothing: the controller
+    always sends the key, null when the host sent no block. A block that is not
+    a list, a malformed entry, and a second entry with a name already taken are
+    dropped, each with one warning that names the reason, never a value; the turn
+    goes on with the rest. Names that clash with the turn's own tools are dropped
+    later, where the turn's tool set is known (``session.py``).
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        logger.warning(
+            "cloud turn ignoring a host_tools block that is not a list",
+            extra={
+                "event": "host_tools_ignored",
+                "reason": "host_tools_not_a_list",
+                "conversation_id": conversation_id,
+            },
+        )
+        return ()
+    specs: list[HostToolSpecV1] = []
+    seen: set[str] = set()
+    for entry in value:
+        spec = _host_tool_spec(entry)
+        if isinstance(spec, HostToolSpecV1) and spec.name in seen:
+            spec = "duplicate_name"
+        if isinstance(spec, str):
+            logger.warning(
+                "cloud turn dropping a host tool",
+                extra={"event": "host_tool_dropped", "reason": spec, "conversation_id": conversation_id},
+            )
+            continue
+        seen.add(spec.name)
+        specs.append(spec)
+    return tuple(specs)
+
+
 @dataclass
 class TurnRequestV1:
     """One turn to run in the pod. Sent as a single JSON line on stdin."""
@@ -580,6 +1025,11 @@ class TurnRequestV1:
     #: Optional custom API connections of the member, by auth id: ``{"protocol_version": 1,
     #: "connections": [...]}``. No value. An unusable block reads as absent.
     custom_api: CustomApiBlockV1 | None = None
+    #: Optional custom MCP connections of the member: ``{"protocol_version": 1,
+    #: "connections": [{connection_id, name, label, credential_version, tools}]}``,
+    #: each tool auth's stored definition as a string. No token or server address.
+    #: Any unusable part drops the whole block, which then reads as absent.
+    custom_mcp: CustomMcpBlockV1 | None = None
     #: Optional ISO 8601 creation time of the conversation, as cowork-server
     #: resolved it. The pod is new every turn and cannot derive this: history
     #: rows carry no timestamps. Without it the session dates the conversation
@@ -597,11 +1047,33 @@ class TurnRequestV1:
     #: messages and the tool hands the content to the agent instead. Anything
     #: but a JSON `true` reads as False.
     tool_messages: bool = False
+    #: Whether the client watching this turn draws in-reply visuals (ENG-4684):
+    #: chart blocks, inline artifacts and widgets. The cowork UI does; without
+    #: it the session teaches none of them. Anything but a JSON `true` reads
+    #: as False.
+    inline_visuals: bool = False
+    #: Proactive mode (ENG-5349): one short next-step offer after real work.
+    #: Anything but a JSON `true` reads as False.
+    proactive_mode: bool = False
+    #: What the person has done so far, from cowork-server's records; read
+    #: only with `proactive_mode`. Malformed fields are dropped in the session.
+    user_progress: dict | None = None
     #: Whether the turn may ask Jev, MindsHub's decision model, whether the
     #: agent finished. A missing field or a JSON `true` keeps it on, so a
     #: controller that does not forward the field changes nothing; anything
     #: else turns it off, since a malformed opt-out must not read as consent.
     jev_decisions: bool = True
+    #: Whether the agent's scratchpad may label texts with Jev through
+    #: classify() and classify_yes_no(). Read like `jev_decisions`.
+    jev_classify: bool = True
+    #: Whether the agent's scratchpad offers web_search(); false under zero data
+    #: retention. Read like `jev_decisions`.
+    web_search: bool = True
+    #: Whether this turn builds HTML artifacts as folders (ENG-5509): the
+    #: host's setting, which sets `multi_file_artifacts` on the turn's
+    #: settings. Anything but a JSON `true` reads as False, so a controller
+    #: that does not forward it keeps single-file pages.
+    multi_file_artifacts: bool = False
     #: The language the user's app is set to, a tag in
     #: `anton.core.llm.ui_locale.UI_LOCALE_NAMES` (en, es, pt-BR, de, fr, it,
     #: ja, ko, zh-CN), which cowork-server read from the app's
@@ -609,11 +1081,24 @@ class TurnRequestV1:
     #: session validates it (`anton.core.llm.ui_locale`); absent, or a
     #: controller that does not forward it, leaves the prompt unchanged.
     ui_locale: str | None = None
+    #: The organization's brand (ENG-5738): an object whose keys are all
+    #: optional (name, accent, background_light, background_dark, font,
+    #: radius, logo_data_uri, guidelines, house_style, allowed_styles).
+    #: Passed on as sent (None when not an object), like `ui_locale`; the
+    #: session reads it defensively (`artifacts.styles.brand.parse_brand`): a
+    #: key of the wrong type, a colour that is not hex or an unknown style is
+    #: dropped.
+    brand: dict | None = None
     #: Whether the host answers `artifact_check` events with `check_result`
     #: stdin lines (the user's open artifact preview, ENG-4227). Only a JSON
     #: `true` turns it on: without a host that answers, every artifact edit
     #: would wait out the check's timeout for nothing.
     preview_checks: bool = False
+    #: The hosts a web artifact may load from, which cowork-server owns:
+    #: {"version": 1, "static": {...}, "live_app": {...}}, read by
+    #: `parse_preview_policy`. Absent, malformed or another version keeps the
+    #: built-in default, never a looser one.
+    preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY
     #: Per-engine connector data cowork-server resolved for this turn:
     #: {engine: {"usage_notes": str}}. Rendered only for engines the turn's
     #: vault connects and, apart and as data, for the connector ids of the
@@ -642,6 +1127,13 @@ class TurnRequestV1:
     #: present replaces the pod's own default for this turn; an absent one (or
     #: an older controller that sends no block) leaves the default.
     limits: dict[str, int] = field(default_factory=dict)
+    #: Tools the host runs for this turn, from the request's ``host_tools``
+    #: block. Only a turn whose stdin is open offers them, one proxy tool each.
+    #: Empty means none.
+    host_tools: tuple[HostToolSpecV1, ...] = ()
+    #: Engine and display name pairs excluded from this scheduled run.
+    scheduled_excluded_connectors: tuple[tuple[str, str], ...] = ()
+    scheduled: bool = False
 
     @staticmethod
     def from_json(raw: str) -> "TurnRequestV1":
@@ -670,6 +1162,7 @@ class TurnRequestV1:
             oauth=d.get("oauth") if isinstance(d.get("oauth"), dict) else None,
             datasource=_parse_datasource_block(d.get("datasource")),
             custom_api=_parse_custom_api_block(d.get("custom_api"), str(d["conversation_id"])),
+            custom_mcp=_parse_custom_mcp_block(d.get("custom_mcp"), str(d["conversation_id"])),
             # The controller always sends the key and sends None when
             # cowork-server could not resolve it, so the guard does real work.
             started_at=(
@@ -677,9 +1170,17 @@ class TurnRequestV1:
             ),
             interactive=d.get("interactive") is True,
             tool_messages=d.get("tool_messages") is True,
+            inline_visuals=d.get("inline_visuals") is True,
+            proactive_mode=d.get("proactive_mode") is True,
+            user_progress=d.get("user_progress") if isinstance(d.get("user_progress"), dict) else None,
             jev_decisions=d.get("jev_decisions", True) is True,
+            jev_classify=d.get("jev_classify", True) is True,
+            web_search=d.get("web_search", True) is True,
+            multi_file_artifacts=d.get("multi_file_artifacts") is True,
             ui_locale=d.get("ui_locale") if isinstance(d.get("ui_locale"), str) else None,
+            brand=d.get("brand") if isinstance(d.get("brand"), dict) else None,
             preview_checks=d.get("preview_checks") is True,
+            preview_policy=parse_preview_policy(d.get("preview_policy")),
             # Same defensive isinstance check as oauth/trace.
             connectors=(
                 d.get("connectors") if isinstance(d.get("connectors"), dict) else None
@@ -688,4 +1189,19 @@ class TurnRequestV1:
             reasoning_effort=reasoning_effort.strip() or None,
             browser=BrowserConfig.from_dict(d.get("browser")),
             limits=_parse_limits(d.get("limits"), str(d["conversation_id"])),
+            host_tools=parse_host_tools(d.get("host_tools"), str(d["conversation_id"])),
+            scheduled=d.get("scheduled") is True,
+            scheduled_excluded_connectors=_parse_scheduled_exclusions(d.get("scheduled_excluded_connectors")),
         )
+
+
+def _parse_scheduled_exclusions(value: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(dict.fromkeys(
+        (entry["engine"], entry["name"])
+        for entry in value
+        if isinstance(entry, dict)
+        and isinstance(entry.get("engine"), str) and entry["engine"]
+        and isinstance(entry.get("name"), str) and entry["name"]
+    ))

@@ -14,7 +14,13 @@ import pytest
 
 from tests.conftest import make_mock_llm
 from tests.test_status_error_mapper import _sdk_error
-from tests.test_spend_ceiling import _REFUSAL, _described_call
+from tests.test_spend_ceiling import (
+    _REFUSAL,
+    _described_call,
+    _drain_shown,
+    _filter_every_handback,
+    _refused_reply,
+)
 from tests.test_spend_ceiling import _session as _ceiling_session
 from tests.test_spend_ceiling import _text as _ceiling_text
 from tests.test_spend_ceiling import _tool_call as _ceiling_tool_call
@@ -27,19 +33,26 @@ from tests.test_turn_cost_terminals import (
 )
 
 from anton.core.llm.openai import _raise_for_status_error
+from anton.core.llm.tracing import get_call_subpipeline
 from anton.core.llm.provider import (
+    EndpointConfigurationError,
     LLMResponse,
+    ModelUnavailableError,
+    ProviderAuthError,
     RequestRefusedError,
     StreamComplete,
+    StreamServedModels,
     StreamTaskProgress,
     StreamTextDelta,
     StreamTurnEnded,
     TokenLimitExceeded,
     ToolCall,
     TransientProviderError,
+    WorkspaceReadOnlyError,
 )
 from anton.core.session import (
     _CHECK_NOTE,
+    _HOST_ACTION_ERRORS,
     ChatSession,
     ChatSessionConfig,
     _handback_report,
@@ -164,6 +177,44 @@ async def test_completed_turn_sends_no_reason(workspace):
     events, booked = await _drain(_completed(workspace))
     assert booked == "completed"
     assert not any(isinstance(e, StreamTurnEnded) for e in events)
+
+
+async def test_a_turn_names_the_models_that_answered_before_it_ends(workspace):
+    # ENG-5543: the books the client fills reach the host as one event.
+    mock_llm = _verdict_llm("COMPLETE")
+    plan = mock_llm.plan_stream.side_effect
+
+    def _answered(**kw):
+        mock_llm.served_listener("planning", "auto", "opus-5-5")
+        return plan(**kw)
+
+    mock_llm.plan_stream = MagicMock(side_effect=_answered)
+    events, booked = await _drain(_plain(workspace, mock_llm))
+    assert booked == "completed"
+    served = [e for e in events if isinstance(e, StreamServedModels)]
+    assert served == [StreamServedModels(calls=(("planning", "auto", "opus-5-5"),))]
+
+
+async def test_a_cancelled_turn_names_no_answering_model(workspace):
+    # The books hold a served call, but a Stop is not a result worth naming a model for.
+    mock_llm = _verdict_llm("COMPLETE")
+    plan = mock_llm.plan_stream.side_effect
+    session = _plain(workspace, mock_llm)
+
+    def _answered_then_cancelled(**kw):
+        mock_llm.served_listener("planning", "auto", "opus-5-5")
+        session._cancel_event.set()
+        return plan(**kw)
+
+    mock_llm.plan_stream = MagicMock(side_effect=_answered_then_cancelled)
+    events, booked = await _drain(session)
+    assert booked == "cancelled"
+    assert not any(isinstance(e, StreamServedModels) for e in events)
+
+
+async def test_a_turn_with_no_answering_model_sends_none(workspace):
+    events, _ = await _drain(_completed(workspace))
+    assert not any(isinstance(e, StreamServedModels) for e in events)
 
 
 async def test_failed_turn_sends_no_reason(workspace):
@@ -486,6 +537,47 @@ async def test_filtered_main_reply_names_the_filter(workspace):
     assert events[-1] == StreamTurnEnded(ended_by="content_filter")
 
 
+async def test_the_completion_verifier_call_carries_its_subpipeline_label(workspace):
+    # The router reads the label off the verifier's own call, not off the turn around it.
+    seen: list[str | None] = []
+
+    async def _verdict(*args, **kwargs):
+        seen.append(get_call_subpipeline())
+        return _VerifierVerdict(status="COMPLETE", reason="ok")
+
+    mock_llm = _verdict_llm("COMPLETE")
+    mock_llm.generate_object_code = AsyncMock(side_effect=_verdict)
+    await _drain(_plain(workspace, mock_llm))
+    assert seen == ["completion_verifier"]
+    assert get_call_subpipeline() is None
+
+
+@pytest.mark.parametrize(
+    "vault_has,hint,expected",
+    [
+        (None, None, None),
+        (None, False, False),
+        (None, True, True),
+        (False, False, False),
+        (False, True, True),
+        (True, False, True),
+        (True, None, True),
+    ],
+)
+def test_a_turns_data_sources_are_the_vaults_or_the_hosts(workspace, vault_has, hint, expected):
+    vault = None
+    if vault_has is not None:
+        vault = MagicMock()
+        vault.list_connections.return_value = [object()] if vault_has else []
+    session = ChatSession(
+        ChatSessionConfig(
+            llm_client=make_mock_llm(), workspace=workspace, session_id="conv-t",
+            data_vault=vault, has_datasources=hint,
+        )
+    )
+    assert session._turn_has_datasources() is expected
+
+
 def _azure_429(*, retry_after_ms: bool) -> TransientProviderError:
     """Azure's per-minute 429, mapped by anton's real status mapper from a real SDK error."""
     headers = {"retry-after-ms": "5500", "retry-after": "6"} if retry_after_ms else {"retry-after": "6"}
@@ -661,12 +753,59 @@ async def test_a_failed_handback_with_no_answer_still_raises(workspace):
             pass
 
 
-async def test_a_billing_stop_on_the_handback_still_ends_the_turn(workspace):
-    # The person has to act on a billing stop, so it reaches the host even after an answer.
-    session, _plans = _answered_handback(
-        workspace, _handback_stuck,
-        _Raising(TokenLimitExceeded("Your wallet is empty.")),
-    )
-    with patch("anton.analytics.send_event"), pytest.raises(TokenLimitExceeded):
+@pytest.mark.parametrize(
+    "error",
+    [
+        TokenLimitExceeded("Your wallet is empty."),
+        ModelUnavailableError("No such model.", code="model_not_found", model="gpt"),
+        EndpointConfigurationError("The endpoint answered 404."),
+        WorkspaceReadOnlyError("You can only view this workspace."),
+        ProviderAuthError("The key was refused."),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+async def test_an_error_the_person_must_act_on_still_ends_the_turn(workspace, error):
+    # The host shows its card for each of these, even when the hand-back follows an answer.
+    session, _plans = _answered_handback(workspace, _handback_stuck, _Raising(error))
+    with patch("anton.analytics.send_event"), pytest.raises(type(error)):
         async for _ in session.turn_stream("do the thing"):
             pass
+
+
+def test_every_host_action_error_has_a_case():
+    cases = test_an_error_the_person_must_act_on_still_ends_the_turn.pytestmark[0].args[1]
+    assert {type(e) for e in cases} == {*_HOST_ACTION_ERRORS, ProviderAuthError}
+
+
+async def test_a_dropped_handback_logs_its_label_and_error_type_only(workspace, caplog):
+    session, _plans = _answered_handback(
+        workspace, _handback_stuck, _Raising(RuntimeError("the user's own words")), _filtered_stream(),
+    )
+    await _drain(session)
+    [record] = [r for r in caplog.records if "diagnosis call failed after an answer" in r.getMessage()]
+    assert record.levelname == "WARNING"
+    assert record.getMessage().startswith("stuck diagnosis")
+    assert "RuntimeError" in record.getMessage()
+    assert "the user's own words" not in record.getMessage()
+
+
+@pytest.mark.parametrize("stop", ["verifier-failure", "stuck", "budget-exhausted"])
+async def test_a_refused_reply_is_no_answer_for_the_handback(workspace, stop):
+    # The reply has text, but it is the provider's refusal, so the hand-back stands in
+    # for the answer: it is tried twice, then anton sends its own report.
+    base = {
+        "verifier-failure": _handback_verifier_failure,
+        "stuck": _handback_stuck,
+        "budget-exhausted": _handback_budget,
+    }[stop]
+    session = base(workspace)
+    plans = [
+        _Iter([StreamComplete(response=_tool_call(1))]),
+        _Iter([StreamComplete(response=_refused_reply())]),
+    ]
+    session._llm.plan_stream = MagicMock(side_effect=lambda **kw: plans.pop(0))
+    handbacks = _filter_every_handback(session)
+    shown, _events, ended_by = await _drain_shown(session)
+    assert len(handbacks) == 2
+    assert shown.endswith('Reply "keep going" to continue from where I stopped.')
+    assert ended_by == "content_filter"

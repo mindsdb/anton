@@ -10,8 +10,8 @@ the copy when no earlier edit this turn changed it (`TurnPages.write_back`).
 What the turn broke, blanked, removed, shrank or put back closes the
 agent's final message (`TurnPages.end_lines`).
 
-Copies are kept only with the render-check service configured: without it
-nothing compares them. A page out of repair cells is also kept as its last
+Copies are kept only where the page checker compares pages (the render-check
+service): elsewhere nothing reads them. A page out of repair cells is also kept as its last
 check left it, with or without the service, and a later change to it is
 written back (`TurnPages.hold`, `TurnPages.put_held_back`). `ChatSession`
 holds one `TurnPages` per turn.
@@ -28,6 +28,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, NamedTuple
 
 from anton.core.artifacts import render_check
+from anton.core.artifacts.page_checker import PageChecker, environment_checker
 from anton.core.artifacts.render_check import (
     Comparison,
     ComparisonNotes,
@@ -40,7 +41,7 @@ from anton.utils.nofollow import read_bytes_nofollow, replace_bytes_nofollow
 
 if TYPE_CHECKING:
     from anton.core.artifacts.render_check import RenderStatus
-    from anton.core.backends.sandbox import CellSandbox
+    from anton.core.backends.sandbox import ReadPolicy
     from anton.core.tools.tool_handlers import PageKey
 
 _log = logging.getLogger(__name__)
@@ -112,7 +113,7 @@ def _is_content_page(folder: Path, name: str) -> bool:
     return True
 
 
-def _read_page(path: Path, *, cell_sandbox: CellSandbox | None) -> bytes | None:
+def _read_page(path: Path, *, cell_sandbox: ReadPolicy | None) -> bytes | None:
     """PATH's bytes, read the way `render_check.check_file` reads a page
     (`render_check.read_page_bytes`), or None when it can't be read so."""
     try:
@@ -178,15 +179,15 @@ class TurnPages:
         # that left it so found it (`hold`).
         self._held: dict[PageKey, bytes] = {}
 
-    def capture(self, store, *, cell_sandbox: CellSandbox | None) -> None:
+    def capture(self, store, *, cell_sandbox: ReadPolicy | None, page_checker: PageChecker | None = None) -> None:
         """Keep the main page of every artifact but a fullstack app, the
         first time this turn something may change one. Later calls keep
         nothing, so a page made this turn has no copy and every copy is the
         page as the turn found it. Newest pages first, up to
         `MAX_TURN_COPY_BYTES`; a page that can't be read the way the check
-        reads it, or isn't UTF-8, gets none. Nothing without the render-check
-        service. Blocks on file reads: call it off the event loop."""
-        if render_check.configured_url() is None:
+        reads it, or isn't UTF-8, gets none. Nothing where the page checker
+        compares nothing. Blocks on file reads: call it off the event loop."""
+        if not (page_checker or environment_checker()).renders_preview:
             return
         with self._capture_lock:
             if self._captured:
@@ -203,7 +204,7 @@ class TurnPages:
         """Whether this turn already took its copies (or tried and failed)."""
         return self._captured
 
-    def _read_copies(self, store, *, cell_sandbox: CellSandbox | None) -> None:
+    def _read_copies(self, store, *, cell_sandbox: ReadPolicy | None) -> None:
         """`capture`'s reads, under its lock."""
         from anton.core.tools.tool_handlers import PageKey
 
@@ -301,10 +302,9 @@ class TurnPages:
         link, never past `render_check.MAX_PAGE_BYTES`; None when it can't
         be read so. Blocks on a file read: call it off the event loop."""
         try:
-            return read_bytes_nofollow(
-                store.root, store.root / key.slug / key.page, limit=render_check.MAX_PAGE_BYTES
-            )
-        except OSError:
+            root, folder = store.root_for(key.slug)
+            return read_bytes_nofollow(root, folder / key.page, limit=render_check.MAX_PAGE_BYTES)
+        except (OSError, ValueError):
             return None
 
     def _on_disk_is(self, key: PageKey, store, data: bytes) -> bool:
@@ -312,9 +312,10 @@ class TurnPages:
         read (`read_current`) only when its `lstat` size matches; a page
         that can't be stat'ed or read differs. Blocks on file I/O."""
         try:
-            if os.lstat(store.root / key.slug / key.page).st_size != len(data):
+            _root, folder = store.root_for(key.slug)
+            if os.lstat(folder / key.page).st_size != len(data):
                 return False
-        except OSError:
+        except (OSError, ValueError):
             return False
         return self.read_current(key, store) == data
 
@@ -322,8 +323,9 @@ class TurnPages:
         """Write DATA over KEY's page through a rename that never follows a
         link. Whether it did; a failure is logged."""
         try:
-            replace_bytes_nofollow(store.root, store.root / key.slug / key.page, data)
-        except OSError:
+            root, folder = store.root_for(key.slug)
+            replace_bytes_nofollow(root, folder / key.page, data)
+        except (OSError, ValueError):
             _log.warning("could not put %s/%s back", key.slug, key.page, exc_info=True)
             return False
         return True

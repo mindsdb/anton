@@ -1,51 +1,38 @@
 ---
 title: Release & versioning
-description: Branch policy (dev → staging → main), promotion cadence, hotfix rules, the CalVer scheme, and the automated release workflow.
+description: Branch policy (staging → main), the weekly release, hotfix rules, the CalVer scheme, and the automated release workflow.
 ---
 
 # Release & versioning
 
 ## Branches
 
-Anton uses three long-lived branches: `dev` → `staging` → `main`.
+Anton uses two long-lived branches: `staging` and `main`.
 
 ```
-feature/*  ──▶  dev  ──▶  staging  ──(soak ~1 day)──▶  main
-                                                        ▲
-                            hotfix/*  ──────────────────┘  (and back-merged to dev)
+feature/*, bugfix/*  ──▶  staging  ──(weekly release PR)──▶  main
+hotfix               ─────────────────────────────────────▶  main  (synced back to staging)
 ```
 
 ### Branch policy
 
-- Anything you're working on that you feel is ready for production gets merged
-  into `dev`. That's the integration line.
-- **All non-hotfix PRs target `dev`.** Don't open feature PRs against
-  `staging` or `main`.
-- `staging` is for soak — never merge feature branches into it directly. It
-  only receives the scheduled `dev → staging` promotion.
-- `main` is the release line. The only things that land on `main` are the
-  scheduled `staging → main` promotion and hotfixes.
+- **Open PRs against `staging`.** It is the integration branch, and every push
+  to it publishes a release candidate (see below).
+- `main` is the release branch. Only the weekly release PR and hotfixes land
+  there, and every push to it publishes a stable release.
+
+### Weekly release
+
+1. On Friday, the `Staging Freeze` workflow blocks merges to `staging` so the
+   queued changes can be tested.
+2. A `staging → main` release PR, opened automatically, lists what is queued.
+   It stays a draft until the freeze.
+3. Merging that PR publishes the stable release and unfreezes `staging`.
 
 ### Hotfixes
 
-- Production-only fixes target `main` directly.
-- Every hotfix that lands on `main` **must** also be merged back into `dev` so
-  the branches don't drift. If `staging` is mid-soak when the hotfix ships,
-  bring it into `staging` too — otherwise the next promotion will overwrite it.
-- Hotfix back-merges to `dev`/`staging` carry the fix only — there's no
-  version file for them to touch.
-
-### Promotion cadence
-
-Twice a week, on a fixed schedule:
-
-1. Merge `dev → staging`. Leave it ~1 day for soak tests. Each staging push
-   publishes a release candidate (see below).
-2. The day after the soak, merge `staging → main`. The release workflow tags
-   and publishes from `main` automatically.
-
-Net rhythm: two `dev → staging` promotions and two `staging → main` promotions
-per week, each offset by a soak day.
+Production-only fixes target `main` directly. The `Sync main to staging`
+workflow brings them back to `staging`.
 
 ## Versioning: calendar-derived
 
@@ -64,24 +51,21 @@ via `importlib.metadata`. The scheme:
 | `YY` | Last two digits of the calendar year | Auto-bumps on the first release of each January |
 | `MONTH` | Month of the release (1–12) | Each release. No zero-padding |
 | `DAY` | Day of the release (1–31) | Each release. No zero-padding |
-| `PATCH` | Hotfix counter for the specific dated release | `0` for scheduled releases; `1`, `2`, ... for hotfixes patching that release |
+| `PATCH` | Sequence number within the day | Starts at `1` each day; a second release on the same day gets `2` |
 
 Rules:
 
 - Nothing to write by hand — the release workflows mint the tag and hatch-vcs
-  builds the wheel from it. PyPI may canonicalize a trailing `.0` away — that's
-  fine.
-- The version is set when the tag is cut on the `staging → main` promotion. The
-  version *is* the actual ship date.
+  builds the wheel from it. There is
+  no version file to edit.
+- The version is set when the tag is cut, so the version *is* the UTC ship date.
 
 **Worked example:**
 
 ```
-2026-04-30   2.26.4.30.0     ← cutover release
-2026-07-15   3.26.7.15.0     ← announced milestone or breaking change → MAJOR bumps
-2026-12-20   3.26.12.20.0
-2027-01-05   3.27.1.5.0      ← YY auto-bumps; MAJOR stays
-hotfix       3.26.7.15.1     ← patches the 3.26.7.15.0 release
+2026-12-20   2.26.12.20.1    ← the day's first release
+2026-12-20   2.26.12.20.2    ← a second release the same day
+2027-01-05   2.27.1.5.1      ← YY changes with the year; MAJOR stays
 ```
 
 **Cutover note.** Anton was on `2.0.4` under the old SemVer scheme. The first
@@ -96,7 +80,7 @@ from `staging`.
 
 How to ship a stable version:
 
-1. Merge the scheduled `staging → main` promotion (reviewed as usual). No
+1. Merge the weekly `staging → main` release PR (reviewed as usual). No
    version file to touch — the tag carries the version.
 2. That's it. On merge, `.github/workflows/release.yml` automatically:
    - computes today's CalVer version and creates the matching git tag,
@@ -128,14 +112,14 @@ resolvers ignore pre-releases unless a specifier names one, and PyPI's
 ### Out-of-band releases
 
 If you genuinely need to release outside the normal flow (an admin hotfix),
-coordinate with `@mindsdb/devops` to bypass the tag ruleset. The e2e workflow's
-version-match guard still verifies the release tag matches `anton.__version__`
-and fails loudly on mismatch.
+coordinate with `@mindsdb/infrastructure` to bypass the tag ruleset. The e2e
+workflow's version-match guard still verifies the release tag matches
+`anton.__version__` and fails loudly on mismatch.
 
-## CODEOWNERS
+## Review of CI changes
 
-Everything under `.github/` is owned by `@mindsdb/devops` via
-`.github/CODEOWNERS`. PRs touching workflows, actions, or release configuration
+Everything under `.github/` is owned by `@mindsdb/infrastructure` through an
+organization ruleset. PRs touching workflows, actions, or release configuration
 require their review before merge.
 
 For the contribution workflow itself (forks, PRs, review), see

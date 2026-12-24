@@ -9,8 +9,10 @@ from anton.cloud_turn.contract import (
     ARTIFACTS_TOUCHED_KEY,
     MAX_ARTIFACTS_TOUCHED,
     DatasourceBlockV1,
+    HostToolSpecV1,
     TurnRequestV1,
     TurnSkillEntry,
+    parse_host_tools,
     parse_turn_skills,
 )
 
@@ -110,6 +112,17 @@ def test_an_engine_that_is_not_a_connector_id_is_dropped(engine):
     assert ref.engine is None
 
 
+def test_a_connection_shared_with_the_person_is_marked():
+    assert _datasource_ref(connection_id=69, credential_version=1, shared=True).shared is True
+    assert _datasource_ref(connection_id=69, credential_version=1).shared is False
+
+
+@pytest.mark.parametrize("shared", [False, 1, "true", None, [], {}])
+def test_a_shared_value_other_than_true_refuses_the_block(shared):
+    with pytest.raises(ValueError, match="datasource connection reference is invalid"):
+        _datasource_ref(connection_id=69, credential_version=1, shared=shared)
+
+
 def test_turn_request_without_a_datasource_block_parses_to_none():
     request = TurnRequestV1.from_json('{"protocol_version":1,"conversation_id":"c","input":"hi"}')
     assert request.datasource is None
@@ -139,6 +152,24 @@ def test_interactive_true_is_read():
 @pytest.mark.parametrize("value", [..., False, None, 1, "true", {"on": True}])
 def test_interactive_is_false_unless_a_real_true(value):
     assert _interactive_request(value).interactive is False
+
+
+def _brand_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["brand"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+def test_the_brand_is_passed_on_as_sent():
+    """ENG-5738: like `ui_locale`, the session reads it (`parse_brand`)."""
+    raw = {"name": "Acme", "accent": "teal", "allowed_styles": ["swiss", "nope"]}
+    assert _brand_request(raw).brand == raw
+
+
+@pytest.mark.parametrize("value", [..., None, "acme", [], 3])
+def test_a_brand_that_is_not_an_object_is_none(value):
+    assert _brand_request(value).brand is None
 
 
 def _connector_drafts_request(value):
@@ -310,6 +341,40 @@ def test_jev_decisions_turn_off_on_anything_else(value):
     assert _jev_request(value).jev_decisions is False
 
 
+def _classify_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["jev_classify"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+@pytest.mark.parametrize("value", [..., True])
+def test_jev_classify_stays_on_when_missing_or_true(value):
+    assert _classify_request(value).jev_classify is True
+
+
+@pytest.mark.parametrize("value", [False, None, 0, "true", {"on": True}])
+def test_jev_classify_turns_off_on_anything_else(value):
+    assert _classify_request(value).jev_classify is False
+
+
+def _web_search_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["web_search"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+@pytest.mark.parametrize("value", [..., True])
+def test_web_search_stays_on_when_missing_or_true(value):
+    assert _web_search_request(value).web_search is True
+
+
+@pytest.mark.parametrize("value", [False, None, 0, "true", {"on": True}])
+def test_web_search_turns_off_on_anything_else(value):
+    assert _web_search_request(value).web_search is False
+
+
 def _limits_request(value):
     body = {"protocol_version": 1, "conversation_id": "conv-7", "input": "q"}
     if value is not ...:
@@ -401,3 +466,154 @@ def test_no_limits_block_logs_nothing(caplog):
         assert _limits_request(...).limits == {}
         assert _limits_request(None).limits == {}
     assert caplog.records == []
+
+
+# ── host tools ───────────────────────────────────────────────────────
+
+
+def _host_tool(**over):
+    entry = {"name": "edit_note", "description": "Edit a note.", "input_schema": {"type": "object"},
+             "prompt": "Notes are edited with edit_note.", "timeout_s": 30}
+    entry.update(over)
+    return entry
+
+
+def _host_tools_request(value):
+    body = {"protocol_version": 1, "conversation_id": "conv-7", "input": "hi"}
+    if value is not ...:
+        body["host_tools"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+def test_a_host_tool_entry_parses_whole():
+    assert _host_tools_request([_host_tool()]).host_tools == (
+        HostToolSpecV1(name="edit_note", description="Edit a note.", input_schema={"type": "object"},
+                       prompt="Notes are edited with edit_note.", timeout_s=30),
+    )
+
+
+@pytest.mark.parametrize("over", [{}, {"prompt": None, "timeout_s": None}, {"prompt": "", "timeout_s": None}])
+def test_prompt_and_timeout_are_optional(over):
+    entry = _host_tool(**over)
+    if not over:
+        del entry["prompt"], entry["timeout_s"]
+    [spec] = _host_tools_request([entry]).host_tools
+    assert spec.prompt is None
+    assert spec.timeout_s == 60
+    assert spec.unlock_skill is None
+
+
+def test_a_host_tool_can_wait_for_a_skill():
+    [spec] = _host_tools_request([_host_tool(unlock_skill="docs")]).host_tools
+    assert spec.unlock_skill == "docs"
+
+
+@pytest.mark.parametrize("value", ["", "Docs", "../docs", 7, "a" * 65, "my_skill", "a--b", "docs-"])
+def test_a_malformed_unlock_skill_drops_the_entry(value, caplog):
+    with caplog.at_level("WARNING", logger="anton.cloud_turn.contract"):
+        assert _host_tools_request([_host_tool(unlock_skill=value)]).host_tools == ()
+    assert [r.reason for r in caplog.records] == ["invalid_unlock_skill"]
+
+
+def test_a_request_without_host_tools_has_none_and_logs_nothing(caplog):
+    """The controller always sends the key, null when cowork-server did not send the block."""
+    with caplog.at_level("WARNING", logger="anton.cloud_turn.contract"):
+        assert _host_tools_request(...).host_tools == ()
+        assert _host_tools_request(None).host_tools == ()
+        assert _host_tools_request([]).host_tools == ()
+    assert caplog.records == []
+    assert TurnRequestV1(protocol_version=1, conversation_id="c", input="hi").host_tools == ()
+
+
+@pytest.mark.parametrize("name", ["a", "edit_note", "a" + "b" * 63, "x9_"])
+def test_host_tool_names_that_pass(name):
+    assert [s.name for s in parse_host_tools([_host_tool(name=name)], "c")] == [name]
+
+
+@pytest.mark.parametrize("bad,reason", [
+    ("not an object", "entry_not_an_object"),
+    (_host_tool(name="Edit"), "invalid_name"),
+    (_host_tool(name="1edit"), "invalid_name"),
+    (_host_tool(name="a" * 65), "invalid_name"),
+    (_host_tool(name="edit_note\n"), "invalid_name"),
+    (_host_tool(name=7), "invalid_name"),
+    (_host_tool(description=""), "invalid_description"),
+    (_host_tool(description="  "), "invalid_description"),
+    (_host_tool(description=None), "invalid_description"),
+    (_host_tool(input_schema=[]), "invalid_input_schema"),
+    (_host_tool(input_schema={}), "invalid_input_schema"),
+    (_host_tool(input_schema={"type": "array"}), "invalid_input_schema"),
+    (_host_tool(prompt=3), "invalid_prompt"),
+    (_host_tool(timeout_s=0), "invalid_timeout"),
+    (_host_tool(timeout_s=121), "invalid_timeout"),
+    (_host_tool(timeout_s=True), "invalid_timeout"),
+    (_host_tool(timeout_s=30.0), "invalid_timeout"),
+    (_host_tool(timeout_s="30"), "invalid_timeout"),
+])
+def test_a_malformed_entry_is_dropped_and_logged_while_the_rest_stay(bad, reason, caplog, monkeypatch):
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    with caplog.at_level("WARNING", logger="anton.cloud_turn.contract"):
+        request = _host_tools_request([bad, _host_tool(name="read_note")])
+    assert [s.name for s in request.host_tools] == ["read_note"]
+    [line] = _pod_log_lines(caplog)
+    assert line["event"] == "host_tool_dropped"
+    assert line["reason"] == reason
+    assert line["conversation_id"] == "conv-7"
+
+
+def test_a_repeated_name_keeps_the_first_entry(caplog):
+    with caplog.at_level("WARNING", logger="anton.cloud_turn.contract"):
+        specs = parse_host_tools([_host_tool(), _host_tool(description="Second.")], "c")
+    assert [s.description for s in specs] == ["Edit a note."]
+    [record] = caplog.records
+    assert record.reason == "duplicate_name"
+
+
+def test_a_host_tools_block_that_is_not_a_list_is_dropped_and_logged(caplog, monkeypatch):
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    with caplog.at_level("WARNING", logger="anton.cloud_turn.contract"):
+        assert _host_tools_request({"edit_note": _host_tool()}).host_tools == ()
+    [line] = _pod_log_lines(caplog)
+    assert line["reason"] == "host_tools_not_a_list"
+    assert line["conversation_id"] == "conv-7"
+
+
+# ENG-5509: the host's multi-file artifacts setting rides on the turn.
+def _multi_file_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["multi_file_artifacts"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+def test_multi_file_artifacts_is_on_only_for_a_json_true():
+    assert _multi_file_request(True).multi_file_artifacts is True
+
+
+@pytest.mark.parametrize("value", [..., False, None, 0, 1, "true", {"on": True}])
+def test_multi_file_artifacts_stays_off_otherwise(value):
+    assert _multi_file_request(value).multi_file_artifacts is False
+
+
+def _preview_policy_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["preview_policy"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+def test_a_preview_policy_in_the_request_is_read():
+    sent = {
+        "version": 1,
+        "static": {"script_hosts": ["cdn.jsdelivr.net"], "connect_hosts": ["cdn.jsdelivr.net"],
+                   "img_hosts": ["images.example.test"]},
+        "live_app": {"script_hosts": ["cdn.jsdelivr.net"], "connect_hosts": ["cdn.jsdelivr.net"]},
+    }
+    assert _preview_policy_request(sent).preview_policy.static.img_hosts == ("images.example.test",)
+
+
+@pytest.mark.parametrize("value", [..., None, "jsdelivr", {"version": 2}])
+def test_no_preview_policy_or_a_bad_one_keeps_the_default(value):
+    from anton.core.artifacts.preview_policy import DEFAULT
+
+    assert _preview_policy_request(value).preview_policy is DEFAULT

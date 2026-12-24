@@ -8,6 +8,8 @@ always wins over caller-supplied metadata on key collision.
 
 import json
 
+import pytest
+
 from anton.core.llm.openai import OpenAIProvider
 from anton.core.llm.tracing import (
     SURFACE_CLI,
@@ -208,3 +210,148 @@ def test_trace_context_survives_the_trip_to_a_scratchpad():
 def test_an_unreadable_trace_line_yields_no_context():
     assert trace_context_from_json("not json") is None
     assert trace_context_from_json('{"unknown": 1}') is None
+
+
+def test_fusion_headers_emit_explicit_subpipeline_datasources_and_turn():
+    from anton.core.llm.tracing import call_subpipeline, detached_from_session
+
+    ctx = TraceContext(
+        session_id="sess-42",
+        turn_id=3,
+        harness="anton",
+        surface=SURFACE_WEB,
+        has_datasources=True,
+    )
+    tok = set_trace_context(ctx)
+    try:
+        with call_role("coding"), call_subpipeline("artifact_discovery"):
+            hdrs = _provider()._build_trace_headers()
+        assert hdrs["X-Fusion-Session-Id"] == "sess-42"
+        assert hdrs["X-Fusion-Subpipeline"] == "artifact_discovery"
+        assert hdrs["X-Fusion-Has-Datasources"] == "true"
+        assert hdrs["X-Fusion-Turn-Index"] == "3"
+
+        # Without call_subpipeline, derive cleanly from call_role
+        with call_role("router"):
+            hdrs_r = _provider()._build_trace_headers()
+        assert hdrs_r["X-Fusion-Subpipeline"] == "router_aux"
+
+        with call_role("planning"):
+            hdrs_p = _provider()._build_trace_headers()
+        assert hdrs_p["X-Fusion-Subpipeline"] == "main_planning"
+    finally:
+        reset_trace_context(tok)
+
+    # Local-only workspace emits false; detached background trace omits session id
+    ctx_local = TraceContext(session_id="sess-99", turn_id=1, has_datasources=False)
+    tok2 = set_trace_context(detached_from_session(ctx_local))
+    try:
+        hdrs_bg = _provider()._build_trace_headers()
+        assert "X-Fusion-Session-Id" not in hdrs_bg
+        assert hdrs_bg["X-Fusion-Has-Datasources"] == "false"
+    finally:
+        reset_trace_context(tok2)
+
+    # Round-trip serialization preserves has_datasources
+    assert trace_context_from_json(trace_context_to_json(ctx)) == ctx
+
+
+def test_coding_role_maps_to_coding_other_and_unknown_datasources_are_omitted():
+    hdrs = None
+    tok = set_trace_context(TraceContext(session_id="s", turn_id=2))
+    try:
+        with call_role("coding"):
+            hdrs = _provider()._build_trace_headers()
+    finally:
+        reset_trace_context(tok)
+    assert hdrs["X-Fusion-Subpipeline"] == "coding_other"
+    assert "X-Fusion-Has-Datasources" not in hdrs
+
+
+def test_vault_has_connections_is_none_when_unknown():
+    from anton.core.session import _vault_has_connections
+
+    class _Vault:
+        def __init__(self, conns=None, exc=None):
+            self.conns, self.exc = conns, exc
+
+        def list_connections(self):
+            if self.exc:
+                raise self.exc
+            return self.conns
+
+    assert _vault_has_connections(None) is None
+    assert _vault_has_connections(_Vault(exc=OSError("unreadable"))) is None
+    assert _vault_has_connections(_Vault(conns=[])) is False
+    assert _vault_has_connections(_Vault(conns=[{"name": "pg"}])) is True
+
+
+async def test_in_subpipeline_labels_calls_inside_the_decorated_function():
+    from anton.core.llm.tracing import get_call_subpipeline, in_subpipeline
+
+    @in_subpipeline("artifact_writer")
+    async def write():
+        return get_call_subpipeline()
+
+    assert await write() == "artifact_writer"
+    assert get_call_subpipeline() is None
+
+
+async def test_in_subpipeline_resets_the_label_when_the_call_fails():
+    from anton.core.llm.tracing import get_call_subpipeline, in_subpipeline
+
+    @in_subpipeline("artifact_editor")
+    async def fail():
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        await fail()
+    assert get_call_subpipeline() is None
+
+
+async def test_parallel_steps_keep_their_own_labels():
+    import asyncio
+
+    from anton.core.llm.tracing import get_call_subpipeline, in_subpipeline
+
+    @in_subpipeline("artifact_writer")
+    async def write():
+        await asyncio.sleep(0)
+        return get_call_subpipeline()
+
+    @in_subpipeline("artifact_discovery")
+    async def discover():
+        await asyncio.sleep(0)
+        return get_call_subpipeline()
+
+    assert await asyncio.gather(write(), discover()) == ["artifact_writer", "artifact_discovery"]
+
+
+def test_in_subpipeline_refuses_an_unknown_label_or_a_sync_function():
+    from anton.core.llm.tracing import in_subpipeline
+
+    with pytest.raises(ValueError):
+        in_subpipeline("artifact_writr")
+    with pytest.raises(TypeError):
+        in_subpipeline("artifact_writer")(lambda: None)
+
+
+def test_artifact_pipeline_steps_carry_their_subpipeline():
+    from anton.core.tools.generate_artifact import fast_static, orchestrator
+    from anton.core.tools.generate_artifact.discovery import orchestrator as discovery
+
+    def label(fn):
+        return getattr(fn, "fusion_subpipeline", None)
+
+    for fn in (discovery.run_discovery, fast_static.prepare):
+        assert label(fn) == "artifact_discovery", fn.__name__
+    # Left to the router's prompt detection, which routed them before the headers existed.
+    for fn in (orchestrator._data_phase, orchestrator._write_tech_spec, orchestrator._make_api_spec):
+        assert label(fn) is None, fn.__name__
+    for fn in (
+        fast_static.run,
+        orchestrator._gen_verify_backend,
+        orchestrator._gen_verify_frontend,
+        orchestrator._run_and_verify_app,
+    ):
+        assert label(fn) == "artifact_writer", fn.__name__

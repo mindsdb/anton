@@ -785,8 +785,7 @@ anton/core/memory/                 LONG-TERM MEMORY (brain-mapped modules)
 anton/memory/                      LEGACY / ORTHOGONAL (not the brain-mapped memory system)
 ├── reconsolidator.py   needs_reconsolidation() + reconsolidate() — one-time format migration
 ├── manage.py           MemoryManage class — handlers for /memory and /setup > Memory, MEMORY_MODES dict
-├── history_store.py    HistoryStore — chat session persistence (transcripts on disk)
-├── store.py            SessionStore — session list / metadata (different from history_store)
+├── history_store.py    HistoryStore — chat session persistence (transcripts on disk), session list for /resume and `anton sessions`
 └── learnings.py        [legacy] LearningStore — pre-Hippocampus format, kept only for migration
 
 anton/core/llm/
@@ -951,7 +950,7 @@ The memory + skills + cerebellum + ACC systems are wired into `ChatSession` (def
 |---|---|---|
 | `scratchpad_call` | After args validation in `handle_scratchpad` exec branch | `core/tools/tool_handlers.py` |
 | `scratchpad_result` | After `pad.execute()` returns a non-killed cell | `core/tools/tool_handlers.py` |
-| `scratchpad_empty_code` | When `prepare_scratchpad_exec` rejects the call | `core/tools/tool_handlers.py` |
+| `scratchpad_empty_code` | When `prepare_scratchpad_exec` rejects an empty or whitespace-only `code` | `core/utils/scratchpad.py` |
 | `scratchpad_reset` | After `pad.reset()` in the reset action | `core/tools/tool_handlers.py` |
 | `scratchpad_killed` | After `pad.execute()` returns a cell whose `error` starts with `Cancelled`/`Cell timed out`/`Cell killed`. Host task cancellation ends the turn after recording the cell, without firing this event. The CLI returns the killed cell and continues, so the event still fires | `core/tools/tool_handlers.py` |
 | `tool_call` | At top of per-tc loop in `_stream_and_handle_tools` | `core/session.py` |

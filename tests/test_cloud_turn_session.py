@@ -28,6 +28,7 @@ import pytest
 
 import anton.core.llm.client as llm_client_mod
 import anton.core.session as session_mod
+from anton.core.llm.identity import MISSING_DATASOURCE_RULE
 from anton.cloud_turn.contract import TurnRequestV1
 from anton.config.settings import AntonSettings
 from anton.cloud_turn.session import (
@@ -40,6 +41,7 @@ from anton.cloud_turn.session import (
     resolve_trusted_workspace_path,
 )
 from anton.core.backends.local import local_scratchpad_runtime_factory
+from anton.core.interaction.elicit import APPROVAL_KIND
 
 
 class _FakeSession:
@@ -73,13 +75,30 @@ def test_no_elicitor_means_no_ask_user(tmp_path, monkeypatch):
     assert "ask_user" not in cfg.tool_allowlist
 
 
+class _Kinds:
+    """An elicitor stand-in: the allowlist reads only `supported_kinds`."""
+
+    def __init__(self, *kinds: str) -> None:
+        self.supported_kinds = kinds
+
+
 def test_an_elicitor_enables_ask_user(tmp_path, monkeypatch):
-    elicitor = object()
+    elicitor = _Kinds("choice")
     _, cfg = _build(tmp_path, monkeypatch, elicitor=elicitor)
     assert cfg.elicitor is elicitor
     assert cfg.tool_allowlist == CLOUD_TOOL_ALLOWLIST | {"ask_user"}
     # A console would let anton fall back to its terminal elicitor.
     assert cfg.console is None
+
+
+def test_an_approvals_only_elicitor_leaves_ask_user_off_the_allowlist(tmp_path, monkeypatch):
+    """Core registers `ask_user` only for an elicitor that lists "choice",
+    and an allowlist name that matches no registered tool is fatal."""
+    elicitor = _Kinds(APPROVAL_KIND)
+    _, cfg = _build(tmp_path, monkeypatch, elicitor=elicitor)
+    assert cfg.elicitor is elicitor
+    assert "ask_user" not in cfg.tool_allowlist
+    assert cfg.tool_allowlist == CLOUD_TOOL_ALLOWLIST
 
 
 # ── config-level safety ──────────────────────────────────────────────────────
@@ -264,10 +283,13 @@ def test_cloud_prompt_carries_artifact_delivery_guidance(tmp_path, monkeypatch):
     assert "127.0.0.1" in suffix
     assert "never repeat a path" in suffix
     # The base ARTIFACTS prompt tells the agent to include the primary file's
-    # path and to prefer launch_backend's (loopback) url — the cloud block must
-    # override both by name, not just coexist (review note on #461).
+    # path — the cloud block must override that instruction by name, not just
+    # coexist (review note on #461).
     assert "OVERRIDES the ARTIFACTS workflow instruction" in suffix
-    assert "launch_backend" in suffix
+    # The backend-URL instructions are removed by the session flag, so the block no longer names them.
+    assert "launch_backend" not in suffix
+    assert "opens in the artifact card's preview once it is published" in suffix
+    assert "published only after the user approves them" in suffix
 
 
 def test_cloud_workspace_does_not_create_anton_md(tmp_path, monkeypatch):
@@ -340,6 +362,8 @@ def test_config_uses_explicit_tool_allowlist(tmp_path, monkeypatch):
     assert cfg.tool_allowlist == CLOUD_TOOL_ALLOWLIST
     assert "launch_backend" not in cfg.tool_allowlist
     assert "scratchpad" in cfg.tool_allowlist
+    assert {"generate_artifact", "edit_artifact"} <= cfg.tool_allowlist
+    assert cfg.app_backends_reachable is False
 
 
 def test_model_override_applied(tmp_path, monkeypatch):
@@ -353,6 +377,30 @@ def test_jev_decisions_set_the_completion_check(tmp_path, monkeypatch, jev_decis
     monkeypatch.delenv("ANTON_VERIFIER_JEV", raising=False)
     _, cfg = _build(tmp_path, monkeypatch, jev_decisions=jev_decisions)
     assert cfg.settings.verifier_jev == verifier_jev
+
+
+@pytest.mark.parametrize(("jev_classify", "classify_jev"), [(False, "off"), (True, "on")])
+def test_jev_classify_sets_the_scratchpad_classify(tmp_path, monkeypatch, jev_classify, classify_jev):
+    monkeypatch.delenv("ANTON_CLASSIFY_JEV", raising=False)
+    _, cfg = _build(tmp_path, monkeypatch, jev_classify=jev_classify)
+    assert cfg.settings.classify_jev == classify_jev
+
+
+@pytest.mark.parametrize(("web_search", "scratchpad_web_search"), [(False, "off"), (True, "on")])
+def test_web_search_sets_the_scratchpad_web_search(tmp_path, monkeypatch, web_search, scratchpad_web_search):
+    monkeypatch.delenv("ANTON_SCRATCHPAD_WEB_SEARCH", raising=False)
+    _, cfg = _build(tmp_path, monkeypatch, web_search=web_search)
+    assert cfg.settings.scratchpad_web_search == scratchpad_web_search
+    # The pod's native web tools stay as they were; only the scratchpad helper follows the flag.
+    assert cfg.web_search_enabled is False
+
+
+def test_the_requests_preview_policy_reaches_the_session(tmp_path, monkeypatch):
+    from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy
+
+    policy = PreviewPolicy(static=PagePolicy(script_hosts=("cdn.example.test",)), live_app=DEFAULT.live_app)
+    _, cfg = _build(tmp_path, monkeypatch, preview_policy=policy)
+    assert cfg.preview_policy is policy
 
 
 @pytest.mark.parametrize("ui_locale", ["es", None])
@@ -597,6 +645,12 @@ _DAY_ONE = _stdlib_datetime(2030, 1, 1, 23, 55)
 _DAY_TWO = _stdlib_datetime(2030, 1, 2, 0, 5)
 
 
+# Withheld by a pod turn that reports no surface: `generate_image` with no images
+# API (ENG-4024), `inspect_artifact` and the style cards outside a Cowork
+# surface (ENG-4684, ENG-5738).
+_WITHHELD_WITHOUT_SURFACE = {"generate_image", "inspect_artifact", "show_style_options"}
+
+
 def _real_cloud_session(tmp_path, monkeypatch, **req_overrides):
     """A REAL ChatSession off the cloud builder, not a captured config.
 
@@ -733,6 +787,15 @@ async def test_the_clock_is_only_the_fallback(tmp_path, monkeypatch):
     assert pinned_today in fallback
 
 
+async def test_the_start_date_is_the_utc_date_and_says_so(tmp_path, monkeypatch):
+    """4:49 PM Pacific is already tomorrow in UTC. Unlabelled, that date read
+    as the user's today, and an evening report covered a day not yet over."""
+    pacific = await _real_cloud_session(
+        tmp_path, monkeypatch, started_at="2026-11-30T16:49:00-08:00",
+    )._build_system_prompt()
+    assert "Conversation started: Tuesday, December 01, 2026 (UTC)" in pacific
+
+
 def test_final_tool_set_equals_allowlist_after_real_build(tmp_path, monkeypatch):
     """The registry is built LAZILY at turn time, so the allowlist must be
     enforced by the real _build_tools() - assert the EXACT final tool set."""
@@ -751,9 +814,52 @@ def test_final_tool_set_equals_allowlist_after_real_build(tmp_path, monkeypatch)
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld where no images API serves it, as with
     # this mock client (ENG-4024); every other allowlisted tool is built.
-    assert names == set(CLOUD_TOOL_ALLOWLIST) - {"generate_image"}, (
+    assert names == set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE, (
         f"cloud tool set drifted from the allowlist: {sorted(names)}"
     )
+
+
+def test_the_tool_list_without_extra_tools_has_one_order_and_the_same_bytes_each_build(tmp_path, monkeypatch):
+    """The tool list sits in front of the cached prompt, so order and bytes matter, not only the set."""
+    session = _real_cloud_session(tmp_path, monkeypatch)
+
+    first = json.dumps(session._build_tools())
+    second = json.dumps(session._build_tools())
+
+    assert first == second
+    assert [tool["name"] for tool in json.loads(first)] == [
+        "scratchpad", "read_image", "read_text_file", "run_command", "memorize", "recall_skill",
+        "create_skill_draft",
+        "create_artifact", "list_artifacts", "update_artifact", "edit_artifact", "generate_artifact",
+        "capture_site_style",
+    ]
+
+
+async def test_a_cloud_turn_builds_artifacts_with_the_pipeline_and_no_backend_url(tmp_path, monkeypatch):
+    session = _real_cloud_session(tmp_path, monkeypatch)
+
+    session._build_tools()
+    tools = {t.name: t for t in session.tool_registry.get_tool_defs()}
+    prompt = await session._build_system_prompt()
+
+    assert {"generate_artifact", "edit_artifact"} <= set(tools)
+    assert "launch_backend" not in tools
+    assert "port" not in tools["update_artifact"].input_schema["properties"]
+    assert "call generate_artifact(name, user_request" in prompt
+    assert "use the running backend URL" not in prompt
+    assert "the entry point is the `url`" not in prompt
+    assert "launch_backend" not in prompt
+    assert not [name for name, tool in tools.items() if "launch_backend" in tool.description]
+
+
+def test_a_cloud_turn_with_the_editor_off_builds_without_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTON_ARTIFACT_EDITOR", "off")
+    session = _real_cloud_session(tmp_path, monkeypatch)
+
+    session._build_tools()
+
+    names = {t.name for t in session.tool_registry.get_tool_defs()}
+    assert "edit_artifact" not in names and "generate_artifact" in names
 
 
 def test_connector_drafts_add_only_the_draft_tool(tmp_path, monkeypatch):
@@ -774,7 +880,7 @@ def test_a_real_turn_with_connector_drafts_registers_and_drains_the_tool(tmp_pat
     session._build_tools()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld with no images API (ENG-4024).
-    assert names == (set(CLOUD_TOOL_ALLOWLIST) - {"generate_image"}) | {"create_connector_draft"}
+    assert names == (set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE) | {"create_connector_draft"}
 
     draft = {
         "connector_id": "acme", "label": "Acme", "fields": [{"name": "api_key", "label": "Key"}],
@@ -836,7 +942,7 @@ def test_a_cloud_session_with_a_router_block_registers_exactly_the_browser_too(t
     session._build_tools()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld with no images API (ENG-4024).
-    assert names == (set(CLOUD_TOOL_ALLOWLIST) - {"generate_image"}) | {"browser"}
+    assert names == (set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE) | {"browser"}
 
 
 def test_the_environment_never_gives_a_browser(tmp_path, monkeypatch):
@@ -886,8 +992,8 @@ def test_tool_allowlist_none_preserves_desktop_tools(tmp_path):
     assert {"launch_backend", "select_path", "scratchpad", "create_artifact"} <= names
 
 
-async def test_scratchpad_inherits_parent_env(tmp_path, monkeypatch):
-    """The scratchpad subprocess inherits the parent env (no sanitizing)."""
+async def test_the_bare_factorys_scratchpad_gets_only_allowlisted_parent_names(tmp_path, monkeypatch):
+    """The factory the pod passes bare filters the parent env: PATH stays, an unlisted name goes."""
     monkeypatch.setenv("MY_DESKTOP_SENTINEL", "DESKTOP-VISIBLE")
     pad = local_scratchpad_runtime_factory(
         name="desktop-env", coding_provider="anthropic", coding_model="",
@@ -896,10 +1002,11 @@ async def test_scratchpad_inherits_parent_env(tmp_path, monkeypatch):
     await pad.start()
     try:
         cell = await pad.execute(
-            "import os; print(os.environ.get('MY_DESKTOP_SENTINEL', 'MISSING'))"
+            "import os; print(os.environ.get('MY_DESKTOP_SENTINEL', 'MISSING'), "
+            "os.environ.get('PATH') == " + repr(os.environ["PATH"]) + ")"
         )
         assert cell.error is None, cell.error
-        assert cell.stdout.strip() == "DESKTOP-VISIBLE"
+        assert cell.stdout.strip() == "MISSING True"
     finally:
         await pad.close()
 
@@ -998,7 +1105,7 @@ def test_memorize_is_offered_with_or_without_existing_memory(tmp_path, monkeypat
         session._build_tools()
         names = {t.name for t in session.tool_registry.get_tool_defs()}
         # `generate_image` is withheld with no images API (ENG-4024).
-        assert names == set(CLOUD_TOOL_ALLOWLIST) - {"generate_image"}
+        assert names == set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE
         assert "memorize" in names
 
 
@@ -1605,18 +1712,39 @@ def test_pod_injects_a_configured_llm_block_for_the_runtime_identity(tmp_path, m
     assert str(tmp_path) not in ctx  # the workspace path never rides along (security note)
 
 
-def test_the_pod_suffix_is_exactly_the_two_deployment_blocks(tmp_path, monkeypatch):
-    """The suffix is those two blocks and nothing else, so a third has to be
-    added deliberately rather than riding in unnoticed."""
+def test_the_pod_suffix_is_exactly_the_two_deployment_blocks_and_the_missing_connection_rule(
+    tmp_path, monkeypatch
+):
+    """The suffix of a turn with no database connection is those blocks and
+    nothing else, so another has to be added deliberately rather than riding
+    in unnoticed."""
     from anton.cloud_turn.session import (
         _CREDENTIAL_CONTEXT,
+        _NO_DATASOURCE_HEADER,
         CLOUD_ARTIFACT_DELIVERY_GUIDANCE,
     )
 
     _, cfg = _build(tmp_path, monkeypatch)
     assert cfg.system_prompt_context.suffix == "\n\n".join(
-        (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT)
+        (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT, f"{_NO_DATASOURCE_HEADER} {MISSING_DATASOURCE_RULE}")
     )
+
+
+def test_a_turn_with_connections_keeps_the_rule_out_of_its_suffix(tmp_path, monkeypatch):
+    """Its datasource block states the rule, so the suffix does not repeat it."""
+    from anton.cloud_turn.contract import DatasourceBlockV1, DatasourceConnectionRefV1
+    from anton.cloud_turn.session import _POD_PROMPT_SUFFIX
+
+    block = DatasourceBlockV1(1, (DatasourceConnectionRefV1(connection_id=69, credential_version=1, label="qadb"),))
+    # A datasource turn runs only on its own minds-cloud inference connection.
+    for name in ("ANTON_OPENAI_API_KEY", "ANTON_OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    llm = {"provider": "minds-cloud", "api_key": "mdb_turnkey.secret", "base_url": "https://minds.internal/v1"}
+    _, cfg = _build(
+        tmp_path, monkeypatch, datasource=block, llm=llm, correlation_id="3f1c9a2e-8b7d-4e6f-a5c4-2d1b0e9f8a7c"
+    )
+    assert cfg.system_prompt_context.suffix == _POD_PROMPT_SUFFIX
+    assert MISSING_DATASOURCE_RULE in cfg.system_prompt_context.runtime_context
 
 
 def test_the_credential_context_reaches_the_built_prompt(tmp_path, monkeypatch):
@@ -1693,15 +1821,19 @@ def test_the_credential_context_states_parity_with_its_caveat(tmp_path, monkeypa
 #: sha256 of the credential block and the whole suffix as they read before a
 #: turn could build connector templates. A turn without the tool keeps them.
 _CREDENTIAL_CONTEXT_SHA256 = "196e8bd8c4c555fd1f5b99a0771454a40cd3a46fb52ffa2802c9573be5929552"
-_POD_SUFFIX_SHA256 = "a61d2d5379b5dd2b4d5252931a8049cc116de52a5c5dfc8a16a0d863394408f0"
+_POD_SUFFIX_SHA256 = "c5cce3dfec00358a98374853dbf2c84fb78ffeb37df2121ed023ec2ff8b6ba74"
 
 
 def test_without_connector_drafts_the_credential_text_is_unchanged(tmp_path, monkeypatch):
-    from anton.cloud_turn.session import _CREDENTIAL_CONTEXT
+    from anton.cloud_turn.session import _CREDENTIAL_CONTEXT, _NO_DATASOURCE_HEADER
 
     _, cfg = _build(tmp_path, monkeypatch)
+    rule = f"\n\n{_NO_DATASOURCE_HEADER} {MISSING_DATASOURCE_RULE}"
+    suffix = cfg.system_prompt_context.suffix
     assert hashlib.sha256(_CREDENTIAL_CONTEXT.encode()).hexdigest() == _CREDENTIAL_CONTEXT_SHA256
-    assert hashlib.sha256(cfg.system_prompt_context.suffix.encode()).hexdigest() == _POD_SUFFIX_SHA256
+    # The turn has no database connection, so the missing-connection rule follows the pinned text.
+    assert suffix.endswith(rule)
+    assert hashlib.sha256(suffix.removesuffix(rule).encode()).hexdigest() == _POD_SUFFIX_SHA256
     assert "create_connector_draft" not in cfg.system_prompt_context.suffix
 
 
@@ -1757,11 +1889,27 @@ def test_no_pod_tool_can_capture_a_credential(tmp_path, monkeypatch):
         "list_artifacts",
         "update_artifact",
         "read_text_file",
+        # Takes only a path and returns the picture.
+        "read_image",
         "memorize",
         "recall_skill",
         "create_skill_draft",
         # Takes a prompt and image paths: nothing a credential could ride in.
         "generate_image",
+        # Takes an artifact slug and reads two page files: no credential field.
+        "inspect_artifact",
+        # Take an artifact slug or name and free-text request fields: no field a credential is asked for.
+        "generate_artifact",
+        "edit_artifact",
+        # Takes a public site's address (and a screenshot path): the address
+        # goes to that site only, and nothing keeps its query or credentials
+        # (`style_reference.display_url`); no field asks for a credential.
+        "capture_site_style",
+        # Takes the request's words, a page kind and a title: no credential field.
+        "show_style_options",
+        # Takes a command line, a folder and a timeout, and runs it as a
+        # scratchpad cell: no field asks for a credential.
+        "run_command",
     }
 
 
@@ -1881,3 +2029,77 @@ def test_a_minds_cloud_turn_does_not_import_the_anthropic_sdk(tmp_path):
         capture_output=True, text=True, env=env, cwd=str(_REPO_ROOT),
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_the_session_reads_the_brand_and_drops_its_bad_keys(tmp_path, monkeypatch):
+    """ENG-5738: parsed once, in the session; a bad key never fails the turn."""
+    session = _real_cloud_session(tmp_path, monkeypatch, brand={
+        "name": "Acme", "accent": "#00AA77", "background_light": "white", "font": "mono", "radius": 8,
+        "house_style": "swiss", "allowed_styles": ["swiss", "nope"], "logo_data_uri": "https://x/logo.png",
+    })
+    assert session._brand == {"name": "Acme", "accent": "#00aa77", "font": "mono", "radius": 8,
+                              "house_style": "swiss", "allowed_styles": ["swiss"]}
+    assert _real_cloud_session(tmp_path, monkeypatch, brand={"accent": 3})._brand is None
+
+
+# ── ENG-4684: inspect_artifact only where the request sets inline_visuals ─────
+
+def test_an_inline_visuals_turn_registers_inspect_artifact(tmp_path, monkeypatch):
+    session = _real_cloud_session(tmp_path, monkeypatch, trace={"surface": "web"}, inline_visuals=True)
+    session._build_tools()
+    names = {t.name for t in session.tool_registry.get_tool_defs()}
+    assert names == set(CLOUD_TOOL_ALLOWLIST) - {"generate_image"}
+
+
+def test_a_web_turn_without_inline_visuals_has_none_of_it(tmp_path, monkeypatch):
+    session = _real_cloud_session(tmp_path, monkeypatch, trace={"surface": "web"})
+    session._build_tools()
+    tools = {t.name: t for t in session.tool_registry.get_tool_defs()}
+    assert "inspect_artifact" not in tools
+    assert "display" not in tools["create_artifact"].input_schema["properties"]
+
+
+def test_the_contract_reads_inline_visuals_only_as_a_json_true():
+    base = dict(protocol_version=1, conversation_id="c", input="hi")
+
+    def parse(**extra):
+        return TurnRequestV1.from_json(json.dumps({**base, **extra})).inline_visuals
+
+    assert parse(inline_visuals=True) is True
+    for value in (False, "true", 1, None):
+        assert parse(inline_visuals=value) is False
+    assert parse() is False
+
+
+# ── ENG-5349: proactive mode and the person's progress from the request ──────
+
+def test_the_contract_reads_proactive_mode_only_as_a_json_true():
+    base = dict(protocol_version=1, conversation_id="c", input="hi")
+
+    def parse(**extra):
+        return TurnRequestV1.from_json(json.dumps({**base, **extra}))
+
+    assert parse(proactive_mode=True).proactive_mode is True
+    for value in (False, "true", 1, None):
+        assert parse(proactive_mode=value).proactive_mode is False
+    assert parse(user_progress={"schedules_total": 1}).user_progress == {"schedules_total": 1}
+    assert parse(user_progress="nope").user_progress is None
+
+
+@pytest.mark.asyncio
+async def test_a_proactive_turn_tells_the_agent_where_the_person_is(tmp_path, monkeypatch):
+    session = _real_cloud_session(
+        tmp_path, monkeypatch, proactive_mode=True,
+        user_progress={"artifacts_total": 0, "schedules_total": 0, "plan": "free"},
+    )
+    prompt = await session._build_system_prompt("hi")
+    assert "PROACTIVE NEXT STEPS" in prompt
+    assert "NEW PERSON rule applies" in prompt
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_multi_file_artifacts_sets_the_setting(tmp_path, monkeypatch, multi_file):
+    # ENG-5509: the host's setting, forwarded by the controller.
+    monkeypatch.delenv("ANTON_MULTI_FILE_ARTIFACTS", raising=False)
+    _, cfg = _build(tmp_path, monkeypatch, multi_file_artifacts=multi_file)
+    assert cfg.settings.multi_file_artifacts is multi_file

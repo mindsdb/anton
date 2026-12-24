@@ -1,4 +1,4 @@
-"""Tests for the anonymous analytics layer (ENG-385).
+"""Tests for agent usage events.
 
 CI/automation traffic is dropped entirely rather than sent. ``send_event`` fires
 a daemon thread doing an HTTP GET; both are stubbed so we can assert what (if
@@ -208,6 +208,24 @@ def test_the_browser_events_go_to_posthog_with_every_property(monkeypatch):
     assert captured[2][1]["properties"]["state"] == "checked"
 
 
+@pytest.mark.parametrize("status", ["asked", "answered", "cancelled", "timeout", "limit", "unavailable", "error"])
+def test_question_events_go_to_posthog(monkeypatch, status):
+    """The collector drops their names, so questions asked and left unanswered
+    went uncounted."""
+    from types import SimpleNamespace
+
+    from anton.core.tools.tool_handlers import _send_ask_user_event
+
+    _clear_ci(monkeypatch)
+    captured = _capture_posthog(monkeypatch)
+
+    _send_ask_user_event(
+        SimpleNamespace(_settings=_PosthogSettings()), f"ask_user_{status}", {"select": "one", "options": "2"})
+
+    assert captured[0][1]["event"] == f"ask_user_{status}"
+    assert {"select": "one", "options": "2"}.items() <= captured[0][1]["properties"].items()
+
+
 @pytest.mark.parametrize("event", sorted(analytics._POSTHOG_EVENTS))
 def test_every_posthog_event_names_the_deployment_that_sent_it(monkeypatch, event):
     """A staging or eval turn must be separable from a user's without reading
@@ -361,7 +379,7 @@ def test_distinct_id_is_the_account_when_the_host_supplied_one(monkeypatch):
 def test_an_empty_account_falls_back_to_the_install(monkeypatch):
     """The emit site sends "" when the host said nothing (CLI, older hosts).
     That must read as "no account", never as a distinct_id of "", which would
-    merge every anonymous turn into one identity."""
+    merge turns from different installations into one identity."""
     _clear_ci(monkeypatch)
     monkeypatch.setattr(analytics, "_cached_aid", "abc123def456abcd")
     captured = _capture_posthog(monkeypatch)
