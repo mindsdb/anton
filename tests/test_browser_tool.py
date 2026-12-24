@@ -1079,6 +1079,22 @@ def test_step_request_asks_four_questions_plus_inputs():
     assert len(request.candidates) == 3 and request.regions == {}
 
 
+def test_a_step_picks_among_a_modal_windows_elements_only_and_among_the_whole_page_beside_another_window():
+    modal = step_request(goal="send the email", page=model(COMPOSE), inputs=None, history=[])
+    assert {el.id for el in modal.candidates} == {160, 161, 165, 166, 167, 168}
+    banner = {**COMPOSE, "dialog": {**COMPOSE["dialog"], "modal": False}}
+    beside = step_request(goal="open the weekly report", page=model(banner), inputs=None, history=[])
+    assert 3 in {el.id for el in beside.candidates}
+    # A date popover holding the focus over the modal compose window: the page behind both stays out.
+    popover = {
+        **COMPOSE,
+        "elements": [*COMPOSE["elements"], {"id": 200, "role": "button", "name": "28", "in_dialog": True, "box": _box(900, 600, 40, 40)}],
+        "dialog": {"title": "", "box": _box(820, 560, 300, 200), "modal": False},
+    }
+    over = step_request(goal="pick the 28th", page=model(popover), inputs=None, history=[])
+    assert {el.id for el in over.candidates} == {160, 161, 165, 166, 167, 168, 200}
+
+
 def test_parse_step_reads_choices_and_tolerates_junk():
     step = parse_step(jev_answers("click", target="e2"))
     assert (step.action, step.target, step.target_p) == ("click", 2, 0.95)
@@ -3087,6 +3103,31 @@ async def test_screenshot_returns_an_image_block():
     assert "1024x640 pixels" in result.content[1]["text"]
 
 
+@pytest.mark.parametrize("echo, shown", [("15", 15), (None, None), ("3", None)])
+async def test_screenshot_of_an_element_is_a_close_up_only_when_the_host_echoes_it(echo, shown):
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(dict(request.url.params))
+        headers = {"x-image-width": "96", "x-image-height": "72"}
+        if echo is not None:
+            headers["x-image-element"] = echo
+        return httpx.Response(200, content=b"\xff\xd8jpeg", headers=headers)
+
+    async def key():
+        return "k"
+
+    client = BrowserClient(
+        base_url=BASE, credential=key, trust_env=True, first_call_timeout_s=45.0,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    shot = await client.screenshot(session_id=SID, element=15)
+    assert asked[-1]["element"] == "15"
+    assert (shot.size, shot.element) == ((96, 72), shown)
+    full = await client.screenshot(session_id=SID)
+    assert "element" not in asked[-1] and full.element is None
+
+
 # ── tabs ───────────────────────────────────────────────────────────────────
 
 
@@ -3730,6 +3771,134 @@ async def test_an_approvals_only_elicitor_gets_no_hand_over_card():
     assert elicitor.question_ids == [] and _cards(session) == []
 
 
+# ── open windows, icons and places ─────────────────────────────────────────
+
+
+def _box(x: float, y: float, width: float, height: float) -> dict:
+    return {"x": x, "y": y, "width": width, "height": height}
+
+
+#: The GoMail compose window over the inbox: an unnamed calendar icon right of
+#: the date field, and an unnamed trash icon at the window's bottom-right.
+COMPOSE = {
+    "url": "https://mail.example/inbox",
+    "title": "Inbox",
+    "scroll": {"y": 0, "height": 800, "viewport": 800},
+    "elements": [
+        {"id": 1, "role": "button", "name": "Compose", "box": _box(16, 80, 120, 40)},
+        {"id": 2, "role": "link", "name": "Inbox", "box": _box(16, 140, 120, 32)},
+        {"id": 3, "role": "link", "name": "Weekly report", "box": _box(180, 140, 560, 48)},
+        {"id": 4, "role": "button", "name": "", "box": _box(1240, 16, 24, 24)},
+        {"id": 160, "role": "textbox", "name": "To", "in_dialog": True, "box": _box(820, 330, 420, 32)},
+        {"id": 161, "role": "textbox", "name": "Subject", "in_dialog": True, "box": _box(820, 380, 420, 32)},
+        {"id": 165, "role": "textbox", "name": "Send at", "value": "12/28/2026 09:00 AM", "in_dialog": True, "box": _box(820, 520, 300, 40)},
+        {"id": 166, "role": "button", "name": "", "in_dialog": True, "box": _box(1124, 528, 24, 24)},
+        {"id": 167, "role": "button", "name": "Send", "in_dialog": True, "box": _box(820, 700, 96, 36)},
+        {"id": 168, "role": "button", "name": "", "in_dialog": True, "box": _box(1216, 706, 24, 24)},
+    ],
+    "dialog": {"title": "New Message", "box": _box(800, 280, 460, 480), "modal": True},
+    "text": "Inbox. Weekly report. New Message.",
+}
+
+
+def test_a_modal_window_comes_first_in_full_and_the_page_behind_it_is_one_line():
+    text = format_page(model(COMPOSE))
+    window = text.index('Open window "New Message":')
+    assert window < text.index('[160] textbox "To"') < text.index("[168] button")
+    assert '[165] textbox "Send at" value="12/28/2026 09:00 AM"\n' in text
+    assert "Behind the window: 4 more elements" in text
+    assert "Compose" not in text and "Weekly report\n" not in text.split(PAGE_TEXT_HEADING)[0]
+    assert "(in the open dialog)" not in text
+
+
+def test_behind_a_modal_window_a_list_the_host_cut_short_still_says_so():
+    text = format_page(model({**COMPOSE, "truncated": True}))
+    assert text.index("Behind the window: 4 more elements") < text.index("… more elements not shown")
+
+
+def test_a_window_that_is_not_modal_comes_first_and_the_rest_of_the_page_stays_listed():
+    popover = {
+        **COMPOSE,
+        "elements": [
+            *[{**el, "in_dialog": False} for el in COMPOSE["elements"]],
+            {"id": 200, "role": "button", "name": "28", "in_dialog": True, "box": _box(900, 600, 40, 40)},
+        ],
+        "dialog": {"title": "", "box": _box(820, 560, 300, 200), "modal": False},
+    }
+    text = format_page(model(popover))
+    assert text.index("Open window:\n[200] button \"28\"") < text.index('[1] button "Compose"')
+    assert '[165] textbox "Send at"' in text
+    assert "Behind the window" not in text
+
+
+def test_the_window_lists_only_its_own_elements_when_another_dialog_is_open_beside_it():
+    # The date popover holds the focus, so it is the window; the compose window is another open dialog.
+    popover = {
+        **COMPOSE,
+        "elements": [
+            *COMPOSE["elements"],
+            {"id": 200, "role": "button", "name": "28", "in_dialog": True, "box": _box(1300, 560, 40, 40)},
+        ],
+        "dialog": {"title": "", "box": _box(1290, 540, 300, 200), "modal": False},
+    }
+    text = format_page(model(popover))
+    window = text.split("Open window:\n", 1)[1]
+    assert window.startswith('[200] button "28"\n')
+    assert window.index('[200] button "28"') < window.index('[1] button "Compose"') < window.index('[160] textbox "To"')
+    assert "of the window" not in text
+    assert "[168] button <icon> (in the open dialog) (bottom-right of the screen)" in text
+
+
+def test_a_window_the_host_marks_lists_its_own_elements_and_the_covered_dialog_under_it_goes_behind():
+    # GoMail: the date picker over the compose window, which it covers; the host marks the picker's own elements.
+    covered = [
+        {**{k: v for k, v in el.items() if k != "box"}, "offscreen": True}
+        for el in COMPOSE["elements"] if el.get("in_dialog")
+    ]
+    picker = {
+        **COMPOSE,
+        "elements": [
+            *(el for el in COMPOSE["elements"] if not el.get("in_dialog")),
+            *covered,
+            {"id": 300, "role": "textbox", "name": "MM/DD/YYYY hh:mm aa", "value": "12/23/2026 04:43 PM",
+             "in_dialog": True, "in_window": True, "box": _box(410, 640, 220, 40)},
+            {"id": 301, "role": "button", "name": "Schedule send for the selected custom date",
+             "in_dialog": True, "in_window": True, "box": _box(635, 738, 70, 32)},
+        ],
+        "dialog": {"title": "Pick a date & time", "box": _box(394, 590, 319, 188), "modal": False},
+    }
+    text = format_page(model(picker))
+    window = text.split('Open window "Pick a date & time":\n', 1)[1].split("\n")
+    assert window[:2] == ['[300] textbox "MM/DD/YYYY hh:mm aa" value="12/23/2026 04:43 PM"', '[301] button "Schedule send for the selected custom date"']
+    assert "Send" not in "\n".join(window[:3]) and "(offscreen)" not in text
+    assert "6 more elements not visible" in text
+    assert '[1] button "Compose"' in text
+
+
+def test_an_unnamed_button_is_an_icon_with_its_rough_place():
+    text = format_page(model(COMPOSE))
+    assert "[166] button <icon> (right of [165])" in text
+    assert "[168] button <icon> (bottom-right of the window)" in text
+    assert '""' not in text.split(PAGE_TEXT_HEADING)[0]
+    # With no window, an icon is placed on the screen.
+    inbox = {**COMPOSE, "elements": [el for el in COMPOSE["elements"] if not el.get("in_dialog")], "dialog": None}
+    assert "[4] button <icon> (top-right of the screen)" in format_page(model(inbox))
+
+
+def test_a_page_from_a_host_with_no_boxes_or_window_reads_as_before():
+    older = {
+        **COMPOSE,
+        "elements": [{k: v for k, v in el.items() if k != "box"} for el in COMPOSE["elements"]],
+        "dialog": None,
+    }
+    text = format_page(model(older))
+    assert "Open window" not in text and "Behind the window" not in text
+    assert '[160] textbox "To" (in the open dialog)' in text
+    assert '[1] button "Compose"' in text
+    assert "[168] button <icon> (in the open dialog)" in text
+    assert " of the " not in text.split(PAGE_TEXT_HEADING)[0] and "right of" not in text
+
+
 # ── page diffs ─────────────────────────────────────────────────────────────
 
 
@@ -3737,9 +3906,18 @@ def _diffed(result) -> bool:
     return "Changes since the last page you read" in result.content
 
 
+#: Page text that takes a page past FULL_PAGE_BYTES, so its steps can come as diffs.
+LONG_TEXT = "4 hotels in Lisbon. " + "Free cancellation on most rooms. " * 100
+
+
+def big_hotels(*changes: dict, **fields) -> dict:
+    """``hotels`` with LONG_TEXT."""
+    return hotels(*changes, **{"text": LONG_TEXT, **fields})
+
+
 async def test_a_step_on_the_same_document_answers_with_its_changes():
-    sorted_page = hotels({"id": 4, "role": "button", "name": "Sort: rating"})
-    host = FakeHost(pages=[HOTELS, HOTELS, sorted_page])
+    sorted_page = big_hotels({"id": 4, "role": "button", "name": "Sort: rating"})
+    host = FakeHost(pages=[big_hotels(), big_hotels(), sorted_page])
     session = make_session(host)
     first = await browser_tool.handle_browser(session, {"action": "page"})
     assert not _diffed(first) and '[2] link "Hotel Sol"' in first.content
@@ -3759,7 +3937,7 @@ async def test_each_diff_lists_only_what_changed_since_the_page_before_it():
 
     def month(first_id: int, name: str) -> dict:
         days = [{"id": first_id + d, "role": "checkbox", "name": f"{d + 1} {name}"} for d in range(6)]
-        return {"url": "https://hotels.example/search", "title": "Search", "elements": controls + days, "text": "Dates"}
+        return {"url": "https://hotels.example/search", "title": "Search", "elements": controls + days, "text": f"Dates. {LONG_TEXT}"}
 
     december, january, february = month(100, "December"), month(200, "January"), month(300, "February")
     host = FakeHost(pages=[december, december, january, january, february])
@@ -3838,8 +4016,8 @@ async def test_a_page_whose_full_read_left_the_history_comes_in_full():
 
 
 async def test_a_run_answers_with_changes_since_the_last_full_page(fake_jev):
-    sorted_page = hotels({"id": 4, "role": "button", "name": "Sort: rating"})
-    host = FakeHost(pages=[HOTELS, HOTELS, sorted_page])
+    sorted_page = big_hotels({"id": 4, "role": "button", "name": "Sort: rating"})
+    host = FakeHost(pages=[big_hotels(), big_hotels(), sorted_page])
     session = make_session(host)
     await browser_tool.handle_browser(session, {"action": "page"})
     fake_jev.queue += [jev_answers("click", target="e4"), jev_answers("done")]
@@ -3868,3 +4046,107 @@ async def test_the_page_after_a_hand_over_comes_in_full(fake_jev, done_in_the_br
     result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Pick your dates"})
     assert "The user finished in the browser." in result.content
     assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+async def test_a_small_page_comes_in_full_after_a_step():
+    sorted_page = hotels({"id": 4, "role": "button", "name": "Sort: rating"})
+    assert len(format_page(model(sorted_page)).encode()) <= browser_tool.FULL_PAGE_BYTES
+    host = FakeHost(pages=[HOTELS, HOTELS, sorted_page])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 4}})
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content and '[4] button "Sort: rating"' in result.content
+
+
+async def test_after_five_diffs_in_a_row_the_next_page_comes_in_full():
+    sorts = [big_hotels({"id": 4, "role": "button", "name": f"Sort {n}"}) for n in range(8)]
+    pages = [sorts[0]]
+    for before, after in zip(sorts, sorts[1:]):
+        pages += [before, after]
+    session = make_session(FakeHost(pages=pages))
+    await browser_tool.handle_browser(session, {"action": "page"})
+    diffed = []
+    for _ in range(7):
+        result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 4}})
+        diffed.append(_diffed(result))
+    assert browser_tool.MAX_DIFFS_IN_A_ROW == 5
+    assert diffed == [True, True, True, True, True, False, True]
+
+
+def _compose(*, modal: bool, subject: str = "", send_name: str = "Send") -> dict:
+    """COMPOSE with LONG_TEXT, the window modal or not, and the subject and Send button as given."""
+    elements = [
+        {**el, "value": subject} if el["id"] == 161 else {**el, "name": send_name} if el["id"] == 167 else el
+        for el in COMPOSE["elements"]
+    ]
+    return {**COMPOSE, "elements": elements, "dialog": {**COMPOSE["dialog"], "modal": modal}, "text": LONG_TEXT}
+
+
+async def test_an_open_window_comes_in_full_on_every_step_and_the_rest_as_changes():
+    pages = [_compose(modal=False), _compose(modal=False), _compose(modal=False, send_name="Send now")]
+    session = make_session(FakeHost(pages=pages))
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 1}})
+    assert _diffed(result)
+    window = result.content.index('Open window "New Message":')
+    assert window < result.content.index('[160] textbox "To"') < result.content.index("Changes since the last page you read")
+    assert "[168] button <icon> (bottom-right of the window)" in result.content
+    # The page behind the window comes as changes: unchanged, so not listed.
+    assert '[1] button "Compose"' not in result.content
+
+
+async def test_the_page_after_a_window_closed_comes_in_full_and_names_what_went():
+    closed = {**_compose(modal=False), "elements": [el for el in COMPOSE["elements"] if not el.get("in_dialog")], "dialog": None}
+    session = make_session(FakeHost(pages=[_compose(modal=False), _compose(modal=False), closed]))
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 1}})
+    assert not _diffed(result)
+    assert "Gone since the last page you read (their numbers no longer work):" in result.content
+    assert '[167] button "Send"' in result.content and "Open window" not in result.content
+
+
+def test_elements_the_model_read_outside_the_window_that_moved_into_it_give_the_full_page():
+    # "To" and "Send" were outside the window on the last read: as a diff they would show twice, in the window and as removed.
+    before = {**_compose(modal=False), "elements": [
+        {**el, "in_dialog": False} if el["id"] in (160, 167) else el for el in COMPOSE["elements"]
+    ]}
+    assert format_diff(model(before), model(_compose(modal=False))) is None
+
+
+async def test_behind_a_modal_window_every_page_is_the_window_in_full():
+    pages = [_compose(modal=True), _compose(modal=True), _compose(modal=True, subject="Hi")]
+    session = make_session(FakeHost(pages=pages))
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(
+        session, {"action": "act", "step": {"action": "type", "element": 161, "text": "Hi"}},
+    )
+    assert not _diffed(result)
+    assert '[161] textbox "Subject" value="Hi"' in result.content
+    assert "Behind the window: 4 more elements" in result.content
+    # The page behind it was never read, so nothing of it counts as gone.
+    assert "Gone since" not in result.content
+
+
+async def test_a_screenshot_of_an_element_is_a_close_up_to_look_at_only_when_the_host_takes_it():
+    class CloseUps(FakeHost):
+        def __init__(self, echo: bool):
+            super().__init__()
+            self.echo = echo
+
+        def handler(self, request: httpx.Request) -> httpx.Response:
+            element = request.url.params.get("element")
+            if request.url.path.endswith("/screenshot") and element and self.echo:
+                return httpx.Response(200, content=b"\xff\xd8jpeg", headers={
+                    "x-image-width": "216", "x-image-height": "216", "x-image-element": element,
+                })
+            return super().handler(request)
+
+    taken = await browser_tool.handle_browser(make_session(CloseUps(echo=True)), {"action": "screenshot", "element": 168})
+    assert taken.content[1]["text"].startswith("Close-up of element [168], 216x216 pixels, enlarged, without element labels.")
+    assert "act on it by its number" in taken.content[1]["text"]
+    assert "x/y from an earlier screenshot may no longer match" in taken.content[1]["text"]
+    older = await browser_tool.handle_browser(make_session(CloseUps(echo=False)), {"action": "screenshot", "element": 168})
+    assert older.content[1]["text"].startswith("Screenshot of the browser, 1024x640 pixels. Red labels are element ids")
+    refused = await browser_tool.handle_browser(make_session(FakeHost()), {"action": "screenshot", "element": "trash"})
+    assert refused.ok is False and "element number" in refused.content
+

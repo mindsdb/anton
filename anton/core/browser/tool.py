@@ -343,6 +343,8 @@ class _BrowserState:
     #: A step or a tab change may have put another document in the tab: the
     #: next page goes in full.
     new_document: bool = False
+    #: Pages sent as diffs since the last full page (MAX_DIFFS_IN_A_ROW).
+    diffs_in_a_row: int = 0
     #: Steps taken so far, without typed text: Jev reads them.
     steps: list[str] = field(default_factory=list)
     #: The page address where the user approved clicks by position. Approval
@@ -677,23 +679,37 @@ def _page_diff(state: _BrowserState, before: Page | None, page: Page) -> str | N
     return format_diff(before, page)
 
 
+#: A page whose full text is at most this many bytes (UTF-8) goes in full:
+#: a diff of it saves little and asks the model to rebuild the page.
+FULL_PAGE_BYTES = 3 * 1024
+#: After this many diffs in a row the next page goes in full, so the model
+#: never rebuilds the page from a long chain of changes.
+MAX_DIFFS_IN_A_ROW = 5
+
+
 def _show(state: _BrowserState, page: Page, *, full: bool = False) -> str:
     """``page`` as the model reads it, as a diff when that reads better
-    (``full`` sends it whole). It becomes the page the model's element
+    (``full`` sends it whole): never for a small page or after
+    MAX_DIFFS_IN_A_ROW diffs. It becomes the page the model's element
     numbers come from."""
     before, state.page = state.page, page
     # A position approval lasts until the page goes to another address.
     if state.position_url is not None and state.position_url != page.url:
         state.position_url = None
-    text = None if full else _page_diff(state, before, page)
-    if text is None:
-        text = format_page(page)
+    whole = format_page(page)
+    small = len(whole.encode()) <= FULL_PAGE_BYTES
+    text = None if full or small or state.diffs_in_a_row >= MAX_DIFFS_IN_A_ROW else _page_diff(state, before, page)
+    if text is not None:
+        state.diffs_in_a_row += 1
+    else:
+        text = whole
         same_document = before is not None and not state.new_document and before.url == page.url
         gone = format_gone(before, page) if same_document else None
         if gone:
             text = f"{gone}\n\n{text}"
         state.baseline_generation = state.history_generation
         state.new_document = False
+        state.diffs_in_a_row = 0
     kind = human_check(page)
     if kind and page.url in state.checked_urls:
         text = (
@@ -1496,15 +1512,28 @@ def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | 
 async def _do_screenshot(session: "ChatSession", tc_input: dict):
     state = _state(session)
     await _ensure_open(session)
-    image, size = await state.client.screenshot(session_id=state.session_id, annotate=tc_input.get("annotate", True) is not False)
-    sized = f", {size[0]}x{size[1]} pixels" if size else ""
+    element = tc_input.get("element")
+    if element is not None and (isinstance(element, bool) or not isinstance(element, int) or element < 1):
+        return ToolOutcome(content="screenshot's element is an element number from the page, e.g. 17.", ok=False, reason="browser_bad_input")
+    shot = await state.client.screenshot(
+        session_id=state.session_id, annotate=tc_input.get("annotate", True) is not False, element=element,
+    )
+    sized = f", {shot.size[0]}x{shot.size[1]} pixels" if shot.size else ""
+    if shot.element is not None:
+        caption = (
+            f"Close-up of element [{shot.element}]{sized}, enlarged, without element labels. It is for looking only: "
+            f"its pixels are not page coordinates, so act on it by its number, e.g. {{\"action\":\"click\",\"element\":{shot.element}}}. "
+            "The browser may have scrolled the page to show it, so x/y from an earlier screenshot may no longer match."
+        )
+    else:
+        caption = (
+            f"Screenshot of the browser{sized}. Red labels are element ids from the page list. "
+            "x/y in act steps are pixels on this image."
+        )
     return ToolOutcome(
         content=[
-            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(image).decode("ascii")}},
-            {"type": "text", "text": (
-                f"Screenshot of the browser{sized}. Red labels are element ids from the page list. "
-                "x/y in act steps are pixels on this image."
-            )},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(shot.image).decode("ascii")}},
+            {"type": "text", "text": caption},
         ],
         ok=True,
     )
@@ -2438,6 +2467,8 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.
 - The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.
 - After a step, a page of the same document may come as its changes since the page before it; element numbers you have read stay valid until a full page replaces them. Then use only the numbers on that full page; it names what went. Use action=page to read the page in full.
+- An open window (a compose box, a dialog, a date popover) comes first, as Open window "…" with all its elements, on every page while it is open. Behind a modal window the page shows as one line: close the window to use it.
+- A button or link with no name shows as <icon>, with a rough place such as "bottom-right of the window" or "right of [165]". When its place doesn't make its purpose clear, look at it first with action=screenshot and "element": N, a close-up, then act on it by its number. Never guess at an icon that could delete, discard or send.
 - Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn and items reordered, and how a slider moves when select can't set it.
 - Never ask for, read out, or type a password, one-time code, or card number; the tool refuses to type into a secret field. For sign-ins, CAPTCHAs, two-factor codes and payments, call action=hand_to_user with a short reason and let the user do it in the browser.
 - Never tick, agree to or affirm a policy, consent, terms or "I've read and understood" box for the user, and never make a choice only they can make; those are theirs, through hand_to_user too. A cookie banner is the one exception: close or reject it when it offers that, and accept it only when accepting is the only way past and the banner covers cookies alone. A banner that also asks to agree to terms, a policy or anything beyond cookies is the user's.
@@ -2493,6 +2524,10 @@ BROWSER_TOOL_SCHEMA = {
         "site": {"type": "string", "description": "note_login: the site, e.g. salesforce.com."},
         "account_hint": {"type": "string", "description": "note_login: which account, e.g. jorge@acme. Never a secret."},
         "annotate": {"type": "boolean", "description": "screenshot: draw element numbers (default true)."},
+        "element": {
+            "type": "integer",
+            "description": "screenshot: a close-up of this element from the latest page, enlarged and without labels, to see what an <icon> is. For looking only: act on it by its number.",
+        },
         "max_steps": {"type": "integer", "description": "run: step limit. The default and the maximum are both 15."},
     },
     "required": ["action"],
