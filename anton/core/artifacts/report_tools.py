@@ -30,6 +30,7 @@ import re
 from html.parser import HTMLParser
 from pathlib import Path
 
+from anton.core.artifacts.preview_policy import PagePolicy, PreviewPolicy, pad_preview_policy
 from anton.core.artifacts.web_fonts import is_web_font_stylesheet
 
 __all__ = [
@@ -324,6 +325,16 @@ _SHOWN_TAG = re.compile(
     re.I)
 
 
+# `<link>` relations that name an address and load nothing from it.
+_NAMING_RELS = frozenset({"alternate", "author", "canonical", "help", "license"})
+
+
+def _only_names_an_address(rel: str | None) -> bool:
+    """`canonical` does; `alternate stylesheet` loads, so every relation must be a naming one."""
+    rels = set((rel or "").lower().split())
+    return bool(rels) and rels <= _NAMING_RELS
+
+
 class _Reader(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -333,7 +344,7 @@ class _Reader(HTMLParser):
         self.shown_tags, self._code = [], 0
 
     def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
+        a = dict(reversed(attrs))  # a browser keeps the first of a repeated attribute
         if "id" in a:
             self.ids.append(a["id"])
         if tag == "html":
@@ -342,6 +353,8 @@ class _Reader(HTMLParser):
             self.viewport = a.get("content")
         elif tag == "a" and a.get("href") is not None:
             self.links.append(a["href"])
+        elif tag == "link" and _only_names_an_address(a.get("rel")):
+            pass
         elif tag in ("script", "link", "img", "iframe") and (a.get("src") or (tag == "link" and a.get("href"))):
             self.resources.append((tag, a.get("src") or a.get("href")))
         elif tag in ("script", "style"):
@@ -391,14 +404,12 @@ class _Reader(HTMLParser):
         self.text.append(text)
 
 
-# The one host the app preview loads a script from (cowork's web shell,
-# `script-src`), where the html-app generator loads Tailwind, ECharts and its
-# map libraries. Matched by host, as the generator's verifier matches it
-# (`generate_artifact.verifiers._PREVIEW_SCRIPT_HOST`); the preview loads no
-# external image from any host, and no external stylesheet but a listed web
-# font's (`web_fonts`).
-_PREVIEW_SCRIPT_HOST = "cdn.jsdelivr.net"
 _EXTERNAL_URL = re.compile(r"\s*(?:https?:)?//([^/?#\s:]+)", re.I)
+
+
+def _allowed_hosts(tag: str, page: PagePolicy) -> tuple[str, ...]:
+    """The hosts a resource tag may load from; none for an iframe."""
+    return {"script": page.script_hosts, "link": page.style_hosts, "img": page.img_hosts}.get(tag, ())
 
 
 def _external_host(url: str | None) -> str | None:
@@ -418,19 +429,21 @@ def shown_markup(html: str) -> list[str]:
     return reader.shown_tags[:3]
 
 
-def check(path) -> dict:
+def check(path, *, policy: PreviewPolicy | None = None) -> dict:
     """Read a saved page back. Raises ValueError on structural problems.
 
-    Checks: lang and viewport present, no external scripts (but scripts from
-    the app preview's script host, `cdn.jsdelivr.net`), styles (but a listed
-    web font's stylesheet) or images,
+    Checks: lang and viewport present, no external script, stylesheet (but a
+    listed web font's, `web_fonts`) or image from a host the preview policy
+    does not allow for it,
     unique element ids, every local link resolving to an existing file, and no
     HTML tags shown to the reader as text (markup passed as a plain string is
     escaped; wrap trusted markup from these helpers, or pass it to ``section``).
     Returns the title, the visible text and each table's columns and rows (as
     shown text), for comparing with the values the page was built from. This
     is not a browser check and says nothing about business correctness.
+    ``policy`` defaults to the session's own.
     """
+    policy = policy or pad_preview_policy(os.environ)
     path = Path(path)
     reader = _Reader()
     reader.feed(_read(path))
@@ -442,7 +455,7 @@ def check(path) -> dict:
     external = [
         url for tag, url in reader.resources
         if (host := _external_host(url)) is not None
-        and not (tag == "script" and host == _PREVIEW_SCRIPT_HOST)
+        and host not in _allowed_hosts(tag, policy.static)
         and not (tag == "link" and is_web_font_stylesheet(url))
     ]
     if external:

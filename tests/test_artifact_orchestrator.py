@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from anton.core.artifacts import ArtifactStore
+from anton.core.artifacts.page_checker import LocalBrowserChecker
 from anton.core.datasources.data_vault import LocalDataVault
 from anton.core.llm.provider import StreamComplete
 from anton.core.tools.generate_artifact import engine, orchestrator, prompts
@@ -20,11 +21,11 @@ from anton.core.tools.generate_artifact.state import (
 from anton.utils.datasources import DATASOURCES_HEADER
 
 
-def _no_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
+def _no_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None, policy=None, page_checker=None):
     """`verify_frontend_live` where no browser can load the page."""
     return BrowserCheck(
         status="unverified",
-        reason=orchestrator.verifiers.browser_check_skip_reason(sandboxed=cell_sandbox is not None),
+        reason=LocalBrowserChecker().skip_reason(sandboxed=cell_sandbox is not None),
     )
 
 
@@ -428,7 +429,7 @@ async def test_run_fullstack_launches_and_verifies(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(orchestrator, "_launch_backend", fake_launch)
     monkeypatch.setattr(orchestrator, "_probe_app", fake_probe)
     # The served page loads cleanly (S-02); the browser itself is not needed here.
-    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox: VerifyResult(errors=[]))
+    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox, page_checker=None: VerifyResult(errors=[]))
 
     out = await orchestrator.run(st, entry=cp.ENTRY_SPEC)
     assert isinstance(out, dict)
@@ -1035,7 +1036,7 @@ _BROWSER_ERROR = (
 _SHOT = "iVBORw0KGgo="
 
 
-def _failed_in_a_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
+def _failed_in_a_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None, policy=None, page_checker=None):
     """`verify_frontend_live` where a browser loaded the page, measured it as
     it opens and behind "Routes", and failed it."""
     from anton.core.artifacts.render_check import CheckedView, RenderScreenshot
@@ -1176,7 +1177,7 @@ async def test_frontend_browser_findings_trigger_a_regeneration_with_the_message
     ])
     monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
     monkeypatch.setattr(
-        orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None: _loaded(next(live_verdicts))
+        orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None, policy=None, page_checker=None: _loaded(next(live_verdicts))
     )
 
     err = await orchestrator._gen_verify_frontend(st)
@@ -1227,7 +1228,7 @@ async def test_frontend_browser_check_is_not_run_for_fullstack(tmp_path: Path, m
         )
         return {"files_written": ["static/index.html"], "rounds_used": 1, "summary": "s"}
 
-    def must_not_run(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
+    def must_not_run(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None, policy=None, page_checker=None):
         raise AssertionError("the browser check must not run for a fullstack frontend")
 
     monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
@@ -1250,7 +1251,7 @@ async def test_frontend_browser_check_waits_for_the_static_checks_to_pass(
         (tmp_path / "index.html").write_text(html)
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
+    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None, policy=None, page_checker=None):
         calls["live"] += 1
         return _loaded(VerifyResult())
 
@@ -1275,7 +1276,7 @@ async def test_the_browser_check_asks_for_no_screenshot_once_the_model_refused_o
         (tmp_path / "index.html").write_text(_VALID_HTML)
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
+    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None, policy=None, page_checker=None):
         asked.append(screenshot)
         return _loaded(VerifyResult())
 
@@ -1319,7 +1320,7 @@ async def test_relaunch_rebuilds_the_datasource_env_after_the_backend_is_regener
     async def fake_probe(state, port):
         return None
     monkeypatch.setattr(orchestrator, "_probe_app", fake_probe)
-    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox: None)
+    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox, page_checker=None: None)
 
     err = await orchestrator._run_and_verify_app(st)
 
@@ -1391,7 +1392,7 @@ async def test_gen_verify_frontend_hands_the_contract_paths_to_the_verifier(tmp_
         (tmp_path / "static" / "index.html").write_text(_VALID_PAGE)
         return {"files_written": ["static/index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False):
+    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False, policy=None):
         seen["api_paths"] = api_paths
         seen["live_app"] = live_app
         return VerifyResult(errors=[])
@@ -1450,12 +1451,12 @@ async def test_warnings_of_the_accepted_frontend_attempt_reach_the_result(tmp_pa
         (tmp_path / "index.html").write_text(_VALID_HTML)
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False):
+    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False, policy=None):
         return VerifyResult(errors=[], warnings=["Significant blocks have no stable `id` attributes."])
 
     monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
     monkeypatch.setattr(orchestrator.verifiers, "verify_frontend", fake_verify)
-    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None: _loaded(VerifyResult()))
+    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None, policy=None, page_checker=None: _loaded(VerifyResult()))
 
     assert await orchestrator._gen_verify_frontend(st) is None
     assert st.verify_warnings == ["frontend: Significant blocks have no stable `id` attributes."]
@@ -1474,7 +1475,7 @@ def _served_state(tmp_path: Path):
 async def test_served_page_check_notes_the_skip_when_no_browser_runs(tmp_path: Path, monkeypatch):
     st = _served_state(tmp_path)
     monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
-    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox: None)
+    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox, page_checker=None: None)
 
     assert await orchestrator._verify_app_in_browser(st) is None
     assert st.checks_skipped == [
@@ -1491,7 +1492,7 @@ async def test_served_page_check_loads_the_backend_url_and_keeps_warnings(tmp_pa
     st = _served_state(tmp_path)
     seen: list[str] = []
 
-    def fake_live(url, *, cell_sandbox):
+    def fake_live(url, *, cell_sandbox, page_checker=None):
         seen.append(url)
         return VerifyResult(errors=[], warnings=["Loaded in a headless browser, the page rendered no visible text or elements."])
     monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", fake_live)
@@ -1508,7 +1509,7 @@ async def test_a_served_page_that_passed_vouches_for_the_page_as_it_opens_only(t
     """The local browser presses no tab or toggle, so the result names the
     page as it opens as the one view checked."""
     st = _served_state(tmp_path)
-    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox: VerifyResult(errors=[]))
+    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox, page_checker=None: VerifyResult(errors=[]))
 
     assert await orchestrator._verify_app_in_browser(st) is None
 
@@ -1527,7 +1528,7 @@ async def test_served_page_findings_regenerate_the_frontend_once_then_pass(tmp_p
         VerifyResult(errors=["Loaded in a headless browser from the running backend, the page requested a URL that failed: http://127.0.0.1:5555/logo.png — HTTP 404"]),
         VerifyResult(errors=[]),
     ])
-    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox: next(verdicts))
+    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox, page_checker=None: next(verdicts))
     regen: list[dict] = []
 
     async def fake_front(state, extra_context=""):
@@ -1545,7 +1546,7 @@ async def test_served_page_findings_regenerate_the_frontend_once_then_pass(tmp_p
 async def test_served_page_that_stays_broken_fails_the_run_with_the_browser_message(tmp_path: Path, monkeypatch):
     st = _served_state(tmp_path)
     broken = VerifyResult(errors=["Loaded in a headless browser, the page logged a console error: TypeError: x is undefined (line 9)"])
-    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox: broken)
+    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox, page_checker=None: broken)
 
     async def fake_front(state, extra_context=""):
         return None
@@ -1560,7 +1561,7 @@ async def test_served_page_that_stays_broken_fails_the_run_with_the_browser_mess
 async def test_served_page_regeneration_over_budget_propagates_the_sentinel(tmp_path: Path, monkeypatch):
     st = _served_state(tmp_path)
     broken = VerifyResult(errors=["Loaded in a headless browser, the page crashed the renderer process."])
-    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox: broken)
+    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox, page_checker=None: broken)
 
     async def fake_front(state, extra_context=""):
         return orchestrator.OVER_BUDGET
@@ -1583,7 +1584,7 @@ async def test_run_app_runs_the_browser_gate_after_the_probe(tmp_path: Path, mon
     async def fake_probe(state, port):
         order.append("probe")
         return None
-    def fake_live(url, *, cell_sandbox):
+    def fake_live(url, *, cell_sandbox, page_checker=None):
         order.append(f"browser:{url}")
         return VerifyResult(errors=["Loaded in a headless browser, the page logged a console error: boom (line 1)"])
     async def fake_front(state, extra_context=""):
@@ -1616,7 +1617,7 @@ async def test_run_app_passes_when_the_served_page_is_clean(tmp_path: Path, monk
         return None
     monkeypatch.setattr(orchestrator, "_launch_backend", fake_launch)
     monkeypatch.setattr(orchestrator, "_probe_app", fake_probe)
-    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox: VerifyResult(errors=[]))
+    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox, page_checker=None: VerifyResult(errors=[]))
 
     assert await orchestrator._run_and_verify_app(st) is None
     assert [r.outcome for r in st.trace if r.node == "verify_fullstack"] == ["ok"]
@@ -2684,7 +2685,7 @@ def _launchable_state(tmp_path: Path, monkeypatch, *, reachable: bool):
 
     monkeypatch.setattr(orchestrator, "_launch_backend", fake_launch)
     monkeypatch.setattr(orchestrator, "_probe_app", fake_probe)
-    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox: VerifyResult(errors=[]))
+    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox, page_checker=None: VerifyResult(errors=[]))
     return store, slug, st
 
 

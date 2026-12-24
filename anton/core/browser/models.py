@@ -98,6 +98,15 @@ class CardGroup(_Answer):
     section: int | None = None
 
 
+class Box(_Answer):
+    """An element's or a dialog's box, in CSS pixels relative to the viewport."""
+
+    x: float
+    y: float
+    width: float
+    height: float
+
+
 class Element(_Answer):
     """One numbered element of a page, as the agent reads and acts on it."""
 
@@ -118,6 +127,10 @@ class Element(_Answer):
     context: str = ""
     #: Inside an open dialog, which is what a step on that page is about.
     in_dialog: bool = False
+    #: Inside the page's own ``dialog``, or a dialog opened over it (a date
+    #: popover): an element of a dialog opened before it has ``in_dialog`` only.
+    #: False from a host that doesn't say.
+    in_window: bool = False
     #: The focus is on it: what typing would go into now. False from a host
     #: that doesn't say.
     focused: bool = False
@@ -134,11 +147,26 @@ class Element(_Answer):
     #: The section it is in (``Page.sections``).
     section: int | None = None
     card: CardPlace | None = None
+    #: Its box in viewport coordinates, sent for elements on screen only.
+    #: None from a host that doesn't say.
+    box: Box | None = None
 
     @property
     def secret(self) -> bool:
         """A field only the person may fill."""
         return self.type == "password" or self.value_hidden
+
+
+class Dialog(_Answer):
+    """The open dialog a page is about: the innermost one that holds the
+    focus, or else the last one open in document order."""
+
+    title: str = ""
+    #: Its box in viewport coordinates.
+    box: Box | None = None
+    #: ``aria-modal="true"`` or an open modal ``<dialog>``: the page behind
+    #: it cannot be used until it closes.
+    modal: bool = False
 
 
 class Scroll(_Answer):
@@ -165,6 +193,8 @@ class Page(_Answer):
     cards: list[CardGroup] = []
     #: The browser stopped the page's loading so a read could run: parts may be missing.
     stopped: bool = False
+    #: The open dialog, None when there is none or from a host that doesn't say.
+    dialog: Dialog | None = None
 
 
 class ActionResult(_Answer):

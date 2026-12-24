@@ -29,8 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
-from anton.core.artifacts import render_check
 from anton.core.artifacts.file_io import artifact_io_paths
+from anton.core.artifacts.preview_policy import DEFAULT
 from anton.core.backends.sandbox import ReadPolicy, agent_env
 from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.utils.datasources import scrub_output
@@ -59,7 +59,9 @@ class HtmlFinding:
         return f"{self.kind}: {self.detail}"
 
 
-def lint_html(path: Path, *, cell_sandbox: ReadPolicy | None) -> list[HtmlFinding] | None:
+def lint_html(
+    path: Path, *, cell_sandbox: ReadPolicy | None, hosts: tuple[str, ...] = DEFAULT.static.hosts
+) -> list[HtmlFinding] | None:
     """Load the page headless and flag console errors + failed local assets.
 
     Returns `None` when the page could not actually be checked — no browser
@@ -69,7 +71,8 @@ def lint_html(path: Path, *, cell_sandbox: ReadPolicy | None) -> list[HtmlFindin
     read/cell that triggered it.
 
     A desktop Seatbelt session serves approved files from a temporary HTTP
-    origin. The shared-server policy refuses the local browser.
+    origin. The shared-server policy refuses the local browser. `hosts` are the
+    only external hosts the page may reach, as in the app preview.
     """
     try:
         # Absolute on purpose: Electron's `loadFile` resolves a relative path
@@ -78,8 +81,8 @@ def lint_html(path: Path, *, cell_sandbox: ReadPolicy | None) -> list[HtmlFindin
         # empty page plus a failed request for the target.
         if isinstance(cell_sandbox, SeatbeltSandbox):
             with _page_origin(Path(path), cell_sandbox) as (url, scope):
-                return _lint_target(url, policy=cell_sandbox, scope=scope, static_page=True)
-        return _lint_target(str(Path(path).resolve()), policy=cell_sandbox, static_page=True)
+                return _lint_target(url, policy=cell_sandbox, scope=scope, static_hosts=hosts)
+        return _lint_target(str(Path(path).resolve()), policy=cell_sandbox, static_hosts=hosts)
     except Exception:
         return None
 
@@ -184,13 +187,14 @@ def _page_origin(page: Path, policy: SeatbeltSandbox):
 
 
 def _lint_target(
-    target: str, *, policy: ReadPolicy | None, scope: str | None = None, static_page: bool = False
+    target: str, *, policy: ReadPolicy | None, scope: str | None = None,
+    static_hosts: tuple[str, ...] | None = None,
 ) -> list[HtmlFinding] | None:
     """Run the Electron runner on `target` (an absolute path or a URL).
 
     `scope` is the URL prefix the runner counts failures under, when it is not
-    the target's whole origin. `static_page` keeps the static host rule for a
-    file served over HTTP, which the runner can't tell from a running app."""
+    the target's whole origin. `static_hosts`, set for a static page, keeps it
+    to those hosts, also when it is served over HTTP and looks like a running app."""
     if policy is not None and not isinstance(policy, SeatbeltSandbox):
         return None
     browser = discover_browser()
@@ -207,7 +211,8 @@ def _lint_target(
         "ANTON_HTML_LINT_HTTP_ONLY": "1" if policy is not None else "0",
         "ANTON_HTML_LINT_TARGET": target,
         **({"ANTON_HTML_LINT_SCOPE": scope} if scope else {}),
-        "ANTON_HTML_LINT_STATIC": "1" if static_page else "0",
+        "ANTON_HTML_LINT_STATIC": "1" if static_hosts is not None else "0",
+        "ANTON_HTML_LINT_HOSTS": ",".join(static_hosts or ()),
         "ANTON_HTML_LINT_RUNNER": str(_RUNNER_SCRIPT),
     }
     started = time.monotonic()
@@ -297,18 +302,6 @@ def discover_browser() -> str | None:
     if os.path.isfile(browser) and os.access(browser, os.X_OK):
         return browser
     return shutil.which(browser)
-
-
-def page_check_exists(*, sandboxed: bool) -> bool:
-    """Whether this deployment has any browser to check a page with: the
-    render-check service, or a configured local browser where agent code runs
-    unlocked. A configured browser that fails still counts: that failure is
-    news, while a deployment with neither (the cloud pod) has nothing to say.
-    So it reads the setting, where `verifiers.browser_can_load` asks whether a
-    load will start and needs the browser found."""
-    if render_check.configured_url() is not None:
-        return True
-    return not sandboxed and bool(os.environ.get(BROWSER_ENV_VAR))
 
 
 def _extract_result(stdout: str) -> dict | None:
