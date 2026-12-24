@@ -2128,7 +2128,8 @@ class ChatSessionConfig:
     # `StreamToolResult(action="message")`, e.g. generate_artifact's brief when
     # the agent acts first — as an agent message. Declared by the host like
     # `live_tool_peek`; without it the relay drops the message and the tool
-    # hands the content to the agent instead.
+    # hands the content to the agent instead. It also offers the scratchpad's
+    # print_to_user().
     tool_messages: bool = False
     # Whether this host's chat draws in-reply visuals (ENG-4684): ```chartjs /
     # ```mermaid blocks, inline artifacts and widgets, with their page state.

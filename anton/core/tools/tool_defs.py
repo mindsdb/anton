@@ -148,7 +148,7 @@ def scratchpad_tool(
     if print_to_user:
         tool = scratchpad_tool(internet_research=internet_research, classify=classify, web_search=web_search)
         return replace(tool, description=cut_spans(
-            tool.description, ("progress(msg).", None, f"progress(msg), {_PRINT_TO_USER_HELPER}."),
+            tool.description, ("progress(msg).", "", f"progress(msg), {_PRINT_TO_USER_HELPER}."),
         ))
     if not internet_research:
         return NO_INTERNET_SCRATCHPAD_TOOL if classify else NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL

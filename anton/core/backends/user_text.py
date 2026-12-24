@@ -90,6 +90,9 @@ class UserTextReader:
             return None
         total = payload.get("total")
         total = total if isinstance(total, int) and total > len(raw) else len(raw)
+        if not self._left:
+            # Nothing more can be shown, so a long loop skips the scrub.
+            return UserText(text="", format=payload["format"], total=total)
         # Cleaned first: the scrub can't match a secret with a color code in it.
         text = scrub_output(clean_text(raw))
         if total > len(raw):
@@ -97,10 +100,8 @@ class UserTextReader:
             text = text[: max(len(text) - max(STDOUT_SCRUB_MARGIN, longest_exact_secret()), 0)]
         elif not text.strip():
             return None
-        elif len(text) <= self._left:
-            total = len(text)
         else:
-            total = max(total, len(text))
+            total = len(text)
         shown = text[: self._left]
         self._left = max(self._left - len(shown) - len(_JOINTS[payload["format"]]), 0)
         return UserText(text=shown, format=payload["format"], total=total)

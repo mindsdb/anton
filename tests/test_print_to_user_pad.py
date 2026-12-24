@@ -78,7 +78,7 @@ async def test_a_text_past_the_wires_line_limit_is_cut_in_the_pad(pad):
 
 async def test_a_loop_past_the_limit_keeps_the_cell_running(pad):
     shown, cell = await _run(pad, "for _ in range(200):\n    print_to_user('a' * 1_000)", user_text=True)
-    assert sum(len(item.text) for item in shown) <= USER_TEXT_MAX and cell.error is None
+    assert USER_TEXT_MAX - 200 < sum(len(item.text) for item in shown) <= USER_TEXT_MAX and cell.error is None
 
 
 async def test_text_sent_before_an_error_or_a_crash_is_kept(pad):
@@ -94,18 +94,31 @@ async def test_text_sent_before_a_timeout_is_kept(pad, monkeypatch):
     assert [item.text for item in shown] == ["before"] and "timed out" in cell.error
 
 
-async def test_a_thread_of_an_earlier_cell(pad):
+async def test_a_thread_of_an_earlier_cell(pad, tmp_path):
     """Its call counts for the cell that runs then, and shows nothing between cells."""
+    release, sent = tmp_path / "release", tmp_path / "sent"
     start = (
-        "import threading, time\ngo, late = threading.Event(), threading.Event()\n"
-        "def work():\n    late.wait(10)\n    print_to_user('between')\n    go.wait(10)\n    print_to_user('from thread')\n"
-        "threading.Thread(target=work, daemon=True).start()\n"
-        "threading.Timer(0.3, late.set).start()"
+        "import os, threading, time\ngo = threading.Event()\n"
+        "def work():\n"
+        "    deadline = time.monotonic() + 10\n"
+        f"    while not os.path.exists({str(release)!r}) and time.monotonic() < deadline:\n"
+        "        time.sleep(0.02)\n"
+        "    print_to_user('between')\n"
+        f"    open({str(sent)!r}, 'w').close()\n"
+        "    go.wait(10)\n"
+        "    print_to_user('from thread')\n"
+        "thread = threading.Thread(target=work, daemon=True)\nthread.start()"
     )
     shown, _ = await _run(pad, start, user_text=True)
     assert shown == []
-    await asyncio.sleep(0.8)
-    shown, _ = await _run(pad, "go.set()\ntime.sleep(0.5)", user_text=True)
+    release.touch()
+
+    async def wait_until_sent() -> None:
+        while not sent.exists():
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(wait_until_sent(), 10)
+    shown, _ = await _run(pad, "go.set()\nthread.join(10)", user_text=True)
     assert [item.text for item in shown] == ["from thread"]
 
 

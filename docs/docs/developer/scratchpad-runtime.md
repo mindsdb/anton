@@ -544,8 +544,9 @@ absolute path; its model is `ANTON_SCRATCHPAD_IMAGE_MODEL`, which the host sets
 from the session's image model or `ANTON_IMAGE_MODEL`; local runtime only,
 bound only while the turn offers it, and held to the turn's remaining `ANTON_MAX_IMAGES_PER_TURN`,
 which the host sends with each cell),
-`progress(message)` (inactivity-timer reset), and `sample(var)` (type-aware
-variable inspection).
+`progress(message)` (inactivity-timer reset), `sample(var)` (type-aware
+variable inspection), and `print_to_user(text, format)` (shows text to the
+user; see "Text for the user" above).
 
 The session's preview policy reaches the pad as JSON in
 `ANTON_SCRATCHPAD_PREVIEW_POLICY`, unset for the default one.

@@ -79,6 +79,24 @@ def test_the_limit_covers_all_calls_of_a_cell():
     assert (third.text, third.total) == ("", 100)
 
 
+def test_a_text_over_the_rest_of_the_limit_reports_its_cleaned_length():
+    reader = _reader()
+    reader.read(_line("a" * (USER_TEXT_MAX - 10)))
+    shown = reader.read(_line("\x1b[31m" + "b" * 100 + "\x1b[0m"))
+    assert (shown.text, shown.total) == ("b" * 9, 100)
+
+
+def test_past_the_limit_a_text_is_not_scrubbed(monkeypatch):
+    reader = _reader()
+    reader.read(_line("a" * USER_TEXT_MAX))
+
+    def fail(text):
+        raise AssertionError("scrubbed")
+
+    monkeypatch.setattr("anton.core.backends.user_text.scrub_output", fail)
+    assert reader.read(_line("b" * 100)) == UserText("", "text", 100)
+
+
 def _cut_colored_log() -> str:
     """What the pad sends of a long colored log it cut inside a key. Without
     its color codes the text is below the limit, so the limit doesn't drop the key."""
@@ -114,7 +132,7 @@ def test_calls_in_a_row_of_one_format_make_one_text():
 
 def test_a_joined_text_stays_within_the_limit_and_says_it_was_cut():
     reader = _reader()
-    texts = [reader.read(_line("x")) for _ in range(60_000)]
+    texts = [reader.read(_line("x" * 99)) for _ in range(600)]
     [merged] = merge_user_texts(texts)
     assert len(merged.text) <= USER_TEXT_MAX and merged.cut
 

@@ -23,7 +23,7 @@ _DEFAULTS = dict(coding_provider="anthropic", coding_model="", coding_api_key=""
 
 
 async def _turn(tmp_path, code: str, *, streaming: bool = True, stop: bool = False, **config) -> SimpleNamespace:
-    """A turn whose model runs `code` in a real pad, then answers. `stop` presses Stop once the cell shows text."""
+    """A turn whose model runs `code` in a real pad, then answers. `stop` presses Stop on the cell's second text."""
     workspace = MagicMock(base=tmp_path)
     workspace.artifacts_dir = tmp_path / "artifacts"
     workspace.build_anton_md_context.return_value = ""
@@ -57,8 +57,10 @@ async def _turn(tmp_path, code: str, *, streaming: bool = True, stop: bool = Fal
         run = pad.execute_streaming
 
         async def stopped(*args, **kwargs):
+            texts = 0
             async for item in run(*args, **kwargs):
-                if isinstance(item, UserText):
+                texts += isinstance(item, UserText)
+                if texts == 2:
                     session._cancel_event.set()
                 yield item
 
@@ -130,7 +132,7 @@ async def test_a_failed_cells_texts_are_shown(tmp_path):
 
 
 async def test_a_stopped_turn_shows_nothing(tmp_path):
-    turn = await _turn(tmp_path, "print_to_user('a/')\nimport time\ntime.sleep(5)", tool_messages=True, stop=True)
+    turn = await _turn(tmp_path, "print_to_user('a/')\nprint_to_user('b/')\nimport time\ntime.sleep(5)", tool_messages=True, stop=True)
     assert [event for event in turn.results if event.name == "print_to_user"] == []
 
 
