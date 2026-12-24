@@ -3090,6 +3090,31 @@ async def test_a_new_tab_on_a_human_check_hands_over(fake_jev, done_in_the_brows
     assert host.control_changes == ["human"]
 
 
+# A check page that shows only an id, as PerimeterX's does.
+CAPTCHA_PAGE = {
+    "url": "https://www.travel.example/sttc/px/captcha-v2/index.html?url=L3RyYW5zcG9ydA==&uuid=8d8054f1-fee2-11f1-8dbc-3f69b20ccde2&vid=",
+    "title": "Travel",
+    "text": "8d8054f1-fee2-11f1-8dbc-3f69b20ccde2",
+    "elements": [],
+}
+
+
+def test_a_page_whose_address_names_a_captcha_is_a_human_check():
+    assert human_check(model(CAPTCHA_PAGE)) == "a security check"
+    assert human_check(model({**CAPTCHA_PAGE, "url": "https://shop.example/captcha/"})) == "a security check"
+    # Only the path counts: a query that mentions a captcha is an ordinary page.
+    assert human_check(model({**PAGE, "url": "https://shop.example/search?q=captcha"})) == ""
+
+
+async def test_a_new_tab_on_a_captcha_page_hands_over(fake_jev, done_in_the_browser):
+    host = FakeHost(pages=[CAPTCHA_PAGE, PAGE])
+    host.done_after_hand_over = True
+    session = make_session(host, elicitor=FakeElicitor())
+    result = await browser_tool.handle_browser(session, {"action": "new_tab", "url": "https://www.travel.example/transport/"})
+    assert "showed a human check (a security check)" in result.content
+    assert host.control_changes == ["human"]
+
+
 # ── logins, screenshots ────────────────────────────────────────────────────
 
 
