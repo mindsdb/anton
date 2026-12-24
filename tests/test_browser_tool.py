@@ -3116,8 +3116,11 @@ CAPTCHA_PAGE = {
 def test_a_page_whose_address_names_a_captcha_is_a_human_check():
     assert human_check(model(CAPTCHA_PAGE)) == "a security check"
     assert human_check(model({**CAPTCHA_PAGE, "url": "https://shop.example/captcha/"})) == "a security check"
-    # Only the path counts: a query that mentions a captcha is an ordinary page.
+    # Only the path of a bare page counts: a query or an article about captchas is an ordinary page.
     assert human_check(model({**PAGE, "url": "https://shop.example/search?q=captcha"})) == ""
+    article = {"id": 0, "role": "link", "name": "See also"}
+    links = [{**article, "id": n} for n in range(1, 8)]
+    assert human_check(model({**PAGE, "url": "https://wiki.example/wiki/CAPTCHA", "elements": links})) == ""
 
 
 async def test_a_new_tab_on_a_captcha_page_hands_over(fake_jev, done_in_the_browser):
