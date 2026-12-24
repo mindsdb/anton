@@ -120,6 +120,8 @@ def element_line(el: Element, *, values: bool = True) -> str:
         line += " (in the open dialog)"
     if values and el.value:
         line += f" value={json.dumps(el.value, ensure_ascii=False)}"
+    if values and el.chosen:
+        line += f" chosen={json.dumps(el.chosen, ensure_ascii=False)}"
     if values and el.range is not None:
         line += f" ({number_text(el.range.now)} of {number_text(el.range.min)}–{number_text(el.range.max)})"
     if el.checked is not None:

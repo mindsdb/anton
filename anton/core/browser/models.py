@@ -117,6 +117,9 @@ class Element(_Answer):
     #: The host withheld this field's value because it is secret (a password,
     #: a one-time code, a card number). The agent must never type into it.
     value_hidden: bool = False
+    #: A text field's picks shown beside it: a "From" field that takes
+    #: several airports adds the typed one to these.
+    chosen: list[str] = []
     type: str = ""
     checked: bool | None = None
     disabled: bool = False

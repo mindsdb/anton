@@ -1604,6 +1604,16 @@ def test_a_slider_line_survives_a_scale_that_is_not_finite():
     assert "(inf of 0–1420)" in format_page(model(page))
 
 
+def test_a_field_line_shows_the_picks_beside_it_and_the_prompt_says_to_remove_one_first():
+    page = Page.model_validate({
+        "url": "https://flights.example/", "title": "Flights",
+        "elements": [{"id": 20, "role": "combobox", "name": "From", "chosen": ["Krasnodar (KRR)"]}],
+    })
+    assert page_module.element_line(page.elements[0]) == '[20] combobox "From" chosen=["Krasnodar (KRR)"]'
+    assert "chosen" not in page_module.element_line(page.elements[0], values=False)
+    assert "remove the old pick first" in browser_tool.BROWSER_TOOL_PROMPT
+
+
 def test_a_slider_line_shows_what_it_is_set_to_and_its_scale():
     text = format_page(model(_slider_page(1420, "23h 40m")))
     assert '[1139] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420)' in text
