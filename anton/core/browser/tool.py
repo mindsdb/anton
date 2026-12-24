@@ -915,10 +915,24 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
     return held != _folded(str(body.get("text", ""))).casefold().strip()
 
 
+_TIME = r"(\d{1,2}):([0-5]\d)(?:\s*([ap])\.?\s?m\.?(?![a-z]))?"
+
+
+def _minutes(match: re.Match[str]) -> int | None:
+    """Minutes into the day of a matched time, "18:00" or "6:00 PM", as the
+    desktop browser reads a slider's time; None for no such time."""
+    hour, minutes, half = int(match[1]), int(match[2]), match[3]
+    if not half:
+        return hour * 60 + minutes if hour < 24 else None
+    if not 1 <= hour <= 12:
+        return None
+    return (hour % 12 + (12 if half.lower() == "p" else 0)) * 60 + minutes
+
+
 def _slider_line(body: dict, slid: Element | None) -> str:
     """What a slider shows after a select, and where it stopped when that is not
     the number asked for: a slider that moves in steps can stop beside it. A
-    value given as it shows ("9:00") that the text doesn't hold is named too."""
+    time asked ("9:00") that none of the times it shows equals is named too."""
     if slid is None or slid.range is None:
         return ""
     shows = json.dumps(slid.value or "", ensure_ascii=False)
@@ -927,7 +941,10 @@ def _slider_line(body: dict, slid: Element | None) -> str:
     try:
         wanted = float(asked)
     except ValueError:
-        if asked and asked.casefold() not in (slid.value or "").casefold():
+        time = re.fullmatch(_TIME, asked, re.IGNORECASE)
+        wanted_minutes = _minutes(time) if time else None
+        shown = {_minutes(m) for m in re.finditer(_TIME, slid.value or "", re.IGNORECASE)}
+        if wanted_minutes is not None and wanted_minutes not in shown:
             return f" {asked} isn't on this slider: it now shows {shows}."
         return line
     scale = slid.range

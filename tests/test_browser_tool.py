@@ -1654,6 +1654,11 @@ async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
 @pytest.mark.parametrize(("asked", "shows", "first_line_end"), [
     ("9:00", "Fri 10:06 AM", '. 9:00 isn\'t on this slider: it now shows "Fri 10:06 AM".'),
     ("9:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
+    ("09:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
+    ("18:00", "Fri 6:00 PM", '. It now shows "Fri 6:00 PM".'),
+    ("9:00", "Fri 9:00 PM", '. 9:00 isn\'t on this slider: it now shows "Fri 9:00 PM".'),
+    ("9:00", "19:00", '. 9:00 isn\'t on this slider: it now shows "19:00".'),
+    ("23:59", "09:00 - 23:59", '. It now shows "09:00 - 23:59".'),
     ("180", "3h 0m", '. It now shows "3h 0m".'),
 ])
 async def test_a_select_by_time_on_a_slider_says_when_the_time_is_not_on_it(asked, shows, first_line_end):
