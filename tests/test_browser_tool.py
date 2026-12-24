@@ -997,6 +997,13 @@ def test_the_prompt_checks_results_opened_by_address_and_changes_them_by_clicks(
     assert "Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address" in prompt
 
 
+def test_the_prompt_says_to_link_each_result_to_its_own_page():
+    prompt = browser_tool.BROWSER_TOOL_PROMPT
+    assert "give each result its own link. Open the result (its details, its select button, its card)" in prompt
+    assert "The results address isn't a link to one result." in prompt
+    assert "say the site has no link for that result and give the results address, marked as such" in prompt
+
+
 def test_shortlist_ranks_goal_words_and_drops_disabled():
     ranked = shortlist(model(PAGE).elements, "open today's deals")
     assert ranked[0].id == 3
