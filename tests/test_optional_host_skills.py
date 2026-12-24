@@ -121,3 +121,15 @@ def test_every_create_artifact_variant_can_drop_the_name(tool):
     bare = tool_defs.without_inline_pages_skill(tool)
     assert bare.description == tool.description.replace("`inline-pages` + ", "")
     assert bare.input_schema == tool.input_schema
+
+
+@pytest.mark.parametrize("label", HOST_SKILLS)
+async def test_a_damaged_user_copy_does_not_stop_the_turn(host_session, tmp_path, label):
+    session = host_session(*HOST_SKILLS)
+    shutil.copytree(SHIPPED / label, tmp_path / "user" / label)
+    (tmp_path / "user" / label / "stats.json").write_text("[]", encoding="utf-8")
+    try:
+        assert "You are Cowork" in await _taught(session)
+        assert session._skill_available(label) is False
+    finally:
+        await session.close()

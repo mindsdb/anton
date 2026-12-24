@@ -3763,7 +3763,12 @@ class ChatSession:
         """Whether a skill the prompt or a tool names can be recalled. Checked once
         per session, so the cached prompt never changes with it."""
         if label not in self._skill_availability:
-            self._skill_availability[label] = self._skill_store.load(label) is not None
+            try:
+                self._skill_availability[label] = self._skill_store.load(label) is not None
+            except Exception:
+                # A damaged skill can't be recalled either, and must not fail the turn.
+                logger.warning("skill %r could not be read", label, exc_info=True)
+                self._skill_availability[label] = False
         return self._skill_availability[label]
 
     def _build_tools(self) -> list[dict]:
