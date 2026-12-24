@@ -840,6 +840,17 @@ class TestPipelineContractMirrored:
         missing = [m for m in self.BACKEND_MARKERS if m not in body]
         assert not missing, missing
 
+    def test_backend_templates_answer_no_other_origin(self, store):
+        """A CORS header in the template lets any page open in the user's
+        browser read the app's data from its local port."""
+        from anton.core.tools.generate_artifact import prompts
+
+        for text in (store.load("build-fullstack-backend").declarative_md, prompts._BACKEND_RULES):
+            template = text.split("```python", 1)[1].split("```", 1)[0]
+            assert "app = FastAPI()" in template
+            assert "cors" not in template.lower()
+            assert "Do NOT add `CORSMiddleware`" in text
+
     def test_dashboard_skill_states_the_verifier_contract(self, store):
         body = store.load("build-html-dashboard").declarative_md
         missing = [m for m in self.FRONTEND_MARKERS if m not in body]
