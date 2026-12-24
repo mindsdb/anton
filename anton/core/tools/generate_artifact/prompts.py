@@ -438,18 +438,10 @@ import argparse
 import os
 from pathlib import Path
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from mangum import Mangum
 
 app = FastAPI()
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # === Secrets ===
 # Keys are the canonical DS_<ENGINE>_<NAME>__<FIELD> names from the
@@ -495,6 +487,11 @@ CRITICAL RULES:
 - MUST expose a health-check endpoint `GET /api/health` returning
   `200 {"status": "ok"}`. The launcher uses it as the readiness probe.
 - API routes MUST be registered BEFORE `app.mount("/", StaticFiles(...))`.
+- Do NOT add `CORSMiddleware` or `Access-Control-*` headers. The page and its
+  API share one origin locally, in the app preview and once published, so the
+  app needs none, and `allow_origins=["*"]` lets any other page the user opens
+  read the app's data. If the user asks for another site to call this API,
+  allow that exact origin, never `*`.
 - The backend MUST accept `--port` via argparse. NEVER hardcode a port.
 - Keep `Mangum(app, lifespan="off")`. Required for Lambda cold-start.
 - SECRETS: expose a module-level `SECRETS` dict keyed by the canonical
