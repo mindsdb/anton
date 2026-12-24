@@ -32,6 +32,7 @@ from anton.core.artifacts.styles.brand import parse_brand
 from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
+from anton.core.backends.user_text import shown_line
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
 from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
@@ -1543,6 +1544,14 @@ def _summarizer_input_budget(model: str, reserved: int = 0) -> int:
     return max(context_window(model) - reserved, 0)
 
 
+def _clip_tool_result(text: str, cap: int) -> str:
+    """``text`` clipped, led by what it says the cell showed the user: without
+    that line a reply that points at the shown text reads as an answer left out."""
+    clipped = _clip_keep_cause(text, cap)
+    shown = shown_line(text) if clipped != text else ""
+    return f"{shown}\n{clipped}" if shown else clipped
+
+
 def _render_tool_result_content(content, cap: int) -> str:
     """Render a tool_result's content as bounded plain text.
 
@@ -1553,7 +1562,7 @@ def _render_tool_result_content(content, cap: int) -> str:
     (ENG-836).
     """
     if isinstance(content, str):
-        return _clip_keep_cause(content, cap) or "(empty result)"
+        return _clip_tool_result(content, cap) or "(empty result)"
     if isinstance(content, list):
         parts: list[str] = []
         for block in content:
@@ -1564,7 +1573,7 @@ def _render_tool_result_content(content, cap: int) -> str:
             elif block.get("type") in ("image", "image_url"):
                 parts.append("[image]")
         joined = " ".join(p for p in parts if p)
-        return _clip_keep_cause(joined, cap) or "[non-text result]"
+        return _clip_tool_result(joined, cap) or "[non-text result]"
     return _clip_keep_cause(str(content), cap)
 
 
