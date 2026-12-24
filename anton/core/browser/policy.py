@@ -114,7 +114,7 @@ def step_request(
     """The step's question: what kind of step, on which element (or, on a
     crowded page, in which part of it), whether a person must act, whether
     it commits something, and which input it types."""
-    ranked = rank(candidates(page.elements), goal, inputs)
+    ranked = rank(candidates(page.elements, page.dialog), goal, inputs)
     regions = _regions(ranked) if len(ranked) > SHORTLIST_SIZE else {}
     if len(regions) < 2:
         regions = {}
