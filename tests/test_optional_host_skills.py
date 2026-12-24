@@ -1,0 +1,79 @@
+"""Prompts and tools name `cowork-product` and `inline-pages` only when they can be recalled."""
+
+import shutil
+from pathlib import Path
+
+import pytest
+
+from anton.config.settings import AntonSettings
+from anton.core.llm.identity import DeploymentIdentity, product_lines
+from anton.core.memory import skills as skills_module
+
+SHIPPED = Path(skills_module.__file__).parent / "builtin_skills"
+HOST_SKILLS = ("cowork-product", "inline-pages")
+SELF_HOSTED = DeploymentIdentity(kind="self-hosted", product_name="Acme Cowork")
+
+
+@pytest.fixture()
+def host_session(make_session, tmp_path, monkeypatch):
+    """A Cowork session on an anton without the two skills; `host_labels` come from the host's folder."""
+    from anton.workspace import Workspace
+
+    builtin = tmp_path / "builtin"
+    shutil.copytree(SHIPPED, builtin, ignore=shutil.ignore_patterns(*HOST_SKILLS))
+    monkeypatch.setattr(skills_module, "_BUILTIN_SKILLS_ROOT", builtin)
+
+    def make(*host_labels, **over):
+        host = tmp_path / "host"
+        host.mkdir()
+        for label in host_labels:
+            shutil.copytree(SHIPPED / label, host / label)
+        settings = AntonSettings(_env_file=None, skills_root=tmp_path / "user", skills_extra_roots=[host])
+        config = {"workspace": Workspace(tmp_path / "ws"), "inline_visuals": True, "surface": "desktop", **over}
+        return make_session(settings=settings, **config)
+
+    return make
+
+
+async def _taught(session) -> str:
+    """The system prompt and every tool's text, as the model gets them."""
+    tools = session._build_tools()
+    return await session._build_system_prompt("hi") + str(tools)
+
+
+@pytest.mark.parametrize("identity", [None, SELF_HOSTED])
+async def test_a_missing_product_skill_is_never_named(host_session, identity):
+    session = host_session("inline-pages", deployment_identity=identity)
+    try:
+        taught = await _taught(session)
+    finally:
+        await session.close()
+    assert "cowork-product" not in taught
+    assert "never guess a feature" in taught if identity else "never fill the gap with a guess" in taught
+
+
+@pytest.mark.parametrize("identity", [None, SELF_HOSTED])
+async def test_a_product_skill_from_the_host_is_named(host_session, identity):
+    session = host_session("cowork-product", deployment_identity=identity)
+    try:
+        assert 'recall_skill("cowork-product")' in await _taught(session)
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("identity", [None, SELF_HOSTED])
+def test_product_lines_without_the_skill_change_only_the_last_line(identity):
+    named, bare = product_lines("desktop", identity), product_lines("desktop", identity, product_skill=False)
+    assert named[:-1] == bare[:-1]
+    assert "recall" not in bare[-1]
+
+
+async def test_the_answer_is_kept_for_the_whole_session(host_session, tmp_path):
+    session = host_session("cowork-product", "inline-pages")
+    try:
+        before = await _taught(session)
+        shutil.rmtree(tmp_path / "host")
+        after = await _taught(session)
+    finally:
+        await session.close()
+    assert 'recall_skill("cowork-product")' in before and 'recall_skill("cowork-product")' in after
