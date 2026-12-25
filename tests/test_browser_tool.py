@@ -990,7 +990,8 @@ def test_the_prompt_says_to_pick_a_suggestion_by_clicking_it_and_check_the_place
 
 
 def test_the_prompt_says_to_check_the_date_field_after_picking_a_date():
-    assert "After picking a date, read the date field's value and check the day and the month" in browser_tool.BROWSER_TOOL_PROMPT
+    assert "After picking a date (both, for a range), read the date field's value and check the day and the month" in browser_tool.BROWSER_TOOL_PROMPT
+    assert "A calendar that picks a range of dates usually takes its first and last days as two clicks in a row" in browser_tool.BROWSER_TOOL_PROMPT
 
 
 def test_the_prompt_checks_results_opened_by_address_and_changes_them_by_clicks():
