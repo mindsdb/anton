@@ -1684,7 +1684,7 @@ def test_the_prompt_says_how_to_set_a_slider():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
     assert 'A slider whose value shows a time of day also takes that time, "value":"9:00".' in prompt
-    assert 'When the answer says it shows another time, check that time is on the side the request needs: not after 9:00 for "after 9:00".' in prompt
+    assert 'check the filter still holds the time asked: the time shown not after 9:00 for "after 9:00", and on a range 9:00 between the two times it shows.' in prompt
     assert "If not, select again, or first move the range's other handle out of the way." in prompt
     assert "A range filter has two sliders, its minimum and its maximum: set each one." in prompt
 
