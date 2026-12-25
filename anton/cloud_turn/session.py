@@ -498,7 +498,8 @@ def _stage_skills(skills: dict[str, TurnSkillEntry] | None) -> Path:
 
     for slug, entry in (skills or {}).items():
         if (skills_memory._BUILTIN_SKILLS_ROOT / slug).is_dir():
-            logger.warning("skills: %r overrides the packaged builtin skill", slug)
+            # Not a problem: the host may send its own copy of a built-in every turn.
+            logger.info("skills: %r overrides the packaged builtin skill", slug)
         skill_dir = dest / slug
         for rel, text in entry.files.items():
             path = _safe_skill_file(skill_dir, rel)
@@ -1320,6 +1321,7 @@ def build_cloud_chat_session(
         user_progress=request.user_progress,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
+        preview_policy=request.preview_policy,
         brand=request.brand,
         cortex=cortex,                      # org memory; writes are reported, not stored
         episodic=None,

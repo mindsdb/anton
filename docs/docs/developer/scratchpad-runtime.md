@@ -535,6 +535,11 @@ which the host sends with each cell),
 `progress(message)` (inactivity-timer reset), and `sample(var)` (type-aware
 variable inspection).
 
+The session's preview policy reaches the pad as JSON in
+`ANTON_SCRATCHPAD_PREVIEW_POLICY`, unset for the default one.
+`report_tools.check()` reads it, so a page a cell checks is held to the hosts
+its preview may load from.
+
 `last_output` is not a helper: it exists only after a cell whose output was cut.
 
 Each model call from these helpers builds its own provider client and closes it before the call returns. A sync call runs on an event loop that `asyncio.run` closes when the call ends, so a client kept for the next call would hand it a connection tied to a closed loop.

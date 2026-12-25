@@ -24,7 +24,9 @@ from anton.core.settings import CoreSettings
 
 from tests.test_limit_continue import KEEP_GOING, STOP_HERE, _run, _ScriptedElicitor, _structured_calls
 from tests.test_spend_ceiling import (
+    _filter_every_handback,
     _history_text,
+    _refused_reply,
     _session,
     _small,
     _text,
@@ -328,6 +330,29 @@ async def test_a_text_answer_after_cells_were_not_run_still_asks_at_the_time_lim
     assert kwargs["ended_by"] == "time_limit"
     assert events[-1] == StreamTurnEnded(ended_by="time_limit")
     assert "This task reached its time limit of 3 minutes per request." in _history_text(session)
+
+
+@pytest.mark.parametrize("gate", ["cells_not_run", "continuation"])
+async def test_a_refused_reply_is_no_answer_at_the_time_limit(workspace, clock, gate):
+    """The provider's refusal has text but answers nothing, so a filtered
+    hand-back is tried twice and anton then sends its own report."""
+    if gate == "cells_not_run":
+        responses, dispatch = _cells_then(clock, 900, [_refused_reply()])
+        session = _timed_session(workspace, responses, clock)
+        session.tool_registry.dispatch_tool = dispatch
+    else:
+        session = _timed_session(workspace, [_tool_call(1), _refused_reply()], clock)
+        session._verify_min_tool_rounds = 1
+        session._llm.generate_object_code = AsyncMock(
+            return_value=_VerifierVerdict(status="INCOMPLETE", reason="not done"))
+    session.elicitor = _ScriptedElicitor(STOP_HERE)
+    handbacks = _filter_every_handback(session)
+
+    _, kwargs = await _run(session)
+
+    assert len(handbacks) == 2
+    assert session._history[-1]["content"].endswith('Reply "keep going" to continue from where I stopped.')
+    assert kwargs["ended_by"] == "content_filter"
 
 
 async def test_keep_going_after_cells_were_not_run_resumes_the_work(workspace, clock):
