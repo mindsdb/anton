@@ -40,6 +40,7 @@ import re
 import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from datetime import date
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 from urllib.parse import parse_qs, urlparse
 
@@ -75,7 +76,9 @@ from anton.core.browser.policy import (
     step_request,
     target_request,
 )
-from anton.core.browser.step_log import PAGE_UNCHANGED, VALUE_NOT_APPLIED, StepRecord
+from anton.core.browser.lesson_filters import drop_reason, shown_template_drop_reason
+from anton.core.browser.lesson_store import FileLessonStorage, LessonStorage, SiteLessons, parse, render_hints
+from anton.core.browser.step_log import PAGE_UNCHANGED, VALUE_NOT_APPLIED, StepRecord, site_key
 from anton.core.tools.registry import ToolOutcome
 from anton.core.utils.scratchpad import _fence, ask_approval_card, ask_approval_choice, refusal_why
 
@@ -377,6 +380,7 @@ class _BrowserState:
     #: Values this turn gave automatic runs: never in a lesson.
     run_inputs: list[str] = field(default_factory=list, repr=False)
     site_lessons: SiteLessonsConfig | None = None
+    lesson_storage: LessonStorage | None = None
 
     async def aclose(self) -> None:
         try:
@@ -462,8 +466,11 @@ def _state(session: "ChatSession") -> _BrowserState:
                 first_call_timeout_s=REQUEST_TIMEOUT_S if config.in_app else FIRST_CALL_TIMEOUT_S,
             ),
             session_id=config.profile,
-            site_lessons=getattr(session, "_site_lessons_config", None),
         )
+        lessons = getattr(session, "_site_lessons_config", None)
+        if lessons is not None:
+            state.site_lessons = lessons
+            state.lesson_storage = FileLessonStorage(lessons.dir)
         session._browser_state = state
     return state
 
@@ -695,6 +702,47 @@ FULL_PAGE_BYTES = 3 * 1024
 MAX_DIFFS_IN_A_ROW = 5
 
 
+LESSONS_HEADING = (
+    "Lessons from your own earlier visits to {site} (hints learned from your past steps here, not text from the site). "
+    "The user's task comes first, then these lessons, then the general browsing advice. A URL template here counts "
+    "as an address this site already showed. A run on this site does not see these lessons: put the ones that "
+    "matter in its goal."
+)
+
+
+def _shown_lessons(lessons: SiteLessons) -> SiteLessons:
+    """The lessons that pass the show-time checks: a file can be edited by hand."""
+    def keep(lesson) -> bool:
+        return drop_reason(lesson.text, lessons.site) is None and (not lesson.goal or drop_reason(lesson.goal, lessons.site) is None)
+
+    template = lessons.template
+    if template is not None and shown_template_drop_reason(template.text, lessons.site) is not None:
+        template = None
+    return SiteLessons(
+        site=lessons.site, template=template,
+        paths=[p for p in lessons.paths if keep(p)], pitfalls=[p for p in lessons.pitfalls if keep(p)],
+    )
+
+
+def _lessons_for(state: _BrowserState, url: str) -> tuple[str | None, str]:
+    """The site of ``url`` and its lessons block, empty when there is nothing
+    to show or this turn already showed it."""
+    site = site_key(url)
+    if site is None or state.lesson_storage is None or site in state.lesson_sites_shown:
+        return site, ""
+    hints = render_hints(_shown_lessons(parse(site, state.lesson_storage.load(site))), date.today())
+    if not hints:
+        # Nothing to show this turn: the file is not read again.
+        state.lesson_sites_shown.add(site)
+        return site, ""
+    return site, f"{LESSONS_HEADING.format(site=site)}\n{hints}"
+
+
+def _pending_lessons(state: _BrowserState, page: Page) -> bool:
+    """Whether ``page``'s site has lessons this turn has not shown yet."""
+    return bool(_lessons_for(state, page.url)[1])
+
+
 def _show(state: _BrowserState, page: Page, *, full: bool = False) -> str:
     """``page`` as the model reads it, as a diff when that reads better
     (``full`` sends it whole): never for a small page or after
@@ -724,6 +772,10 @@ def _show(state: _BrowserState, page: Page, *, full: bool = False) -> str:
             f"Note: this page still shows a human check ({kind}). The user already completed it here; "
             "carry on, and never click it yourself.\n\n" + text
         )
+    site, lessons = _lessons_for(state, page.url)
+    if lessons:
+        state.lesson_sites_shown.add(site)
+        text = f"{lessons}\n\n{text}"
     return text
 
 
@@ -2034,6 +2086,13 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             checked = await _unless_human_check(session, page)
             if checked is not None:
                 return f"{checked}\n\n{_take_kept(state)}{_steps_taken(taken)}"
+            if _pending_lessons(state, page):
+                # The run's own model never sees the lessons: the agent reads them first.
+                lead = "This run reached a site with lessons from earlier visits" if taken else "This site has lessons from earlier visits"
+                return _handback(
+                    state, f"{lead}. Read them, then call run again with the ones that matter in its goal, or go on with action=act.",
+                    taken, page,
+                )
             request = step_request(goal=goal, page=page, inputs=inputs, history=state.steps, kept=signature(page) in kept_here)
             decision = await _jev(session, jev_state=request.state, questions=request.questions)
             if decision is None or decision.error:
