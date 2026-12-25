@@ -328,6 +328,10 @@ class SiteVisit:
     passed_places: set[str] = field(default_factory=set)
 
 
+#: Steps that change the address by the agent's hand, not by the page.
+_ADDRESS_STEPS = frozenset({"navigate", "back"})
+
+
 def _query_size(url: str) -> int:
     return len(parse_qs(urlsplit(url).query, keep_blank_values=True))
 
@@ -361,7 +365,13 @@ def host_visits(
                 visit.success_url, success_at = record.url_after, i
             if template and record.action == "navigate" and template_matches(template, record.url_after):
                 visit.template_used, template_at = True, i
-            elif template_at is not None and _query_size(record.url_after) < _query_size(records[template_at].url_after):
+            elif (
+                template_at is not None and record.action in _ADDRESS_STEPS
+                and _query_size(record.url_after) < _query_size(records[template_at].url_after)
+            ):
+                # The agent went back to a plainer address by hand: the
+                # template's results were not the ones it wanted. A click into
+                # a result is not this.
                 visit.template_failed = True
         if template_at is not None and any(i in flagged for i in indices if i > template_at):
             visit.template_failed = True

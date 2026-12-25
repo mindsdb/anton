@@ -223,6 +223,14 @@ def test_a_template_used_then_reset_to_the_form_failed():
     assert visit.template_used and visit.template_failed
 
 
+def test_opening_a_result_after_a_template_is_not_a_failure():
+    template = "https://www.booking.com/searchresults.html?ss={ss}&checkin={checkin}&checkout={checkout}"
+    results = "https://www.booking.com/searchresults.html?ss=Rome&checkin=a&checkout=b"
+    records = [step("navigate", "", after=results), step(url=results, after="https://www.booking.com/hotel/it/roma.html?checkin=a", name="Hotel Roma")]
+    visit = host_visits(records, flag_wasted(records), {"www.booking.com": template})["www.booking.com"]
+    assert visit.template_used and not visit.template_failed
+
+
 def test_failed_places_and_a_visit_that_did_not_end_well():
     records = [
         step(role="checkbox", name="Very good: 8+", checked_before=False),
