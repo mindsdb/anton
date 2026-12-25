@@ -7594,8 +7594,14 @@ class ChatSession:
             )
             self._site_lessons_job = None
             if browser is not None:
-                self._site_lessons_job = self._lesson_job(browser, raised=_turn_raised)
+                # A Stop raises into the turn, and its wasted steps are worth
+                # the most: it learns, and starts the writer here, since the
+                # end-of-turn work below never runs for it.
+                stopped = isinstance(_turn_exc, (GeneratorExit, asyncio.CancelledError))
+                self._site_lessons_job = self._lesson_job(browser, raised=_turn_raised and not stopped)
                 browser.used = False
+                if stopped:
+                    self._schedule_site_lessons(_turn_trace)
             if _turn_raised and usage_log_enabled():
                 # A turn that raised starts no end-of-turn work, so it is done now.
                 log_background_done(_turn_trace)
@@ -7641,7 +7647,7 @@ class ChatSession:
 
     def _lesson_job(self, browser, *, raised: bool) -> LessonJob | None:
         """What the site lessons writer needs from this turn, and a clean step
-        log for the next one. Every ending learns but a turn that raised."""
+        log for the next one. Every ending learns but a turn that failed."""
         steps = getattr(browser, "step_log", None)
         if steps is None:
             return None
@@ -7682,10 +7688,21 @@ class ChatSession:
         # immediately while supervised error learning runs in the background.
         self._schedule_cerebellum_flush(trace)
         self._schedule_acc_flush()
-        # Site lessons have their own setting, apart from memory.
+        self._schedule_site_lessons(trace)
+
+    def _schedule_site_lessons(self, trace: TraceContext | None) -> None:
+        """Start the site lessons writer for the turn's job. Site lessons have
+        their own setting, apart from memory."""
         job, self._site_lessons_job = self._site_lessons_job, None
-        if job is not None and job.config.write:
-            self._spawn_background(write_site_lessons(job, FileLessonStorage(job.config.dir), self._llm), trace)
+        if job is None or not job.config.write:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # An abandoned turn finalized with no loop: learning is best-effort.
+            logger.info("site lessons skipped: no event loop")
+            return
+        self._spawn_background(write_site_lessons(job, FileLessonStorage(job.config.dir), self._llm), trace)
 
     def _turn_max_tokens(self) -> int:
         """Output-token budget the turn's planning calls actually run with.

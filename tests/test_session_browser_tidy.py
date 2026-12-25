@@ -138,3 +138,22 @@ async def test_a_turn_that_raised_leaves_no_lessons_job(workspace, tidied, tmp_p
         await _turn(session)
     assert session._site_lessons_job is None
     assert session._browser_state.step_log == []
+
+
+async def test_a_stopped_turn_still_learns(workspace, tidied, tmp_path, monkeypatch):
+    import anton.core.session as session_module
+
+    jobs = []
+
+    async def writer(job, storage, llm):
+        jobs.append(job)
+
+    monkeypatch.setattr(session_module, "write_site_lessons", writer)
+    mock_llm = make_mock_llm()
+    mock_llm.plan_stream = _raising(asyncio.CancelledError())
+    session = _learning_session(workspace, mock_llm, tmp_path)
+    with pytest.raises(asyncio.CancelledError):
+        await _turn(session)
+    await asyncio.sleep(0)
+    assert [s.url_after for job in jobs for s in job.steps] == ["https://a.example/b"]
+    assert session._site_lessons_job is None and session._browser_state.step_log == []
