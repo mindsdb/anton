@@ -11,7 +11,7 @@ import pytest
 from anton.core.browser.config import SiteLessonsConfig
 from anton.core.browser.lesson_store import Lesson, SiteLessons, parse, render
 from anton.core.browser.lesson_writer import SiteLessonsDraft, write_site_lessons
-from anton.core.browser.step_log import PAGE_UNCHANGED, LessonJob, StepRecord
+from anton.core.browser.step_log import PAGE_UNCHANGED, VALUE_NOT_APPLIED, LessonJob, StepRecord
 from anton.core.session import ChatSession, ChatSessionConfig
 from tests.conftest import make_mock_llm
 
@@ -134,6 +134,30 @@ async def test_a_template_is_kept_only_in_the_sites_own_words():
     bad = MemoryStorage()
     await write_site_lessons(job(steps), bad, FakeLLM(SiteLessonsDraft(url_template="https://www.kayak.com/flights/BER-PAR/{date}?sort={sort}")), today=TODAY)
     assert bad.texts == {}
+
+
+async def test_a_visit_that_did_not_end_cleanly_stores_no_template():
+    steps = [
+        StepRecord(action="click", url_before="https://www.kayak.com/", url_after=KAYAK, role="button", name="Search"),
+        StepRecord(action="select", url_before=KAYAK, url_after=KAYAK, role="slider", name="Price", value="300", signals=(VALUE_NOT_APPLIED,)),
+    ]
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps), storage, FakeLLM(SiteLessonsDraft(url_template=KAYAK_TEMPLATE)), today=TODAY)
+    saved = parse(KAYAK_SITE, storage.texts.get(KAYAK_SITE))
+    assert saved.template is None
+
+
+async def test_the_same_template_again_keeps_its_failure_count():
+    stored = SiteLessons(site=KAYAK_SITE, template=lesson(KAYAK_TEMPLATE, fails=1))
+    storage = MemoryStorage({KAYAK_SITE: render(stored)})
+    steps = [
+        StepRecord(action="navigate", url_before="", url_after=KAYAK),
+        StepRecord(action="navigate", url_before=KAYAK, url_after="https://www.kayak.com/flights"),
+        StepRecord(action="click", url_before="https://www.kayak.com/flights", url_after=KAYAK, role="button", name="Search"),
+    ]
+    await write_site_lessons(job(steps), storage, FakeLLM(SiteLessonsDraft(url_template=KAYAK_TEMPLATE)), today=TODAY)
+    template = parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).template
+    assert template.fails == 2 and template.until == TODAY + timedelta(days=30)
 
 
 async def test_a_file_changed_during_the_model_call_is_merged_without_a_new_call():

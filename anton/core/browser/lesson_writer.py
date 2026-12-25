@@ -201,7 +201,8 @@ def _changes(
             changes.pitfalls.append(Lesson(
                 text=draft_pitfall.text.strip(), place=place_of(draft_pitfall.step), created=today, last_success=today,
             ))
-    if draft.url_template and visit.success_url:
+    # A template comes only from an address a clean visit reached.
+    if draft.url_template and visit.success_url and visit.ended_well:
         template = strip_language(draft.url_template.strip())
         reason = template_drop_reason(template, visit.success_url, site, values)
         if reason is None:
@@ -233,7 +234,8 @@ def _apply(lessons: SiteLessons, visit: SiteVisit, changes: _Changes, today: dat
         add_path(lessons, path)
     for pitfall in changes.pitfalls:
         add_pitfall(lessons, pitfall)
-    if changes.template is not None:
+    same = lessons.template is not None and changes.template is not None and changes.template.text == lessons.template.text
+    if changes.template is not None and not same:
         lessons.template = changes.template
 
 
