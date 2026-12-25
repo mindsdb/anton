@@ -188,14 +188,38 @@ def test_shown_note():
     assert shown_note([], failed=False) == ""
     note = shown_note([UserText("a\nb", "text", 3)], failed=False)
     assert note == (
-        "2 lines, 3 characters. The user sees this text above your reply, so don't repeat it. It starts with:\na\nb"
+        "2 lines, 3 characters. The user sees this text above your reply, so don't repeat it. What they see:\na\nb"
     )
     long = shown_note([UserText("q" * 3_000, "text", 3_000)], failed=False)
-    assert long.endswith("q\n...") and long.count("q") == 1_000
+    assert "\n[... 2,000 characters left out here." in long and long.count("q") == 1_000
     cut = shown_note([UserText("abc", "text", 9)], failed=True).splitlines()[0]
     assert "they see 3 of 9 characters" in cut
     assert "leave out this call unless the text changes" in cut
     assert shown_note([UserText("", "text", 9)], failed=False).startswith("Nothing was shown")
+
+
+def test_shown_note_gives_the_start_and_end_of_a_long_text():
+    rows = [f"row {i}" for i in range(500)]
+    body = "\n".join(rows)
+    note = shown_note([UserText(body, "text", len(body))], failed=False)
+    first, *excerpt = note.splitlines()
+    assert first.endswith("You get only the start and end of what they see:")
+    gap = next(i for i, line in enumerate(excerpt) if line.startswith("[..."))
+    head, tail = excerpt[:gap], excerpt[gap + 1:]
+    # Whole rows: a cut one could pass for another row.
+    assert head == rows[:len(head)] and tail == rows[-len(tail):]
+    left_out = len(body) - len("\n".join(head)) - len("\n".join(tail))
+    assert excerpt[gap] == (
+        f"[... {left_out:,} characters left out here. The user sees them; don't describe them unless you have read them ...]"
+    )
+
+
+def test_shown_note_of_one_long_line_or_a_blank_edge_still_shows_both_ends():
+    for body in ("a" * 1_500 + "z" * 1_500, "\n" + "a" * 1_500 + "z" * 1_500 + "\n"):
+        note = shown_note([UserText(body, "text", len(body))], failed=False)
+        assert "a" * 600 in note and note.endswith("z" * 200 + "\n" * body.endswith("\n"))
+        assert len(note) < 1_400
+
 
 
 def test_shown_line():

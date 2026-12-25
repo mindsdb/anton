@@ -102,7 +102,8 @@ under `<workspace>/.anton/scratchpad-venvs/<name>/` (falling back to
   secrets. The session sends the texts after the cell's result, as tool
   messages named `print_to_user`. `merge_user_texts` first joins calls in a row
   of one format and scrubs the result again, since a loop can show a secret line
-  by line. The model reads the first 1,000 characters under `[shown to user]`.
+  by line. Under `[shown to user]` the model reads up to 1,000 characters: a
+  longer text's start and end, with a note of how much is left out.
   Elsewhere the helper prints the text with a note that the user can't see it.
 - **Timeouts**: `compute_timeouts(estimated_seconds)` derives a total timeout
   (roughly 2x the LLM's `estimated_execution_time_seconds`) and an inactivity

@@ -23,8 +23,8 @@ PRINT_TO_USER = "print_to_user"
 # cowork-server reads this label (cowork/harnesses/anton_harness/stream_formatter.py),
 # so renaming it needs the same change there.
 SHOWN_LABEL = "[shown to user]"
-# How much of the shown text the model reads back.
-_EXCERPT_MAX = 1_000
+# How much of the shown text the model reads back: all of it up to the sum, else its two ends.
+_EXCERPT_HEAD, _EXCERPT_TAIL = 700, 300
 # What joins the texts of calls in a row: lines, or markdown blocks kept apart.
 _JOINTS = {"text": "\n", "md": "\n\n"}
 
@@ -162,8 +162,19 @@ def shown_note(texts: Sequence[UserText], *, failed: bool) -> str:
         )
     if failed:
         note += " If you run this cell again, leave out this call unless the text changes."
-    excerpt = body[:_EXCERPT_MAX]
-    return f"{note} It starts with:\n{excerpt}" + ("\n..." if len(body) > _EXCERPT_MAX else "")
+    if len(body) <= _EXCERPT_HEAD + _EXCERPT_TAIL:
+        return f"{note} What they see:\n{body}"
+    # Whole lines where there are any: a cut row could pass for another one.
+    head, tail = body[:_EXCERPT_HEAD], body[-_EXCERPT_TAIL:]
+    lines_of_head, lines_of_tail = head.rpartition("\n")[0], tail.partition("\n")[2]
+    head = lines_of_head if lines_of_head.strip() else head
+    tail = lines_of_tail if lines_of_tail.strip() else tail
+    left_out = len(body) - len(head) - len(tail)
+    return (
+        f"{note} You get only the start and end of what they see:\n{head}\n"
+        f"[... {left_out:,} characters left out here. The user sees them; "
+        f"don't describe them unless you have read them ...]\n{tail}"
+    )
 
 
 def shown_line(result: str) -> str:
