@@ -1663,13 +1663,14 @@ async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
 
 
 @pytest.mark.parametrize(("asked", "shows", "first_line_end"), [
-    ("9:00", "Fri 8:40 AM", '. It now shows "Fri 8:40 AM", not 9:00: check that this is on the side of 9:00 the request needs.'),
+    ("9:00", "Fri 8:40 AM", '. It now shows "Fri 8:40 AM", before 9:00. As a lower bound this keeps every time from 9:00 and a few just before it: leave the handle and drop those results yourself. As an upper bound it drops the times between it and 9:00: select again.'),
     ("9:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
     ("09:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
     ("18:00", "Fri 6:00 PM", '. It now shows "Fri 6:00 PM".'),
-    ("9:00", "Fri 9:00 PM", '. It now shows "Fri 9:00 PM", not 9:00: check that this is on the side of 9:00 the request needs.'),
-    ("9:00", "19:00", '. It now shows "19:00", not 9:00: check that this is on the side of 9:00 the request needs.'),
+    ("9:00", "Fri 9:00 PM", '. It now shows "Fri 9:00 PM", after 9:00. As an upper bound this keeps every time up to 9:00 and a few just after it: leave the handle and drop those results yourself. As a lower bound it drops the times between 9:00 and it: select again.'),
+    ("9:00", "19:00", '. It now shows "19:00", after 9:00. As an upper bound this keeps every time up to 9:00 and a few just after it: leave the handle and drop those results yourself. As a lower bound it drops the times between 9:00 and it: select again.'),
     ("23:59", "09:00 - 23:59", '. It now shows "09:00 - 23:59".'),
+    ("9:00", "08:00 - 23:59", '. It now shows "08:00 - 23:59", not 9:00: check that the filter still holds 9:00.'),
     ("180", "3h 0m", '. It now shows "3h 0m".'),
 ])
 async def test_a_select_by_time_on_a_slider_says_when_it_shows_another_time(asked, shows, first_line_end):
@@ -1684,8 +1685,8 @@ def test_the_prompt_says_how_to_set_a_slider():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
     assert 'A slider whose value shows a time of day also takes that time, "value":"9:00".' in prompt
-    assert 'check the filter still holds the time asked: the time shown not after 9:00 for "after 9:00", and on a range 9:00 between the two times it shows.' in prompt
-    assert "If not, select again, or first move the range's other handle out of the way." in prompt
+    assert "When the answer says it shows another time, it says what that time keeps as a lower and as an upper bound: do as it says for the bound this slider is." in prompt
+    assert "On a range, check 9:00 lies between the two times it shows, or first move the other handle out of the way." in prompt
     assert "A range filter has two sliders, its minimum and its maximum: set each one." in prompt
 
 
