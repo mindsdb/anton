@@ -915,15 +915,37 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
     return held != _folded(str(body.get("text", ""))).casefold().strip()
 
 
+_TIME = r"(\d{1,2}):([0-5]\d)(?:\s*([ap])\.?\s?m\.?(?![a-z]))?"
+
+
+def _minutes(match: re.Match[str]) -> int | None:
+    """Minutes into the day of a matched time, "18:00" or "6:00 PM", as the
+    desktop browser reads a slider's time; None for no such time."""
+    hour, minutes, half = int(match[1]), int(match[2]), match[3]
+    if not half:
+        return hour * 60 + minutes if hour < 24 else None
+    if not 1 <= hour <= 12:
+        return None
+    return (hour % 12 + (12 if half.lower() == "p" else 0)) * 60 + minutes
+
+
 def _slider_line(body: dict, slid: Element | None) -> str:
     """What a slider shows after a select, and where it stopped when that is not
-    the number asked for: a slider that moves in steps can stop beside it."""
+    the number asked for: a slider that moves in steps can stop beside it. A
+    time asked ("9:00") that none of the times it shows equals is named too."""
     if slid is None or slid.range is None:
         return ""
-    line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}."
+    shows = json.dumps(slid.value or "", ensure_ascii=False)
+    line = f" It now shows {shows}."
+    asked = str(body.get("value", "")).strip()
     try:
-        wanted = float(str(body.get("value", "")).strip())
+        wanted = float(asked)
     except ValueError:
+        time = re.fullmatch(_TIME, asked, re.IGNORECASE)
+        wanted_minutes = _minutes(time) if time else None
+        shown = {_minutes(m) for m in re.finditer(_TIME, slid.value or "", re.IGNORECASE)}
+        if wanted_minutes is not None and wanted_minutes not in shown:
+            return f" {asked} isn't on this slider: it now shows {shows}."
         return line
     scale = slid.range
     # A host can report a float with rounding error for a fractional step.
@@ -2459,9 +2481,10 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - Only open sites the user named or that the task plainly needs. Never invent URLs; the one exception is a site's own search address, below.
 - When a site takes its search in the address (most travel, shopping and search sites, e.g. kayak.com/flights/SFO-WAS/2026-11-27/2026-11-29), open the results address directly instead of filling the form. Building that address from the site's known pattern is allowed. Add filter parameters to an address only in the form this site already showed in this conversation: a site ignores parameters it doesn't know. After opening results by address, check the place, dates and filters against the results title and the filter chips; if they differ, go back to the form and fill it.
 - Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address: an edited address can drop the other filters too.
+- When the user wants links to the results, give each result its own link. Open the result (its details, its select button, its card), take the address from that step's answer, then go back to the results; if it opened a new tab, take that tab's address and close it (action=close_tab). The results address isn't a link to one result. If opening the result left the address the same, say the site has no link for that result and give the results address, marked as such.
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
-- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A range filter has two sliders, its minimum and its maximum: set each one.
+- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A slider whose value shows a time of day also takes that time, "value":"9:00". A range filter has two sliders, its minimum and its maximum: set each one.
 - After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
 - A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.
 - The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.

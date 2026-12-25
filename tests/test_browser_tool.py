@@ -997,6 +997,14 @@ def test_the_prompt_checks_results_opened_by_address_and_changes_them_by_clicks(
     assert "Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address" in prompt
 
 
+def test_the_prompt_says_to_link_each_result_to_its_own_page():
+    prompt = browser_tool.BROWSER_TOOL_PROMPT
+    assert "give each result its own link. Open the result (its details, its select button, its card)" in prompt
+    assert "The results address isn't a link to one result." in prompt
+    assert "if it opened a new tab, take that tab's address and close it (action=close_tab)" in prompt
+    assert "say the site has no link for that result and give the results address, marked as such" in prompt
+
+
 def test_shortlist_ranks_goal_words_and_drops_disabled():
     ranked = shortlist(model(PAGE).elements, "open today's deals")
     assert ranked[0].id == 3
@@ -1644,9 +1652,28 @@ async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
     assert host.posted("/action")[-1]["value"] == "180"
 
 
+@pytest.mark.parametrize(("asked", "shows", "first_line_end"), [
+    ("9:00", "Fri 10:06 AM", '. 9:00 isn\'t on this slider: it now shows "Fri 10:06 AM".'),
+    ("9:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
+    ("09:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
+    ("18:00", "Fri 6:00 PM", '. It now shows "Fri 6:00 PM".'),
+    ("9:00", "Fri 9:00 PM", '. 9:00 isn\'t on this slider: it now shows "Fri 9:00 PM".'),
+    ("9:00", "19:00", '. 9:00 isn\'t on this slider: it now shows "19:00".'),
+    ("23:59", "09:00 - 23:59", '. It now shows "09:00 - 23:59".'),
+    ("180", "3h 0m", '. It now shows "3h 0m".'),
+])
+async def test_a_select_by_time_on_a_slider_says_when_the_time_is_not_on_it(asked, shows, first_line_end):
+    """A take-off scale has 8:40 and 10:06 but no 9:00."""
+    host = FakeHost(pages=[_slider_page(1420, "Fri 12:00 AM"), _slider_page(180, shows)])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": asked}})
+    assert result.content.split("\n", 1)[0].endswith(first_line_end)
+
+
 def test_the_prompt_says_how_to_set_a_slider():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
+    assert 'A slider whose value shows a time of day also takes that time, "value":"9:00".' in prompt
     assert "A range filter has two sliders, its minimum and its maximum: set each one." in prompt
 
 
@@ -3080,6 +3107,34 @@ async def test_a_new_tab_on_a_human_check_hands_over(fake_jev, done_in_the_brows
     session = make_session(host, elicitor=FakeElicitor())
     result = await browser_tool.handle_browser(session, {"action": "new_tab", "url": "https://claude.ai/login"})
     assert "showed a human check (Cloudflare)" in result.content
+    assert host.control_changes == ["human"]
+
+
+# A check page that shows only an id, as PerimeterX's does.
+CAPTCHA_PAGE = {
+    "url": "https://www.travel.example/sttc/px/captcha-v2/index.html?url=L3RyYW5zcG9ydA==&uuid=8d8054f1-fee2-11f1-8dbc-3f69b20ccde2&vid=",
+    "title": "Travel",
+    "text": "8d8054f1-fee2-11f1-8dbc-3f69b20ccde2",
+    "elements": [],
+}
+
+
+def test_a_page_whose_address_names_a_captcha_is_a_human_check():
+    assert human_check(model(CAPTCHA_PAGE)) == "a security check"
+    assert human_check(model({**CAPTCHA_PAGE, "url": "https://shop.example/captcha/"})) == "a security check"
+    # Only the path of a bare page counts: a query or an article about captchas is an ordinary page.
+    assert human_check(model({**PAGE, "url": "https://shop.example/search?q=captcha"})) == ""
+    article = {"id": 0, "role": "link", "name": "See also"}
+    links = [{**article, "id": n} for n in range(1, 8)]
+    assert human_check(model({**PAGE, "url": "https://wiki.example/wiki/CAPTCHA", "elements": links})) == ""
+
+
+async def test_a_new_tab_on_a_captcha_page_hands_over(fake_jev, done_in_the_browser):
+    host = FakeHost(pages=[CAPTCHA_PAGE, PAGE])
+    host.done_after_hand_over = True
+    session = make_session(host, elicitor=FakeElicitor())
+    result = await browser_tool.handle_browser(session, {"action": "new_tab", "url": "https://www.travel.example/transport/"})
+    assert "showed a human check (a security check)" in result.content
     assert host.control_changes == ["human"]
 
 
