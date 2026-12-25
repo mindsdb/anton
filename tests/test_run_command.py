@@ -12,7 +12,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from anton.core.backends.base import Cell
 from anton.core.backends.local import LocalScratchpadRuntime
+from anton.core.backends.manager import ScratchpadManager
 from anton.core.tools import tool_handlers
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.run_command import (
@@ -23,6 +25,7 @@ from anton.core.tools.run_command import (
     command_cell,
     handle_run_command,
 )
+from anton.core.utils.scratchpad import prepare_scratchpad_exec
 from anton.core.utils.write_check import find_cell_writes, snapshot_project_files
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
@@ -40,9 +43,10 @@ async def _sent(monkeypatch, tc_input: dict, session: SimpleNamespace | None = N
     scratchpad = AsyncMock(return_value=ToolOutcome(content="ran", ok=True))
     monkeypatch.setattr(tool_handlers, "handle_scratchpad", scratchpad)
     outcome = await handle_run_command(session or _session(), tc_input)
-    assert outcome.content == "ran"
     (call,) = scratchpad.await_args_list
-    return call.args[1]
+    sent = call.args[1]
+    assert outcome.content == f"ran\n[scratchpad: {sent['name']}]"
+    return sent
 
 
 @pytest.mark.parametrize(
@@ -98,6 +102,70 @@ async def test_with_several_scratchpads_it_runs_in_the_one_started_last_this_tur
     assert (await _sent(monkeypatch, {"command": "ls"}, session))["name"] == "alpha"
     session._scratchpads.pads = {"system-pad": object()}
     assert (await _sent(monkeypatch, {"command": "ls"}, session))["name"] == "alpha"
+
+
+async def test_a_command_that_did_not_run_names_no_scratchpad(monkeypatch):
+    refused = ToolOutcome(content="Not run: the user declined.", ok=True, reason="write_not_approved")
+    monkeypatch.setattr(tool_handlers, "handle_scratchpad", AsyncMock(return_value=refused))
+    assert await handle_run_command(_session(), {"command": "rm -rf build"}) is refused
+
+
+async def test_a_result_with_a_screenshot_names_the_scratchpad_after_it(monkeypatch):
+    blocks = [{"type": "text", "text": "ran"}, {"type": "image", "source": {}}]
+    monkeypatch.setattr(tool_handlers, "handle_scratchpad", AsyncMock(return_value=ToolOutcome(content=blocks, ok=True)))
+    outcome = await handle_run_command(_session(), {"command": "ls"})
+    assert outcome.content == [*blocks, {"type": "text", "text": f"[scratchpad: {DEFAULT_PAD}]"}]
+
+
+def _turn(tmp_path: Path) -> MagicMock:
+    """A new turn of one conversation: a fresh session and manager over the same project folder."""
+    pad = MagicMock(start=AsyncMock(), execute=AsyncMock(return_value=Cell(code="", stdout="hi", stderr="", error=None)))
+    return MagicMock(
+        _scratchpad_observers=[],
+        _agent_scratchpad_names=set(),
+        _scratchpad_challenged=False,
+        _scratchpads=ScratchpadManager(
+            runtime_factory=lambda **kw: pad,
+            coding_provider="", coding_model="", coding_api_key="", coding_base_url="",
+            workspace_path=tmp_path, session_id="conv-1",
+        ),
+    )
+
+
+async def _challenged(session: MagicMock, name: str) -> bool:
+    """Whether the agent's own cell in scratchpad `name` is refused as a second scratchpad."""
+    result = await prepare_scratchpad_exec(session, {"action": "exec", "name": name, "code": "print(1)"})
+    return isinstance(result, ToolOutcome) and result.reason == "new_scratchpad_challenged"
+
+
+@pytest.mark.parametrize("next_turn", [False, True])
+async def test_after_a_command_the_agents_first_cell_runs_under_any_name(tmp_path: Path, next_turn: bool):
+    session = _turn(tmp_path)
+    outcome = await handle_run_command(session, {"command": "ls"})
+    assert outcome.content.endswith(f"[scratchpad: {DEFAULT_PAD}]")
+    if next_turn:
+        session = _turn(tmp_path)
+    assert not await _challenged(session, "analysis")
+    # That scratchpad is the agent's own, so the next new name is a second one.
+    assert await _challenged(session, "report")
+
+
+@pytest.mark.parametrize("next_turn", [False, True])
+async def test_a_command_in_the_agents_own_scratchpad_leaves_it_counted(tmp_path: Path, next_turn: bool):
+    session = _turn(tmp_path)
+    assert not await _challenged(session, "analysis")
+    outcome = await handle_run_command(session, {"command": "ls"})
+    assert outcome.content.endswith("[scratchpad: analysis]")
+    if next_turn:
+        session = _turn(tmp_path)
+    assert await _challenged(session, "report")
+
+
+async def test_the_agents_own_cell_in_the_commands_scratchpad_makes_it_count(tmp_path: Path):
+    session = _turn(tmp_path)
+    await handle_run_command(session, {"command": "ls"})
+    assert not await _challenged(session, DEFAULT_PAD)
+    assert await _challenged(session, "report")
 
 
 async def test_the_timeout_stays_under_the_longest_a_cell_may_run(monkeypatch):

@@ -3199,7 +3199,7 @@ async def handle_memorize(
 
 
 async def handle_scratchpad(
-    session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat"
+    session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat", agent_cell: bool = True
 ) -> str | ToolOutcome:
     """Dispatch a scratchpad tool call by action.
 
@@ -3216,6 +3216,8 @@ async def handle_scratchpad(
     resets nor removes a scratchpad: it works in the chat's scratchpads, and
     a reset would clear the chat's variables and the earlier cells the
     write check reads.
+
+    `agent_cell` is as in `prepare_scratchpad_exec`.
     """
     action = scratchpad_action(tc_input)
     name = tc_input.get("name", "")
@@ -3247,7 +3249,7 @@ async def handle_scratchpad(
         # path (ChatSession.turn_stream) also calls — so they fire on both
         # paths. A str return is a message the call should not run past
         # (missing or empty code, single-scratchpad challenge, or install failure).
-        result = await prepare_scratchpad_exec(session, tc_input, origin=origin)
+        result = await prepare_scratchpad_exec(session, tc_input, origin=origin, agent_cell=agent_cell)
         if isinstance(result, ToolOutcome):
             return result
         pad, code, description, estimated_time, estimated_seconds = result
