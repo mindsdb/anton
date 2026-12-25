@@ -7,6 +7,7 @@ transient failure; mutations are not (their outcome would be unknown).
 """
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -81,8 +82,11 @@ class HTTPDriver:
                 data = json.loads(e.read().decode("utf-8"))
             except Exception:
                 data = {}
+            if not isinstance(data, dict):
+                data = {}
             raise _WireError(e.code, data.get("error", ""), data.get("message", str(e)))
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException,
+                json.JSONDecodeError, UnicodeDecodeError) as e:
             raise _WireError(503, "unavailable", str(e))
 
     def _call(self, op: str, payload: dict) -> dict:
