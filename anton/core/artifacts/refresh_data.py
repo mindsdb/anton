@@ -9,7 +9,7 @@ from pathlib import Path
 
 from anton.core.artifact_editor.workspace import ArtifactWorkspace
 from anton.core.artifacts.store import ArtifactStore
-from anton.core.tools.generate_artifact import observed_data, places
+from anton.core.tools.generate_artifact import component_page, observed_data, places
 
 
 def _script_json(html: str, script_id: str):
@@ -153,6 +153,9 @@ def refresh_data(folder: str | Path, data: dict | list) -> Callable[[], None]:
             originals[rel] = workspace._read_raw(rel)
             changes[rel] = (text.encode("utf-8"), originals[rel][1] if originals[rel] else 0o644)
     workspace._commit(changes)
+    # The refresh keeps the script, and on a compiled page it is buried under the runtime.
+    if program := component_page.existing_program(updated):
+        print(f"The page's script, unchanged by the refresh:\n{program}")
 
     def undo():
         """Restore the original files only while both still hold this refresh."""
