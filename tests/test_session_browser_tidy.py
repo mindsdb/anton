@@ -91,3 +91,40 @@ async def test_a_turn_stopped_at_the_round_cap_is_not_tidied(workspace, tidied, 
     session._browser_state = SimpleNamespace(used=True, aclose=AsyncMock())
     await _turn(session)
     assert tidied == [False]
+
+
+# ── the site lessons job ───────────────────────────────────────────────────
+
+
+def _learning_session(workspace, mock_llm, tmp_path) -> ChatSession:
+    from anton.core.browser.config import SiteLessonsConfig
+    from anton.core.browser.step_log import StepRecord
+
+    session = ChatSession(ChatSessionConfig(llm_client=mock_llm, workspace=workspace))
+    session._browser_state = SimpleNamespace(
+        used=True, aclose=AsyncMock(), site_lessons=SiteLessonsConfig(dir=tmp_path),
+        step_log=[StepRecord(action="click", url_before="https://a.example/", url_after="https://a.example/b")],
+        lesson_sites_shown={"a.example"},
+    )
+    return session
+
+
+async def test_a_turn_that_used_the_browser_leaves_its_steps_for_the_lessons(workspace, tidied, tmp_path):
+    session = _learning_session(workspace, make_mock_llm(), tmp_path)
+    await _turn(session)
+    job = session._site_lessons_job
+    assert [s.url_after for s in job.steps] == ["https://a.example/b"]
+    assert [text.endswith("find the cheapest flight") for text in job.user_texts] == [True]
+    assert job.config.dir == tmp_path
+    # The next turn starts with a clean log and shows every site's lessons again.
+    assert session._browser_state.step_log == [] and session._browser_state.lesson_sites_shown == set()
+
+
+async def test_a_turn_that_raised_leaves_no_lessons_job(workspace, tidied, tmp_path):
+    mock_llm = make_mock_llm()
+    mock_llm.plan_stream = _raising(ProviderAuthError("Invalid API key"))
+    session = _learning_session(workspace, mock_llm, tmp_path)
+    with pytest.raises(ProviderAuthError):
+        await _turn(session)
+    assert session._site_lessons_job is None
+    assert session._browser_state.step_log == []

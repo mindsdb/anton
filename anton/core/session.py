@@ -71,6 +71,7 @@ from anton.core.llm.liveness import (
     disarm_turn_tracker,
 )
 from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext, renders_chart_blocks
+from anton.core.browser.step_log import LessonJob, user_texts
 from anton.core.memory.acc import AnteriorCingulate
 from anton.core.root_cause import RootCauseLedger
 from anton.core.root_cause import classify as classify_root_cause
@@ -458,7 +459,7 @@ if TYPE_CHECKING:
     from rich.console import Console
     from anton.context.self_awareness import SelfAwarenessContext
     from anton.chat_ui import EscapeWatcher
-    from anton.core.browser.config import BrowserConfig
+    from anton.core.browser.config import BrowserConfig, SiteLessonsConfig
     from anton.core.computer.config import ComputerConfig
     from anton.core.artifacts.live_app_slots import LiveAppHost
     from anton.core.llm.client import LLMClient
@@ -2212,6 +2213,9 @@ class ChatSessionConfig:
     # registered. None means no computer tool, and nothing falls back to
     # settings or the environment.
     computer: "ComputerConfig | None" = None
+    # Per-site lessons the browser tool shows and learns, for the desktop
+    # host's user. None (cloud, CLI) reads and writes no lessons.
+    site_lessons: "SiteLessonsConfig | None" = None
     # Asks the user's open preview of an artifact whether it runs (ENG-4207):
     # `await preview_checker(artifact_slug, timeout_s)` returns the host's
     # answer, `{"status": "passed" | "failed" | "unavailable", "errors": [...],
@@ -2424,6 +2428,8 @@ class ChatSession:
         self._computer_state = None
         self._turn_user_text: str | None = None
         self._tidy_browser = False
+        self._site_lessons_config = config.site_lessons
+        self._site_lessons_job = None
         self._data_vault = config.data_vault
         self._has_datasources_hint = config.has_datasources
         self._connector_usage_notes = config.connector_usage_notes
@@ -7584,7 +7590,9 @@ class ChatSession:
                 browser is not None and browser.used and not _turn_raised
                 and _turn_cost_books.ended_by == "completed"
             )
+            self._site_lessons_job = None
             if browser is not None:
+                self._site_lessons_job = self._lesson_job(browser, raised=_turn_raised)
                 browser.used = False
             if _turn_raised and usage_log_enabled():
                 # A turn that raised starts no end-of-turn work, so it is done now.
@@ -7628,6 +7636,20 @@ class ChatSession:
         # "cancelled" (the CLI's cancel flag); that is a Stop, not a hand-back.
         if _turn_cost_books.ended_by not in ("completed", "cancelled", "error"):
             yield StreamTurnEnded(ended_by=_turn_cost_books.ended_by)
+
+    def _lesson_job(self, browser, *, raised: bool) -> LessonJob | None:
+        """What the site lessons writer needs from this turn, and a clean step
+        log for the next one. Every ending learns but a turn that raised."""
+        steps = getattr(browser, "step_log", None)
+        if steps is None:
+            return None
+        job = None
+        config = getattr(browser, "site_lessons", None)
+        if browser.used and steps and config is not None and not raised:
+            job = LessonJob(steps=list(steps), user_texts=user_texts(self._history), config=config)
+        steps.clear()
+        browser.lesson_sites_shown.clear()
+        return job
 
     def _start_background_work(self, user_input: str | list[dict], trace: TraceContext) -> None:
         """Schedule the end-of-turn memory passes of the turn `trace` names; none blocks the reply."""
