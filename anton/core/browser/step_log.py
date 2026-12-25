@@ -328,6 +328,9 @@ class SiteVisit:
     passed_places: set[str] = field(default_factory=set)
 
 
+#: Steps whose address the site did not produce for the task: the agent's
+#: own navigate, and looking around the page.
+_NO_SUCCESS_STEPS = frozenset({"navigate", "scroll", "wait"})
 #: Steps that change the address by the agent's hand, not by the page.
 _ADDRESS_STEPS = frozenset({"navigate", "back"})
 
@@ -361,7 +364,7 @@ def host_visits(
             where = place(record.url_before, record.role, record.name) if record.name else None
             if where is not None:
                 (visit.failed_places if i in flagged else visit.passed_places).add(where)
-            if record.action != "navigate" and record.url_after:
+            if record.action not in _NO_SUCCESS_STEPS and record.url_after:
                 visit.success_url, success_at = record.url_after, i
             if template and record.action == "navigate" and template_matches(template, record.url_after):
                 visit.template_used, template_at = True, i

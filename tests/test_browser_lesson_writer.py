@@ -153,7 +153,7 @@ async def test_a_template_is_kept_only_in_the_sites_own_words():
 
     bad = MemoryStorage()
     await write_site_lessons(job(steps), bad, FakeLLM(SiteLessonsDraft(url_template="https://www.kayak.com/flights/BER-PAR/{date}?sort={sort}")), today=TODAY)
-    assert bad.texts == {}
+    assert parse(KAYAK_SITE, bad.texts[KAYAK_SITE]).template is None
 
 
 async def test_a_visit_that_did_not_end_cleanly_stores_no_template():
@@ -191,6 +191,19 @@ async def test_a_file_changed_during_the_model_call_is_merged_without_a_new_call
     saved = parse(BOOKING, storage.texts[BOOKING])
     assert {p.text for p in saved.pitfalls} == {"Close the map before filtering", "The 8+ chip is not the 9+ filter"}
     assert len(llm.prompts) == 1 and storage.saves == 2
+
+
+async def test_a_success_address_seen_before_calls_the_model_once():
+    steps = [StepRecord(action="click", url_before="https://mail.example/", url_after="https://mail.example/inbox?id=7", role="link", name="Inbox")]
+    storage = MemoryStorage()
+    llm = FakeLLM()
+    await write_site_lessons(job(steps), storage, llm, today=TODAY)
+    await write_site_lessons(job(steps), storage, llm, today=TODAY)
+    assert len(llm.prompts) == 1
+    assert "inbox" not in storage.texts["mail.example"]
+    other = [StepRecord(action="click", url_before="https://mail.example/", url_after="https://mail.example/sent?page=2&q=x", role="link", name="Sent")]
+    await write_site_lessons(job(other), storage, llm, today=TODAY)
+    assert len(llm.prompts) == 2
 
 
 async def test_a_template_that_failed_twice_is_paused():

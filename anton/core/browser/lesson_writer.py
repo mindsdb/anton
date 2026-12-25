@@ -34,6 +34,7 @@ from anton.core.browser.lesson_store import (
     render,
     template_failed,
     template_worked,
+    url_shape,
 )
 from anton.core.browser.step_log import (
     LessonJob,
@@ -168,7 +169,11 @@ def _needs_model(visit: SiteVisit, stretches: list[Stretch], lessons: SiteLesson
         return True
     if visit.success_url is None:
         return False
-    return lessons.template is None or not template_matches(lessons.template.text, visit.success_url)
+    if lessons.template is not None and template_matches(lessons.template.text, visit.success_url):
+        return False
+    # Without a template that matches, only a new kind of success address is
+    # worth a call: the model saw this one before and kept no template.
+    return url_shape(visit.success_url) != lessons.url_shape
 
 
 def _changes(
@@ -241,6 +246,8 @@ def _apply(lessons: SiteLessons, visit: SiteVisit, changes: _Changes, today: dat
     same = lessons.template is not None and changes.template is not None and changes.template.text == lessons.template.text
     if changes.template is not None and not same:
         lessons.template = changes.template
+    if visit.success_url:
+        lessons.url_shape = url_shape(visit.success_url)
 
 
 async def _draft(llm: LLMClient, prompt: str) -> SiteLessonsDraft:
@@ -274,7 +281,7 @@ async def _write_site(
         lessons = parse(visit.site, snapshot)
         _apply(lessons, visit, changes, today)
         text = render(lessons)
-        if lessons.is_empty() and snapshot is None:
+        if lessons.is_empty() and not lessons.url_shape and snapshot is None:
             return
         if text == snapshot or storage.save(visit.site, text, expected=snapshot):
             return

@@ -9,13 +9,14 @@ broken manual edit costs that line only.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from anton.core.memory.hippocampus import _entry_text, rewrite_if_unchanged
 
@@ -66,6 +67,8 @@ class SiteLessons:
     template: Lesson | None = None
     paths: list[Lesson] = field(default_factory=list)
     pitfalls: list[Lesson] = field(default_factory=list)
+    #: The shape of the last success address the writer looked at (url_shape).
+    url_shape: str = ""
 
     def is_empty(self) -> bool:
         return self.template is None and not self.paths and not self.pitfalls
@@ -155,6 +158,17 @@ def _parse_line(line: str) -> Lesson | None:
         return None
 
 
+def url_shape(url: str) -> str:
+    """A short digest of an address's form: host, path with coded sections
+    as wildcards, and query keys. The same form means the same kind of
+    success address, and the digest keeps the address itself off disk."""
+    parts = urlsplit(url)
+    path = "/".join("*" if any(c.isupper() or c.isdigit() for c in seg) else seg for seg in parts.path.split("/"))
+    keys = ",".join(sorted({k for k, _ in parse_qsl(parts.query, keep_blank_values=True)}))
+    form = f"{(parts.hostname or '').lower()}{path}?{keys}"
+    return hashlib.sha256(form.encode()).hexdigest()[:16]
+
+
 def parse(site: str, text: str | None) -> SiteLessons:
     """The lessons in a file's text. Lines it cannot read are skipped, and
     caps apply to what is left."""
@@ -162,6 +176,9 @@ def parse(site: str, text: str | None) -> SiteLessons:
     section = None
     for line in (text or "").splitlines():
         stripped = line.strip()
+        if section is None and stripped.startswith("<!--") and stripped.endswith("-->"):
+            lessons.url_shape = _parse_meta(stripped[4:-3]).get("url_shape", lessons.url_shape)
+            continue
         if stripped.startswith("## "):
             section = stripped if stripped in _SECTIONS else None
             continue
@@ -197,7 +214,10 @@ def _line(lesson: Lesson, *, with_goal: bool = False) -> str:
 
 def render(lessons: SiteLessons) -> str:
     """The file's text."""
-    out = [f"{_HEADER}{lessons.site}", "", _TEMPLATE]
+    out = [f"{_HEADER}{lessons.site}"]
+    if re.fullmatch(r"[0-9a-f]+", lessons.url_shape):
+        out.append(f"<!-- url_shape:{lessons.url_shape} -->")
+    out += ["", _TEMPLATE]
     if lessons.template is not None:
         out.append(_line(lessons.template))
     out += ["", _PATHS] + [_line(p, with_goal=True) for p in lessons.paths]

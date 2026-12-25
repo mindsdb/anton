@@ -58,6 +58,7 @@ class MemoryStorage:
 def test_round_trip():
     lessons = full()
     lessons.template.fails = 1
+    lessons.url_shape = "0123456789abcdef"
     text = render(lessons)
     assert text.startswith("# Site lessons: www.booking.com\n")
     assert parse(SITE, text) == lessons
