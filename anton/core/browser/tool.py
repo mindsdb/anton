@@ -53,7 +53,7 @@ from anton.core.browser.client import (
     BrowserError,
     cut_reason,
 )
-from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, StepKey, Tab, WaitFor
+from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, SliderStop, StepKey, Tab, WaitFor
 from anton.core.browser.page import (
     CAPTCHA_NAME,
     day_cell,
@@ -929,11 +929,10 @@ def _minutes(match: re.Match[str]) -> int | None:
     return (hour % 12 + (12 if half.lower() == "p" else 0)) * 60 + minutes
 
 
-def _slider_line(body: dict, slid: Element | None) -> str:
-    """What a slider shows after a select, and where it stopped when that is not
-    the number asked for: a slider that moves in steps can stop beside it. A
-    time asked ("9:00") that none of the times it shows equals is named too,
-    with what the time shown keeps as a lower and as an upper bound."""
+def _slider_line(body: dict, slid: Element | None, other: SliderStop | None) -> str:
+    """What a slider shows after a select. When it stopped beside the number or
+    time asked ("9:00"), as a slider in steps can, the stop on the other side
+    is named too, when the host read it."""
     if slid is None or slid.range is None:
         return ""
     shows = json.dumps(slid.value or "", ensure_ascii=False)
@@ -947,22 +946,22 @@ def _slider_line(body: dict, slid: Element | None) -> str:
         shown = {_minutes(m) for m in re.finditer(_TIME, slid.value or "", re.IGNORECASE)} - {None}
         if wanted_minutes is None or wanted_minutes in shown:
             return line
-        if len(shown) != 1:
-            return f" It now shows {shows}, not {asked}: check that the filter still holds {asked}."
-        if shown.pop() < wanted_minutes:
-            return (
-                f" It now shows {shows}, before {asked}. As a lower bound this keeps every time from {asked} and a few just before it:"
-                f" leave the handle and drop those results yourself. As an upper bound it drops the times between it and {asked}: select again."
-            )
-        return (
-            f" It now shows {shows}, after {asked}. As an upper bound this keeps every time up to {asked} and a few just after it:"
-            f" leave the handle and drop those results yourself. As a lower bound it drops the times between {asked} and it: select again."
-        )
+        return f" It now shows {shows}, not {asked}.{_stop_across(asked, other)}"
     scale = slid.range
     # A host can report a float with rounding error for a fractional step.
     if math.isfinite(wanted) and abs(wanted - scale.now) > (scale.max - scale.min) * 1e-9:
-        line += f" That is {number_text(scale.now)} on its scale, not {number_text(wanted)}: check that it still fits the request."
+        line += f" That is {number_text(scale.now)} on its scale, not {number_text(wanted)}.{_stop_across(number_text(wanted), other)}"
     return line
+
+
+def _stop_across(asked: str, other: SliderStop | None) -> str:
+    """The slider's stop on the other side of ``asked`` from the handle's, for
+    the model to keep whichever the request needs."""
+    if other is None:
+        return " No stop on its other side was read: check that this fits the request."
+    value = number_text(other.value)
+    shows = f"{json.dumps(other.text, ensure_ascii=False)} ({value})" if other.text else value
+    return f" The stop on the other side of {asked} is {shows}: keep the one the request needs, and to move there select {value}."
 
 
 def _focus_moved(body: dict, before: Page, after: Page) -> Element | None:
@@ -1522,7 +1521,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     went = f" The text went into [{new_field.id}] {_named(new_field)}, a new field, not [{body['element']}]." if new_field else ""
     focus = _focus_moved(body, current, page)
     focus_line = f" The focus is now in [{focus.id}] {_named(focus)}." if focus else ""
-    slider_line = _slider_line(body, _element(page, body.get("element"))) if body.get("action") == "select" else ""
+    slider_line = _slider_line(body, _element(page, body.get("element")), result.other_stop) if body.get("action") == "select" else ""
     return f"Done: {_describe(body)}.{went}{focus_line}{slider_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
 
 
@@ -2501,7 +2500,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - When the user wants links to the results, give each result its own link. Open the result (its details, its select button, its card), take the address from that step's answer, then go back to the results; if it opened a new tab, take that tab's address and close it (action=close_tab). The results address isn't a link to one result. If opening the result left the address the same, say the site has no link for that result and give the results address, marked as such.
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
-- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A slider whose value shows a time of day also takes that time, "value":"9:00". When the answer says it shows another time, it says what that time keeps as a lower and as an upper bound: do as it says for the bound this slider is. A slider in steps can lack the exact time and a drag won't find it: give the time it shows when you report the filter. On a range, check 9:00 lies between the two times it shows, or first move the other handle out of the way. A range filter has two sliders, its minimum and its maximum: set each one.
+- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A slider whose value shows a time of day also takes that time, "value":"9:00". A slider in steps can lack the value asked; the answer then names the stop on its other side: keep the one the request needs, don't look for the exact value with a drag, and give what the slider shows when you report the filter. A range filter has two sliders, its minimum and its maximum: set each one.
 - After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
 - A field with chosen=[…] already holds those picks, and what you type is added beside them: [20] combobox "From" chosen=["Amsterdam (AMS)"]. When the user wants another value there, remove the old pick first with its button ("Remove value: Amsterdam (AMS)").
 - A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.

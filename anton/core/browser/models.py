@@ -200,13 +200,24 @@ class Page(_Answer):
     dialog: Dialog | None = None
 
 
+class SliderStop(_Answer):
+    """A stop on a slider's scale, with what the slider shows there when the
+    host read it."""
+
+    value: float
+    text: str = ""
+
+
 class ActionResult(_Answer):
     """``POST /sessions/{id}/action``; ``page`` is the page after the step,
-    when the request asked for it."""
+    when the request asked for it. ``other_stop``, after a select that left a
+    slider beside the value asked: the stop on the value's other side next to
+    the handle's, when the host read it."""
 
     ok: bool
     url: str
     page: Page | None = None
+    other_stop: SliderStop | None = None
 
 
 class Control(_Answer):

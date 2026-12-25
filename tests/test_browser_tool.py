@@ -95,6 +95,8 @@ class FakeHost:
         #: answer (watching). A host released before wait_for ignores it and
         #: answers 200 without watching.
         self.watches = True
+        #: The stop across the value a select asked, as the desktop app's browser answers it.
+        self.other_stop: dict | None = None
         #: The web pod holds commit and position steps until the person
         #: approves them; the desktop app's browser holds nothing. make_session
         #: sets it from the config.
@@ -157,7 +159,8 @@ class FakeHost:
                 self.tabs.append({**self.opens_tab, "active": False})
                 self.opens_tab = None
             page = self.page()
-            return httpx.Response(200, json={"ok": True, "url": page["url"], "page": page})
+            extra = {"other_stop": self.other_stop} if self.other_stop else {}
+            return httpx.Response(200, json={"ok": True, "url": page["url"], "page": page, **extra})
         if path.endswith("/sites") and request.method == "GET":
             return httpx.Response(200, json={"sites": self.sites})
         if path.endswith("/sites") and request.method == "POST":
@@ -1635,7 +1638,7 @@ async def test_a_select_on_a_slider_says_when_it_stopped_off_the_number():
     session = make_session(host)
     result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": "180"}})
     first = result.content.split("\n", 1)[0]
-    assert first.endswith('. It now shows "2h 40m". That is 160 on its scale, not 180: check that it still fits the request.')
+    assert first.endswith('. It now shows "2h 40m". That is 160 on its scale, not 180. No stop on its other side was read: check that this fits the request.')
 
 
 @pytest.mark.parametrize(("now", "asked", "note"), [
@@ -1655,6 +1658,20 @@ async def test_a_slider_note_formats_numbers_like_the_page_and_ignores_rounding(
         assert note in first
 
 
+@pytest.mark.parametrize(("asked", "shows", "now", "other_stop", "first_line_end"), [
+    ("9:00", "Fri 8:57 AM", 10, {"value": 12, "text": "Fri 10:21 AM"},
+     '. It now shows "Fri 8:57 AM", not 9:00. The stop on the other side of 9:00 is "Fri 10:21 AM" (12): keep the one the request needs, and to move there select 12.'),
+    ("180", "2h 40m", 160, {"value": 200},
+     '. That is 160 on its scale, not 180. The stop on the other side of 180 is 200: keep the one the request needs, and to move there select 200.'),
+])
+async def test_a_select_that_stopped_beside_the_value_names_the_stop_on_its_other_side(asked, shows, now, other_stop, first_line_end):
+    host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(now, shows)])
+    host.other_stop = other_stop
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": asked}})
+    assert result.content.split("\n", 1)[0].endswith(first_line_end)
+
+
 async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
     host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(180, "3h 0m")])
     session = make_session(host)
@@ -1663,14 +1680,14 @@ async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
 
 
 @pytest.mark.parametrize(("asked", "shows", "first_line_end"), [
-    ("9:00", "Fri 8:40 AM", '. It now shows "Fri 8:40 AM", before 9:00. As a lower bound this keeps every time from 9:00 and a few just before it: leave the handle and drop those results yourself. As an upper bound it drops the times between it and 9:00: select again.'),
+    ("9:00", "Fri 8:40 AM", '. It now shows "Fri 8:40 AM", not 9:00. No stop on its other side was read: check that this fits the request.'),
     ("9:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
     ("09:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
     ("18:00", "Fri 6:00 PM", '. It now shows "Fri 6:00 PM".'),
-    ("9:00", "Fri 9:00 PM", '. It now shows "Fri 9:00 PM", after 9:00. As an upper bound this keeps every time up to 9:00 and a few just after it: leave the handle and drop those results yourself. As a lower bound it drops the times between 9:00 and it: select again.'),
-    ("9:00", "19:00", '. It now shows "19:00", after 9:00. As an upper bound this keeps every time up to 9:00 and a few just after it: leave the handle and drop those results yourself. As a lower bound it drops the times between 9:00 and it: select again.'),
+    ("9:00", "Fri 9:00 PM", '. It now shows "Fri 9:00 PM", not 9:00. No stop on its other side was read: check that this fits the request.'),
+    ("9:00", "19:00", '. It now shows "19:00", not 9:00. No stop on its other side was read: check that this fits the request.'),
     ("23:59", "09:00 - 23:59", '. It now shows "09:00 - 23:59".'),
-    ("9:00", "08:00 - 23:59", '. It now shows "08:00 - 23:59", not 9:00: check that the filter still holds 9:00.'),
+    ("9:00", "08:00 - 23:59", '. It now shows "08:00 - 23:59", not 9:00. No stop on its other side was read: check that this fits the request.'),
     ("180", "3h 0m", '. It now shows "3h 0m".'),
 ])
 async def test_a_select_by_time_on_a_slider_says_when_it_shows_another_time(asked, shows, first_line_end):
@@ -1685,8 +1702,7 @@ def test_the_prompt_says_how_to_set_a_slider():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
     assert 'A slider whose value shows a time of day also takes that time, "value":"9:00".' in prompt
-    assert "When the answer says it shows another time, it says what that time keeps as a lower and as an upper bound: do as it says for the bound this slider is." in prompt
-    assert "On a range, check 9:00 lies between the two times it shows, or first move the other handle out of the way." in prompt
+    assert "A slider in steps can lack the value asked; the answer then names the stop on its other side: keep the one the request needs" in prompt
     assert "A range filter has two sliders, its minimum and its maximum: set each one." in prompt
 
 
