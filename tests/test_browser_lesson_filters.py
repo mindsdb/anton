@@ -117,6 +117,7 @@ def test_shown_template_checks():
     assert shown_template_drop_reason("https://www.kayak.com/flights/BER-PAR/2027", KAYAK) == "template_literal"
     assert shown_template_drop_reason("https://evil.example/{x}", KAYAK) == "template_other_site"
     assert shown_template_drop_reason("https://www.kayak.com/r?to=evil.example", KAYAK) == "other_site"
+    assert shown_template_drop_reason("https://9gag.com/search?q={q}", "9gag.com") is None
 
 
 def test_coded_path_sections_are_task_values():

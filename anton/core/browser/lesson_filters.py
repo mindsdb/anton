@@ -246,10 +246,10 @@ def shown_template_drop_reason(template: str, site: str) -> str | None:
     source address: on the site, no digits, no link to another site."""
     if site_key(template) != site:
         return "template_other_site"
-    rest = _PLACEHOLDER.sub("", template)
-    if any(c.isdigit() for c in rest):
+    rest = urlsplit(_PLACEHOLDER.sub("", template))
+    # The host may hold digits ("9gag.com"); its path and query may not.
+    if any(c.isdigit() for c in rest.path + rest.query):
         return "template_literal"
-    query = urlsplit(rest).query
-    if _other_site_link(query, site) or _EMAIL.search(rest):
+    if _other_site_link(rest.query, site) or _EMAIL.search(rest.path + rest.query):
         return "other_site"
     return None
