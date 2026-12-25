@@ -66,6 +66,8 @@ wiring tests, JSON-fixture replays in `tests/fixtures/`).
 
 ## How CI runs the tests
 
+The Windows job also checks private project folders on Python 3.11 and 3.12. It verifies the resulting Windows access list under a standard account, including the user, SYSTEM and Administrators.
+
 Two jobs run the cases that the Linux shards skip, and a skipped case fails either job. The `native-browser` job runs on macOS: it runs the HTML lint tests with a pinned Electron binary, the launcher's refusal on a host without Landlock, and the cases that need a file system that ignores letter case. The `sandbox-packages` job installs the `scratchpad` and `app-backend` dependency groups and LibreOffice, then runs the tests that need them.
 
 Three test files call live providers, and each skips its cases when its key is missing:

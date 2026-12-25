@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 from unittest.mock import AsyncMock, MagicMock
 
@@ -581,3 +581,430 @@ def decline_fast_path(monkeypatch):
     from anton.core.tools.generate_artifact import fast_static
 
     monkeypatch.setattr(fast_static, "prepare", AsyncMock(return_value=False))
+
+
+@pytest.fixture(autouse=True)
+def _no_private_home_request(monkeypatch):
+    """Start every test as a host that asked nothing about ``~/.anton``.
+
+    The CLI's start and `build_chat_session` record the host's choice in
+    process state (`set_private_home`), which a writer into ``~/.anton`` then
+    follows in whichever test runs next.
+    """
+    from anton.utils import private_dir
+
+    monkeypatch.setattr(private_dir, "_private_home_requested", None)
+
+
+@pytest.fixture(autouse=True)
+def _no_host_account_directory(monkeypatch) -> Iterator[None]:
+    """Read no account directory from the host: every test starts with one that can't be read.
+
+    The checks of ``.anton`` read the system's groups and accounts to tell an
+    administrator from another account (`anton.utils.account_directory`),
+    and a host's own accounts would make a case pass on one machine and fail
+    on another. With no directory only uid 0 counts as root, and every
+    group-writable entry counts as open to another account. A case that
+    needs a directory sets one (`account_directory`).
+    """
+    from anton.utils import account_directory
+
+    monkeypatch.setattr(account_directory, "_read_directory", lambda: None)
+    account_directory.directory.cache_clear()
+    yield
+    account_directory.directory.cache_clear()
+
+
+@pytest.fixture
+def account_directory(monkeypatch) -> Callable[..., None]:
+    """Set the account directory the checks of ``.anton`` read for the rest of the test.
+
+    ``account_directory(members={gid: {"name", ...}}, administrators={"name"},
+    administrator_uids={uid})`` builds one in which the user is the current
+    account's name, root and each name in ``administrators`` are the
+    administrators, and only the groups in ``members`` can be listed, with
+    those members. A member named ``USER`` is the current account.
+    """
+    import pwd
+
+    from anton.utils import account_directory as module
+
+    user = pwd.getpwuid(os.getuid()).pw_name
+
+    def use(
+        *,
+        members: dict[int, set[str] | None],
+        administrators: Iterable[str] = (),
+        administrator_uids: Iterable[int] = (),
+    ) -> None:
+        def named(names: set[str] | None) -> frozenset[str] | None:
+            return None if names is None else frozenset(user if name == "USER" else name for name in names)
+
+        directory = module.AccountDirectory(
+            user=user,
+            members={gid: named(names) for gid, names in members.items()},
+            administrators=frozenset({"root", *administrators}),
+            administrator_uids=frozenset({0, *administrator_uids}),
+        )
+        monkeypatch.setattr(module, "_read_directory", lambda: directory)
+        module.directory.cache_clear()
+
+    return use
+
+
+@pytest.fixture(autouse=True)
+def _no_refused_anton_dirs() -> Iterator[None]:
+    """Undo a `.anton` refusal a test made, and the `.env` chain it rebuilt.
+
+    The CLI's start records a refused `.anton` in process state
+    (`refuse_anton_dir_env`), which keeps that folder's `.env` out of every
+    later settings read, and ``~/.anton`` out of every later use, in
+    whichever test runs next. The entries of root's it left in ``~/.anton``
+    (`root_leftovers`) are process state too, and an unreadable one keeps
+    its readers away from it (`left_unread`), as are the folders whose walk
+    passed over such an entry and so runs once per process
+    (`_WALKED_PAST_UNREAD`), or kept a link of root's through a sticky
+    folder (`_WALKED_THROUGH_STICKY`). So are the `.env` files the start's check read,
+    which later settings reads take in place of the files
+    (`anton.config.settings._CHECKED_ENV_FILES`), and the ones a check left
+    out, which keep analytics off (`anton.config.settings._ENV_FILES_LEFT_OUT`).
+    So is the folder that stands in for the home
+    in the chat's vault while ``~/.anton/.env`` went unread
+    (`anton.chat._global_vault`), and so are the folders that stand in for
+    the scratchpad's venvs while root's entries there went unread
+    (`anton.core.backends.local.default_venvs_base`).
+    """
+    import shutil
+
+    from anton.config import settings
+    from anton.utils import private_dir
+
+    files = list(settings._ENV_FILES)
+    yield
+    settings._CHECKED_ENV_FILES = {}
+    settings._ENV_CHAIN_CHECKED = False
+    settings._ENV_FILES_LEFT_OUT.clear()
+    private_dir._WALKED_PAST_UNREAD.clear()
+    private_dir._WALKED_THROUGH_STICKY.clear()
+    private_dir._ROOTS_LINKS_OUT.clear()
+    if private_dir._REFUSED_ANTON_DIRS or private_dir._ROOT_LEFTOVERS:
+        private_dir._REFUSED_ANTON_DIRS.clear()
+        private_dir._ROOT_LEFTOVERS.clear()
+        settings._ENV_FILES[:] = files
+    chat = sys.modules.get("anton.chat")
+    if chat is not None and chat._HOME_STAND_IN is not None:
+        shutil.rmtree(chat._HOME_STAND_IN, ignore_errors=True)
+        chat._HOME_STAND_IN = None
+    local = sys.modules.get("anton.core.backends.local")
+    if local is not None and local._STAND_IN_VENVS:
+        for stand_in in local._STAND_IN_VENVS.values():
+            shutil.rmtree(stand_in.parent, ignore_errors=True)
+        local._STAND_IN_VENVS.clear()
+
+
+def _passwordless_sudo(*, to: str) -> str:
+    """The path of ``sudo``, which runs here without a password, for a case that needs root ``to`` do something.
+
+    Skips when the process is root already, which owns past every owner
+    check, and without passwordless sudo, except where ``CI`` is set, where
+    it fails, so the case can't pass by not running.
+    """
+    import shutil
+    import subprocess
+
+    if os.geteuid() == 0:
+        pytest.skip("root owns past every owner check")
+    sudo = shutil.which("sudo")
+    if not sudo or subprocess.run([sudo, "-n", "true"], capture_output=True).returncode != 0:
+        if os.environ.get("CI"):
+            pytest.fail(f"this case needs passwordless sudo to {to}")
+        pytest.skip(f"needs passwordless sudo to {to}")
+    return sudo
+
+
+@pytest.fixture
+def give_to_another_account() -> Iterator[Callable[..., int]]:
+    """Hand a path to another account with ``sudo -n chown``, and take it back afterwards.
+
+    A guard that reads an owner needs a real one: a stubbed ``os.getuid``
+    leaves every file the process makes reporting the real uid, which a
+    filesystem that records no owner also does. Returns the function that
+    gives a path away, which returns the account's uid. Skips without
+    passwordless sudo, except where ``CI`` is set, where it fails
+    (`_passwordless_sudo`).
+    """
+    import pwd
+    import subprocess
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX owners")
+    sudo = _passwordless_sudo(to="give a file to another account")
+    other = pwd.getpwnam("nobody").pw_uid
+    given: list[str] = []
+
+    def give(path) -> int:
+        # -h changes a link itself, never the file it leads to.
+        subprocess.run([sudo, "-n", "chown", "-h", str(other), str(path)], check=True)
+        given.append(str(path))
+        return other
+
+    yield give
+    for path in reversed(given):
+        subprocess.run([sudo, "-n", "chown", "-h", str(os.getuid()), path], capture_output=True)
+
+
+@pytest.fixture
+def give_to_root() -> Iterator[Callable[..., None]]:
+    """Hand a path to root with ``sudo -n chown -h 0``, as running anton with sudo leaves it, and take it back afterwards.
+
+    `seen_with` shows an entry as root's, but the kernel still treats it as
+    the user's: the user can read, write and replace what it holds whatever
+    its mode says. Only a real root owner shows what the root rule meets
+    after ``sudo anton``: a file the user can't write in place, a folder the
+    user can't list, and the kernel's own answer to ``os.access``. Skips
+    without passwordless sudo, except where ``CI`` is set, where it fails
+    (`_passwordless_sudo`). anton's CI runs it on Linux.
+    """
+    import subprocess
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX owners")
+    sudo = _passwordless_sudo(to="give a file to root")
+    given: list[str] = []
+
+    def give(path) -> None:
+        # -h changes a link itself, never the file it leads to.
+        subprocess.run([sudo, "-n", "chown", "-h", "0", str(path)], check=True)
+        given.append(str(path))
+
+    yield give
+    for path in reversed(given):
+        subprocess.run([sudo, "-n", "chown", "-h", str(os.getuid()), path], capture_output=True)
+
+
+@pytest.fixture
+def bind_mount() -> Iterator[Callable[..., None]]:
+    """Bind-mount a folder onto another with ``sudo -n mount --bind``, and unmount it afterwards.
+
+    A bind mount keeps the device of the filesystem it comes from, so only
+    Linux's mount ID tells it apart, and only root can make one. With
+    ``read_only=True`` the mount is then made read-only, which leaves the
+    filesystem itself, and the folder at its own path, writable. Linux only.
+    Skips without passwordless sudo, except where ``CI`` is set, where it
+    fails (`_passwordless_sudo`).
+    """
+    import subprocess
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux bind mounts")
+    sudo = _passwordless_sudo(to="bind-mount a folder")
+    mounted: list[str] = []
+
+    def mount(source, target, *, read_only: bool = False) -> None:
+        subprocess.run([sudo, "-n", "mount", "--bind", str(source), str(target)], check=True)
+        mounted.append(str(target))
+        if read_only:
+            subprocess.run([sudo, "-n", "mount", "-o", "remount,bind,ro", str(target)], check=True)
+
+    yield mount
+    for target in reversed(mounted):
+        subprocess.run([sudo, "-n", "umount", target], capture_output=True)
+
+
+#: The program root runs for `fuse_mount_of_another_account`. It opens
+#: ``/dev/fuse`` and mounts it at its first argument for the account its
+#: second names, with ``allow_other``, as fusermount mounts for an account
+#: that ``user_allow_other`` lets mount for others. It prints ``mounted``,
+#: then holds the descriptor without reading it until its input ends, or
+#: for five minutes at most, so every request the mount gets waits, as on a
+#: program that never answers.
+_FUSE_HOLDER = """
+import ctypes, os, signal, sys
+
+target, uid = sys.argv[1], sys.argv[2]
+signal.alarm(300)
+fd = os.open("/dev/fuse", os.O_RDWR)
+libc = ctypes.CDLL(None, use_errno=True)
+options = f"fd={fd},rootmode=40000,user_id={uid},group_id={uid},allow_other".encode()
+# MS_NOSUID | MS_NODEV, as fusermount mounts.
+if libc.mount(b"theirs", os.fsencode(target), b"fuse.theirs", 6, options) != 0:
+    sys.exit(f"mount: {os.strerror(ctypes.get_errno())}")
+print("mounted", flush=True)
+sys.stdin.read()
+"""
+
+
+@pytest.fixture
+def fuse_mount_of_another_account() -> Iterator[Callable[..., int]]:
+    """Mount a FUSE filesystem that answers nothing on a folder, as another account's, with ``sudo``, and unmount it afterwards.
+
+    Root runs `_FUSE_HOLDER`, which mounts it for ``nobody`` with
+    ``allow_other``, so the kernel's mount table names that account as the
+    mount's ``user_id``, and the user's processes reach it: a lookup there
+    waits until the mount is gone. Returns the function that mounts, which
+    returns the account's uid. Linux only. Skips without ``/dev/fuse`` or
+    passwordless sudo, except where ``CI`` is set, where either fails the
+    case (`_passwordless_sudo`), so the case can't pass by not running.
+    """
+    import pwd
+    import subprocess
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux FUSE mounts")
+    if not os.path.exists("/dev/fuse"):
+        if os.environ.get("CI"):
+            pytest.fail("this case needs /dev/fuse to mount a FUSE filesystem")
+        pytest.skip("needs /dev/fuse")
+    sudo = _passwordless_sudo(to="mount a FUSE filesystem")
+    other = pwd.getpwnam("nobody").pw_uid
+    held: list[tuple[subprocess.Popen[str], str]] = []
+
+    def mount(target) -> int:
+        holder = subprocess.Popen(
+            [sudo, "-n", sys.executable, "-I", "-c", _FUSE_HOLDER, str(target), str(other)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        held.append((holder, str(target)))
+        said = holder.stdout.readline() if holder.stdout else ""
+        if said != "mounted\n":
+            pytest.fail(f"could not mount a FUSE filesystem at {target!r}: {said}{holder.communicate()[1]}")
+        return other
+
+    yield mount
+    for holder, target in reversed(held):
+        # Its input's end ends the holder, and the mount's connection with it.
+        if holder.stdin:
+            holder.stdin.close()
+        try:
+            holder.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+        subprocess.run([sudo, "-n", "umount", "-l", target], capture_output=True)
+
+
+@pytest.fixture
+def image_mount(tmp_path) -> Iterator[Callable[..., None]]:
+    """Mount an ext4 image file, made from a folder's entries, read-only onto another folder with ``sudo -n mount -o ro,loop``, and unmount it afterwards.
+
+    The kernel reads such a filesystem through a loop device, and an
+    account that can write the image file changes what it holds, whatever
+    its superblock says. The entries keep their owners and modes. Linux
+    only. Skips without ``mkfs.ext4`` or passwordless sudo, except where
+    ``CI`` is set, where either fails the case (`_passwordless_sudo`), so
+    the case can't pass by not running.
+    """
+    import shutil
+    import subprocess
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux loop devices")
+    mkfs = shutil.which("mkfs.ext4") or shutil.which("mkfs.ext4", path="/usr/sbin:/sbin")
+    if mkfs is None:
+        if os.environ.get("CI"):
+            pytest.fail("this case needs mkfs.ext4 to make an image file")
+        pytest.skip("needs mkfs.ext4")
+    sudo = _passwordless_sudo(to="mount an image file")
+    mounted: list[str] = []
+
+    def mount(source, target) -> None:
+        image = tmp_path / f"image-{len(mounted)}.ext4"
+        subprocess.run([mkfs, "-q", "-F", "-d", str(source), str(image), "8M"], check=True)
+        subprocess.run([sudo, "-n", "mount", "-o", "ro,loop", str(image), str(target)], check=True)
+        mounted.append(str(target))
+
+    yield mount
+    for target in reversed(mounted):
+        subprocess.run([sudo, "-n", "umount", target], capture_output=True)
+
+
+@pytest.fixture
+def seen_with(monkeypatch) -> Callable[..., None]:
+    """Make an entry's lstat, stat and fstat report other values, however the entry is reached.
+
+    ``seen_with(path, st_uid=1234)`` changes what every ``os.lstat``,
+    ``os.stat`` and ``os.fstat`` of the entry at ``path`` returns: by its
+    path, by its name in a folder descriptor, as the one-time walk reads
+    entries on macOS and Linux, or through a descriptor open on it, as
+    `OwnEntryCheck.read_file` compares what its open reached with what its
+    lstat showed. The entry is told by its device and inode, read now. A value that
+    is a callable gets the real value and returns the new one. Only
+    ``st_uid``, ``st_gid`` and ``st_dev`` can change, the fields an owner, a
+    group or a mount shows in. ``seen_with(path)`` with no values shows the
+    entry as it is again.
+
+    The values go with the entry's last name. Linux filesystems such as ext4
+    give a freed inode to the next new file, such as an owner probe the
+    check makes, which would otherwise show the values of an entry a test
+    removed. So ``os.unlink``, ``os.remove`` and ``os.rmdir`` of that name,
+    and ``os.replace`` or ``os.rename`` over it, forget them, however the
+    test or the code under test reaches the name (``Path.unlink`` and
+    ``shutil.rmtree`` call these too). An entry with another name keeps
+    them.
+    """
+    import stat
+
+    fields_by_entry: dict[tuple[int, int], dict[str, object]] = {}
+    real_lstat, real_stat, real_fstat = os.lstat, os.stat, os.fstat
+    real_unlink, real_rmdir, real_replace, real_rename = os.unlink, os.rmdir, os.replace, os.rename
+    indexes = {"st_uid": stat.ST_UID, "st_gid": stat.ST_GID, "st_dev": stat.ST_DEV}
+    # The fields past the first ten, such as st_mtime_ns, which only a name reads.
+    extra = ("st_atime", "st_mtime", "st_ctime", "st_atime_ns", "st_mtime_ns", "st_ctime_ns")
+
+    def changed(st: os.stat_result) -> os.stat_result:
+        fields = fields_by_entry.get((st.st_dev, st.st_ino))
+        if not fields:
+            return st
+        values = list(st[:10])
+        for name, value in fields.items():
+            index = indexes[name]
+            values[index] = value(values[index]) if callable(value) else value
+        return os.stat_result(values, {name: getattr(st, name) for name in extra})
+
+    monkeypatch.setattr(os, "lstat", lambda *args, **kwargs: changed(real_lstat(*args, **kwargs)))
+    monkeypatch.setattr(os, "stat", lambda *args, **kwargs: changed(real_stat(*args, **kwargs)))
+    monkeypatch.setattr(os, "fstat", lambda fd: changed(real_fstat(fd)))
+
+    def last_name_of(path, dir_fd: int | None) -> tuple[int, int] | None:
+        """The faked entry whose last name ``path`` is, or None."""
+        try:
+            st = real_lstat(path, dir_fd=dir_fd)
+        except OSError:
+            return None
+        key = (st.st_dev, st.st_ino)
+        last = stat.S_ISDIR(st.st_mode) or st.st_nlink <= 1
+        return key if last and key in fields_by_entry else None
+
+    def removing(remove: Callable[..., None]) -> Callable[..., None]:
+        def remove_and_forget(path, *, dir_fd: int | None = None) -> None:
+            key = last_name_of(path, dir_fd)
+            remove(path, dir_fd=dir_fd)
+            if key is not None:
+                fields_by_entry.pop(key, None)
+
+        return remove_and_forget
+
+    def renaming(rename: Callable[..., None]) -> Callable[..., None]:
+        def rename_and_forget(src, dst, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None) -> None:
+            key = last_name_of(dst, dst_dir_fd)
+            moved = last_name_of(src, src_dir_fd)
+            rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            if key is not None and key != moved:
+                fields_by_entry.pop(key, None)
+
+        return rename_and_forget
+
+    unlink = removing(real_unlink)
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(os, "remove", unlink)
+    monkeypatch.setattr(os, "rmdir", removing(real_rmdir))
+    monkeypatch.setattr(os, "replace", renaming(real_replace))
+    monkeypatch.setattr(os, "rename", renaming(real_rename))
+
+    def seen(path, **fields: object) -> None:
+        st = real_lstat(path)
+        fields_by_entry[(st.st_dev, st.st_ino)] = fields
+
+    return seen

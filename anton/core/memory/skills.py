@@ -53,6 +53,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from anton.core.tools.skill_format import AgentSkill, dump_skill, parse_skill_dir, normalize_name, DESC_MAX
+from anton.utils.private_dir import holds_left_unread, left_unread
 
 logger = logging.getLogger(__name__)
 
@@ -400,9 +401,12 @@ class SkillStore:
 
         Built-ins and `extra_roots` are deliberately not searched: this exists
         for callers that copy a skill's files to edit them, and those roots are
-        read-only.
+        read-only. A folder that holds an entry the check of ``~/.anton``
+        passed over (`holds_left_unread`) is None too, as `load` skips it, so
+        no caller copies what it holds.
         """
-        return self._find_dir(label)
+        d = self._find_dir(label)
+        return None if d is None or holds_left_unread(d) else d
 
     def load(self, label: str) -> Skill | None:
         """Read a single skill by label. Returns None if absent or unreadable.
@@ -410,11 +414,13 @@ class SkillStore:
         User skills (under `root`) shadow built-in skills with the same label;
         the shadow is logged so a silent swap of a built-in contract is at
         least visible. A user dir that exists but cannot be parsed falls back
-        to the built-in rather than dead-ending the label.
+        to the built-in rather than dead-ending the label, and so does one
+        that holds an entry the check of ``~/.anton`` passed over
+        (`holds_left_unread`), which is not read.
         """
-        if self.root.is_dir():
+        if self._root_listed():
             d = self._find_dir(label)
-            if d is not None:
+            if d is not None and not holds_left_unread(d):
                 try:
                     migrated = check_migrate(d, self.root)
                 except OSError:
@@ -454,8 +460,15 @@ class SkillStore:
         return None
 
     def _load_stats(self, label: str) -> SkillStats:
-        path = self._skill_dir(label) / "stats.json"
-        if not path.is_file():
+        """The usage counters in the user's folder for `label`, or empty ones.
+
+        A built-in's counters live in the user's folder of the same label
+        too. A folder that holds an entry the check of ``~/.anton`` passed
+        over (`holds_left_unread`) lends none, as `load` skips it.
+        """
+        folder = self._skill_dir(label)
+        path = folder / "stats.json"
+        if holds_left_unread(folder) or not path.is_file():
             return SkillStats()
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -537,12 +550,13 @@ class SkillStore:
         `root`, which on a host can link another person's skill, would
         replace anton's built-in. Here an untrusted folder is passed over and
         the next one in `load`'s order is read: the host roots, then the
-        built-ins.
+        built-ins. So is a folder in `root` that holds an entry the check of
+        ``~/.anton`` passed over (`holds_left_unread`), as `load` skips it.
         """
         candidates: list[Path] = []
-        if self.root.is_dir():
+        if self._root_listed():
             own = self._find_dir(label)
-            if own is not None:
+            if own is not None and not holds_left_unread(own):
                 candidates.append(own)
         norm = label.replace("_", "-")
         candidates += [base / norm for base in self._readonly_roots()]
@@ -636,12 +650,16 @@ class SkillStore:
 
         Shared walk for list_all()/list_summaries(); load() resolves single
         labels itself so it can fall back when a user dir is unreadable.
+        A user skill dir that holds an entry the check of ``~/.anton``
+        passed over (`holds_left_unread`), such as root's ``SKILL.md`` or
+        script that its group or others can write, is skipped whole, so
+        none of its files is read or migrated; `load` skips it the same way.
         """
         dirs: list[Path] = []
         seen: set[str] = set()
-        if self.root.is_dir():
+        if self._root_listed():
             for child in sorted(self.root.iterdir()):
-                if not child.is_dir():
+                if not child.is_dir() or holds_left_unread(child):
                     continue
                 try:
                     child = check_migrate(child, self.root)
@@ -653,6 +671,16 @@ class SkillStore:
                 seen.add(child.name)
         dirs.extend(d for d in self._readonly_dirs() if d.name not in seen)
         return dirs
+
+    def _root_listed(self) -> bool:
+        """Whether `root` is a folder the store reads.
+
+        A ``~/.anton/skills`` the check of ``~/.anton`` passed over
+        (`left_unread`), such as root's folder that the user can't read, as
+        running anton with sudo can leave it, or a link of root's or an
+        administrator's that leads nowhere anton takes, holds no skill here.
+        """
+        return self.root.is_dir() and not left_unread(self.root)
 
     # ── writing ─────────────────────────────────────────────────────
 
@@ -707,9 +735,14 @@ class SkillStore:
     # ── stats updates ───────────────────────────────────────────────
 
     def increment_recommended(self, label: str, *, stage: int = 1) -> None:
-        """Bump the per-stage `recommended` counter. Best-effort, no-ops on error."""
+        """Bump the per-stage `recommended` counter. Best-effort, no-ops on error.
+
+        A folder that holds an entry the check of ``~/.anton`` passed over
+        (`holds_left_unread`) is left as it is: its counters are neither read
+        nor written.
+        """
         d = self._find_dir(label)
-        if d is None:
+        if d is None or holds_left_unread(d):
             return
         stats = self._load_stats(d.name)
         stats.total_recalls += 1

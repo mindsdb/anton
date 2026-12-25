@@ -161,6 +161,27 @@ jobs:
       - name: Run the Windows tests
         run: uv run --locked --group dev pytest tests/windows/ -v -rs
 
+      - name: Collect the folder checks on Windows
+        run: >-
+          uv run --locked --python 3.12 --group dev pytest --collect-only -q
+          tests/test_workspace_private.py tests/test_anton_home_private.py tests/test_account_directory.py
+          tests/test_start_gate.py tests/test_backend_launcher_env.py tests/test_artifact_verify_backend.py
+          tests/test_artifacts.py tests/test_hippocampus.py tests/test_host_writes_refuse_links.py
+          tests/test_local_venv_provisioning.py tests/test_publish_identity_reconcile.py tests/test_report_tools.py
+          tests/test_sandbox_spawn_sites_static.py tests/test_scratchpad.py tests/test_updater.py
+          tests/windows/test_sandbox_off_capture.py
+
+      - name: Check project folder permissions on Windows
+        run: |
+          uv run --locked --python 3.11 --group dev pytest tests/test_workspace_private.py -v -rs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --locked --python 3.12 --group dev pytest -v -rs tests/test_workspace_private.py tests/test_backend_launcher_env.py::test_windows_imports_use_the_profile_despite_configured_temp tests/test_backend_launcher_env.py::test_windows_imports_follow_a_junctioned_home
+
+      # The runner's account is an administrator, so the step above never
+      # shows what anton's owner-only list is when a standard account sets it.
+      - name: Check the access list a standard account's .anton gets on Windows
+        run: ./.github/scripts/check_windows_standard_user_list.ps1
+
   # Each caller's terminal check. pr-tests.yml selects the staging run's
   # "unit-tests / run-tests" by name. Fail even if a dependency was skipped.
   run-tests:

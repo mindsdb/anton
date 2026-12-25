@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+from anton.utils.private_dir import left_unread, write_text_with_umask_mode
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -55,20 +57,31 @@ class ExplainabilityRecord:
 
 
 class ExplainabilityStore:
+    """Each turn's explanation, under the workspace's ``.anton/explainability``.
+
+    From the home folder that is ``~/.anton/explainability``, which the check
+    of ``~/.anton`` may have passed over (`left_unread`), such as root's
+    folder that the user can't read or a link of root's that leads nowhere
+    anton takes: nothing is saved there, and nothing is read from it.
+    """
+
     def __init__(self, workspace_path: Path) -> None:
         self._dir = workspace_path / ".anton" / "explainability"
 
     def save(self, record: ExplainabilityRecord) -> None:
+        if left_unread(self._dir):
+            return
         self._dir.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(record.to_dict(), ensure_ascii=False, indent=2) + "\n"
         latest = self._dir / "latest.json"
-        latest.write_text(payload, encoding="utf-8")
         turn_file = self._dir / f"turn-{record.turn:04d}.json"
-        turn_file.write_text(payload, encoding="utf-8")
+        for destination in (latest, turn_file):
+            if not left_unread(destination):
+                write_text_with_umask_mode(destination, payload)
 
     def load_latest(self) -> ExplainabilityRecord | None:
         latest = self._dir / "latest.json"
-        if not latest.is_file():
+        if left_unread(latest) or not latest.is_file():
             return None
         try:
             payload = json.loads(latest.read_text(encoding="utf-8"))

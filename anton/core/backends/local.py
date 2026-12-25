@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import errno
 import json
@@ -12,6 +13,7 @@ import hashlib
 import re
 import secrets
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -96,6 +98,7 @@ from anton.utils.nofollow import (
     unlink_matching_nofollow,
     write_text_nofollow,
 )
+from anton.utils.private_dir import holds_left_unread, private_home_requested
 
 logger = logging.getLogger(__name__)
 
@@ -503,11 +506,64 @@ def _inherited_requirements(requirements: list[str]) -> list[str]:
 # turns). Keeping it in one place is the point: if these two disagreed, the guard
 # would silently stop firing again.
 
+#: The folders that stand in for scratchpad venvs folders in this process, by the real one (`default_venvs_base`).
+_STAND_IN_VENVS: dict[Path, Path] = {}
+_STAND_IN_VENVS_GUARD = threading.Lock()
+
+
 def default_venvs_base(workspace_path: Path | None) -> Path:
-    """Where a workspace's scratchpad venvs live."""
+    """Where a workspace's scratchpad venvs live, with the saved sessions beside them (`snapshot_dir`).
+
+    When the check of ``~/.anton`` passed over the venvs folder or the
+    saved sessions' folder as root's, or an entry in one
+    (`anton.utils.private_dir.holds_left_unread`), such as root's link from a
+    venv that ``sudo anton`` made to an interpreter another account can
+    write, this process keeps its venvs and saved sessions in a private
+    temporary folder of its own instead, which it removes at exit: nothing
+    of root's there is run or loaded, and the user can't remove root's
+    entries for the scratchpad to make them again. Every caller in the
+    process gets the same folder, so the runtime and the single-scratchpad
+    guard still agree.
+    """
     if workspace_path is not None:
-        return workspace_path / ".anton" / "scratchpad-venvs"
-    return Path("~/.anton/scratchpad-venvs").expanduser()
+        return _venvs_base_in_use(workspace_path / ".anton" / "scratchpad-venvs")
+    return _venvs_base_in_use(Path("~/.anton/scratchpad-venvs").expanduser())
+
+
+def _scratchpad_entry(path: Path, *, directory: bool = True) -> bool:
+    """A missing name is available. Existing names must lead directly to local state."""
+    try:
+        entry = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    # Windows name-surrogate tags redirect lookups. Cloud placeholders do not.
+    if getattr(entry, "st_reparse_tag", 0) & 0x20000000 or (os.name != "nt" and entry.st_uid != os.getuid()):
+        return False
+    if directory:
+        return stat.S_ISDIR(entry.st_mode)
+    return stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1
+
+
+def _venvs_base_in_use(base: Path) -> Path:
+    """``base``, or the folder that stands in for it in this process when the check of ``~/.anton`` passed over an entry there (`default_venvs_base`).
+
+    The stand-in is a private temporary folder, made once and removed at
+    exit. `LocalScratchpadRuntime` takes a venvs folder it is given the same
+    way.
+    """
+    roots = (base, base.parent / "scratchpad-sessions")
+    private = private_home_requested()
+    if all(not holds_left_unread(root) and (not private or _scratchpad_entry(root)) for root in roots):
+        return base
+    with _STAND_IN_VENVS_GUARD:
+        stand_in = _STAND_IN_VENVS.get(base)
+        if stand_in is None:
+            folder = Path(tempfile.mkdtemp(prefix="anton-scratchpad-"))
+            atexit.register(shutil.rmtree, folder, ignore_errors=True)
+            stand_in = _STAND_IN_VENVS[base] = folder / base.name
+        return stand_in
 
 
 def _safe_segment(value: str, fallback: str) -> str:
@@ -544,7 +600,13 @@ def snapshot_dir(venvs_base: Path, session_id: str | None) -> Path | None:
         return None
     if _safe_segment(session_id, "") != session_id:
         return None
-    return venvs_base.parent / "scratchpad-sessions" / session_id
+    sessions = venvs_base.parent / "scratchpad-sessions"
+    conversation = sessions / session_id
+    if private_home_requested() and not all(
+        _scratchpad_entry(folder) for folder in (venvs_base, sessions, conversation)
+    ):
+        return None
+    return conversation
 
 
 def _pad_filename(pad_name: str) -> str:
@@ -568,6 +630,8 @@ def snapshot_file(venvs_base: Path, session_id: str | None, pad_name: str) -> Pa
     if base is None:
         return None
     path = base / _pad_filename(pad_name)
+    if private_home_requested() and not _scratchpad_entry(path, directory=False):
+        return None
     # Belt for the sanitiser: never hand back a path outside the snapshot root.
     try:
         path.resolve().relative_to(base.resolve())
@@ -730,7 +794,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._last_resume_refused: bool = False
         self._last_verify_error: str | None = None
         self._venvs_base = (
-            _venvs_base if _venvs_base is not None else default_venvs_base(workspace_path)
+            _venvs_base_in_use(_venvs_base) if _venvs_base is not None else default_venvs_base(workspace_path)
         )
 
     def set_scratchpad_ds_env(self, ds_env: dict[str, str] | None) -> None:
@@ -833,6 +897,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         another folder.
         """
         venv_path = self._venvs_base / self.name
+        if private_home_requested() and (
+            not _scratchpad_entry(self._venvs_base) or not _scratchpad_entry(venv_path)
+        ):
+            raise ValueError(f"Scratchpad venv {venv_path} is redirected or outside {self._venvs_base}.")
         base = os.path.realpath(self._venvs_base)
         resolved = os.path.realpath(venv_path)
         if not resolved.startswith(base.rstrip(os.sep) + os.sep):
@@ -915,12 +983,12 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if path is None or not create:
             return path
         try:
-            if not self._confined_host_writes():
-                path.parent.mkdir(parents=True, exist_ok=True)
-            else:
+            if self._confined_host_writes() or private_home_requested():
                 root = self._snapshot_write_root()
                 root.mkdir(parents=True, exist_ok=True)
                 make_dirs_nofollow(root, path.parent)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError):
             return None
         return path
@@ -950,20 +1018,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         root without following a link, so a conversation folder linked to
         another person's never loses their saved state.
         """
-        path = self._session_snapshot_path()
-        if path is None:
-            return
-        if self._confined_host_writes():
-            # The writer suffixes its temp file with a pid, so match any of them.
+        if self._confined_host_writes() or private_home_requested():
+            # Reset operates on names in a trusted directory. Even a directory
+            # at the primary name must not prevent cleanup of partial saves.
+            directory = snapshot_dir(self._venvs_base, self._session_id)
+            if directory is None:
+                return
+            name = _pad_filename(self.name)
             try:
                 unlink_matching_nofollow(
-                    self._snapshot_write_root(), path.parent, patterns=(path.name, f"{path.name}.*.tmp")
+                    self._snapshot_write_root(), directory, patterns=(name, f"{name}.*.tmp")
                 )
             except (OSError, ValueError):
                 pass
             return
+        path = self._session_snapshot_path()
+        if path is None:
+            return
         candidates = [path]
-        # The writer suffixes its temp file with a pid, so match any of them.
+        # The writer names its temp file `<snapshot>.<random hex>.tmp`, so match any of them.
         try:
             candidates += sorted(path.parent.glob(f"{path.name}.*.tmp"))
         except OSError:

@@ -71,7 +71,10 @@ characters. The raw MAC stays on the device. The installation ID stays
 stable while the adapter address stays the same.
 
 If Python returns a generated node ID, Anton saves a random 16-character
-ID to ``~/.anton/.installation_id`` and reuses it across restarts.
+ID to ``~/.anton/.installation_id`` and reuses it across restarts. While
+the start refuses ``~/.anton``, or passes over root's ID there, such as
+one its group or others can write, the run keeps an ID of its own and
+saves none.
 """
 
 from __future__ import annotations
@@ -402,13 +405,41 @@ def get_installation_id() -> str:
             # Persist a UUID to disk so it's stable across restarts.
             from pathlib import Path
 
+            from anton.utils.private_dir import (
+                PrivateFolderRefused,
+                anton_dir_refused,
+                host_anton_home,
+                left_unread,
+                write_text_with_umask_mode,
+            )
+
             path = Path("~/.anton/.installation_id").expanduser()
-            if path.is_file():
+            if anton_dir_refused(path.parent) or left_unread(path):
+                # The start refused ~/.anton, or passed over root's id there,
+                # such as one its group or others can write: an id there may
+                # be another account's, and nothing is written there. This
+                # run keeps its own.
+                _cached_aid = uuid.uuid4().hex[:16]
+            elif path.is_file():
                 _cached_aid = path.read_text(encoding="utf-8").strip()[:16]
             else:
                 _cached_aid = uuid.uuid4().hex[:16]
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(_cached_aid + "\n", encoding="utf-8")
+                # The id is a random tag, not a secret, so a ~/.anton that
+                # can't be made private for any other reason, such as a
+                # read-only filesystem, must not stop it being saved, as the
+                # updater's skip marker is. A refused one keeps it for the run.
+                # It goes to a temp file whose name is new for each write, so
+                # a link at the id's name is replaced, not followed.
+                try:
+                    host_anton_home()
+                    saves = True
+                except PrivateFolderRefused:
+                    saves = False
+                except OSError:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    saves = True
+                if saves:
+                    write_text_with_umask_mode(path, _cached_aid + "\n")
         else:
             _cached_aid = hashlib.sha256(str(node).encode()).hexdigest()[:16]
     except Exception:
@@ -632,9 +663,23 @@ def send_event(settings: "AntonSettings", action: str, **extra: str) -> None:
 
     CI detection (ANTON_IS_CI or a known provider) skips the send so
     automated runs stay out of usage measurements.
+
+    Nothing is sent while a ``.env`` of the settings went unread this run,
+    as when the start refused ``~/.anton``, or once the start's check
+    refused a ``.env`` it covers, such as ``~/.anton/.env`` or
+    ``~/.cowork/.env``, or a later check of one, for a settings read, the
+    workspace's read or a save, left it out because it refused it or
+    couldn't finish (`anton.config.settings.settings_may_be_unread`): an
+    opt-out saved there would go unseen, and ``settings`` may come from
+    that read. Every sender goes through here, including the ones that
+    build a fresh ``AntonSettings()``.
     """
     try:
         if not settings.analytics_enabled:
+            return
+        from anton.config.settings import settings_may_be_unread
+
+        if settings_may_be_unread():
             return
         # Drop CI/automation traffic entirely — no value in product analytics
         # from CI runs, and dropping avoids a per-query exclusion filter.

@@ -138,7 +138,7 @@ For the full architecture of Anton, and the developer guide, see **[anton/README
 
 ## Workspace layout
 
-Anton keeps its state for a project in an `.anton/` folder where you run it: settings and local secrets, session history, and the rules and lessons it has learned. Add your own project context in `.anton/anton.md`. See [workspace files](docs/docs/reference/workspace-files.md) for every file.
+Anton keeps its state for a project in an `.anton/` folder where you run it: settings and local secrets, session history, and the rules and lessons it has learned. Add your own project context in `.anton/anton.md`. See [workspace files](docs/docs/reference/workspace-files.md) for every file, and for how Anton keeps other accounts out of these folders.
 
 To use another folder:
 

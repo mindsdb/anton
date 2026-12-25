@@ -6,8 +6,8 @@ another person's file. Writes inside a venv anton builds, and the agent-pads
 record, refuse a symlink and write no file with another hard link on Linux
 and macOS; Windows follows links. Workspace-level folders (a linked `.anton`
 or conversation folder) and the reads of the workspace's `.env`, `anton.md`
-and agent-pads record are refused only under a sandbox policy; without one,
-the desktop, the CLI and the cloud pod follow them as they always have.
+and agent-pads record retain the host's sandbox policy. Private hosts also
+refuse redirected scratchpad state when the sandbox is off.
 """
 
 from __future__ import annotations
@@ -171,6 +171,21 @@ def test_the_agent_pads_record_never_writes_through_a_link(project, victim, kind
     assert not list(record.glob(".anton-*.tmp"))
 
 
+def test_on_windows_the_agent_pads_record_never_writes_through_a_link_at_a_temp_name(project, victim, monkeypatch):
+    """Windows has no pinned parent, and the write went to ``_agent_pads.json.tmp`` through whatever held that name,
+    then moved that name over the record."""
+    monkeypatch.setattr(nofollow, "_IS_WINDOWS", True)
+    manager = _manager(project)
+    record = project / ".anton" / "scratchpad-sessions" / "conv-1"
+    record.mkdir(parents=True)
+    (record / "_agent_pads.json.tmp").symlink_to(victim / "private.txt")
+    manager.record_agent_pad("main")
+    assert _unchanged(victim)
+    assert not (record / "_agent_pads.json").is_symlink()
+    assert json.loads((record / "_agent_pads.json").read_text()) == ["main"]
+    assert sorted(p.name for p in record.iterdir()) == ["_agent_pads.json", "_agent_pads.json.tmp"]
+
+
 def test_a_refused_link_is_named_with_its_full_path(project, victim):
     (project / ".anton").symlink_to(victim, target_is_directory=True)
     with pytest.raises(OSError) as folder_refusal:
@@ -248,9 +263,13 @@ def test_under_the_sandbox_the_agent_pads_record_still_reads_its_own(project, po
     assert manager.agent_pads() == {"main", "other"}
 
 
-def test_without_the_sandbox_the_agent_pads_record_follows_a_linked_folder(project, victim):
+@pytest.mark.parametrize("private", [False, True])
+def test_without_the_sandbox_only_non_private_hosts_read_a_linked_folder(project, victim, private):
+    from anton.utils.private_dir import set_private_home
+
+    set_private_home(enabled=private)
     _alice_pads(victim, project / ".anton" / "scratchpad-sessions", "linked folder")
-    assert _manager(project).agent_pads() == {"alice-pad"}
+    assert _manager(project).agent_pads() == (set() if private else {"alice-pad"})
 
 
 def test_without_the_sandbox_a_linked_anton_folder_still_builds_and_deletes_venvs(
@@ -396,8 +415,12 @@ def test_under_the_sandbox_a_reset_still_deletes_its_own_snapshot(project, polic
     assert sorted(p.name for p in own.parent.iterdir()) == ["_agent_pads.json"]
 
 
-def test_under_the_sandbox_a_folder_at_the_snapshot_name_still_lets_a_reset_delete_the_rest(project, policy):
-    pad = _pad(project, policy, session_id="conv-1")
+@pytest.mark.parametrize("private", [False, True])
+def test_reset_removes_partial_saves_even_with_a_folder_at_the_snapshot_name(project, policy, private):
+    from anton.utils.private_dir import set_private_home
+
+    set_private_home(enabled=private)
+    pad = _pad(project, None if private else policy, session_id="conv-1")
     own = pad._session_snapshot_path(create=True)
     own.mkdir()
     (own.parent / f"{own.name}.42.tmp").write_bytes(b"partial")
@@ -405,13 +428,25 @@ def test_under_the_sandbox_a_folder_at_the_snapshot_name_still_lets_a_reset_dele
     assert sorted(p.name for p in own.parent.iterdir()) == [own.name]
 
 
-def test_without_the_sandbox_a_linked_conversation_folder_is_followed_as_before(project, victim):
-    saved, _ = _alice_snapshot(victim)
+@pytest.mark.parametrize("private", [False, True])
+def test_only_non_private_unsandboxed_hosts_reset_through_a_linked_conversation_folder(project, victim, private):
+    from anton.utils.private_dir import set_private_home
+
+    set_private_home(enabled=private)
+    saved, before = _alice_snapshot(victim)
     sessions = project / ".anton" / "scratchpad-sessions"
     sessions.mkdir(parents=True)
     (sessions / "conv-1").symlink_to(victim, target_is_directory=True)
-    _pad(project, session_id="conv-1")._discard_session_snapshot()
-    assert not saved.exists()
+    pad = _pad(project, session_id="conv-1")
+    partial = victim / f"{saved.name}.123.tmp"
+    pad._discard_session_snapshot()
+    if private:
+        assert saved.read_bytes() == before
+        assert partial.read_bytes() == b"alice's partial save"
+        assert pad._session_snapshot_path(create=True) is None
+    else:
+        assert not saved.exists() and not partial.exists()
+        assert pad._session_snapshot_path(create=True).parent.samefile(victim)
 
 
 # ── The Windows branches, driven on this host ───────────────────────────────

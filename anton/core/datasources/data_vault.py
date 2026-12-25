@@ -1,13 +1,26 @@
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
 import re
+import stat
 import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+from anton.utils.private_dir import (
+    PrivateFolderRefused,
+    anton_dir_refused,
+    host_anton_home,
+    keeps_profile_list,
+    left_unread,
+    require_private_dir,
+    root_leftover_refused,
+    write_private_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -222,17 +235,60 @@ class DataVault(Protocol):
 
 
 class LocalDataVault:
-    """File-based credential store in ~/.anton/data_vault/."""
+    """File-based credential store in ~/.anton/data_vault/.
+
+    A record the check of ``~/.anton`` passed over (`left_unread`), such as
+    root's record that its group or others can write, or root's link to a
+    file the user can't read, as running anton with sudo can leave them,
+    reads as missing: it lends no field, isn't listed, and isn't deleted. A
+    save over it refuses, naming root or an administrator
+    (`root_leftover_refused`), since the save would drop what it holds.
+    """
 
     def __init__(self, vault_dir: Path | None = None) -> None:
+        # The default folder sits in ~/.anton, which holds keys and memory too,
+        # so ~/.anton is made as the host asked (`host_anton_home`) before the
+        # vault is.
+        self._in_anton_home = vault_dir is None
         self._dir = vault_dir or Path("~/.anton/data_vault").expanduser()
 
     def _path_for(self, engine: str, name: str) -> Path:
         return self._dir / f"{_sanitize(engine)}-{_sanitize(name)}"
 
+    def _lends_nothing(self) -> bool:
+        """Whether the default folder sits in a ~/.anton the CLI refused, or the check of ~/.anton passed it over.
+
+        A folder in a refused ~/.anton may be another account's, so it lends
+        no record and loses none; a save there refuses (`host_anton_home`).
+        One the check passed over (`left_unread`), such as root's folder that
+        the user can't read, as running anton with sudo can leave it, or a
+        link of root's or an administrator's that leads nowhere anton takes,
+        lends nothing either. A save there refuses with recovery advice
+        (`root_leftover_refused`) before following any link.
+        """
+        return self._in_anton_home and (anton_dir_refused(self._dir.parent) or left_unread(self._dir))
+
     def _ensure_dir(self) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        self._dir.chmod(0o700)
+        if self._in_anton_home:
+            host_anton_home()
+            if left_unread(self._dir):
+                # Passed over, such as root's link that leads nowhere anton
+                # takes: nothing may be written through it.
+                raise root_leftover_refused(path=self._dir)
+        if self._dir.is_symlink() and os.name != "nt":
+            # A user-selected vault link keeps its target's mode. Each record
+            # is private from creation, even when the target allows listing.
+            target = self._dir.stat()
+            if stat.S_ISDIR(target.st_mode) and target.st_uid == os.getuid():
+                if target.st_mode & 0o022:
+                    raise PrivateFolderRefused(
+                        errno.EACCES, "Choose a linked vault that only you can write to", str(self._dir)
+                    )
+                return
+        # Only the legacy home itself may carry its Windows ACL to an
+        # external location. Never modify an outside vault via a junction.
+        follow = self._in_anton_home and (os.name != "nt" or keeps_profile_list(path=self._dir))
+        require_private_dir(path=self._dir, follow_link=follow)
 
     def save(
         self,
@@ -253,6 +309,8 @@ class LocalDataVault:
         """
         self._ensure_dir()
         path = self._path_for(engine, name)
+        if left_unread(path):
+            raise root_leftover_refused(path=path)
         now = datetime.now(timezone.utc).isoformat()
         # Preserve created_at across updates so the timestamp keeps
         # its original meaning. New records get now() for both.
@@ -269,16 +327,13 @@ class LocalDataVault:
             # Stable order so the on-disk JSON diffs cleanly across
             # updates that don't change the secret-set membership.
             data["secure_keys"] = sorted(set(secure_keys))
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.chmod(0o600)
-        tmp.replace(path)
+        write_private_text(path, json.dumps(data, indent=2))
         return path
 
     def load(self, engine: str, name: str) -> dict[str, str] | None:
         """Return the fields dict for a connection, or None if not found."""
         path = self._path_for(engine, name)
-        if not path.is_file():
+        if self._lends_nothing() or left_unread(path) or not path.is_file():
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -288,7 +343,7 @@ class LocalDataVault:
 
     def _read_raw(self, path: Path) -> dict[str, Any] | None:
         """Internal helper — load the full JSON record (or None on miss/error)."""
-        if not path.is_file():
+        if self._lends_nothing() or left_unread(path) or not path.is_file():
             return None
         try:
             return json.loads(path.read_text(encoding="utf-8"))
@@ -316,18 +371,18 @@ class LocalDataVault:
     def delete(self, engine: str, name: str) -> bool:
         """Remove a connection file. Returns True if it existed."""
         path = self._path_for(engine, name)
-        if path.is_file():
+        if not self._lends_nothing() and not left_unread(path) and path.is_file():
             path.unlink()
             return True
         return False
 
     def list_connections(self) -> list[dict[str, str]]:
         """Return [{engine, name, created_at}] for all stored connections."""
-        if not self._dir.is_dir():
+        if self._lends_nothing() or not self._dir.is_dir():
             return []
         results: list[dict[str, str]] = []
         for path in sorted(self._dir.iterdir()):
-            if not path.is_file():
+            if left_unread(path) or not path.is_file():
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))

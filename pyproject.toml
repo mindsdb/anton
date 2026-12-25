@@ -113,7 +113,7 @@ Repository = "https://github.com/mindsdb/anton"
 Issues = "https://github.com/mindsdb/anton/issues"
 
 [project.scripts]
-anton = "anton.cli:app"
+anton = "anton.entry:main"
 
 [tool.hatch.version]
 source = "vcs"

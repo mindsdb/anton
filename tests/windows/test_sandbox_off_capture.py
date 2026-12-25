@@ -265,8 +265,22 @@ class _VerifierPool:
         return self._python
 
 
+@pytest.fixture
+def backend_import_path(tmp_path, monkeypatch):
+    if sys.platform == "win32":
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        # These tests check the spawn's arguments, not the folder's access list.
+        # The native ACL tests in test_workspace_private.py run icacls on a real runner.
+        monkeypatch.setattr("anton.utils.private_dir._apply_owner_only_acl", lambda *, path, user_sid, st: None)
+        return str(tmp_path / ".anton" / "anton_state_pp")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    # Linux's runtime folder would come before the temp folder.
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    return str(tmp_path.resolve() / f"anton_state_pp-{os.getuid()}")
+
+
 @pytest.mark.parametrize("cli", [False, True], ids=["cowork", "cli"])
-async def test_the_verifier_checks_get_the_agent_code_environment(tmp_path, monkeypatch, parent_env, cli):
+async def test_the_verifier_checks_get_the_agent_code_environment(tmp_path, monkeypatch, parent_env, cli, backend_import_path):
     artifact = tmp_path / "artifact"
     artifact.mkdir()
     (artifact / "backend.py").write_text("app = None\n", encoding="utf-8")
@@ -282,7 +296,6 @@ async def test_the_verifier_checks_get_the_agent_code_environment(tmp_path, monk
         scratchpad_pool=_VerifierPool("/venv/bin/python", cli=cli), slug="x", artifact_path=artifact
     )
 
-    pythonpath = str(Path(tempfile.gettempdir()) / "anton_state_pp")
     assert calls == [
         (
             ("/venv/bin/python", "-I", "-B", "-X", "utf8", "-c", verifiers._SYNTAX_CHECK_SCRIPT),
@@ -301,7 +314,7 @@ async def test_the_verifier_checks_get_the_agent_code_environment(tmp_path, monk
                 "stderr": asyncio.subprocess.PIPE,
                 "env": {
                     **(_environ() if cli else _ALLOWLISTED),
-                    "PYTHONPATH": pythonpath,
+                    "PYTHONPATH": backend_import_path,
                     "PYTHONDONTWRITEBYTECODE": "1",
                 },
             },
@@ -310,7 +323,7 @@ async def test_the_verifier_checks_get_the_agent_code_environment(tmp_path, monk
 
 
 @pytest.mark.parametrize("cli", [False, True], ids=["cowork", "cli"])
-async def test_the_backend_launch_gets_the_agent_code_environment(tmp_path, monkeypatch, parent_env, cli):
+async def test_the_backend_launch_gets_the_agent_code_environment(tmp_path, monkeypatch, parent_env, cli, backend_import_path):
     folder = tmp_path / "artifacts" / "app"
     folder.mkdir(parents=True)
     (folder / "backend.py").write_text("print('hi')\n", encoding="utf-8")
@@ -340,7 +353,7 @@ async def test_the_backend_launch_gets_the_agent_code_environment(tmp_path, monk
     env.update(
         FROM_DOTENV="1",
         DS_PG_MAIN__PASSWORD="artifact-ds",
-        PYTHONPATH=str(Path(tempfile.gettempdir()) / "anton_state_pp"),
+        PYTHONPATH=backend_import_path,
         PYTHONDONTWRITEBYTECODE="1",
     )
     assert set(kwargs) == {"cwd", "stdout", "stderr", "stdin", "preexec_fn", "env"}

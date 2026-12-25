@@ -18,6 +18,8 @@ from pathlib import Path
 
 from typing import TYPE_CHECKING
 
+from anton.utils.private_dir import left_unread
+
 if TYPE_CHECKING:
     from anton.core.memory.episodes import EpisodicMemory
 
@@ -314,7 +316,13 @@ def repair_replayed_tool_ids(history: list[dict]) -> tuple[list[dict], int]:
 
 
 class HistoryStore:
-    """Persist and retrieve full chat history for session resume."""
+    """Persist and retrieve full chat history for session resume.
+
+    A history file the check of ``~/.anton`` passed over (`left_unread`),
+    such as root's file that its group or others can write, as running
+    anton with sudo can leave it, reads as missing and isn't listed, and a
+    save leaves it as it is, since replacing it would drop what it holds.
+    """
 
     def __init__(self, episodes_dir: Path) -> None:
         self._dir = episodes_dir
@@ -333,8 +341,10 @@ class HistoryStore:
         Fire-and-forget: silently ignores errors to avoid disrupting chat.
         """
         try:
-            self._dir.mkdir(parents=True, exist_ok=True)
             target = self._path(session_id)
+            if left_unread(target):
+                return
+            self._dir.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(
                 dir=str(self._dir), suffix=".tmp", prefix=".hist_"
             )
@@ -354,7 +364,7 @@ class HistoryStore:
     def load(self, session_id: str) -> list[dict] | None:
         """Load history for *session_id*.  Returns ``None`` on missing/corrupt."""
         path = self._path(session_id)
-        if not path.is_file():
+        if left_unread(path) or not path.is_file():
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -444,7 +454,7 @@ class HistoryStore:
         first message cut for the /resume picker. Sessions without a user
         turn and unreadable files are skipped.
         """
-        if not self._dir.is_dir():
+        if left_unread(self._dir) or not self._dir.is_dir():
             return []
 
         files = sorted(
@@ -474,9 +484,9 @@ class HistoryStore:
 
     def count_sessions(self) -> int:
         """Number of stored history files, without reading them."""
-        if not self._dir.is_dir():
+        if left_unread(self._dir) or not self._dir.is_dir():
             return 0
-        return sum(1 for _ in self._dir.glob(f"*{_HISTORY_SUFFIX}"))
+        return sum(1 for path in self._dir.glob(f"*{_HISTORY_SUFFIX}") if not left_unread(path))
 
     @staticmethod
     def _describe(path: Path) -> dict | None:
@@ -491,6 +501,8 @@ class HistoryStore:
         replaces early turns with a summary and completion-check notes are
         stored as user messages.
         """
+        if left_unread(path):
+            return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             mtime = path.stat().st_mtime
@@ -558,6 +570,8 @@ def _logged_user_inputs(log_path: Path) -> tuple[int, str] | None:
     ``None`` when the log is missing (e.g. after ``/memory reset episodic``),
     unreadable, or has no user turn.
     """
+    if left_unread(log_path):
+        return None
     count, first = 0, ""
     try:
         with log_path.open(encoding="utf-8") as f:

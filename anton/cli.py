@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import errno
 import importlib
 import logging
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import webbrowser
 from pathlib import Path
+from typing import TYPE_CHECKING, NoReturn
 
 import typer
 from rich.console import Console
@@ -20,6 +22,9 @@ from rich.prompt import Confirm
 from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
+
+if TYPE_CHECKING:
+    from anton.config.settings import AntonSettings
 
 from anton import __version__
 from anton.core.llm.provider import close_live_providers, install_asyncgen_noise_filter
@@ -374,16 +379,16 @@ def _ensure_terms_consent(console: Console, settings) -> None:
         raise typer.Exit(0)
 
     # Persist consent to ~/.anton/.env
-    env_path = Path.home() / ".anton" / ".env"
-    env_path.parent.mkdir(parents=True, exist_ok=True)
+    from anton.utils.private_dir import anton_home
+    from anton.workspace import append_env_flag
 
-    # Append if file exists, otherwise create
-    existing = env_path.read_text(encoding="utf-8") if env_path.is_file() else ""
-    if "ANTON_TERMS_CONSENT" not in existing:
-        with env_path.open("a", encoding="utf-8") as f:
-            if existing and not existing.endswith("\n"):
-                f.write("\n")
-            f.write("ANTON_TERMS_CONSENT=true\n")
+    try:
+        append_env_flag(env_path=anton_home() / ".env", key="ANTON_TERMS_CONSENT")
+    except OSError as exc:
+        # A ~/.anton the start refused is never written, and neither is one
+        # whose chmod failed with an error such as EIO; the answer holds for
+        # this run.
+        console.print(f"[anton.muted]  Your answer was not saved: {escape(str(exc))}[/]")
 
     settings.terms_consent = True
 
@@ -427,14 +432,10 @@ def _ensure_vault_gitignored(anton_dir: Path) -> bool:
     Appends when a `.gitignore` already exists rather than skipping: a project
     that happens to have one would otherwise get no protection at all.
     """
-    gitignore = anton_dir / ".gitignore"
-    pattern = ".env*"
+    from anton.utils.gitignore import ensure_gitignored
+
     try:
-        existing = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
-        if pattern in existing.split():
-            return True
-        prefix = existing if not existing or existing.endswith("\n") else existing + "\n"
-        gitignore.write_text(f"{prefix}{pattern}\n", encoding="utf-8")
+        ensure_gitignored(folder=anton_dir, pattern=".env*")
         return True
     except OSError:
         return False
@@ -480,7 +481,8 @@ def _reconcile_publish_identity(settings) -> bool:
     # Reuse the vault's own atomic 0600 writer rather than re-implementing it:
     # the archive holds the same secret as the file it came from, and a plain
     # write_text would leave it at umask mode until a chmod landed.
-    from anton.workspace import Workspace, _write_private, vault_key
+    from anton.utils.private_dir import write_private_text
+    from anton.workspace import Workspace, vault_key
 
     project_path = Path(settings.workspace_path)
     # resolve() both sides: `workspace_path` is already canonical (Path.cwd() /
@@ -490,6 +492,14 @@ def _reconcile_publish_identity(settings) -> bool:
     # user's only key down the duplicate branch.
     if project_path.resolve() == Path.home().resolve():
         return False  # same file — nothing to reconcile
+
+    # A .anton the start refused (`_secure_anton_home`, `_secure_project_anton`)
+    # lends no key to compare and takes none: its .env may be another
+    # account's, and the move below writes into it.
+    from anton.utils.private_dir import anton_dir_refused
+
+    if anton_dir_refused(Path.home() / ".anton") or anton_dir_refused(project_path / ".anton"):
+        return False
 
     # Read both vaults with the parser that resolved the settings, not
     # `get_secret`'s whitespace-only strip. The two disagree on any hand-edited
@@ -501,6 +511,7 @@ def _reconcile_publish_identity(settings) -> bool:
     if not project_key:
         return False
 
+    project_ws.make_anton_dir_private()
     global_ws = Workspace(Path.home(), settings=settings)
     global_key = vault_key(global_ws.env_path)
 
@@ -588,7 +599,7 @@ def _reconcile_publish_identity(settings) -> bool:
 
             archive = project_ws.env_path.with_name(".env.superseded")
             previous = archive.read_text(encoding="utf-8") if archive.is_file() else ""
-            _write_private(
+            write_private_text(
                 archive,
                 f"{previous}# superseded {datetime.now():%Y-%m-%d %H:%M}, was in .anton/.env\n"
                 f"ANTON_MINDS_API_KEY={project_key}\n",
@@ -616,9 +627,8 @@ def _reconcile_publish_identity(settings) -> bool:
     # (config/settings.py). Creating ~/.anton/.env a moment ago does not add it,
     # so the caller's re-resolve would read a chain that no longer describes the
     # disk and come back with no key at all — right after we told the user we
-    # had moved theirs there. Refresh in place: AntonSettings.model_config holds
-    # a reference to this list object, so rebinding the module global would not
-    # reach it.
+    # had moved theirs there. Refresh in place: other modules import this list
+    # object, so rebinding the module global would not reach them.
     from anton.config.settings import _ENV_FILES, _build_env_files
 
     _ENV_FILES[:] = _build_env_files()
@@ -631,6 +641,117 @@ def _reconcile_publish_identity(settings) -> bool:
     return True
 
 
+def _secure_anton_home() -> bool:
+    """Tighten an existing ~/.anton to 0700 and its .env to 0600 before anything reads them.
+
+    An earlier version left both at the umask's modes, such as 0755 and 0644.
+    Nothing is created here: each step that writes into ~/.anton creates it
+    0700. A symbolic link at ~/.anton is followed to a folder this user owns,
+    which is tightened with the .env inside it. `protect_anton_dir` also
+    checks the entries an earlier run left there, and, once, every entry
+    under it, giving each file of the user's with a second name a single name.
+
+    Returns False when ~/.anton was refused, such as a link into another
+    account's folder or an entry another account owns, after printing one
+    line that says why; its .env must then not be read. Never fatal, for the
+    reason given at its call site: an OSError here would stop every `anton`
+    command on a container with no writable home.
+    """
+    from anton.utils.private_dir import tighten_private_file
+
+    home = Path.home() / ".anton"
+    try:
+        if not home.is_dir():
+            return True
+        made_private = _open_anton_dir(base=Path.home(), shown="~/.anton")
+    except OSError as exc:
+        console.print(f"[anton.muted]  Could not make ~/.anton private: {escape(str(exc))}[/]")
+        return False
+    if not made_private:
+        # Its modes can't change, so neither can its files'.
+        return True
+    try:
+        tighten_private_file(path=home / ".env")
+    except OSError as exc:
+        console.print(f"[anton.muted]  Could not make ~/.anton private: {escape(str(exc))}[/]")
+        return exc.errno == errno.EROFS
+    return True
+
+
+def _secure_project_anton(*, folder: Path) -> bool:
+    """Protect an existing ``folder/.anton`` before `AntonSettings` reads its .env.
+
+    The settings read ``<cwd>/.anton/.env`` for every command, so a folder
+    another account owns, or one with a ``.env`` another account planted,
+    must be refused before that read. Returns False, after printing why, when
+    it was refused. Nothing is created here.
+    """
+    from anton.workspace import is_home_folder
+
+    if is_home_folder(folder=folder):
+        # ~/.anton is _secure_anton_home's.
+        return True
+    try:
+        try:
+            os.lstat(folder / ".anton")
+        except FileNotFoundError:
+            return True
+        _open_anton_dir(base=folder, shown=str(folder / ".anton"))
+    except OSError as exc:
+        console.print(f"[anton.muted]  Did not load {escape(str(folder / '.anton' / '.env'))}: {escape(str(exc))}[/]")
+        return False
+    return True
+
+
+#: The folders `_open_anton_dir` has already said it left as they are.
+_LEFT_AS_THEY_ARE: set[str] = set()
+
+
+def _open_anton_dir(*, base: Path, shown: str) -> bool:
+    """Make ``base/.anton`` private (`protect_anton_dir`) before anything reads it.
+
+    Returns True when it is private. A refusal, such as a folder or an entry
+    another account owns, raises PrivateFolderRefused. A folder that
+    `protect_anton_dir` couldn't finish for another reason is used as it is
+    only where refusing it would protect nothing (`_used_as_it_is`), such as
+    one on a read-only filesystem. It is then used with one line saying so,
+    once `check_anton_entries` passes without changing anything, and this
+    returns False. A file with a second name stays as it is then. Otherwise
+    the error is raised, as are those checks' refusals.
+    """
+    from anton.workspace import check_anton_entries, protect_anton_dir
+
+    try:
+        protect_anton_dir(base=base)
+    except OSError as exc:
+        if not _used_as_it_is(exc=exc, anton_dir=base / ".anton"):
+            raise
+        key = os.path.normcase(os.path.realpath(base / ".anton"))
+        if key not in _LEFT_AS_THEY_ARE:
+            _LEFT_AS_THEY_ARE.add(key)
+            console.print(
+                f"[anton.muted]  Could not make {escape(shown)} private, so it stays as it is: {escape(str(exc))}[/]"
+            )
+        check_anton_entries(base=base, cut_names=False)
+        return False
+    return True
+
+
+def _used_as_it_is(*, exc: OSError, anton_dir: Path) -> bool:
+    """Only a read-only volume or one known to lack modes permits a degraded read."""
+    from anton.utils.private_dir import PrivateFolderRefused, SecondNameKept, modes_not_kept
+
+    if isinstance(exc, PrivateFolderRefused) and not isinstance(exc, SecondNameKept):
+        return False
+    if exc.errno == errno.EROFS:
+        return True
+    return (
+        isinstance(exc, SecondNameKept)
+        and exc.cause_errno in (errno.EACCES, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP)
+        and modes_not_kept(anton_dir)
+    )
+
+
 def _ensure_workspace(settings) -> None:
     """Check workspace state and initialize if needed.
 
@@ -638,6 +759,9 @@ def _ensure_workspace(settings) -> None:
     1. If $PWD/.anton exists → use it (local project), boot straight away
     2. If $HOME/.anton exists → use it (global project), boot straight away
     3. Neither exists → create local $PWD/.anton and boot
+
+    A project ``.anton`` anton refuses, such as one with an entry another
+    account owns, ends the command with a message (`_exit_refused_project`).
     """
     from anton.workspace import Workspace
 
@@ -648,14 +772,128 @@ def _ensure_workspace(settings) -> None:
     global_ws = Workspace(global_path)
 
     # Always ensure local .anton exists so project memory has a home
-    if not local_ws.is_initialized():
-        local_ws.initialize()
-        console.print(f"[anton.muted]  workspace is {local_path}/.anton[/]")
+    try:
+        if not local_ws.is_initialized():
+            local_ws.initialize(private=True)
+            console.print(f"[anton.muted]  workspace is {local_path}/.anton[/]")
+        else:
+            # An earlier version left an existing .anton at the umask's mode. A
+            # refusal stops the command here, before anything reads the folder.
+            _open_anton_dir(base=local_path, shown=str(local_path / ".anton"))
+    except OSError as exc:
+        _exit_refused_project(anton_dir=local_path / ".anton", exc=exc)
 
     # Local env wins, then global fills in anything missing (API keys, etc.)
+    # A ~/.anton the start refused (_secure_anton_home) lends nothing.
+    from anton.utils.private_dir import anton_dir_refused
+
     local_ws.apply_env_to_process()
-    if local_path != global_path and global_ws.is_initialized():
+    if local_path != global_path and global_ws.is_initialized() and not anton_dir_refused(global_path / ".anton"):
         global_ws.apply_env_to_process()
+
+
+def _exit_refused_project(*, anton_dir: Path, exc: OSError) -> NoReturn:
+    """Say why anton won't use the project's ``anton_dir`` and what to do instead, then end the command with exit code 1.
+
+    The command stops rather than going on without the folder: the chat
+    would write the project's memory, episodes and uploads into it. The
+    reason is the refusal's own message, which says what to do with the
+    folder. When the start already refused the folder and printed that
+    reason (`_secure_project_anton`, `_secure_anton_home`), it isn't
+    repeated.
+    """
+    from anton.utils.private_dir import anton_dir_refused
+
+    shown = escape(str(anton_dir))
+    if anton_dir_refused(anton_dir):
+        console.print(f"[anton.error]  anton won't use {shown}, for the reason above.[/]")
+    else:
+        console.print(f"[anton.error]  anton won't use {shown}: {escape(exc.strerror or str(exc))}.[/]")
+    console.print("[anton.muted]  To work somewhere else, run anton from another folder, or pass --folder <path>.[/]")
+    raise typer.Exit(1)
+
+
+def _private_startup_settings(*, folder: str | None) -> AntonSettings:
+    from anton.config.settings import AntonSettings, leave_out_env_files_not_own, refuse_anton_dir_env
+    from anton.utils.private_dir import CheckUnfinished, is_anton_dir, set_private_home
+
+    # The terminal app keeps the user's data private; the writers that only
+    # add to ~/.anton follow this.
+    set_private_home(enabled=True)
+    # These run before AntonSettings reads ~/.anton/.env, <cwd>/.anton/.env,
+    # ~/.cowork/.env and <cwd>/.env, and a folder or file one refuses keeps
+    # its .env out of every read. A refused ~/.anton is refused for every
+    # later use too (`anton_home`).
+    if not _secure_anton_home():
+        refuse_anton_dir_env(Path.home() / ".anton")
+    if not _secure_project_anton(folder=Path.cwd()):
+        refuse_anton_dir_env(Path.cwd() / ".anton")
+    # The settings read the working folder's own .env too. Inside a project's
+    # .anton, that is a file of the .anton, so each .anton the working folder
+    # is or sits in gets the check a start from its project gives it. Windows
+    # compares the name without case, and on Linux the name alone decides, so
+    # no .anton beside these folders, which the start's gate doesn't check,
+    # is looked up (`is_anton_dir`).
+    for anton_dir in (folder for folder in (Path.cwd(), *Path.cwd().parents) if is_anton_dir(folder)):
+        if not _secure_project_anton(folder=anton_dir.parent):
+            refuse_anton_dir_env(anton_dir)
+    for left_out in leave_out_env_files_not_own():
+        shown = escape(str(left_out.path))
+        if isinstance(left_out.cause, CheckUnfinished):
+            # Not refused: the settings read below checks it again.
+            reason = escape(left_out.cause.reason)
+            console.print(
+                f"[anton.muted]  Could not finish checking {shown} ({reason}), "
+                "so anton checks it again before it loads it.[/]"
+            )
+        else:
+            console.print(f"[anton.muted]  Did not load {shown}: {escape(str(left_out.cause))}[/]")
+    _say_what_root_left()
+    settings = AntonSettings()
+    settings.resolve_workspace(folder)
+    # `--folder` names a project the checks above didn't reach. Its .anton is
+    # checked the same way before the publish-key step below reads its .env.
+    project = settings.workspace_path
+    if os.path.realpath(project) != os.path.realpath(Path.cwd()) and not _secure_project_anton(folder=project):
+        refuse_anton_dir_env(project / ".anton")
+    return settings
+
+
+#: How many entries of root's `_say_what_root_left` names before it counts the rest.
+_ROOT_ENTRIES_NAMED = 5
+
+
+def _say_what_root_left() -> None:
+    """Show only the affected names and request a targeted repair. A recursive ownership change is unsafe."""
+    from anton.utils.private_dir import (
+        OWNERSHIP_ADVICE,
+        _shown_in_one_line,
+        anton_dir_refused,
+        root_leftovers,
+        roots_links_out,
+    )
+
+    leftovers = root_leftovers()
+    if not leftovers or anton_dir_refused(Path.home() / ".anton"):
+        return
+    names = ", ".join(leftover.shown for leftover in leftovers[:_ROOT_ENTRIES_NAMED])
+    if len(leftovers) > _ROOT_ENTRIES_NAMED:
+        names += f" and {len(leftovers) - _ROOT_ENTRIES_NAMED} more"
+    links = roots_links_out()
+    before = ""
+    if links:
+        shown_links = ", ".join(links[:_ROOT_ENTRIES_NAMED])
+        if len(links) > _ROOT_ENTRIES_NAMED:
+            shown_links += f" and {len(links) - _ROOT_ENTRIES_NAMED} more"
+        before = f"Leave links to external entries unchanged, including {shown_links}. "
+    console.print(
+        f"[anton.muted]  These entries in ~/.anton belong to root or an administrator, as running anton with sudo can "
+        f"leave them: "
+        f"{escape(_shown_in_one_line(names))}. anton skips the ones you can't read and the ones another account could have written, "
+        f"and it can't save into a folder of root's. Check what the ones another account could have written hold "
+        f"before you make them yours, since anton reads them once they are. {escape(_shown_in_one_line(before))}"
+        f"{OWNERSHIP_ADVICE}. Avoid recursive changes, links and mounted folders.[/]"
+    )
 
 
 @app.callback(invoke_without_command=True)
@@ -675,10 +913,7 @@ def main(
     """Anton — a self-evolving autonomous system."""
     from anton.diagnostics import configure_logging
     configure_logging()
-    from anton.config.settings import AntonSettings
-
-    settings = AntonSettings()
-    settings.resolve_workspace(folder)
+    settings = _private_startup_settings(folder=folder)
 
     # Must run before anything reads a key off `settings`, and before
     # `_ensure_workspace` promotes the project vault into os.environ.
@@ -694,6 +929,8 @@ def main(
         console.print(f"[anton.muted]  Could not tidy saved publish keys: {escape(str(exc))}[/]")
         migrated = False
     if migrated:
+        from anton.config.settings import AntonSettings
+
         settings = AntonSettings()
         settings.resolve_workspace(folder)
 
@@ -760,10 +997,14 @@ def _has_api_key(settings) -> bool:
 
 
 def _onboard(settings) -> None:
-    """First-time onboarding: animated robot talking the intro + LLM provider selection."""
-    from anton.workspace import Workspace
+    """First-time onboarding: animated robot talking the intro + LLM provider selection.
 
-    ws = Workspace(Path.home())
+    What it saves goes to the global vault, or to this run's stand-in while
+    ``~/.anton/.env`` went unread (`anton.chat._global_vault`).
+    """
+    from anton.chat import _global_vault
+
+    ws = _global_vault(console)
 
     _INTRO_LINES = [
         "Hi Boss! I'm Anton, your AI coworker.",
@@ -1800,13 +2041,12 @@ def setup_search(ctx: typer.Context) -> None:
     key is persisted to the global ``~/.anton/.env`` so it survives across
     sessions and workspaces, exactly like LLM provider keys.
     """
-    from pathlib import Path
-    from anton.workspace import Workspace
+    from anton.chat import _global_vault
 
     settings = _get_settings(ctx)
     _ensure_workspace(settings)
     # Search-provider keys live globally — same scope as LLM keys.
-    global_ws = Workspace(Path.home())
+    global_ws = _global_vault(console)
     try:
         _setup_search_provider(settings, global_ws)
     except _SetupRetry:
@@ -1828,12 +2068,30 @@ def dashboard(ctx: typer.Context) -> None:
 _SESSION_TASK_CHARS = 80
 
 
+def _history_directory(settings, *, sessions: bool = False) -> Path:
+    """Secure the project's default history root before a store can create it.
+
+    A folder that can't be made private, such as one on a read-only
+    filesystem, is listed as it is (`_open_anton_dir`). One anton refuses
+    ends the command with a message (`_exit_refused_project`).
+    """
+
+    anton_dir = settings.workspace_path / ".anton"
+    directory = anton_dir / "episodes" if sessions else Path(settings.memory_dir)
+    if Path(os.path.abspath(directory)).is_relative_to(anton_dir):
+        try:
+            _open_anton_dir(base=settings.workspace_path, shown=str(anton_dir))
+        except OSError as exc:
+            _exit_refused_project(anton_dir=anton_dir, exc=exc)
+    return directory
+
+
 @app.command("sessions")
 def list_sessions(ctx: typer.Context) -> None:
     """List recent chat sessions of this workspace."""
     from anton.memory.history_store import HistoryStore, format_local_time
 
-    sessions = HistoryStore.for_workspace(_get_settings(ctx).workspace_path).list_sessions()
+    sessions = HistoryStore(_history_directory(_get_settings(ctx), sessions=True)).list_sessions()
     if not sessions:
         console.print("[dim]No sessions found.[/]")
         return
@@ -1868,7 +2126,7 @@ def show_session(
     """Show one chat session: start and last message time, turns, task."""
     from anton.memory.history_store import HistoryStore, format_local_time, truncate
 
-    store = HistoryStore.for_workspace(_get_settings(ctx).workspace_path)
+    store = HistoryStore(_history_directory(_get_settings(ctx), sessions=True))
     session = store.get_session(session_id)
     if session is None:
         console.print(f"[red]Session {escape(session_id)} not found.[/]")
@@ -1890,7 +2148,7 @@ def list_learnings(ctx: typer.Context) -> None:
     from anton.memory.learnings import LearningStore
 
     settings = _get_settings(ctx)
-    memory_dir = Path(settings.memory_dir)
+    memory_dir = _history_directory(settings)
     store = LearningStore(memory_dir)
 
     items = store.list_all()
