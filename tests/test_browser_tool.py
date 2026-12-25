@@ -1663,12 +1663,12 @@ async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
 
 
 @pytest.mark.parametrize(("asked", "shows", "first_line_end"), [
-    ("9:00", "Fri 10:06 AM", '. 9:00 isn\'t on this slider: it now shows "Fri 10:06 AM".'),
+    ("9:00", "Fri 8:40 AM", '. 9:00 isn\'t on this slider: it now shows "Fri 8:40 AM", the nearest time that keeps 9:00 in the filter. Leave the handle there.'),
     ("9:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
     ("09:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
     ("18:00", "Fri 6:00 PM", '. It now shows "Fri 6:00 PM".'),
-    ("9:00", "Fri 9:00 PM", '. 9:00 isn\'t on this slider: it now shows "Fri 9:00 PM".'),
-    ("9:00", "19:00", '. 9:00 isn\'t on this slider: it now shows "19:00".'),
+    ("9:00", "Fri 9:00 PM", '. 9:00 isn\'t on this slider: it now shows "Fri 9:00 PM", the nearest time that keeps 9:00 in the filter. Leave the handle there.'),
+    ("9:00", "19:00", '. 9:00 isn\'t on this slider: it now shows "19:00", the nearest time that keeps 9:00 in the filter. Leave the handle there.'),
     ("23:59", "09:00 - 23:59", '. It now shows "09:00 - 23:59".'),
     ("180", "3h 0m", '. It now shows "3h 0m".'),
 ])
@@ -1684,6 +1684,7 @@ def test_the_prompt_says_how_to_set_a_slider():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
     assert 'A slider whose value shows a time of day also takes that time, "value":"9:00".' in prompt
+    assert "When the answer says the time isn't on the slider, no number on it gives that time: leave the handle where it stopped" in prompt
     assert "A range filter has two sliders, its minimum and its maximum: set each one." in prompt
 
 
