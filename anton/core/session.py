@@ -2113,6 +2113,10 @@ class ChatSessionConfig:
     # `live_tool_peek`; without it the relay drops the message and the tool
     # hands the content to the agent instead.
     tool_messages: bool = False
+    # Whether this host draws the browser tool's step lines and wait status
+    # inside the browser row. Declared by the host like `tool_messages`: an
+    # older renderer would draw the lines as a second, generic tool row.
+    browser_step_lines: bool = False
     # Whether this host's chat draws in-reply visuals (ENG-4684): ```chartjs /
     # ```mermaid blocks, inline artifacts and widgets, with their page state.
     # Declared by the host like `tool_messages`, never inferred from `surface`:
@@ -2505,6 +2509,7 @@ class ChatSession:
         )
         self.live_tool_peek = config.live_tool_peek
         self.tool_messages = config.tool_messages
+        self.browser_step_lines = config.browser_step_lines
         self.inline_visuals = config.inline_visuals is True
         self.preview_policy = (
             config.preview_policy if isinstance(config.preview_policy, PreviewPolicy) else DEFAULT_PREVIEW_POLICY

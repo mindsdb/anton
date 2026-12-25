@@ -1313,6 +1313,7 @@ def build_cloud_chat_session(
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,
+        browser_step_lines=request.browser_step_lines,
         # Whether the client draws chart blocks, inline artifacts and widgets
         # (ENG-4684); off, none of it reaches the session.
         inline_visuals=request.inline_visuals,

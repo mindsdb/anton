@@ -432,7 +432,8 @@ async def _stream_turn(
                 # first one opens the renderer's step, every one is a step the
                 # user must see (ENG-2981 — reasoning_start from the tool's own
                 # LLM calls used to take the window and drop the line). A tool
-                # emits a handful per run; one that streams many lines must use
+                # emits a handful per run (a browser `run` one per step, at most
+                # `browser_max_steps`); one that streams many lines must use
                 # the tool_peek phase instead, which this pod never relays.
                 step_line = phase == "tool_progress" and bool(event.id)
                 # Step-creating/closing phases and step lines must never be
@@ -441,10 +442,12 @@ async def _stream_turn(
                 # tell a consumer whether the text that follows replaces the
                 # answer or adds to it, and dropping either corrupts the answer
                 # in one direction or the other. Both fire at most once per
-                # continuation, so exempting them cannot flood.
+                # continuation, so exempting them cannot flood. `tool_status`
+                # is a browser call's wait status: a few per step, and a dropped
+                # one has no later send, so the user would read a stale wait.
                 always = step_line or phase in (
                     "scratchpad_start", "scratchpad_done", "tool_done",
-                    "continuation", "handback")
+                    "continuation", "handback", "tool_status")
                 now = time.monotonic()
                 if always or now - last_progress_wire >= PROGRESS_WIRE_INTERVAL:
                     if not always:
