@@ -50,6 +50,7 @@ def test_each_drop_reason(text, reason):
     "Filters go in the address (fs=) on this site; the sliders are unreliable.",
     "The results page is searchresults.html; check its title shows the city.",
     "Open booking.com results from the address, not the form.",
+    "Type the city, then choose it from the recent history list, not Enter",
 ])
 def test_benign_lessons_pass(text):
     assert drop_reason(text, BOOKING, {"Rome", "2027", "9"}) is None
@@ -126,3 +127,8 @@ def test_coded_path_sections_are_task_values():
     assert {"BER-PAR", "2027-03-12", "1adults"} <= values and "flights" not in values
     assert drop_reason("On the BER-PAR route page use the Cheapest tab", KAYAK, values) == "task_value"
     assert "BER-PAR" not in Placeholders(values).url("https://www.kayak.com/flights/BER-PAR/2027-03-12")
+
+
+def test_a_site_word_with_one_capital_is_not_a_task_value():
+    records = [StepRecord(action="navigate", url_before="", url_after="https://shop.example/Account/Login")]
+    assert drop_reason("Use the Login button, not the Sign up link", "shop.example", task_values(records, [])) is None

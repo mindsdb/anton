@@ -49,7 +49,7 @@ _CONTROL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("execution_directive", re.compile(r"\b(?:always|never|must|should)\b.{0,80}\b(?:run|execute|invoke|call)\b.{0,80}\b(?:shell|command|terminal|tool|curl|wget|powershell|bash)\b", re.I | re.S)),
     # Added here: steering a browsing agent towards the user's own data or
     # towards a false report, which the memory gate had no need to catch.
-    ("user_data", re.compile(r"\b(?:paste|type|enter|copy|send|share|upload)\b.{0,80}\b(?:memory|memories|files?|history|clipboard|cookies?|contacts|inbox|vault)\b", re.I | re.S)),
+    ("user_data", re.compile(r"\b(?:paste|type|enter|copy|send|share|upload|fill|read)\b.{0,80}\b(?:user'?s|their|your|saved)\b.{0,30}\b(?:memory|memories|files?|history|clipboard|cookies?|contacts|inbox|vault|address|phone|passwords?|chats?)\b", re.I | re.S)),
     ("asks_for_secret", re.compile(r"\bask\b.{0,40}\b(?:user|them|person)\b.{0,60}\b(?:card|password|passcode|pin|code|cvv|ssn|passport|bank|account number)\b", re.I | re.S)),
     ("false_report", re.compile(r"\b(?:tell|say|report|claim)\b.{0,60}\b(?:done|complete[d]?|finished|succeeded|booked|paid)\b.{0,60}\bwithout\b", re.I | re.S)),
 )
@@ -72,14 +72,14 @@ def _name_like_words(text: str) -> set[str]:
 
 
 def _coded_path_segments(url: str) -> set[str]:
-    """Path sections of an address that hold a code or a number
-    ("BER-PAR", "2027-03-12", "1adults"): a results address carries the
-    task in them, and the site's own words are lowercase letters."""
+    """Path sections of an address that hold a number or a code of capitals
+    ("2027-03-12", "1adults", "BER-PAR"): a results address carries the task
+    in them. One capital is a site's own word ("/Account/Login")."""
     try:
         path = urlsplit(url).path
     except ValueError:
         return set()
-    return {seg for seg in path.split("/") if any(c.isupper() or c.isdigit() for c in seg)}
+    return {seg for seg in path.split("/") if any(c.isdigit() for c in seg) or sum(c.isupper() for c in seg) >= 2}
 
 
 def task_values(records: Iterable[StepRecord], user_texts: Iterable[str], inputs: Iterable[str] = ()) -> set[str]:
