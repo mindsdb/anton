@@ -80,6 +80,14 @@ async def test_open_with_an_address_is_recorded_as_a_navigate(tmp_path):
     assert (step.action, step.url_before, step.url_after) == ("navigate", "", RESULTS["url"])
 
 
+async def test_a_run_with_an_address_is_recorded_as_a_navigate(tmp_path, fake_jev):
+    session = _learning(FakeHost(pages=[RESULTS]), tmp_path)
+    fake_jev.queue.append(jev_answers("done"))
+    await browser_tool.handle_browser(session, {"action": "run", "goal": "find a lamp", "url": RESULTS["url"]})
+    [step] = session._browser_state.step_log
+    assert (step.action, step.url_after) == ("navigate", RESULTS["url"])
+
+
 async def test_nothing_is_recorded_without_site_lessons():
     session = make_session(FakeHost(pages=[PAGE]))
     await browser_tool.handle_browser(session, {"action": "page"})

@@ -2056,6 +2056,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
     if state.site_lessons is not None:
         state.run_inputs += [str(v) for v in inputs.values() if v is not None]
     url = tc_input.get("url") or None
+    before = state.page.url if state.page is not None else ""
     await _ensure_open(session, url)
     mode = _jev_mode(session)
     min_p = float(_setting(session, "browser_jev_min_p", DEFAULT_MIN_P))
@@ -2064,6 +2065,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
     page = await state.client.page(session_id=state.session_id)
     if url:
         _note_load(state, url, page.url)
+        _record(state, "navigate", url_before=before, url_after=page.url)
 
     if mode != "on":
         checked = await _unless_human_check(session, page)
