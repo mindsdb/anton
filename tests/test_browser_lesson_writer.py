@@ -113,6 +113,15 @@ async def test_a_failed_lesson_is_replaced_when_the_visit_ends_well():
     assert saved.paths == [] and [p.text for p in saved.pitfalls] == ["The 8+ chip is not the 9+ filter"]
 
 
+async def test_a_pitfall_stays_when_its_trap_is_hit_again():
+    stored = SiteLessons(site=BOOKING, pitfalls=[
+        lesson("The 8+ chip is not the 9+ filter", place="/searchresults.html checkbox Very good: 8+"),
+    ])
+    storage = MemoryStorage({BOOKING: render(stored)})
+    await write_site_lessons(job(booking_8_then_9()), storage, FakeLLM(), today=TODAY)
+    assert [p.text for p in parse(BOOKING, storage.texts[BOOKING]).pitfalls] == ["The 8+ chip is not the 9+ filter"]
+
+
 async def test_a_lesson_with_an_email_or_a_task_value_is_dropped():
     storage = MemoryStorage()
     llm = FakeLLM(SiteLessonsDraft(pitfalls=[

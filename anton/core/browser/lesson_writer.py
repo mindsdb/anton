@@ -227,7 +227,9 @@ def _apply(lessons: SiteLessons, visit: SiteVisit, changes: _Changes, today: dat
     if visit.ended_well:
         # A lesson that failed is replaced as soon as another way works.
         gone = {id(lesson) for key, lesson in _lesson_ids(lessons).items() if key in changes.replace}
-        gone |= {id(lesson) for lesson in lessons.paths + lessons.pitfalls if lesson.place and lesson.place in visit.failed_places}
+        # A pitfall's place is where the trap is, so hitting it again proves
+        # the pitfall right: only paths go by place, pitfalls by the model's say.
+        gone |= {id(lesson) for lesson in lessons.paths if lesson.place and lesson.place in visit.failed_places}
         lessons.paths = [p for p in lessons.paths if id(p) not in gone]
         lessons.pitfalls = [p for p in lessons.pitfalls if id(p) not in gone]
     for path in changes.paths:
