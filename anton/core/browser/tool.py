@@ -958,7 +958,10 @@ def _stop_across(asked: str, other: SliderStop | None) -> str:
     """The slider's stop on the other side of ``asked`` from the handle's, for
     the model to keep whichever the request needs."""
     if other is None:
-        return " No stop on its other side was read: check that this fits the request."
+        return (
+            " No stop on its other side was read: check that this fits the request."
+            " On a range a handle stops at the other one: move that one first when it is in the way."
+        )
     value = number_text(other.value)
     shows = f"{json.dumps(other.text, ensure_ascii=False)} ({value})" if other.text else value
     return f" The stop on the other side of {asked} is {shows}: keep the one the request needs, and to move there select {value}."
@@ -2500,7 +2503,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - When the user wants links to the results, give each result its own link. Open the result (its details, its select button, its card), take the address from that step's answer, then go back to the results; if it opened a new tab, take that tab's address and close it (action=close_tab). The results address isn't a link to one result. If opening the result left the address the same, say the site has no link for that result and give the results address, marked as such.
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
-- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A slider whose value shows a time of day also takes that time, "value":"9:00". A slider in steps can lack the value asked; the answer then names the stop on its other side: keep the one the request needs, don't look for the exact value with a drag, and give what the slider shows when you report the filter. A range filter has two sliders, its minimum and its maximum: set each one.
+- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A slider whose value shows a time of day also takes that time, "value":"9:00". A slider in steps can lack the value asked; the answer then names the stop on its other side when the browser read it: keep the one the request needs, don't look for the exact value with a drag, and give what the slider shows when you report the filter. A range filter has two sliders, its minimum and its maximum: set each one.
 - After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
 - A field with chosen=[…] already holds those picks, and what you type is added beside them: [20] combobox "From" chosen=["Amsterdam (AMS)"]. When the user wants another value there, remove the old pick first with its button ("Remove value: Amsterdam (AMS)").
 - A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.

@@ -1638,7 +1638,7 @@ async def test_a_select_on_a_slider_says_when_it_stopped_off_the_number():
     session = make_session(host)
     result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": "180"}})
     first = result.content.split("\n", 1)[0]
-    assert first.endswith('. It now shows "2h 40m". That is 160 on its scale, not 180. No stop on its other side was read: check that this fits the request.')
+    assert first.endswith('. It now shows "2h 40m". That is 160 on its scale, not 180. No stop on its other side was read: check that this fits the request. On a range a handle stops at the other one: move that one first when it is in the way.')
 
 
 @pytest.mark.parametrize(("now", "asked", "note"), [
@@ -1680,14 +1680,14 @@ async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
 
 
 @pytest.mark.parametrize(("asked", "shows", "first_line_end"), [
-    ("9:00", "Fri 8:40 AM", '. It now shows "Fri 8:40 AM", not 9:00. No stop on its other side was read: check that this fits the request.'),
+    ("9:00", "Fri 8:40 AM", '. It now shows "Fri 8:40 AM", not 9:00. No stop on its other side was read: check that this fits the request. On a range a handle stops at the other one: move that one first when it is in the way.'),
     ("9:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
     ("09:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
     ("18:00", "Fri 6:00 PM", '. It now shows "Fri 6:00 PM".'),
-    ("9:00", "Fri 9:00 PM", '. It now shows "Fri 9:00 PM", not 9:00. No stop on its other side was read: check that this fits the request.'),
-    ("9:00", "19:00", '. It now shows "19:00", not 9:00. No stop on its other side was read: check that this fits the request.'),
+    ("9:00", "Fri 9:00 PM", '. It now shows "Fri 9:00 PM", not 9:00. No stop on its other side was read: check that this fits the request. On a range a handle stops at the other one: move that one first when it is in the way.'),
+    ("9:00", "19:00", '. It now shows "19:00", not 9:00. No stop on its other side was read: check that this fits the request. On a range a handle stops at the other one: move that one first when it is in the way.'),
     ("23:59", "09:00 - 23:59", '. It now shows "09:00 - 23:59".'),
-    ("9:00", "08:00 - 23:59", '. It now shows "08:00 - 23:59", not 9:00. No stop on its other side was read: check that this fits the request.'),
+    ("9:00", "08:00 - 23:59", '. It now shows "08:00 - 23:59", not 9:00. No stop on its other side was read: check that this fits the request. On a range a handle stops at the other one: move that one first when it is in the way.'),
     ("180", "3h 0m", '. It now shows "3h 0m".'),
 ])
 async def test_a_select_by_time_on_a_slider_says_when_it_shows_another_time(asked, shows, first_line_end):
@@ -1702,7 +1702,7 @@ def test_the_prompt_says_how_to_set_a_slider():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
     assert 'A slider whose value shows a time of day also takes that time, "value":"9:00".' in prompt
-    assert "A slider in steps can lack the value asked; the answer then names the stop on its other side: keep the one the request needs" in prompt
+    assert "A slider in steps can lack the value asked; the answer then names the stop on its other side when the browser read it: keep the one the request needs" in prompt
     assert "A range filter has two sliders, its minimum and its maximum: set each one." in prompt
 
 
