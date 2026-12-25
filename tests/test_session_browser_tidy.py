@@ -91,3 +91,69 @@ async def test_a_turn_stopped_at_the_round_cap_is_not_tidied(workspace, tidied, 
     session._browser_state = SimpleNamespace(used=True, aclose=AsyncMock())
     await _turn(session)
     assert tidied == [False]
+
+
+# ── the site lessons job ───────────────────────────────────────────────────
+
+
+def _learning_session(workspace, mock_llm, tmp_path) -> ChatSession:
+    from anton.core.browser.config import SiteLessonsConfig
+    from anton.core.browser.step_log import StepRecord
+
+    session = ChatSession(ChatSessionConfig(llm_client=mock_llm, workspace=workspace))
+    session._browser_state = SimpleNamespace(
+        used=True, aclose=AsyncMock(), site_lessons=SiteLessonsConfig(dir=tmp_path),
+        step_log=[StepRecord(action="click", url_before="https://a.example/", url_after="https://a.example/b")],
+        lesson_sites_shown={"a.example"}, run_inputs=["Rome"],
+    )
+    return session
+
+
+async def test_a_turn_that_used_the_browser_leaves_its_steps_for_the_lessons(workspace, tidied, tmp_path, monkeypatch):
+    import anton.core.session as session_module
+
+    jobs = []
+
+    async def writer(job, storage, llm):
+        jobs.append(job)
+
+    monkeypatch.setattr(session_module, "write_site_lessons", writer)
+    session = _learning_session(workspace, make_mock_llm(), tmp_path)
+    await _turn(session)
+    await asyncio.sleep(0)
+    [job] = jobs
+    assert [s.url_after for s in job.steps] == ["https://a.example/b"]
+    assert [text.endswith("find the cheapest flight") for text in job.user_texts] == [True]
+    assert job.config.dir == tmp_path and job.run_inputs == ["Rome"]
+    # The next turn starts with a clean log and shows every site's lessons again.
+    assert session._browser_state.step_log == [] and session._browser_state.lesson_sites_shown == set()
+    assert session._browser_state.run_inputs == []
+
+
+async def test_a_turn_that_raised_leaves_no_lessons_job(workspace, tidied, tmp_path):
+    mock_llm = make_mock_llm()
+    mock_llm.plan_stream = _raising(ProviderAuthError("Invalid API key"))
+    session = _learning_session(workspace, mock_llm, tmp_path)
+    with pytest.raises(ProviderAuthError):
+        await _turn(session)
+    assert session._site_lessons_job is None
+    assert session._browser_state.step_log == []
+
+
+async def test_a_stopped_turn_still_learns(workspace, tidied, tmp_path, monkeypatch):
+    import anton.core.session as session_module
+
+    jobs = []
+
+    async def writer(job, storage, llm):
+        jobs.append(job)
+
+    monkeypatch.setattr(session_module, "write_site_lessons", writer)
+    mock_llm = make_mock_llm()
+    mock_llm.plan_stream = _raising(asyncio.CancelledError())
+    session = _learning_session(workspace, mock_llm, tmp_path)
+    with pytest.raises(asyncio.CancelledError):
+        await _turn(session)
+    await asyncio.sleep(0)
+    assert [s.url_after for job in jobs for s in job.steps] == ["https://a.example/b"]
+    assert session._site_lessons_job is None and session._browser_state.step_log == []

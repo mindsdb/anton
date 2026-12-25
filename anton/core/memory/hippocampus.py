@@ -184,6 +184,60 @@ def writer_lock_name(file_name: str) -> str:
     return file_name + ".lock"
 
 
+@contextmanager
+def file_lock(path: Path):
+    """Hold the writer lock for `path`: a sibling `.lock` file, flocked.
+
+    One lock for every writer of the file, append or rewrite, in every
+    process that shares it, so a rewrite's check and replace and another
+    session's append cannot interleave. Readers do not take it: a rewrite
+    is an atomic replace, so a reader always sees one complete version.
+    No-op on Windows, where fcntl is unavailable, as the lock was before.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(writer_lock_name(path.name))
+    with open(lock_path, "a", encoding="utf-8") as lock:
+        if sys.platform != "win32":
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if sys.platform != "win32":
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def rewrite_if_unchanged(
+    path: Path, text: str, *, read: Callable[[Path], object], snapshot: object
+) -> bool:
+    """Replace `path` with `text` unless `read(path)` no longer equals `snapshot`.
+
+    The writer lock is held across the check and the replace, so an append
+    from another session waits and lands on the new file instead of being
+    erased by it. Returns whether the file was written.
+    """
+    with file_lock(path):
+        if read(path) != snapshot:
+            return False
+        write_atomic(path, text, mode="write")
+        return True
+
+
+def write_atomic(path: Path, text: str, mode: str) -> None:
+    """Replace the file atomically (temp file + rename) or append; the
+    caller holds the writer lock."""
+    if mode == "write":
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+        tmp_path.replace(path)
+    else:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text)
+
+
 class Hippocampus:
     """Reads and writes memory traces at a single scope (global OR project).
 
@@ -716,57 +770,17 @@ class Hippocampus:
                     continue
         return count
 
-    @contextmanager
     def _file_lock(self, path: Path):
-        """Hold the writer lock for `path`: a sibling `.lock` file, flocked.
-
-        One lock for every writer of the file, append or rewrite, in every
-        process that shares it, so a rewrite's check and replace and another
-        session's append cannot interleave. Readers do not take it: a rewrite
-        is an atomic replace, so a reader always sees one complete version.
-        No-op on Windows, where fcntl is unavailable, as the lock was before.
-        """
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = path.with_name(writer_lock_name(path.name))
-        with open(lock_path, "a", encoding="utf-8") as lock:
-            if sys.platform != "win32":
-                import fcntl
-
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                if sys.platform != "win32":
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        return file_lock(path)
 
     def rewrite_if_unchanged(
         self, path: Path, text: str, *, read: Callable[[Path], object], snapshot: object
     ) -> bool:
-        """Replace `path` with `text` unless `read(path)` no longer equals `snapshot`.
-
-        The writer lock is held across the check and the replace, so an append
-        from another session waits and lands on the new file instead of being
-        erased by it. Returns whether the file was written.
-        """
-        with self._file_lock(path):
-            if read(path) != snapshot:
-                return False
-            self._write_unlocked(path, text, mode="write")
-            return True
+        return rewrite_if_unchanged(path, text, read=read, snapshot=snapshot)
 
     @staticmethod
     def _write_unlocked(path: Path, text: str, mode: str) -> None:
-        """Replace the file atomically (temp file + rename) or append; the
-        caller holds the writer lock."""
-        if mode == "write":
-            tmp_path = path.with_suffix(path.suffix + ".tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(text)
-                f.flush()
-            tmp_path.replace(path)
-        else:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(text)
+        write_atomic(path, text, mode)
 
     @staticmethod
     def _extract_entry_texts(content: str) -> set[str]:

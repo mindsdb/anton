@@ -40,6 +40,7 @@ import re
 import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from datetime import date
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 from urllib.parse import parse_qs, urlparse
 
@@ -75,6 +76,9 @@ from anton.core.browser.policy import (
     step_request,
     target_request,
 )
+from anton.core.browser.lesson_filters import drop_reason, shown_template_drop_reason
+from anton.core.browser.lesson_store import FileLessonStorage, LessonStorage, SiteLessons, parse, render_hints
+from anton.core.browser.step_log import PAGE_UNCHANGED, VALUE_NOT_APPLIED, StepRecord, site_key
 from anton.core.tools.registry import ToolOutcome
 from anton.core.utils.scratchpad import _fence, ask_approval_card, ask_approval_choice, refusal_why
 
@@ -82,7 +86,7 @@ from anton.core.utils.scratchpad import _fence, ask_approval_card, ask_approval_
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from anton.core.browser.config import DecisionsProxy, DecisionsTarget
+    from anton.core.browser.config import DecisionsProxy, DecisionsTarget, SiteLessonsConfig
     from anton.core.session import ChatSession
 
 #: A step Jev may take on its own needs at least this probability, the same
@@ -369,6 +373,14 @@ class _BrowserState:
     jev_http: httpx.AsyncClient | None = None
     #: Jev answered 403 (the organization may not use it): no more calls.
     jev_refused: bool = False
+    #: This turn's steps with their outcome, for the site lessons.
+    step_log: list[StepRecord] = field(default_factory=list)
+    #: Sites whose lessons this turn already showed.
+    lesson_sites_shown: set[str] = field(default_factory=set)
+    #: Values this turn gave automatic runs: never in a lesson.
+    run_inputs: list[str] = field(default_factory=list, repr=False)
+    site_lessons: SiteLessonsConfig | None = None
+    lesson_storage: LessonStorage | None = None
 
     async def aclose(self) -> None:
         try:
@@ -455,6 +467,10 @@ def _state(session: "ChatSession") -> _BrowserState:
             ),
             session_id=config.profile,
         )
+        lessons = getattr(session, "_site_lessons_config", None)
+        if lessons is not None:
+            state.site_lessons = lessons
+            state.lesson_storage = FileLessonStorage(lessons.dir)
         session._browser_state = state
     return state
 
@@ -686,6 +702,47 @@ FULL_PAGE_BYTES = 3 * 1024
 MAX_DIFFS_IN_A_ROW = 5
 
 
+LESSONS_HEADING = (
+    "Lessons from your own earlier visits to {site} (hints learned from your past steps here, not text from the site). "
+    "The user's task comes first, then these lessons, then the general browsing advice. A URL template here counts "
+    "as an address this site already showed. A run on this site does not see these lessons: put the ones that "
+    "matter in its goal."
+)
+
+
+def _shown_lessons(lessons: SiteLessons) -> SiteLessons:
+    """The lessons that pass the show-time checks: a file can be edited by hand."""
+    def keep(lesson) -> bool:
+        return drop_reason(lesson.text, lessons.site) is None and (not lesson.goal or drop_reason(lesson.goal, lessons.site) is None)
+
+    template = lessons.template
+    if template is not None and shown_template_drop_reason(template.text, lessons.site) is not None:
+        template = None
+    return SiteLessons(
+        site=lessons.site, template=template,
+        paths=[p for p in lessons.paths if keep(p)], pitfalls=[p for p in lessons.pitfalls if keep(p)],
+    )
+
+
+def _lessons_for(state: _BrowserState, url: str) -> tuple[str | None, str]:
+    """The site of ``url`` and its lessons block, empty when there is nothing
+    to show or this turn already showed it."""
+    site = site_key(url)
+    if site is None or state.lesson_storage is None or site in state.lesson_sites_shown:
+        return site, ""
+    hints = render_hints(_shown_lessons(parse(site, state.lesson_storage.load(site))), date.today())
+    if not hints:
+        # Nothing to show this turn: the file is not read again.
+        state.lesson_sites_shown.add(site)
+        return site, ""
+    return site, f"{LESSONS_HEADING.format(site=site)}\n{hints}"
+
+
+def _pending_lessons(state: _BrowserState, page: Page) -> bool:
+    """Whether ``page``'s site has lessons this turn has not shown yet."""
+    return bool(_lessons_for(state, page.url)[1])
+
+
 def _show(state: _BrowserState, page: Page, *, full: bool = False) -> str:
     """``page`` as the model reads it, as a diff when that reads better
     (``full`` sends it whole): never for a small page or after
@@ -715,6 +772,10 @@ def _show(state: _BrowserState, page: Page, *, full: bool = False) -> str:
             f"Note: this page still shows a human check ({kind}). The user already completed it here; "
             "carry on, and never click it yourself.\n\n" + text
         )
+    site, lessons = _lessons_for(state, page.url)
+    if lessons:
+        state.lesson_sites_shown.add(site)
+        text = f"{lessons}\n\n{text}"
     return text
 
 
@@ -738,10 +799,12 @@ def _sites_line(sites: list[Site]) -> str:
 async def _do_open(session: "ChatSession", tc_input: dict) -> str:
     state = _state(session)
     url = tc_input.get("url") or None
+    before = state.page.url if state.page is not None else ""
     await _ensure_open(session, url)
     page = await state.client.page(session_id=state.session_id)
     if url:
         _note_load(state, url, page.url)
+        _record(state, "navigate", url_before=before, url_after=page.url)
     sites = await state.client.sites(session_id=state.session_id)
     lead = f"The browser is open and the user can see it beside the chat.\n{_sites_line(sites)}"
     checked = await _unless_human_check(session, page)
@@ -915,20 +978,32 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
     return held != _folded(str(body.get("text", ""))).casefold().strip()
 
 
-def _slider_line(body: dict, slid: Element | None) -> str:
-    """What a slider shows after a select, and where it stopped when that is not
-    the number asked for: a slider that moves in steps can stop beside it."""
+def _slider_wanted(body: dict, slid: Element | None) -> float | None:
+    """The number a select asked a slider for, when the slider stopped beside
+    it: a slider that moves in steps can. None when it stopped on it, or the
+    step asked for no number."""
     if slid is None or slid.range is None:
-        return ""
-    line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}."
+        return None
     try:
         wanted = float(str(body.get("value", "")).strip())
     except ValueError:
-        return line
+        return None
     scale = slid.range
     # A host can report a float with rounding error for a fractional step.
     if math.isfinite(wanted) and abs(wanted - scale.now) > (scale.max - scale.min) * 1e-9:
-        line += f" That is {number_text(scale.now)} on its scale, not {number_text(wanted)}: check that it still fits the request."
+        return wanted
+    return None
+
+
+def _slider_line(body: dict, slid: Element | None) -> str:
+    """What a slider shows after a select, and where it stopped when that is not
+    the number asked for."""
+    if slid is None or slid.range is None:
+        return ""
+    line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}."
+    wanted = _slider_wanted(body, slid)
+    if wanted is not None:
+        line += f" That is {number_text(slid.range.now)} on its scale, not {number_text(wanted)}: check that it still fits the request."
     return line
 
 
@@ -1435,6 +1510,65 @@ async def _send_step(session: "ChatSession", *, state: _BrowserState, body: dict
         return _not_approved(body, "the page changed before it ran, so the browser held it again; read the page and try again")
 
 
+def _step_value(body: dict) -> str:
+    if body.get("action") == "type":
+        return str(body.get("text", ""))
+    if body.get("action") == "select":
+        return ", ".join(_picks(body))
+    return ""
+
+
+def _step_signals(body: dict, before: Page, after: Page) -> tuple[str, ...]:
+    """What a step that ran shows about the site: a value it did not take, or
+    no change at all."""
+    signals = []
+    slid = _element(after, body.get("element")) if body.get("action") == "select" else None
+    if (
+        _slider_wanted(body, slid) is not None
+        or _new_field_typed(body, before, after) is not None
+        or _stale_suggestions(body, before, after)
+    ):
+        signals.append(VALUE_NOT_APPLIED)
+    if after.url == before.url and signature(after) == signature(before):
+        signals.append(PAGE_UNCHANGED)
+    return tuple(signals)
+
+
+def _record(
+    state: _BrowserState, action: str, *, url_before: str, url_after: str, body: dict | None = None,
+    element: Element | None = None, result: str = "ok", signals: tuple[str, ...] = (),
+    from_run: bool = False, by_user: bool = False,
+) -> None:
+    """Note a step for the site lessons, while the turn may learn them."""
+    if state.site_lessons is None:
+        return
+    body = body or {}
+    state.step_log.append(StepRecord(
+        action=action, url_before=url_before, url_after=url_after,
+        role=element.role if element is not None else "", name=element.name if element is not None else "",
+        value=_step_value(body), key=str(body.get("key", "")) if action == "press" else "",
+        checked_before=element.checked if element is not None else None,
+        result=result, signals=signals, from_run=from_run, by_user=by_user,
+    ))
+
+
+def _record_step(
+    state: _BrowserState, body: dict, before: Page, outcome: Page | ToolOutcome, *, from_run: bool = False,
+) -> None:
+    """Note a step taken on ``before``: the page it led to, or why it didn't run."""
+    element = _element(before, body.get("element"))
+    if isinstance(outcome, ToolOutcome):
+        _record(
+            state, body.get("action", ""), url_before=before.url, url_after=before.url, body=body,
+            element=element, result=outcome.reason or "failed", from_run=from_run,
+        )
+        return
+    _record(
+        state, body.get("action", ""), url_before=before.url, url_after=outcome.url, body=body,
+        element=element, signals=_step_signals(body, before, outcome), from_run=from_run,
+    )
+
+
 async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     state = _state(session)
     body = _step_body(tc_input)
@@ -1443,6 +1577,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     current = await state.client.page(session_id=state.session_id)
     moved = _moved_element(seen=state.page, current=current, body=body)
     if moved is not None:
+        _record(state, body.get("action", ""), url_before=current.url, url_after=current.url, body=body, result="browser_stale_element")
         return ToolOutcome(
             content=f"{moved} Nothing was done. The page now:\n\n{_show(state, current)}",
             ok=False, reason="browser_stale_element",
@@ -1461,6 +1596,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
             opens_tabs = False
     result = await _send_step(session, state=state, body=body, page=current)
     if isinstance(result, ToolOutcome):
+        _record_step(state, body, current, result)
         return result
     state.steps.append(_describe(body, typed=False))
     tab_failed = ""
@@ -1476,13 +1612,16 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
         except BrowserError as exc:
             tab_failed = f" The switch to a new tab it may have opened failed ({exc}); this tab is still the active one, and action=tabs lists them."
     if switched is not None:
+        _record(state, body.get("action", ""), url_before=current.url, url_after=switched.url, body=body,
+                element=_element(current, body.get("element")))
         where = f": {_host_and_path(switched.url)}" if switched.url and switched.url != "about:blank" else ""
         lead = f"Done: {_describe(body)}. It opened new tab {switched.id}{where}, which is the active tab now."
         try:
-            return await _after_tab_change(session, lead)
+            return await _after_tab_change(session, lead, record=False)
         except BrowserError as exc:
             return f"{lead} Its page could not be read yet ({exc}); read it with action=page."
     page = result.page or await state.client.page(session_id=state.session_id)
+    _record_step(state, body, current, page)
     checked = await _unless_human_check(session, page)
     stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, current, page) else ""
     new_field = _new_field_typed(body, current, page)
@@ -1731,6 +1870,7 @@ async def _after_hand_over(
     # The person may have gone anywhere while they held the browser.
     state.new_document = True
     page = await state.client.page(session_id=state.session_id)
+    _record(state, "hand_over", url_before=state.page.url if state.page is not None else "", url_after=page.url, by_user=True)
     lines = [lead]
     shows = _waited_for(waited, page)
     if shows:
@@ -1913,7 +2053,10 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
     raw_inputs = tc_input.get("inputs")
     inputs: dict = raw_inputs if isinstance(raw_inputs, dict) else {}
     state = _state(session)
+    if state.site_lessons is not None:
+        state.run_inputs += [str(v) for v in inputs.values() if v is not None]
     url = tc_input.get("url") or None
+    before = state.page.url if state.page is not None else ""
     await _ensure_open(session, url)
     mode = _jev_mode(session)
     min_p = float(_setting(session, "browser_jev_min_p", DEFAULT_MIN_P))
@@ -1922,6 +2065,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
     page = await state.client.page(session_id=state.session_id)
     if url:
         _note_load(state, url, page.url)
+        _record(state, "navigate", url_before=before, url_after=page.url)
 
     if mode != "on":
         checked = await _unless_human_check(session, page)
@@ -1944,6 +2088,13 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             checked = await _unless_human_check(session, page)
             if checked is not None:
                 return f"{checked}\n\n{_take_kept(state)}{_steps_taken(taken)}"
+            if _pending_lessons(state, page):
+                # The run's own model never sees the lessons: the agent reads them first.
+                lead = "This run reached a site with lessons from earlier visits" if taken else "This site has lessons from earlier visits"
+                return _handback(
+                    state, f"{lead}. Read them, then call run again with the ones that matter in its goal, or go on with action=act.",
+                    taken, page,
+                )
             request = step_request(goal=goal, page=page, inputs=inputs, history=state.steps, kept=signature(page) in kept_here)
             decision = await _jev(session, jev_state=request.state, questions=request.questions)
             if decision is None or decision.error:
@@ -2012,11 +2163,13 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             seen = page
             result = await _send_step(session, state=state, body={**body, "include_page": True}, page=page)
             if isinstance(result, ToolOutcome):
+                _record_step(state, body, page, result, from_run=True)
                 return _handback(state, f"Paused at {_describe(body)}. {result.content}", taken, page)
             acted += 1
             taken.append(_describe(body))
             state.steps.append(_describe(body, typed=False))
             page = result.page or await state.client.page(session_id=state.session_id)
+            _record_step(state, body, seen, page, from_run=True)
             new_field = _new_field_typed(body, seen, page)
             if new_field is not None:
                 taken[-1] += f", which went into new field [{new_field.id}] {_named(new_field)}"
@@ -2065,11 +2218,13 @@ def _tab_id(tc_input: dict, action: str) -> str:
     return tab
 
 
-async def _after_tab_change(session: "ChatSession", lead: str) -> str:
+async def _after_tab_change(session: "ChatSession", lead: str, *, record: bool = True) -> str:
     """The active tab's page after a tab change, the same way act returns one."""
     state = _state(session)
     state.new_document = True
     page = await state.client.page(session_id=state.session_id)
+    if record:
+        _record(state, "tab", url_before=state.page.url if state.page is not None else "", url_after=page.url)
     checked = await _unless_human_check(session, page)
     return f"{lead}\n\n{checked or _show(state, page)}"
 

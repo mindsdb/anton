@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
@@ -243,3 +245,16 @@ class BrowserConfig(BaseModel):
         if self.decisions_proxy is not None:
             block["decisions_proxy"] = {"url": self.decisions_proxy.url, "model": self.decisions_proxy.model}
         return block
+
+
+@dataclass(frozen=True)
+class SiteLessonsConfig:
+    """Per-site lessons for the browser tool, from a host that keeps them.
+
+    ``dir`` holds one lessons file per site, for one user. With ``write``
+    False the turn reads lessons but never changes them. Only a host builds
+    one, in its own process; no config means no lessons are read or written.
+    """
+
+    dir: Path
+    write: bool = True
