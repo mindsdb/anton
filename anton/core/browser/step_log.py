@@ -85,6 +85,7 @@ class LessonJob:
     steps: list[StepRecord]
     user_texts: list[str] = field(repr=False)
     config: SiteLessonsConfig
+    run_inputs: list[str] = field(default_factory=list, repr=False)
 
 
 def user_texts(history: list | None) -> list[str]:

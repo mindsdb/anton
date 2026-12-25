@@ -7646,9 +7646,13 @@ class ChatSession:
         job = None
         config = getattr(browser, "site_lessons", None)
         if browser.used and steps and config is not None and not raised:
-            job = LessonJob(steps=list(steps), user_texts=user_texts(self._history), config=config)
+            job = LessonJob(
+                steps=list(steps), user_texts=user_texts(self._history), config=config,
+                run_inputs=list(browser.run_inputs),
+            )
         steps.clear()
         browser.lesson_sites_shown.clear()
+        browser.run_inputs.clear()
         return job
 
     def _start_background_work(self, user_input: str | list[dict], trace: TraceContext) -> None:
