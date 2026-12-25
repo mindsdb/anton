@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING
 
 from anton.core.artifacts.internal_files import API_SPEC_FILENAME, PRD_FILENAME
 from anton.core.artifacts.models import GENERATOR_ARTIFACT_TYPES
-from anton.core.artifacts.staging import owned_artifact_roots
 from anton.core.backends.sandbox import read_policy_of
 from anton.utils.datasources import scrub_credentials
 from anton.core.llm.client import asked_model, routed_model
@@ -457,7 +456,7 @@ async def generate(
     ``abandoned`` are shared with the tool handler, which puts the page back
     for a run the turn gave up on (`GenState.page_lock`).
     """
-    from .attachments import KIND_DATA, resolve_attachments
+    from .attachments import KIND_DATA, attachment_roots, owned_attachment_roots, resolve_attachments
     from .discovery import checkpoint as cp
     from .orchestrator import (
         _artifact_skills, _datasource_catalog, _project_rules, _skipped_steps_list, run, with_skipped_steps,
@@ -507,17 +506,16 @@ async def generate(
         state.page_lock = page_lock
     if abandoned is not None:
         state.abandoned = abandoned
-    # The fence in `resolve_attachments` needs the workspace the paths are
-    # supposed to be inside of; a session without one (bench, some tests)
-    # gets the strict reading, not a permissive one.
-    ws_base = getattr(getattr(session, "_workspace", None), "base", None)
-    # The artifacts root and the staging folder are anton's own, so an image
-    # `generate_image` saved in either can go into the page.
+    # The fence in `resolve_attachments` takes the folders the read tools
+    # read (`attachment_roots`): this turn's checkout, and anton's own folders
+    # such as the artifacts root and a staging turn's staging folder, so an
+    # image `generate_image` saved in either can go into the page.
+    roots = attachment_roots(session=session)
     kept, dropped = resolve_attachments(
         attachments,
-        workspace=ws_base if isinstance(ws_base, Path) else None,
+        workspace=roots.base if roots is not None else None,
         policy=read_policy_of(getattr(session, "_scratchpads", None)),
-        owned_roots=owned_artifact_roots(session),
+        owned_roots=owned_attachment_roots(roots, session),
     )
     state.attachments = kept
     state.style_reference = style_reference

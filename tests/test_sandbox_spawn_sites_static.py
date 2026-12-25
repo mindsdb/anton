@@ -73,6 +73,8 @@ ALLOWLIST = (
      "the venv health check under a policy"),
     ("core/backends/local.py", "LocalScratchpadRuntime._add_windows_firewall_rule", "subprocess.run", HOST,
      "netsh on Windows, which has no sandbox"),
+    ("core/backends/appcontainer.py", "AppContainerSandbox._retire_profile", "subprocess.run", HOST,
+     "icacls revoking the retired worktree's grants"),
     ("core/backends/appcontainer.py", "_grant_one", "subprocess.run", HOST,
      "icacls granting the AppContainer a folder; runs no agent code"),
     ("core/backends/local.py", "LocalScratchpadRuntime._start_process.spawn", "asyncio.create_subprocess_exec", LAUNCHER,
@@ -95,7 +97,9 @@ ALLOWLIST = (
      "node's syntax-only compile of an inline script, which runs nothing; fast_static passes the policy and it returns first"),
     ("core/tools/generate_artifact/verifiers.py", "_node_parses_modern_js", "subprocess.run", REFUSED,
      "node compiling a fixed one-line sample, no page text; only check_inline_js_syntax calls it, after its policy return"),
-    ("core/artifacts/backend_launcher.py", "_relaunch_locked", "asyncio.create_subprocess_exec", REFUSED,
+    ("core/artifacts/backend_launcher.py", "WorktreeBackendOwner._group_id", "subprocess.Popen", HOST,
+     "the fixed isolated interpreter holding the turn's process group and stopping it on host exit"),
+    ("core/artifacts/backend_launcher.py", "_spawn_backend", "asyncio.create_subprocess_exec", REFUSED,
      "app backends; launch_artifact_backend returns BACKENDS_OFF_MESSAGE under a policy before it calls _relaunch_locked"),
     ("core/artifact_editor/checkers.py", "_node_check", "asyncio.create_subprocess_exec", REFUSED,
      "`node --check` on an edited script, which parses and runs nothing; StaticChecker uses no node under a policy"),
@@ -308,7 +312,7 @@ AGENT_CODE_ENV_SITES = frozenset(
     {(rel, fn) for rel, fn, _label, kind, _reason in ALLOWLIST if kind == LAUNCHER}
     | {
         ("core/backends/local.py", "LocalScratchpadRuntime._verify_venv_python"),
-        ("core/artifacts/backend_launcher.py", "_relaunch_locked"),
+        ("core/artifacts/backend_launcher.py", "_spawn_backend"),
     }
 )
 

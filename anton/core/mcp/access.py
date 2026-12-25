@@ -174,10 +174,12 @@ TOOL_ACCESS: dict[str, dict[str, str]] = {
         "slack_complete_file_upload": "write",
     },
     "linear": {
-        # Live-listed 2026-10-30 with a Cowork OAuth connector token: these
-        # are exactly the 84 tools the server advertises. Every read tool
-        # carries a read-only hint except `whoami`, which only returns the
-        # connected user.
+        # Live-listed 2026-10-30 with a Cowork OAuth connector token: 84
+        # tools. Every read tool carries a read-only hint except `whoami`,
+        # which only returns the connected user. The 11 tools for homes,
+        # review criteria, document sharing and review findings were listed
+        # 2026-12-13 (95 tools in all) and rated by their descriptions: the
+        # two list tools only read.
         # READ
         "extract_images": "read",
         "get_agent_skill": "read",
@@ -207,6 +209,7 @@ TOOL_ACCESS: dict[str, dict[str, str]] = {
         "list_cycles": "read",
         "list_diffs": "read",
         "list_documents": "read",
+        "list_home_resources": "read",
         "list_initiative_labels": "read",
         "list_initiatives": "read",
         "list_issue_labels": "read",
@@ -218,6 +221,7 @@ TOOL_ACCESS: dict[str, dict[str, str]] = {
         "list_release_notes": "read",
         "list_release_pipelines": "read",
         "list_releases": "read",
+        "list_review_criteria": "read",
         "list_teams": "read",
         "list_templates": "read",
         "list_users": "read",
@@ -233,11 +237,14 @@ TOOL_ACCESS: dict[str, dict[str, str]] = {
         "delete_customer": "write",
         "delete_customer_need": "write",
         "delete_diff_comment": "write",
+        "delete_home_resource": "write",
+        "delete_review_criterion": "write",
         "delete_status_update": "write",
         "mark_notification": "write",
         "merge_diff": "write",
         "prepare_attachment_upload": "write",
         "prepare_file_upload": "write",
+        "request_linear_review": "write",
         "resolve_diff_thread": "write",
         "restore_initiative_label": "write",
         "restore_issue_label": "write",
@@ -250,6 +257,8 @@ TOOL_ACCESS: dict[str, dict[str, str]] = {
         "save_customer_need": "write",
         "save_diff_comment": "write",
         "save_document": "write",
+        "save_home_pin": "write",
+        "save_home_section": "write",
         "save_initiative": "write",
         "save_initiative_label": "write",
         "save_issue": "write",
@@ -259,17 +268,23 @@ TOOL_ACCESS: dict[str, dict[str, str]] = {
         "save_project_label": "write",
         "save_release": "write",
         "save_release_note": "write",
+        "save_review_criterion": "write",
         "save_status_update": "write",
+        "share_document": "write",
         "share_issue": "write",
         "submit_diff_review": "write",
+        "unshare_document": "write",
         "unshare_issue": "write",
         "update_diff": "write",
+        "update_diff_finding": "write",
     },
     "github": {
         # Live-listed 2026-10-30 with a classic OAuth `repo` token: the read
         # tier is exactly what `/mcp/readonly` serves (28 tools) and agrees
-        # with every tool's read-only hint. `ui_get` is left out until its
-        # purpose is known, so it fails closed to write.
+        # with every tool's read-only hint. `ui_get` carries a read-only hint
+        # too: in github/github-mcp-server's `pkg/github/ui_tools.go` it only
+        # lists labels, assignees, milestones, issue types, branches, issue
+        # fields and reviewers for the server's own app views.
         # READ
         "get_commit": "read",
         "get_file_contents": "read",
@@ -298,6 +313,7 @@ TOOL_ACCESS: dict[str, dict[str, str]] = {
         "search_pull_requests": "read",
         "search_repositories": "read",
         "search_users": "read",
+        "ui_get": "read",
         # WRITE
         "add_comment_to_pending_review": "write",
         "add_issue_comment": "write",
@@ -422,11 +438,13 @@ TOOL_OUTPUT: dict[str, dict[str, ToolOutput]] = {
         "get_workspace": "metadata",
         "list_agent_skills": "metadata",
         "list_custom_views": "metadata",
+        "list_home_resources": "metadata",  # a home's sections and pinned documents and links
         "list_initiative_labels": "metadata",
         "list_issue_labels": "metadata",
         "list_issue_statuses": "metadata",
         "list_project_labels": "metadata",
         "list_release_pipelines": "metadata",
+        "list_review_criteria": "metadata",  # Linear Review's criteria settings
         "list_teams": "metadata",
         "list_templates": "metadata",
         "list_users": "metadata",
@@ -463,6 +481,7 @@ TOOL_OUTPUT: dict[str, dict[str, ToolOutput]] = {
         "run_secret_scanning": "metadata",
         "search_repositories": "metadata",
         "search_users": "metadata",
+        "ui_get": "metadata",  # picker data: labels, assignees, milestones, branches, reviewers
     },
 }
 

@@ -13,7 +13,7 @@ Libraries: `requests`, `beautifulsoup4` with `lxml`, `pypdfium2` (fast C++ PDF t
 
 Use these Python libraries, not command-line tools such as pdftotext, pdftoppm, qpdf, tesseract or LibreOffice. The web sandbox has none of them and a person's computer usually doesn't either, so trying them costs a step.
 
-Keep text out of the conversation. Write extracted text to a file under `.anton/output` and print only a short excerpt and its length; printed output over 12,000 characters is cut in the middle. Search or read the file for what you need.
+Keep text out of the conversation. Write extracted text to a file under the output folder, `os.environ.get("ANTON_SCRATCHPAD_OUTPUT_DIR", ".anton/output")`, and print only a short excerpt and its length; printed output over 12,000 characters is cut in the middle. Search or read the file for what you need.
 
 WEB PAGE
 ```python
@@ -58,7 +58,7 @@ Only `.docx` can be read. For an old `.doc` file, tell the person plainly and as
 IMAGES, PHOTOS AND SCANNED PAGES
 Read them with the model. Copy this cell as it is and run it; set `path` first, and `LIMIT = 20` if the person chose to start with the first 20 pages. Don't write your own async loop: a cell has no running event loop, so a top-level `await` is a SyntaxError and `asyncio.run(asyncio.gather(...))` fails. To change how pages are read, edit `read_page` and keep the `asyncio.run(read_pages(...))` call.
 ```python
-import asyncio, base64, hashlib, io, pathlib
+import asyncio, base64, hashlib, io, os, pathlib
 import pypdfium2 as pdfium
 from PIL import Image
 
@@ -138,7 +138,7 @@ doc = pdfium.PdfDocument(path)
 scanned = [i for i in range(len(doc)) if needs_model(doc[i])]
 with open(path, "rb") as fh:
     digest = hashlib.file_digest(fh, "sha256").hexdigest()[:12]
-out_dir = pathlib.Path(".anton/output/extracted_text") / f"{pathlib.Path(path).stem}-{digest}"
+out_dir = pathlib.Path(os.environ.get("ANTON_SCRATCHPAD_OUTPUT_DIR", ".anton/output"), "extracted_text", f"{pathlib.Path(path).stem}-{digest}")
 failed = asyncio.run(read_pages(path, scanned, out_dir, limit=LIMIT))
 print("pages not read:", failed or "none")
 if LIMIT and len(scanned) > LIMIT:

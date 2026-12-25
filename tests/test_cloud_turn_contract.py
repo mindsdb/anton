@@ -593,3 +593,27 @@ def test_multi_file_artifacts_is_on_only_for_a_json_true():
 @pytest.mark.parametrize("value", [..., False, None, 0, 1, "true", {"on": True}])
 def test_multi_file_artifacts_stays_off_otherwise(value):
     assert _multi_file_request(value).multi_file_artifacts is False
+
+
+def _preview_policy_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["preview_policy"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+def test_a_preview_policy_in_the_request_is_read():
+    sent = {
+        "version": 1,
+        "static": {"script_hosts": ["cdn.jsdelivr.net"], "connect_hosts": ["cdn.jsdelivr.net"],
+                   "img_hosts": ["images.example.test"]},
+        "live_app": {"script_hosts": ["cdn.jsdelivr.net"], "connect_hosts": ["cdn.jsdelivr.net"]},
+    }
+    assert _preview_policy_request(sent).preview_policy.static.img_hosts == ("images.example.test",)
+
+
+@pytest.mark.parametrize("value", [..., None, "jsdelivr", {"version": 2}])
+def test_no_preview_policy_or_a_bad_one_keeps_the_default(value):
+    from anton.core.artifacts.preview_policy import DEFAULT
+
+    assert _preview_policy_request(value).preview_policy is DEFAULT

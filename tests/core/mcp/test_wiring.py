@@ -396,6 +396,14 @@ class _FailsToClose(McpSession):
         raise RuntimeError(SECRET_ERROR)
 
 
+class _FailsToListAndClose(_FailsToClose):
+    async def _connect(self) -> None:
+        return None
+
+    async def list_tools(self):
+        raise RuntimeError(SECRET_ERROR)
+
+
 @pytest.mark.parametrize("session_class", [_FailsToOpen, _FailsToList])
 async def test_a_custom_server_failure_logs_no_part_of_its_url_path(monkeypatch, caplog, session_class):
     monkeypatch.setattr(
@@ -424,6 +432,12 @@ async def test_a_built_in_server_failure_still_logs_the_full_error(monkeypatch, 
     caplog.set_level("DEBUG")
     await wiring.discover_mcp_tools_async(vault, [{"engine": "hubspot", "name": "acme"}])
     assert SECRET_PATH in caplog.text
+
+
+async def test_a_turn_skips_a_connection_whose_listing_and_close_both_fail(monkeypatch):
+    monkeypatch.setattr(wiring, "McpSession", lambda *, url=None, access_token=None, **kw: _FailsToListAndClose(url=url))
+    vault = FakeDataVault({("hubspot", "acme"): {"_method": "mcp", "access_token": "tok"}})
+    assert await wiring.discover_mcp_tools_async(vault, [{"engine": "hubspot", "name": "acme"}]) == ([], [])
 
 
 async def test_closing_a_custom_session_logs_no_part_of_its_url_path(caplog):

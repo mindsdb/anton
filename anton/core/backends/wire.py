@@ -10,7 +10,15 @@ CELL_DELIM = "__ANTON_CELL_END__"
 # Optional first line of a cell: the running turn's trace context as JSON, so
 # the cell's model calls carry the same session and question ids. Per cell,
 # not at spawn, because a pad outlives its turn on long-lived hosts.
+# Per-cell accounting configuration and the two child-to-host notifications.
+CELL_ACCOUNTING_MARKER = "__ANTON_CELL_ACCOUNTING__"
+CALL_RECORD_MARKER = "__ANTON_CALL_RECORD__"
+CALL_RECORD_PART_MARKER = "__ANTON_CALL_RECORD_PART__"
+GATEWAY_REQUEST_MARKER = "__ANTON_GATEWAY_REQUEST__"
+GATEWAY_ATTEMPT_MARKER = "__ANTON_GATEWAY_ATTEMPT__"
 CELL_TRACE_MARKER = "__ANTON_CELL_TRACE__"
+CALL_RECORD_CHUNK_CHARS = 8192
+CALL_RECORD_MAX_PARTS = 128
 RESULT_START = "__ANTON_RESULT__"
 RESULT_END = "__ANTON_RESULT_END__"
 # Optional first line of a cell, host to pad: a token the host makes for the
@@ -52,9 +60,16 @@ IMAGE_MARKER = "__ANTON_IMAGE__"
 # The project's artifacts folder when it is not <workspace>/.anton/artifacts
 # (a cloud pod's mount), where generate_image() saves an image by default.
 ARTIFACTS_ROOT_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_ROOT"
+# The project's .anton/output folder when the cells run outside the project
+# (a checkout the host assigned), where the reading-files skill saves text.
+OUTPUT_DIR_ENV = "ANTON_SCRATCHPAD_OUTPUT_DIR"
+
 # The conversation's staging folder when a cloud turn creates new artifacts
 # there: `.anton/artifacts/<slug>` of a slug staged there maps into it.
 ARTIFACTS_STAGING_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_STAGING"
+# The session's preview policy as JSON, for the pad's report_tools.check().
+# Unset: the session has the default policy.
+PREVIEW_POLICY_ENV = "ANTON_SCRATCHPAD_PREVIEW_POLICY"
 # Cell stdout up to this length is shown whole. It is above `MAX_OUTPUT` so that
 # output barely over the limit is not cut, and so that a printed slice of
 # `MAX_OUTPUT` characters and its line break never is.
@@ -68,6 +83,14 @@ TAIL_OUTPUT = 4_000
 STDOUT_SCRUB_MARGIN = 4_096
 # The cell variable that holds the whole text of the last stdout that was cut.
 LAST_OUTPUT_NAME = "last_output"
+
+
+def call_record_lines(token: str, payload: str):
+    """Keep every UTF-8 line below the pipe reader's limit, including four-byte characters."""
+    for offset in range(0, len(payload), CALL_RECORD_CHUNK_CHARS):
+        end = offset + CALL_RECORD_CHUNK_CHARS
+        marker = CALL_RECORD_MARKER if end >= len(payload) else CALL_RECORD_PART_MARKER
+        yield f"{marker} {token} {payload[offset:end]}\n"
 
 
 # How the note at a cut and the one after the kept end start. cowork-server

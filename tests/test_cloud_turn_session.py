@@ -161,13 +161,12 @@ def test_legacy_minds_configuration_never_reaches_a_cloud_prompt(tmp_path, monke
     assert "legacy-datasource" not in context
 
 
-def _datasource_request(base_url="https://minds.internal/v1", api_key="mdb_turn.secret"):
-    return TurnRequestV1.from_json(
-        '{"protocol_version":1,"conversation_id":"conv_1","correlation_id":"corr_1",'
-        f'"input":"hello","llm":{{"api_key":"{api_key}","provider":"minds-cloud",'
-        f'"base_url":"{base_url}"}},"datasource":{{"protocol_version":1,'
-        '"connections":[{"connection_id":7,"credential_version":3}]}}'
-    )
+def _datasource_request(base_url="https://minds.internal/v1", turn_llm_key="mdb_turn.placeholder"):
+    return TurnRequestV1.from_json(json.dumps({
+        "protocol_version": 1, "conversation_id": "conv_1", "correlation_id": "corr_1", "input": "hello",
+        "llm": {"api_key": turn_llm_key, "provider": "minds-cloud", "base_url": base_url},
+        "datasource": {"protocol_version": 1, "connections": [{"connection_id": 7, "credential_version": 3}]},
+    }))
 
 
 @pytest.mark.parametrize(
@@ -215,7 +214,7 @@ def test_a_datasource_turn_without_a_turn_key_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTON_OPENAI_BASE_URL", "https://minds.internal/v1")
     monkeypatch.delenv("ANTON_OPENAI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="cannot carry datasource reads"):
-        build_cloud_chat_session(_datasource_request(api_key=""))
+        build_cloud_chat_session(_datasource_request(turn_llm_key=""))
 
 
 def test_scratchpad_uses_local_factory_and_is_workspace_bound(tmp_path, monkeypatch):
@@ -393,6 +392,14 @@ def test_web_search_sets_the_scratchpad_web_search(tmp_path, monkeypatch, web_se
     assert cfg.settings.scratchpad_web_search == scratchpad_web_search
     # The pod's native web tools stay as they were; only the scratchpad helper follows the flag.
     assert cfg.web_search_enabled is False
+
+
+def test_the_requests_preview_policy_reaches_the_session(tmp_path, monkeypatch):
+    from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy
+
+    policy = PreviewPolicy(static=PagePolicy(script_hosts=("cdn.example.test",)), live_app=DEFAULT.live_app)
+    _, cfg = _build(tmp_path, monkeypatch, preview_policy=policy)
+    assert cfg.preview_policy is policy
 
 
 @pytest.mark.parametrize("ui_locale", ["es", None])
@@ -1386,7 +1393,7 @@ def test_surrogate_text_does_not_fail_the_turn(tmp_path, monkeypatch, skills_tmp
     assert not (root / "ok-skill" / "bad.md").exists()
 
 
-def test_wire_skill_shadowing_a_builtin_warns(tmp_path, monkeypatch, skills_tmp, caplog):
+def test_wire_skill_shadowing_a_builtin_is_logged_without_a_warning(tmp_path, monkeypatch, skills_tmp, caplog):
     import logging
 
     import anton.core.memory.skills as skills_mod
@@ -1398,9 +1405,10 @@ def test_wire_skill_shadowing_a_builtin_warns(tmp_path, monkeypatch, skills_tmp,
     skills = {"build-html-dashboard": {"files": {
         "SKILL.md": "---\nname: build-html-dashboard\ndescription: d\n---\nmine",
     }}}
-    with caplog.at_level(logging.WARNING, logger="anton.cloud_turn.session"):
+    with caplog.at_level(logging.INFO, logger="anton.cloud_turn.session"):
         _build(tmp_path, monkeypatch, skills=skills)
-    assert any("overrides the packaged builtin" in r.message for r in caplog.records)
+    [record] = [r for r in caplog.records if "overrides the packaged builtin" in r.message]
+    assert record.levelno == logging.INFO
 
 
 def test_empty_skills_still_resolve_builtins(tmp_path, monkeypatch, skills_tmp):

@@ -14,6 +14,12 @@ from anton.core.backends.wire import (
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CELL_ACCOUNTING_MARKER,
+    call_record_lines,
+    CALL_RECORD_CHUNK_CHARS,
+    CALL_RECORD_MAX_PARTS,
+    GATEWAY_REQUEST_MARKER,
+    GATEWAY_ATTEMPT_MARKER,
     CLASSIFY_ENV,
     ARTIFACTS_ROOT_ENV,
     ARTIFACTS_STAGING_ENV,
@@ -473,6 +479,38 @@ namespace[EXPLAINABILITY_QUERIES_NAME] = []
 # loop sets it from the cell's CELL_TRACE_MARKER line.
 _cell_trace = None
 
+
+class _CellAccounting:
+    """Hold an observed cell's result until its in-flight helper calls have sent their receipts."""
+
+    def __init__(self, config, token):
+        self.config = config
+        self.token = token
+        self._condition = threading.Condition()
+        self._active = 0
+        self._closed = False
+
+    @contextlib.contextmanager
+    def call(self):
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("The scratchpad cell that owned this model call has finished.")
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._active -= 1
+                self._condition.notify_all()
+
+    def finish(self):
+        with self._condition:
+            self._condition.wait_for(lambda: self._active == 0)
+            self._closed = True
+
+
+_cell_accounting = None
+
 # The turn's image allowance for the running cell (CELL_IMAGES_MARKER), and the
 # images generate_image() took from it. "allowed" None: not offered this cell.
 # Taken under the lock: a cell can call the helper from several threads at once.
@@ -570,6 +608,44 @@ if _scratchpad_model:
             except OSError:
                 return None
 
+        @contextlib.contextmanager
+        def _observe_cell_usage():
+            cell = _cell_accounting
+            if cell is None:
+                yield
+                return
+            from anton.core.llm.call_usage import observe_usage
+
+            def send_record(record):
+                payload = record.model_dump_json()
+                if len(payload) > CALL_RECORD_CHUNK_CHARS * CALL_RECORD_MAX_PARTS:
+                    # A pathological identifier must neither lose the paid attempt nor exhaust the host.
+                    from hashlib import sha256
+                    bounded = {}
+                    for name in ("request_id", "model", "served_model", "provider", "agent_id", "role", "gateway_session_id"):
+                        value = getattr(record, name)
+                        if value and len(value) > CALL_RECORD_CHUNK_CHARS:
+                            bounded[name] = f"sha256:{sha256(value.encode()).hexdigest()}" if name == "request_id" else "unknown"
+                    payload = record.model_copy(update=bounded).model_dump_json()
+                with _wire_lock:
+                    _real_stdout.writelines(call_record_lines(cell.token, payload))
+                    _real_stdout.flush()
+
+            def send(marker, value):
+                with _wire_lock:
+                    _real_stdout.write(f"{marker} {cell.token} {value}\n")
+                    _real_stdout.flush()
+
+            def send_attempt(session_id, trace_id):
+                send(GATEWAY_ATTEMPT_MARKER, json.dumps([session_id, trace_id]))
+
+            with cell.call(), observe_usage(
+                send_record, disable_model_failover=cell.config.get("disable_model_failover") is True,
+                on_gateway_request=lambda session_id: send(GATEWAY_REQUEST_MARKER, session_id),
+                on_gateway_attempt=send_attempt if cell.config.get("report_gateway_attempts") else None,
+            ):
+                yield
+
         def _new_llm_provider():
             """Build a provider from the pad's model settings. The only place one is built."""
             kwargs = _llm_provider_kwargs
@@ -578,6 +654,8 @@ if _scratchpad_model:
                 if key:
                     kwargs = {**kwargs, "api_key": key}
             provider = _ProviderClass(**kwargs)
+            if _cell_accounting and _cell_accounting.config.get("provider"):
+                provider.usage_provider = _cell_accounting.config["provider"]
             if _send_usage:
                 provider.usage_sink = _send_usage_to_host
             return provider
@@ -639,19 +717,19 @@ if _scratchpad_model:
             would also close the providers of calls still running beside this
             one, under ``asyncio.gather`` or on other threads.
             """
-            provider = _new_llm_provider()
-            # Set here, inside the call's own task, because the cell's context
-            # does not reach an asyncio.run loop on a worker thread.
-            trace_token = set_trace_context(_cell_trace)
-            try:
-                with call_role(role):
-                    return await _run_with_heartbeat(call(provider))
-            finally:
-                reset_trace_context(trace_token)
+            with _observe_cell_usage():
+                provider = _new_llm_provider()
+                # A worker's asyncio.run has its own trace context.
+                trace_token = set_trace_context(_cell_trace)
                 try:
-                    await provider.aclose()
-                except Exception:
-                    pass  # a cleanup-only failure must not replace the call's answer or error
+                    with call_role(role):
+                        return await _run_with_heartbeat(call(provider))
+                finally:
+                    reset_trace_context(trace_token)
+                    try:
+                        await provider.aclose()
+                    except Exception:
+                        pass  # Preserve the call's answer or error on a cleanup-only failure.
 
         class _ScratchpadLLM:
             """Sync LLM wrapper for scratchpad use. Mirrors SkillLLM interface."""
@@ -1173,9 +1251,11 @@ if _scratchpad_model:
                         headers=headers,
                         client=client,
                         on_progress=on_progress,
+                        usage_provider="mindshub",
                     )
 
-            return _llm_asyncio.run(run())
+            with _observe_cell_usage():
+                return _llm_asyncio.run(run())
 
         def classify(texts, categories, *, question="Which category does this text belong to?"):
             """Label each text with exactly one of ``categories``, using Jev.
@@ -2321,6 +2401,13 @@ while True:
         if isinstance(_allowed, int) and not isinstance(_allowed, bool):
             _cell_image_allowance = max(0, _allowed)
 
+    _next_accounting = None
+    if lines and lines[0].startswith(CELL_ACCOUNTING_MARKER + " {"):
+        _config = json.loads(lines.pop(0)[len(CELL_ACCOUNTING_MARKER):])
+        if _cell_token:
+            _next_accounting = _CellAccounting(_config, _cell_token)
+    _cell_accounting = _next_accounting
+
     _cell_trace = None
     # The JSON object's "{" keeps a cell line like `__ANTON_CELL_TRACE__ = 1` code.
     if lines and lines[0].startswith(CELL_TRACE_MARKER + " {"):
@@ -2334,6 +2421,8 @@ while True:
     # "surrogates not allowed" (ENG-981).
     code = heal_surrogate_source(code)
     if not code.strip():
+        if _cell_accounting is not None:
+            _cell_accounting.finish()
         _send_result({"stdout": "", "stderr": "", "logs": "", "error": None}, _cell_token)
         continue
 
@@ -2402,6 +2491,8 @@ while True:
             error = traceback.format_exc()
             stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
         finally:
+            if _cell_accounting is not None:
+                _cell_accounting.finish()
             _fd_deadline = time.monotonic() + 0.5 if _fd_ends else 0.0
             for _end in _fd_ends:
                 _end(_fd_deadline)

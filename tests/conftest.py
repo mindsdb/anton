@@ -298,6 +298,19 @@ def make_mock_llm() -> AsyncMock:
     return mock
 
 
+def link_worktree(repository, checkout):
+    """Make `checkout` a linked worktree of `repository` in the Git files
+    anton reads, laid out as `git worktree add` lays them out:
+    `<checkout>/.git` names `<repository>/.git/worktrees/<name>`, whose
+    `commondir` names the repository's `.git` as `../..`."""
+    gitdir = repository / ".git" / "worktrees" / checkout.name
+    gitdir.mkdir(parents=True, exist_ok=True)
+    (gitdir / "commondir").write_text("../..\n")
+    checkout.mkdir(parents=True, exist_ok=True)
+    (checkout / ".git").write_text(f"gitdir: {gitdir}\n")
+    return checkout
+
+
 @pytest.fixture()
 def make_session():
     """A ChatSession with a mock LLM and no console — the minimum needed to

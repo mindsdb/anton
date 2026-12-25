@@ -46,6 +46,7 @@ PRELOAD_MODULES = (
     # Building the session.
     "anton.cloud_turn.__main__",
     "anton.config.settings",
+    "anton.core.artifacts.backend_launcher",
     "anton.core.backends.local",
     "anton.core.llm.client",
     "anton.core.llm.identity",

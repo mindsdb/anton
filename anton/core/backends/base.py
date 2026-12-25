@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Protocol
 from anton.utils.datasources import scrub_output
 
 if TYPE_CHECKING:
+    from anton.core.artifacts.preview_policy import PreviewPolicy
     from anton.core.backends.sandbox import CellSandbox
 
 # Returns the host's current coding API key, or None when it has none.
@@ -138,6 +139,7 @@ class ScratchpadRuntime(ABC):
         workspace_path: Path | None = None,
     ) -> None:
         self.name = name
+        self.usage_provider: str | None = None
         self._coding_provider = coding_provider
         self._coding_model = coding_model
         self._coding_api_key = coding_api_key
@@ -404,6 +406,14 @@ class ScratchpadRuntimeFactory(Protocol):
         coding_api_key: str,
         coding_base_url: str,
         workspace_path: Path | None,
+        # Directory for cell I/O. Workspace still owns virtual environments and snapshots.
+        cell_working_directory: Path | None = None,
+        # The Workspace's artifacts folder, which cells outside the workspace find
+        # through ARTIFACTS_ROOT_ENV. Passed with cell_working_directory.
+        artifacts_dir: Path | None = None,
+        # The session's output folder, absolute, which cells outside the workspace
+        # find through OUTPUT_DIR_ENV. Passed with cell_working_directory.
+        output_dir: Path | None = None,
         # Conversation/session identifier, when the host supplies one. Scopes the
         # namespace snapshot so two conversations in one workspace can reuse the same
         # pad name without reading each other's state (ENG-1124). Optional so hosts
@@ -440,4 +450,7 @@ class ScratchpadRuntimeFactory(Protocol):
         # The session's staging folder for new artifacts. The manager passes
         # it only when there is one; without it the pad reads the environment.
         artifact_staging_root: Path | None = None,
+        # The hosts a page may load from, for the pad's report_tools.check().
+        # The manager passes it only when it is not the default.
+        preview_policy: PreviewPolicy | None = None,
     ) -> ScratchpadRuntime: ...

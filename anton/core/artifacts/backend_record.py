@@ -222,6 +222,16 @@ def stop_process_tree(process: psutil.Process, *, timeout: float = 3.0) -> bool:
     return not alive
 
 
+def wait_exited(*, processes: list[psutil.Process], timeout: float) -> bool:
+    """Whether every one of ``processes`` exits within ``timeout`` seconds; a
+    zombie counts as exited.
+
+    Each one's status is polled and none is waited on, so a child of this
+    process keeps its exit status for asyncio (see ``stop_process_tree``).
+    """
+    return not _wait_gone(processes, {p.pid for p in processes}, timeout)
+
+
 def _is_own_posix_child(process: psutil.Process) -> bool:
     if os.name != "posix":
         return False

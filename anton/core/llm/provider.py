@@ -8,11 +8,15 @@ import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import httpx2
 
+from .call_usage import (
+    CallStart, ProviderUsageRecord, artifact_agent_id, artifact_usage, current_usage_observer,
+    emit_usage, local_request_id, new_attempt_id, observe_usage, provider_reply_id, usage_role,
+)
 from .tracing import TraceContext, get_call_role, get_trace_context
 
 if TYPE_CHECKING:
@@ -228,6 +232,25 @@ class Usage:
     cache_creation_tokens: int = 0
     image_input_tokens: int = 0
     image_output_tokens: int = 0
+    reasoning_tokens: int = 0
+    web_search_requests: int = 0
+    request_id: str | None = None
+    served_model: str | None = None
+    timestamp: datetime | None = None
+    latency_ms: int = 0
+    gateway_session_id: str | None = None
+    # A provider can accept a call without returning its final usage. Diagnostic logs
+    # can retain observed counts, while a host pricing the call must treat them as partial.
+    final_usage: bool = True
+    attempt_id: str | None = None
+
+    def finish(self, started: CallStart, *, reply_id: object = None, gateway_session_id: str | None = None) -> None:
+        """Record when the attempt began and how long it took to deliver its usage."""
+        self.attempt_id = started.attempt_id
+        self.latency_ms = started.elapsed_ms()
+        self.timestamp = started.timestamp
+        self.request_id = provider_reply_id(reply_id)
+        self.gateway_session_id = gateway_session_id
 
     @property
     def context_tokens(self) -> int:
@@ -1671,11 +1694,12 @@ def _budget_what(scope: str | None, period: str | None, model: str | None = None
 
 def mindshub_model_restriction(
     *, exc: BaseException, body: Any, status_code: int, model: str,
-) -> ModelRestrictedError | ZdrRestrictedError | None:
+) -> ModelRestrictedError | ZdrRestrictedError | WorkspaceReadOnlyError | None:
     """The typed error for a gateway 403 caused by an org admin's model rule, or ``None``.
 
     A ``zdr_restricted`` detail (zero data retention rules the model out) gets
-    :class:`ZdrRestrictedError` the same way.
+    :class:`ZdrRestrictedError` the same way, and a ``workspace_read_only`` detail
+    (the key's owner may only view its workspace) gets :class:`WorkspaceReadOnlyError`.
 
     Shared by both provider mappers, so the carriers, the copy and the origin
     gate are decided in one place. The caller raises the result ``from exc``.
@@ -1703,6 +1727,12 @@ def mindshub_model_restriction(
         parsed.top.deny_detail,
         parsed.envelope.deny_detail,
     )
+    if _WORKSPACE_READ_ONLY in carriers:
+        return WorkspaceReadOnlyError(
+            "You can no longer use the MindsHub workspace this key belongs to "
+            "(your access there is view-only or was removed), so it can't run models. "
+            "Ask a workspace Admin for access, or use a key from another workspace."
+        )
     if _ZDR_RESTRICTED in carriers:
         return ZdrRestrictedError(
             f"Zero data retention is on for your organization, so the model '{model}' "
@@ -1964,6 +1994,24 @@ class ZdrRestrictedError(ModelUnavailableError):
 
     def __init__(self, message: str, *, model: str) -> None:
         super().__init__(message, code=_ZDR_RESTRICTED, model=model)
+
+
+# The gateway's deny detail for a key whose owner may only view its workspace.
+_WORKSPACE_READ_ONLY = "workspace_read_only"
+
+
+class WorkspaceReadOnlyError(ConnectionError):
+    """403 with the ``workspace_read_only`` deny detail: the key's owner may only view its workspace.
+
+    Not a model problem, so not a :class:`ModelUnavailableError`, and not a bad credential, so not
+    a :class:`ProviderAuthError`. With no shared base, it is listed by name wherever a permanent
+    refusal must not be retried: the turn loop, the verifier's denied set and the CLI's default action.
+    Its class NAME is what a hosted turn's ``_scrub`` carries to cowork-server.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.code = _WORKSPACE_READ_ONLY
 
 
 class ContentValidationError(ConnectionError):
@@ -2583,6 +2631,7 @@ CURATED_PROVIDER_ERRORS: tuple[type[BaseException], ...] = (
     # ContentTooLargeError below.
     ModelRestrictedError,
     ZdrRestrictedError,
+    WorkspaceReadOnlyError,
     ContentValidationError,
     # Subclass of ContentValidationError, so isinstance() already covered
     # it — listed anyway because the triage test compares NAMES, which is
@@ -2766,16 +2815,40 @@ class LLMProvider(ABC):
     # it to send the record to its host.
     usage_sink: Callable[[dict], None] | None = None
 
-    def log_usage(self, *, model: str, usage: Usage, served_model: str | None) -> None:
+    # A host using an OpenAI-compatible transport for another vendor sets
+    # the payer's identity at construction (for example, "gemini").
+    usage_provider: str | None = None
+
+    def log_usage(
+        self, *, model: str, usage: Usage, served_model: str | None, diagnostic: bool = True,
+    ) -> None:
         """Report one call's usage to `usage_sink`, or log it when `ANTON_USAGE_LOG` is on.
 
         Called where the usage is first known, before any check on the reply
         can raise, so a billed call that then fails is still counted.
         """
-        if self.usage_sink is None and not usage_log_enabled():
+        role = get_call_role() or self.trace_role
+        if current_usage_observer() is not None:
+            provider = self.usage_provider or self.name
+            if usage.attempt_id is None:
+                usage.attempt_id = new_attempt_id()
+            if usage.request_id is None:
+                usage.request_id = local_request_id()
+            emit_usage(ProviderUsageRecord(
+                model=model, served_model=served_model, role=usage_role(role), provider=provider,
+                agent_id=artifact_agent_id(role), attempt_id=usage.attempt_id,
+                request_id=usage.request_id, status="ok" if usage.final_usage else "error",
+                timestamp=usage.timestamp or datetime.now(timezone.utc), latency_ms=usage.latency_ms,
+                gateway_session_id=usage.gateway_session_id,
+                input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens, cache_creation_tokens=usage.cache_creation_tokens,
+                image_input_tokens=usage.image_input_tokens, image_output_tokens=usage.image_output_tokens,
+                reasoning_tokens=usage.reasoning_tokens, web_search_requests=usage.web_search_requests,
+            ))
+        if not diagnostic or (self.usage_sink is None and not usage_log_enabled()):
             return
         record = _usage_record(
-            role=get_call_role() or self.trace_role, model=model, served_model=served_model,
+            role=role, model=model, served_model=served_model,
             input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
             cache_read=usage.cache_read_tokens, cache_creation=usage.cache_creation_tokens,
             image_input=usage.image_input_tokens, image_output=usage.image_output_tokens,

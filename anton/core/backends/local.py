@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TextIO, TypeVar
 
+from anton.core.artifacts.preview_policy import PreviewPolicy, preview_policy_json
 from anton.core.artifacts.staging import cloud_staging_root
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
 from anton.core.backends.index_proxy import IndexProxy, Transport
@@ -43,6 +44,13 @@ from anton.core.backends.wire import (
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CELL_ACCOUNTING_MARKER,
+    CALL_RECORD_MARKER,
+    CALL_RECORD_PART_MARKER,
+    CALL_RECORD_CHUNK_CHARS,
+    CALL_RECORD_MAX_PARTS,
+    GATEWAY_REQUEST_MARKER,
+    GATEWAY_ATTEMPT_MARKER,
     ARTIFACTS_ROOT_ENV,
     ARTIFACTS_STAGING_ENV,
     HEARTBEAT_MARKER,
@@ -52,6 +60,7 @@ from anton.core.backends.wire import (
     INSTALL_START_MARKER,
     CLASSIFY_ENV,
     INTERNET_RESEARCH_ENV,
+    PREVIEW_POLICY_ENV,
     WEB_SEARCH_ENV,
     LAST_OUTPUT_NAME,
     MAX_OUTPUT,
@@ -60,6 +69,7 @@ from anton.core.backends.wire import (
     WHOLE_OUTPUT_MAX,
     cut_output,
     NOTHING_KEPT,
+    OUTPUT_DIR_ENV,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
@@ -68,6 +78,7 @@ from anton.core.backends.wire import (
     result_markers,
 )
 from anton.core.llm.endpoints import mindshub_url_over_https
+from anton.core.llm.call_usage import ProviderUsageRecord, current_usage_observer
 from anton.core.llm.images import current_turn_images
 from anton.core.llm.provider import (
     USAGE_LOG_ENV,
@@ -636,7 +647,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         inherit_server_env: bool = False,
         seatbelt_sandbox: SeatbeltSandbox | None = None,
         artifact_staging_root: Path | None = None,
+        preview_policy: PreviewPolicy | None = None,
         _venvs_base: Path | None = None,
+        cell_working_directory: Path | None = None,
+        artifacts_dir: Path | None = None,
+        output_dir: Path | None = None,
     ) -> None:
         # The name becomes a folder the host deletes and recreates, so one that
         # leads outside the venvs base is refused in every mode.
@@ -650,14 +665,21 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             cells=cells,
             workspace_path=workspace_path,
         )
-        # `_workspace_path` on the base class falls back to
-        # `~/.anton` when no path was passed. We need the explicit
-        # arg (None when omitted) to decide whether to pin the
-        # subprocess cwd to a real project root vs. inheriting the
-        # parent's cwd. Don't conflate the two — the base attribute
-        # is a "where to put scratchpad venvs" hint; the explicit
-        # arg is "the agent's project, when known".
+        # An unbound workspace inherits the parent's cwd. The base class's
+        # ~/.anton fallback is for storage only.
         self._explicit_workspace_path: Path | None = workspace_path
+        self._cell_working_directory = cell_working_directory or workspace_path
+        # Cells that run in a checkout of their own find the Workspace's artifacts
+        # folder through ARTIFACTS_ROOT_ENV and the session's output folder
+        # through OUTPUT_DIR_ENV, since `.anton` there is the checkout's.
+        self._in_worktree = workspace_path is not None and self._cell_working_directory != workspace_path
+        if self._in_worktree and (artifacts_dir is None or output_dir is None or not output_dir.is_absolute()):
+            raise ValueError(
+                "a pad whose cells run outside the workspace needs the workspace's artifacts_dir "
+                "and an absolute output_dir"
+            )
+        self._artifacts_dir = artifacts_dir
+        self._output_dir = output_dir
         # Conversation id when the host supplies one (cowork-server passes the
         # conversation's UUID as `session_id`). Only used to scope the namespace
         # snapshot — see `_session_snapshot_path`.
@@ -685,6 +707,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._image_model: str | None = image_model
         # The session's staging folder; None reads it from this process's environment.
         self._artifact_staging_root: Path | None = artifact_staging_root
+        # The hosts the pad's report_tools.check() allows; None is the default policy.
+        self._preview_policy: PreviewPolicy | None = preview_policy
         self._credential_path: Path | None = None
         self._credential_written: str | None = None
         # The Landlock policy every spawn of agent code runs under; None runs
@@ -1500,13 +1524,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         else:
             env.pop(IMAGE_MODEL_ENV, None)
         # A cloud pod mounts the project's artifacts folder outside the
-        # workspace (anton.cloud_turn.session._ARTIFACTS_ROOT_ENV); elsewhere
-        # the pad finds it under the workspace.
+        # workspace (anton.cloud_turn.session._ARTIFACTS_ROOT_ENV), and a pad
+        # whose cells run in a worktree gets the Workspace's artifacts_dir;
+        # elsewhere the pad finds it under the workspace.
         cloud_artifacts = env.get("ANTON_CLOUD_ARTIFACTS_ROOT", "").strip()
         if cloud_artifacts and os.path.isabs(cloud_artifacts):
             env[ARTIFACTS_ROOT_ENV] = cloud_artifacts
+        elif self._in_worktree:
+            env[ARTIFACTS_ROOT_ENV] = str(self._artifacts_dir.resolve())
         else:
             env.pop(ARTIFACTS_ROOT_ENV, None)
+        # Where Anton's own output goes (the reading-files skill's extracted
+        # text): the session's output folder, in the Project unless the host
+        # set another, when the cells run in a checkout of their own, so none
+        # of it lands in that checkout. Without it the skill writes
+        # `.anton/output` under the cell's folder.
+        if self._in_worktree:
+            env[OUTPUT_DIR_ENV] = str(self._output_dir.resolve())
+        else:
+            env.pop(OUTPUT_DIR_ENV, None)
         # From this process's environment, as the session decides it, so a
         # project .env cannot point new artifacts elsewhere.
         staging_root = self._artifact_staging_root or cloud_staging_root()
@@ -1514,6 +1550,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env[ARTIFACTS_STAGING_ENV] = str(staging_root)
         else:
             env.pop(ARTIFACTS_STAGING_ENV, None)
+        if self._preview_policy is not None:
+            env[PREVIEW_POLICY_ENV] = preview_policy_json(self._preview_policy)
+        else:
+            env.pop(PREVIEW_POLICY_ENV, None)
         # Set or cleared here, after the workspace overlay, so neither an
         # inherited value nor a project .env decides it.
         if self._internet_research_enabled:
@@ -1631,10 +1671,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # Persistence is process-global (`ANTON_SCRATCHPAD_PERSIST_SESSION`), so the
         # loader is reachable from contexts that never opted in — the credential probe
         # among them — and this keeps it inert for all of them.
-        if self._explicit_workspace_path is not None:
-            env["ANTON_SCRATCHPAD_WORKSPACE_PATH"] = str(
-                Path(self._explicit_workspace_path).resolve()
-            )
+        if self._cell_working_directory is not None:
+            env["ANTON_SCRATCHPAD_WORKSPACE_PATH"] = str(Path(self._cell_working_directory).resolve())
         else:
             env.pop("ANTON_SCRATCHPAD_WORKSPACE_PATH", None)
 
@@ -1645,23 +1683,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 os.pathsep + python_path if python_path else ""
             )
 
-        # Pin the subprocess cwd to the workspace root so bare-relative
-        # paths in scratchpad code (`open("data.csv")`, `os.listdir(".")`,
-        # `subprocess.run(["git", "status"])`) operate on the project,
-        # not whatever directory the parent server happened to launch
-        # from. Falls back to inheriting the parent's cwd when no
-        # workspace is bound (older CLI flows + tests that pass
-        # `workspace_path=None`) — we use the EXPLICIT constructor
-        # arg here, not `_workspace_path`, because the latter has a
-        # `~/.anton` fallback that we never want to cd into. Env
-        # vars and absolute-path APIs (data vault, get_llm,
-        # create_artifact-returned paths) are cwd-independent, so
-        # this only changes the relative-IO surface.
-        proc_cwd = (
-            str(self._explicit_workspace_path)
-            if self._explicit_workspace_path is not None
-            else None
-        )
+        # An unbound session inherits the parent's cwd. Passing a deleted worktree
+        # to the spawn raises instead of running the cell in the project checkout.
+        proc_cwd = str(self._cell_working_directory) if self._cell_working_directory is not None else None
 
         # Only the keys the .env set are judged as .env keys. A held key the
         # filter keeps stays the server's, so naming it in the .env must not
@@ -1752,10 +1776,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 raise SandboxUnavailable(f"could not start the sandbox launcher: {exc}") from exc
             return
 
+        def folder_missing() -> bool:
+            # A deleted cells' folder, such as a removed worktree, fails the
+            # spawn as a missing file too, and says nothing about the venv.
+            return proc_cwd is not None and not os.path.isdir(proc_cwd)
+
         try:
             try:
                 self._proc = await spawn()
             except FileNotFoundError:
+                if folder_missing():
+                    raise
                 # Pads with this name in this workspace share the venv, and a
                 # healthy check holds no lock. Another pad's cleanup() can
                 # delete the venv between that check and this spawn, so check
@@ -1763,6 +1794,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 await self._run_venv_work(self._ensure_venv)
                 self._proc = await spawn()
         except (FileNotFoundError, PermissionError, OSError) as exc:
+            if folder_missing():
+                where = "this chat's checkout" if self._in_worktree else "the project folder"
+                raise RuntimeError(
+                    f"Failed to start scratchpad: {where} {proc_cwd} no longer exists, so no cell can run there."
+                ) from exc
             await self._run_venv_work(self._nuke_venv)
             raise RuntimeError(
                 f"Failed to start scratchpad: {exc}. "
@@ -1988,6 +2024,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         trace = get_trace_context()
         if trace is not None:
             payload = f"{CELL_TRACE_MARKER} {trace_context_to_json(trace)}\n" + payload
+        observer = current_usage_observer()
+        if observer is not None:
+            config = {"provider": self.usage_provider, "disable_model_failover": observer.disable_model_failover,
+                      "report_gateway_attempts": observer.on_gateway_attempt is not None}
+            payload = f"{CELL_ACCOUNTING_MARKER} {json.dumps(config)}\n" + payload
         # The turn's remaining image allowance; without it the pad withholds generate_image().
         images = current_turn_images()
         allowed = images.allowance() if images is not None else None
@@ -2207,6 +2248,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         import time as _time
 
         result_start, result_end = result_markers(token)
+        observer = current_usage_observer()
+        trace = get_trace_context()
+        conversation = trace.session_id if trace is not None else None
+        call_parts: list[str] | None = []
 
         s = CoreSettings()
         if total_timeout is None:
@@ -2369,6 +2414,54 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
             if line.startswith(IMAGE_MARKER):
                 _record_pad_image(line[len(IMAGE_MARKER):])
+                continue
+
+            if observer is not None and line.startswith(f"{CALL_RECORD_PART_MARKER} {token} "):
+                piece = line.split(" ", 2)[2]
+                if call_parts is not None and len(call_parts) < CALL_RECORD_MAX_PARTS - 1 and len(piece) <= CALL_RECORD_CHUNK_CHARS:
+                    call_parts.append(piece)
+                else:
+                    call_parts = None
+                continue
+            if observer is not None and line.startswith(f"{CALL_RECORD_MARKER} {token} "):
+                from pydantic import ValidationError
+
+                if call_parts is None:
+                    logger.warning("oversized scratchpad call record")
+                    call_parts = []
+                    continue
+                call_parts.append(line.split(" ", 2)[2])
+                payload = "".join(call_parts)
+                call_parts.clear()
+                try:
+                    call = ProviderUsageRecord.model_validate_json(payload)
+                except ValidationError:
+                    logger.warning("unreadable scratchpad call record (%d chars)", len(payload))
+                else:
+                    # Only the active host observer can bind this call to a turn.
+                    payer = self.usage_provider or self._coding_provider
+                    tagged = payer == "mindshub" and call.gateway_session_id == conversation
+                    observer.record(call.model_copy(update={
+                        "role": "scratchpad", "provider": payer,
+                        "gateway_session_id": conversation if tagged else None,
+                    }))
+                continue
+            if observer is not None and line.startswith(f"{GATEWAY_REQUEST_MARKER} {token} "):
+                session_id = line.split(" ", 2)[2].strip()
+                if self.usage_provider == "mindshub" and session_id == conversation:
+                    observer.gateway_request(session_id)
+                continue
+            if observer is not None and line.startswith(f"{GATEWAY_ATTEMPT_MARKER} {token} "):
+                # Match the host-owned conversation before accepting an attempt from this pad.
+                try:
+                    attempt = json.loads(line.split(" ", 2)[2])
+                except ValueError:
+                    continue
+                if (self.usage_provider == "mindshub" and conversation and isinstance(attempt, list)
+                        and len(attempt) == 2 and attempt[0] == conversation):
+                    trace_id = attempt[1]
+                    if trace_id is None or isinstance(trace_id, str) and re.fullmatch(r"[0-9a-f]{32}", trace_id):
+                        observer.gateway_attempt(conversation, trace_id)
                 continue
 
             if line.startswith(USAGE_MARKER) and usage_log_enabled():
@@ -2755,7 +2848,11 @@ def local_scratchpad_runtime_factory(
     image_model: str | None = None,
     inherit_server_env: bool = False,
     seatbelt_sandbox: SeatbeltSandbox | None = None,
+    cell_working_directory: Path | None = None,
+    artifacts_dir: Path | None = None,
+    output_dir: Path | None = None,
     artifact_staging_root: Path | None = None,
+    preview_policy: PreviewPolicy | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2766,6 +2863,9 @@ def local_scratchpad_runtime_factory(
         coding_base_url=coding_base_url,
         cells=cells,
         workspace_path=workspace_path,
+        cell_working_directory=cell_working_directory,
+        artifacts_dir=artifacts_dir,
+        output_dir=output_dir,
         session_id=session_id,
         scratchpad_ds_env=scratchpad_ds_env,
         workspace_env_overlay=workspace_env_overlay,
@@ -2780,4 +2880,5 @@ def local_scratchpad_runtime_factory(
         inherit_server_env=inherit_server_env,
         seatbelt_sandbox=seatbelt_sandbox,
         artifact_staging_root=artifact_staging_root,
+        preview_policy=preview_policy,
     )

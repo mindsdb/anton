@@ -7,11 +7,12 @@ from urllib.parse import urlparse
 
 import pytest
 
+from anton.core.artifacts import html_lint
 from anton.core.artifacts.html_lint import HtmlFinding
+from anton.core.artifacts.page_checker import LocalBrowserChecker
 from anton.core.artifacts.render_check import ViewCoverage
 from anton.core.tools.generate_artifact import verifiers
 from anton.core.tools.generate_artifact.verifiers import (
-    browser_check_skip_reason,
     verify_frontend,
     verify_app_live,
     verify_frontend_live,
@@ -216,7 +217,7 @@ def test_live_check_is_unverified_when_no_browser_can_run(monkeypatch):
     """`None` from lint_html (no ANTON_HTML_LINT_BROWSER, timeout, garbage
     output) is "could not check", not "clean" — the caller must be able to
     tell the two apart, so it comes back `unverified` with the reason."""
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: None)
+    monkeypatch.setattr(html_lint, "lint_html", lambda path, *, cell_sandbox, hosts=(): None)
     monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
     check = verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None)
     assert check.status == "unverified"
@@ -225,7 +226,7 @@ def test_live_check_is_unverified_when_no_browser_can_run(monkeypatch):
 
 
 def test_live_check_clean_page_is_an_empty_verdict(monkeypatch):
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: [])
+    monkeypatch.setattr(html_lint, "lint_html", lambda path, *, cell_sandbox, hosts=(): [])
     check = verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None)
     assert check.status == "passed" and check.verdict.ok and check.verdict.warnings == []
 
@@ -234,18 +235,18 @@ def test_the_local_browser_vouches_for_the_page_as_it_opens_only(monkeypatch):
     """It presses no tab or toggle, so its pass covers the page as it opens
     and names nothing it left unopened. A page it could not load names no
     view at all."""
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: [])
+    monkeypatch.setattr(html_lint, "lint_html", lambda path, *, cell_sandbox, hosts=(): [])
     check = verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None)
     assert check.coverage == ViewCoverage(checked="as it opens", unchecked=[])
 
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: None)
+    monkeypatch.setattr(html_lint, "lint_html", lambda path, *, cell_sandbox, hosts=(): None)
     assert verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None).coverage is None
 
 
 def test_live_check_maps_findings_to_errors_and_a_warning(monkeypatch):
     """Console errors, missing local files and crashes fail the step with the
     browser's own detail carried through; an empty render is advisory."""
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: [
+    monkeypatch.setattr(html_lint, "lint_html", lambda path, *, cell_sandbox, hosts=(): [
         HtmlFinding(kind="console_error", detail="Uncaught ReferenceError: state is not defined (line 4)"),
         HtmlFinding(kind="failed_request", detail="file:///tmp/x/missing.js — net::ERR_FILE_NOT_FOUND"),
         HtmlFinding(kind="crashed", detail="renderer process crashed while loading the page"),
@@ -272,21 +273,21 @@ def test_live_check_hands_the_browser_an_absolute_path(monkeypatch):
     and reports the page as not found."""
     seen: list[Path] = []
 
-    def fake_lint(path, *, cell_sandbox):
+    def fake_lint(path, *, cell_sandbox, hosts=()):
         seen.append(path)
         return []
 
-    monkeypatch.setattr(verifiers, "lint_html", fake_lint)
+    monkeypatch.setattr(html_lint, "lint_html", fake_lint)
     verify_frontend_live(Path("relative/index.html"), cell_sandbox=None)
     assert seen == [Path("relative/index.html").resolve()]
     assert seen[0].is_absolute()
 
 
-# ── browser_check_skip_reason: three causes, three fixes ─────────────────────
+# ── the skip reason: three causes, three fixes ─────────────────────
 
 def test_skip_reason_names_the_unset_variable(monkeypatch):
     monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
-    assert browser_check_skip_reason() == (
+    assert LocalBrowserChecker().skip_reason(sandboxed=False) == (
         "no headless browser configured (ANTON_HTML_LINT_BROWSER unset)"
     )
 
@@ -295,7 +296,7 @@ def test_skip_reason_names_a_path_that_is_not_executable(monkeypatch, tmp_path):
     """Seen live: the trace said "unset" for what could
     as well have been a wrong path — this is the case the old message hid."""
     monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", str(tmp_path / "no-such-electron"))
-    reason = browser_check_skip_reason()
+    reason = LocalBrowserChecker().skip_reason(sandboxed=False)
     assert reason.startswith("ANTON_HTML_LINT_BROWSER names no executable")
     assert "no-such-electron" in reason
 
@@ -305,7 +306,7 @@ def test_skip_reason_blames_the_run_when_the_browser_exists(monkeypatch, tmp_pat
     fake.write_text("#!/bin/sh\nexit 0\n")
     fake.chmod(0o755)
     monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", str(fake))
-    reason = browser_check_skip_reason()
+    reason = LocalBrowserChecker().skip_reason(sandboxed=False)
     assert reason.startswith("browser configured but the check produced no result")
     assert "8s" in reason
 
@@ -428,7 +429,7 @@ def test_no_contract_and_html_app_skip_the_comparison():
 # ── verify_app_live: the served fullstack page (S-02) ───────────────────────
 
 def test_served_check_is_skipped_when_no_browser_can_run(monkeypatch):
-    monkeypatch.setattr(verifiers, "lint_url", lambda url, *, cell_sandbox: None)
+    monkeypatch.setattr(html_lint, "lint_url", lambda url, *, cell_sandbox: None)
     assert verify_app_live("http://127.0.0.1:5000", cell_sandbox=None) is None
 
 
@@ -438,7 +439,7 @@ def test_served_check_hands_the_url_through_unchanged(monkeypatch):
     def fake(url, *, cell_sandbox):
         seen.append(url)
         return []
-    monkeypatch.setattr(verifiers, "lint_url", fake)
+    monkeypatch.setattr(html_lint, "lint_url", fake)
     verdict = verify_app_live("http://127.0.0.1:5000", cell_sandbox=None)
     assert verdict is not None and verdict.ok
     assert seen == ["http://127.0.0.1:5000"]
@@ -448,7 +449,7 @@ def test_served_check_words_a_failed_request_as_a_url_not_a_local_file(monkeypat
     """Over http a 404 from the page's own origin is a missing asset in
     static/ or a route the backend does not serve — the message says URL,
     and the console-error / crash / empty-page wording stays shared."""
-    monkeypatch.setattr(verifiers, "lint_url", lambda url, *, cell_sandbox: [
+    monkeypatch.setattr(html_lint, "lint_url", lambda url, *, cell_sandbox: [
         HtmlFinding(kind="failed_request", detail="http://127.0.0.1:5000/api/items — HTTP 404"),
         HtmlFinding(kind="console_error", detail="Uncaught TypeError: rows is undefined (line 12)"),
         HtmlFinding(kind="crashed", detail="renderer process crashed while loading the page"),
@@ -780,7 +781,7 @@ def test_fullstack_absolute_fetch_error_points_at_api():
 def test_an_allowed_fetch_does_not_hide_a_disallowed_one():
     html = _page(f"fetch('{_JSDELIVR_FILE}');\nfetch('https://example.com/data.json');")
     [err] = _absolute_fetch_errors(html)
-    assert "example.com" in err
+    assert "https://example.com/data.json" in err
 
 
 def test_a_jsdelivr_fetch_is_not_compared_with_the_api_contract():
@@ -863,7 +864,7 @@ def test_fullstack_event_source_error_asks_for_a_path_in_api():
 def test_live_check_fails_text_drawn_over_text(monkeypatch):
     """A headline wrapped into the subtitle under it, and a deck's controls
     sat on its footer: both read as broken, so both fail the step."""
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: [
+    monkeypatch.setattr(html_lint, "lint_html", lambda path, *, cell_sandbox, hosts=(): [
         HtmlFinding(kind="overlap", detail='"Make the first prompt the product" and "A hero for SMB teams"'),
     ])
     check = verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None)

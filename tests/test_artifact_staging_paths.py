@@ -219,16 +219,15 @@ async def test_a_staging_path_whose_artifact_has_moved_writes_into_the_shared_fo
 
 def test_a_staged_file_is_readable_by_the_read_tools(session, staging):
     from anton.core.tools import file_access
-    from anton.core.tools.tool_handlers import _read_roots
 
     store = ArtifactStore(session._workspace.artifacts_dir, staging_root=staging)
     slug = _new_page(store)
 
-    base, owned = _read_roots(session)
+    roots = file_access.read_roots(session=session)
 
-    assert staging in owned
+    assert staging in roots.owned
     path = (staging / slug / "index.html").resolve()
-    assert file_access.read_refusal(path, workspace=base, owned_roots=owned) is None
+    assert file_access.read_refusal(path, workspace=roots.base, owned_roots=roots.owned) is None
 
 
 def test_staging_assets_may_read_the_staging_folder(session, staging, monkeypatch):
@@ -249,7 +248,7 @@ def test_staging_assets_may_read_the_staging_folder(session, staging, monkeypatc
 
     orchestrator._stage_attachments(state)
 
-    assert seen["owned_roots"] == (session._workspace.artifacts_dir, staging)
+    assert {session._workspace.artifacts_dir, staging} <= set(seen["owned_roots"])
 
 
 def test_generate_artifact_may_attach_an_image_from_staging(session, staging):

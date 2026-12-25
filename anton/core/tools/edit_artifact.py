@@ -37,6 +37,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from anton.core.artifacts.bundle import multi_file_artifacts_enabled
+from anton.core.artifacts.page_checker import page_checker_of
+from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.tools.registry import ToolOutcome
 
 if TYPE_CHECKING:
@@ -322,6 +324,8 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         read_policy=read_policy,
         preview_checker=None if published_only else getattr(session, "_preview_checker", None),
         live_app_address=live_address, preview_staged=store.is_staged(slug), backend=backend,
+        page_checker=page_checker_of(session),
+        preview_policy=preview_policy_of(session),
     )
     settings = getattr(session, "_settings", None)
     queue: asyncio.Queue = asyncio.Queue()
@@ -335,6 +339,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         ws, getattr(session, "_llm"), checker, _QueueProgress(queue), role=editor_role(settings), slug=slug,
         name=artifact.name, images=screenshots and not images_refused(session),
         conversation_id=str(getattr(session, "_session_id", "") or ""), design=design,
+        preview_policy=preview_policy_of(session),
     )
     checks_before = getattr(session, "_page_checks", None)
     was_failing = isinstance(checks_before, dict) and checks_before.get(key) == "failed"
@@ -424,9 +429,9 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     status = check.status if check is not None else "unverified"
     # A page-level record only for a page; non-web artifacts have none. An
     # unverified check of a page that was not failing records nothing: on a
-    # sandboxed deployment every recorded non-pass becomes a "may not display
-    # correctly" line under the reply, and the user's own viewer shows the
-    # page anyway. A failing page's record is replaced, so a repair the check
+    # sandboxed deployment with a browser check a recorded non-pass becomes a
+    # "may not display correctly" line under the reply, and the user's own
+    # viewer shows the page anyway. A failing page's record is replaced, so a repair the check
     # could not see still counts as one.
     unremarkable = status == "unverified" and not was_failing
     if kind in ("html-app", "fullstack-stateless-app", "fullstack-stateful-app") and not unremarkable:

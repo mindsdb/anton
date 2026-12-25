@@ -576,8 +576,7 @@ class TestDocsFallback:
         from anton.core.llm.identity import product_lines
 
         joined = "\n".join(product_lines("web"))
-        assert "https://docs.mindshub.ai" in joined
-        assert "never fill the gap with a guess" in joined
+        assert "https://docs.mindshub.ai — never fill the gap with a guess." in joined
 
 
 class TestRouterIdentity:

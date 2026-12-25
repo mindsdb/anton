@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts import geography_pages
+from anton.core.artifacts.page_checker import PageChecker, PageCheckRequest, environment_checker, page_checker_of
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, preview_policy_of
 from anton.core.artifacts.store import normalize_artifact_name
 from anton.core.artifacts.staging import (
     artifact_staging_root_of,
@@ -24,6 +26,7 @@ from anton.core.artifacts.page_copies import FULLSTACK_TYPES as _FULLSTACK_TYPES
 from anton.core.artifacts.page_copies import display_name as _display_name
 from anton.core.backends.base import Cell
 from anton.core.backends.sandbox import CellSandbox, ReadPolicy, cell_sandbox_of, read_policy_of
+from anton.core.tools import file_access
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.side_effect import SideEffectResult, now_iso
 from anton.utils.nofollow import read_bytes_nofollow
@@ -332,12 +335,15 @@ _RENDER_CHECK_CELL_BUDGET_SECONDS = 45.0
 _RENDER_CHECK_MIN_SECONDS = 5.0
 
 
-# Said once per file when a check that would start a browser or LibreOffice
-# is skipped because agent code runs in a sandbox on this host.
-_SANDBOX_BROWSER_SKIP = (
-    "not checked in a browser: agent code runs in a sandbox on this deployment, "
-    "which starts no browser"
+# Said for a page on a deployment with no browser check at all (the cloud pod):
+# there an unchecked page is the norm, so the user hears nothing about it.
+_NO_PAGE_CHECK = (
+    "not checked in a browser: this deployment has no browser check, so that says nothing about the page. "
+    "Do not tell the user it is unverified or may not display correctly, and do not call it "
+    "browser-verified, tested or working"
 )
+# Said once per file when a LibreOffice check is skipped because agent code
+# runs in a sandbox on this host.
 _SANDBOX_OFFICE_SKIP = "LibreOffice check skipped: agent code runs in a sandbox on this deployment"
 # The cells that may repair one page in one turn: cells that change a page
 # whose last browser check this turn failed, however it came to fail. Past
@@ -623,6 +629,8 @@ def _check_pages(
     geography_requirements: dict[PageKey, GeographyRequirement] | None = None,
     held_back: frozenset[PageKey] = frozenset(),
     editor: bool = False,
+    hosts: tuple[str, ...] = DEFAULT_PREVIEW_POLICY.static.hosts,
+    page_checker: PageChecker | None = None,
 ) -> ArtifactLint:
     """Load the changed artifacts' pages in a browser.
 
@@ -696,9 +704,9 @@ def _check_pages(
     the agent must not edit again.
     """
     from anton.core.artifacts import render_check
-    from anton.core.artifacts.html_lint import discover_browser, lint_html
     from anton.core.artifacts.page_copies import page_order
 
+    page_checker = page_checker or environment_checker()
     held = [page for page in pages if page.edited and page.key(store) in held_back]
     held_lines = [f"{page.slug}/{page.path.name} — {_HELD_BACK}" for page in held]
     pages = [page for page in pages if page not in held]
@@ -786,7 +794,7 @@ def _check_pages(
         ]
         return held_lines + warnings + messages
 
-    if render_check.configured_url() is None:
+    if not page_checker.renders_preview:
         for page in to_check:
             label = f"{page.slug}/{page.path.name}"
             if page.key(store) in static_findings:
@@ -799,8 +807,8 @@ def _check_pages(
                 messages.append(f"{label} — {static_findings[page.key(store)]}")
                 messages.append(f"{label} — {_repairs_left_line(left, editor=editor)}")
                 continue
-            if cell_sandbox is not None:
-                messages.append(f"{label} — {_SANDBOX_BROWSER_SKIP}")
+            if not page_checker.exists(sandboxed=cell_sandbox is not None):
+                messages.append(f"{label} — {_NO_PAGE_CHECK}")
                 page_checks[page.key(store)] = "unverified"
                 continue
             if page.size > _ARTIFACT_LINT_SIZE_CEILING:
@@ -810,10 +818,10 @@ def _check_pages(
                 )
                 page_checks[page.key(store)] = "unverified"
                 continue
-            findings = lint_html(page.path, cell_sandbox=read_policy)
+            findings = page_checker.check(PageCheckRequest(path=page.path, read_policy=read_policy, hosts=hosts))
             if findings is None:
                 reason = (
-                    "no browser on this deployment" if discover_browser() is None
+                    "the configured browser was not found" if not page_checker.can_load(sandboxed=False)
                     else "the local browser check gave no answer"
                 )
                 messages.append(f"{label} — not checked in a browser: {reason}")
@@ -869,11 +877,11 @@ def _check_pages(
                 previous_html = None
             # Read in this process, so held to the session's read policy;
             # `cell_sandbox` alone switches the local browser.
-            outcome = render_check.check_file(
-                page.path, cell_sandbox=read_policy if read_policy is not None else cell_sandbox,
+            outcome = page_checker.check(PageCheckRequest(
+                path=page.path, read_policy=read_policy if read_policy is not None else cell_sandbox,
                 screenshot=screenshot and not shot_failed,
-                timeout=min(render_check.TIMEOUT_SECONDS, remaining), previous_html=previous_html,
-            )
+                timeout=min(render_check.TIMEOUT_SECONDS, remaining), previous_html=previous_html, hosts=hosts,
+            ))
         left = _repairs_left_after(page)
         removed = _removed_views(failed_views.get(key, ()), outcome)
         status: "RenderStatus" = "failed" if removed or key in static_findings else outcome.status
@@ -987,6 +995,8 @@ def lint_changed_artifact_files(
     geography_requirements: dict[PageKey, GeographyRequirement] | None = None,
     held_back: frozenset[PageKey] = frozenset(),
     editor: bool = False,
+    hosts: tuple[str, ...] = DEFAULT_PREVIEW_POLICY.static.hosts,
+    page_checker: PageChecker | None = None,
 ) -> ArtifactLint:
     """Run the format-appropriate checker on artifact folders this cell
     changed (any content file written, replaced, added or removed since
@@ -1044,7 +1054,7 @@ def lint_changed_artifact_files(
         findings_listed_earlier=findings_listed_earlier,
         failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
         geography_request=geography_request, geography_requirements=geography_requirements, held_back=held_back,
-        editor=editor,
+        editor=editor, hosts=hosts, page_checker=page_checker,
     )
     return replace(checked, messages=messages + checked.messages)
 
@@ -1184,15 +1194,20 @@ def record_render_screenshots_refused(session: "ChatSession") -> None:
     session._builder_screenshots_refused = {*getattr(session, "_builder_screenshots_refused", ()), builder}
 
 
-def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[str]:
+def page_check_lines(
+    store, *, checks: "dict[PageKey, RenderStatus]", sandboxed: bool, page_checker: PageChecker | None = None
+) -> list[str]:
     """One line for each artifact with a page that did not pass its last
     browser check, naming the artifact, for the end of the agent's final
-    message. A failed page wins over an unverified one."""
+    message. A failed page wins over an unverified one. An unverified page
+    gets no line where the deployment has no browser check at all;
+    `sandboxed` says whether agent code runs under a cell sandbox here."""
     by_slug: "dict[str, RenderStatus]" = {}
     for key, status in checks.items():
         by_slug[key.slug] = _worse(by_slug.get(key.slug), status)
     from anton.core.artifacts.live_app_slots import live_apps_enabled
 
+    page_checker = page_checker or environment_checker()
     live_apps = live_apps_enabled()
     lines: list[str] = []
     for slug, status in by_slug.items():
@@ -1205,7 +1220,7 @@ def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[st
             lines.append(f"“{name}” was not checked in a browser: it is a live app, so open it at its address to check it.")
         elif status == "failed":
             lines.append(f"“{name}” failed the browser check, so it may not display correctly in the preview.")
-        else:
+        elif page_checker.exists(sandboxed=sandboxed):
             lines.append(f"“{name}” was not verified in a browser, so it may not display correctly in the preview.")
     return lines
 
@@ -1247,7 +1262,8 @@ async def capture_turn_pages(session: "ChatSession", store) -> None:
         return
     try:
         await asyncio.to_thread(
-            turn_pages.capture, store, cell_sandbox=read_policy_of(getattr(session, "_scratchpads", None))
+            turn_pages.capture, store, cell_sandbox=read_policy_of(getattr(session, "_scratchpads", None)),
+            page_checker=page_checker_of(session),
         )
     except Exception:
         _log.warning("keeping the turn's copies of the artifacts' pages failed", exc_info=True)
@@ -1332,7 +1348,8 @@ async def _check_cell_artifacts(
             failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
             geography_request=getattr(session, "_artifact_geography_request", ""),
             geography_requirements=geography_pages.requirements_of(session), held_back=held_back,
-            editor=editor_offered(session),
+            editor=editor_offered(session), hosts=preview_policy_of(session).static.hosts,
+            page_checker=page_checker_of(session),
         )
     except Exception:
         # Best-effort: a lint crash must never fail the cell's own result.
@@ -1538,7 +1555,9 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             f"Write output files under: {folder}"
             + (f" (primary: {artifact.primary})" if artifact.primary else "")
             + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}: "
-               "follow `recall_skill(\"inline-pages\")` and `recall_skill(\"build-html-dashboard\")`."
+               "follow "
+               + ("`recall_skill(\"inline-pages\")` and " if _inline_pages_skill(session) else "")
+               + "`recall_skill(\"build-html-dashboard\")`."
                if artifact.display else "")
         ),
         resource_id=artifact.slug,
@@ -1553,6 +1572,13 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             "display": artifact.display,
         },
     ).to_outcome()
+
+
+def _inline_pages_skill(session: "ChatSession") -> bool:
+    from anton.core.llm.prompt_builder import INLINE_PAGES_SKILL
+
+    available = getattr(session, "_skill_available", None)
+    return available(INLINE_PAGES_SKILL) if callable(available) else True
 
 
 def _artifact_display(
@@ -1801,7 +1827,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
     # A subprocess, so its credentials go in its own env — and only for the
     # datasources the artifact declared. Shared with the generator's own launch
     # (generate_artifact/orchestrator.py), which never reaches this handler.
-    from anton.core.artifacts.backend_launcher import build_datasource_env
+    from anton.core.artifacts.backend_launcher import backend_owner_of, build_datasource_env
 
     ds_env = build_datasource_env(
         getattr(session, "_data_vault", None), artifact.datasources, slug=slug
@@ -1818,6 +1844,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         artifact_folder=store.folder_for(slug),
         scratchpad_pool=session._scratchpads,
         tracked_backends=tracked,
+        backend_owner=backend_owner_of(session=session),
         path=rel_path,
         extra_args=extra_args,
         extra_env=extra_env,
@@ -2199,7 +2226,7 @@ _PUBLISHED_APP_REPORTING = (
 # browser or not.
 _GENERATED_REPORTING = _URL_REPORTING + (
     "`checks_skipped` lists verifier checks that "
-    "could not run (for example, no headless browser to load the page) "
+    "could not run (for example, a check that ran out of time) "
     "and `warnings` what the verifier flagged without failing the step: "
     "when either is non-empty, tell the user in one sentence what was "
     "not checked or flagged — never present a skipped check as passed."
@@ -2238,6 +2265,17 @@ _STATUS_INSTRUCTIONS = {
         "words, that the page is unverified in a browser and may not display "
         "correctly in the preview; never say it works, was tested or renders "
         "correctly. "
+        + _GENERATED_REPORTING
+    ),
+    # `generated` unverified on a deployment with no browser check at all.
+    "generated_unchecked": (
+        "The files listed passed the pipeline's static checks. This deployment "
+        "has no browser check, so no browser loaded the page, and that says "
+        "nothing about the page. Do not tell the user the page is unverified or "
+        "may not display correctly, and never say it works, was tested or "
+        "renders correctly. Reading the files again cannot show how they render, "
+        "so do not open them looking for problems; report the result to the "
+        "user and otherwise act only on problems the user actually reports. "
         + _GENERATED_REPORTING
     ),
     # `generated` for a live app: it opens only at its own address, so no
@@ -2352,7 +2390,7 @@ def _published_apps_variant(text: str) -> str:
 
 _STATUS_INSTRUCTIONS_PUBLISHED_APPS = {
     key: _published_apps_variant(_STATUS_INSTRUCTIONS[key])
-    for key in ("generated", "generated_unverified")
+    for key in ("generated", "generated_unverified", "generated_unchecked")
 }
 
 
@@ -2589,7 +2627,9 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     async def _at_artifact_model(coro):
         # Entered inside the task, so the builder's model lives in the task's
         # own context and never reaches the agent loop draining this handler.
-        with model_route(route):
+        from anton.core.llm.call_usage import artifact_usage
+
+        with model_route(route), artifact_usage():
             return await coro
 
     def failure_context(detail):
@@ -2720,7 +2760,19 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
         screenshot = None
     instruction_key = status
     if status == "generated" and not result.get("verified_in_browser"):
-        instruction_key = "generated_live_app" if result.get("live_app") else "generated_unverified"
+        page_checker = page_checker_of(session)
+        sandboxed = cell_sandbox_of(getattr(session, "_scratchpads", None)) is not None
+        if result.get("live_app"):
+            instruction_key = "generated_live_app"
+        elif page_checker.exists(sandboxed=sandboxed):
+            instruction_key = "generated_unverified"
+        else:
+            instruction_key = "generated_unchecked"
+            # The generator's browser-skip line, bare or prefixed: relayed, it is the warning this case drops.
+            no_browser = page_checker.skip_reason(sandboxed=sandboxed)
+            result["checks_skipped"] = [
+                line for line in result.get("checks_skipped") or [] if not line.endswith(no_browser)
+            ]
     from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
 
     # Only a full-stack app waits for its publish; an html-app's preview shows the file on disk.
@@ -2980,10 +3032,13 @@ async def handle_list_artifacts(
         by_slug = {artifact.slug: artifact for artifact in artifacts}
         for key in list(unmatched):
             hits, _ = named(store, key)
-            if hits:
-                unmatched.remove(key)
             for hit in hits:
-                by_slug.setdefault(hit.slug, store.open(hit.slug))
+                if hit.slug not in by_slug:
+                    artifact = store.open(hit.slug)
+                    if artifact is not None:
+                        by_slug[hit.slug] = artifact
+            if any(hit.slug in by_slug for hit in hits):
+                unmatched.remove(key)
         artifacts = sorted(by_slug.values(), key=lambda a: a.updatedAt, reverse=True)
     else:
         artifacts, unmatched = store.list(), []
@@ -3389,21 +3444,16 @@ async def handle_read_image(
     # Set only by a multi-person host (Cowork with the Landlock sandbox).
     # The desktop, the CLI and the cloud pod carry none and read as before.
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    narrowed = _narrowed_host(session, policy)
     try:
+        roots = file_access.read_roots(session=session)
         path = _expand_home(file_path, policy)
         if not path.is_absolute():
-            # Resolve relative paths against the project workspace (where
-            # artifacts/decks live), not the process cwd. Under the desktop
-            # app the agent's cwd is NOT the project, so a project-relative
-            # image path would otherwise land in the wrong directory and
-            # come back "file not found". Mirrors publish_or_preview. Falls
-            # back to cwd for the CLI, where cwd already is the project.
-            base = getattr(getattr(session, "_workspace", None), "base", None)
-            root = Path(base) if base else Path.cwd()
-            path = (root / path).resolve()
-        restricted = policy is None and getattr(session, "_tool_allowlist", None) is not None
-        if policy is not None or restricted:
+            path = _checkout_path(session=session, path=path).resolve()
+        if policy is not None or narrowed or roots.project is not None:
             path = path.resolve()
+    except PermissionError as exc:
+        return ToolOutcome(content=f"Error: access denied: {exc}", ok=False, reason="access_denied")
     except (OSError, RuntimeError, ValueError) as exc:
         # Tier 2: the model supplied a path that will not parse.
         return ToolOutcome(
@@ -3428,21 +3478,23 @@ async def handle_read_image(
             ok=False, reason="access_denied",
         )
 
-    # A host that narrows the tool set (the cloud pod) keeps image reads to what
-    # read_text_file may read there; the desktop passes no allowlist and reads as before.
-    if restricted:
-        from anton.core.tools import file_access
-
-        base, owned_roots = _read_roots(session)
-        if file_access.read_refusal(path, workspace=base, owned_roots=owned_roots) is not None:
-            return ToolOutcome(
-                content=(
-                    f"Error: access denied: {file_path} is outside the project, the "
-                    "artifacts and the conversation's attachments. If the user wants "
-                    "you to see this image, ask them to attach it to the conversation."
-                ),
-                ok=False, reason="access_denied",
-            )
+    reason = _image_refusal(path, roots=roots, reader=reader, narrowed=narrowed)
+    if reason == file_access.REFUSED_CHECKOUT:
+        instead = file_access.checkout_instead(resolved=path, roots=roots)
+        if instead is not None:
+            return ToolOutcome(content=f"Error: {instead}", ok=False, reason="access_denied")
+        reason = roots.outside
+    if reason is not None and narrowed:
+        # The narrowed host's answer names everything it reads, whatever the reason.
+        return ToolOutcome(
+            content=(
+                f"Error: access denied: {file_path} is {roots.outside}. If the user wants "
+                "you to see this image, ask them to attach it to the conversation."
+            ),
+            ok=False, reason="access_denied",
+        )
+    if reason is not None:
+        return ToolOutcome(content=f"Error: access denied: {file_path} is {reason}.", ok=False, reason="access_denied")
 
     if not path.is_file():
         # Tier 2: the file is genuinely absent. Unlike `recall_skill`'s NO
@@ -3601,6 +3653,7 @@ _IMAGE_FAILURE_REASONS = {
     "model_not_found": "image_unavailable",
     "model_restricted": "image_unavailable",
     "zdr_restricted": "image_unavailable",
+    "workspace_read_only": "image_unavailable",
     "model_access_denied": "image_unavailable",
     "model_disabled": "image_unavailable",
     "wallet_empty": "image_unavailable",
@@ -3631,16 +3684,13 @@ def _image_roots(session: "ChatSession") -> "tuple[Path, Path | None]":
 
 def _image_path(session: "ChatSession", text: str, policy: "CellSandbox | None") -> Path:
     """`text` as an absolute path, unresolved: as given when absolute (or
-    `~`), under the artifacts root when it starts `.anton/artifacts/` (true on
-    a cloud pod, whose artifacts sit outside its workspace) or in the staging
-    folder for a new artifact staged there, else under the workspace."""
+    `~`), else in this turn's checkout (`_checkout_path`), where
+    `.anton/artifacts/<slug>` of a new artifact staged in this turn's
+    staging folder maps into that folder."""
     path = _expand_home(text, policy)
     if path.is_absolute():
         return path
-    base, artifacts = _image_roots(session)
-    return map_pad_path(
-        text, artifacts_root=artifacts, staging_root=artifact_staging_root_of(session), workspace=base,
-    )
+    return _checkout_path(session=session, path=path)
 
 
 def _project_path(session: "ChatSession", saved: Path) -> str:
@@ -3689,19 +3739,30 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
 
     A bare name (or none) makes a new image artifact. A path writes there: in
     an existing artifact's folder (`.anton/artifacts/<slug>/...`, so the
-    artifact can use the image) or elsewhere in the project. Never in a
-    dot-folder otherwise, never outside the project, never through `..`.
+    artifact can use the image) or elsewhere in the project, or in a chat the
+    host gave checkouts of its own, in one of them and never in the Project
+    checkout. Never in a dot-folder otherwise, never outside those, never
+    through `..`.
     """
     if filename is None or ("/" not in filename and "\\" not in filename):
         return _ImageDestination(None, None, None, None)
     if ".." in Path(filename.replace("\\", "/")).parts:
         return f"filename may not climb out of a folder with '..': {filename}"
+    dot_folder = (
+        f"filename may not be a dot-file or in a dot-folder, except an artifact's "
+        f"folder under .anton/artifacts/: {filename}"
+    )
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
     try:
         target = Path(os.path.normpath(_image_path(session, filename, policy)))
+    except PermissionError:
+        # A `.anton` path other than the artifacts, drafts, uploads and output folder.
+        return dot_folder
     except (OSError, RuntimeError, ValueError) as exc:
         return f"invalid filename '{filename}': {exc}"
-    base, artifacts = _image_roots(session)
+    _, artifacts = _image_roots(session)
+    roots = file_access.read_roots(session=session)
+    checkouts = (roots.base,) if roots.project is None else file_access.assigned_worktrees(session=session)
     staging = artifact_staging_root_of(session)
     if staging is not None and artifacts is not None:
         inside = _relative_inside(target, staging)
@@ -3715,7 +3776,7 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
     if not target.name or not target.stem:
         return f"filename must end in a file name: {filename}"
     # Staging first: it lies inside the workspace, whose dot-folders are refused.
-    for root, is_artifacts in ((staging, True), (artifacts, True), (base, False)):
+    for root, is_artifacts in ((staging, True), (artifacts, True), *((checkout, False) for checkout in checkouts)):
         if root is None:
             continue
         rel = _relative_inside(target, root)
@@ -3734,20 +3795,54 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
                 )
             return _ImageDestination(directory, root, target.stem, rel.parts[0])
         if any(part.startswith(".") for part in rel.parts):
-            return (
-                f"filename may not be a dot-file or in a dot-folder, except an artifact's "
-                f"folder under .anton/artifacts/: {filename}"
-            )
+            return dot_folder
         return _ImageDestination(directory, root, target.stem, None)
-    return f"filename must be inside the project: {filename}"
+    if roots.project is None:
+        return f"filename must be inside the project: {filename}"
+    rel = _relative_inside(target, roots.project)
+    if rel is not None and rel.parts:
+        if any(part.startswith(".") for part in rel.parts):
+            return dot_folder
+        instead = file_access.checkout_instead(resolved=roots.project.resolve() / rel, roots=roots, verb="write")
+        if instead is not None:
+            return instead
+    named = ", ".join(str(checkout) for checkout in checkouts)
+    return f"filename must be inside this chat's checkouts ({named}): {filename}"
+
+
+def _narrowed_host(session: "ChatSession", policy: "CellSandbox | None") -> bool:
+    """Whether a host narrowed this session's tool set (the cloud pod), which
+    holds the image tools' reads to what `read_text_file` may read there.
+
+    The desktop passes no allowlist, and under a Landlock policy the person's
+    own grants hold those reads instead.
+    """
+    return policy is None and getattr(session, "_tool_allowlist", None) is not None
+
+
+def _image_refusal(
+    path: Path, *, roots: file_access.ReadRoots, reader: "ReadPolicy | None", narrowed: bool
+) -> "str | None":
+    """Why `read_image` or a reference image may not read `path`, resolved, or None.
+
+    On a narrowed host (`_narrowed_host`), what `read_text_file` refuses.
+    Elsewhere these tools read any file the person's cells may read, as in an
+    ordinary desktop chat, and a chat with checkouts of its own refuses only
+    the Project checkout's files (`file_access.project_refusal`).
+    """
+    if not narrowed:
+        return file_access.project_refusal(path, roots=roots)
+    reason = file_access.read_refusal(path, workspace=roots.base, owned_roots=roots.owned, project=roots.project)
+    return file_access.under_policy(reason, path, reader, outside=roots.outside)
 
 
 def _image_references(session: "ChatSession", raw: object) -> "tuple[list, str | None]":
     """The `reference_images` argument read into `ReferenceImage`s, or an error.
 
-    Resolved like `read_image` resolves its path: relative to the project
-    (`.anton/artifacts/...` under the artifacts root), `~` as the person's
-    cells see it, and under a sandbox policy only what their cells may read.
+    Resolved like `read_image` resolves its path: in this turn's checkout
+    (`_checkout_path`), `~` as the person's cells see it, under a sandbox
+    policy only what their cells may read, and in a chat the host gave
+    checkouts of its own, what `_image_refusal` admits.
     """
     from anton.core.llm.images import MAX_REFERENCE_IMAGES, load_reference_image
 
@@ -3761,18 +3856,31 @@ def _image_references(session: "ChatSession", raw: object) -> "tuple[list, str |
     if len(texts) > MAX_REFERENCE_IMAGES:
         return [], f"at most {MAX_REFERENCE_IMAGES} reference images can be passed, not {len(texts)}."
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    reader = read_policy_of(getattr(session, "_scratchpads", None))
+    narrowed = _narrowed_host(session, policy)
+    roots = file_access.read_roots(session=session)
     refs = []
     for text in texts:
         try:
             path = _image_path(session, text, policy).resolve()
+        except PermissionError as exc:
+            return [], f"access denied: {exc}"
         except (OSError, RuntimeError, ValueError) as exc:
             return [], f"invalid path '{text}': {exc}"
-        reader = read_policy_of(getattr(session, "_scratchpads", None))
         if reader is not None and not reader.allows_read(path):
             return [], (
                 f"access denied: {text} is outside the files this conversation may read. "
                 "If the user wants it edited, ask them to attach it to the conversation."
             )
+        if roots.project is not None:
+            reason = _image_refusal(path, roots=roots, reader=reader, narrowed=narrowed)
+            if reason == file_access.REFUSED_CHECKOUT:
+                instead = file_access.checkout_instead(resolved=path, roots=roots)
+                if instead is not None:
+                    return [], instead
+                reason = roots.outside
+            if reason is not None:
+                return [], f"access denied: {text} is {reason}."
         try:
             refs.append(load_reference_image(path, nofollow=reader is not None))
         except ValueError as exc:
@@ -3956,6 +4064,8 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
             f"Saved in the folder of artifact `{slug}`: reference it from that artifact by its "
             f"path inside the folder ({saved.relative_to(store.folder_for(slug)).as_posix()})."
         )
+    elif file_access.read_roots(session=session).project is not None:
+        where = f"Saved in this chat's checkout, {root}."
     else:
         where = "Saved in the project."
     payload["note"] = (
@@ -3978,29 +4088,49 @@ def _expand_home(file_path: str, policy: "CellSandbox | None") -> Path:
     return Path(file_path).expanduser()
 
 
-def _read_roots(session: "ChatSession") -> "tuple[Path, tuple[Path, ...]]":
-    """The base for relative paths, and the folders anton manages that may be read.
+def _checkout_path(*, session: "ChatSession", path: Path) -> Path:
+    """`path`, a relative path, as an absolute path in this turn's checkout, unresolved.
 
-    Hosts and tests pass partial sessions; anything that is not a real path is
-    ignored rather than trusted.
+    The checkout is the Project, or in a chat the host gave checkouts of its
+    own, the first of them. `.anton/artifacts/...` names the artifacts root
+    wherever it is (a cloud pod mounts it outside its workspace). In a chat
+    with checkouts of its own, `.anton/skill_drafts/...`, `.anton/uploads/...`
+    and, when the cells' output folder is there (`file_access.read_roots`),
+    `.anton/output/...` name the Project's folders too. Any other `.anton`
+    path there, a `..` in one of these, or a link out of its folder raises
+    PermissionError, so other `.anton` data, memory among it, stays private
+    to its own tools.
     """
-    workspace = getattr(session, "_workspace", None)
-    base = getattr(workspace, "base", None)
-    base = Path(base) if isinstance(base, (str, Path)) else Path.cwd()
-    owned: list[Path] = []
-    artifacts_dir = getattr(workspace, "artifacts_dir", None)
-    if isinstance(artifacts_dir, (str, Path)):
-        owned.append(Path(artifacts_dir))
-    staging_root = artifact_staging_root_of(session)
-    if staging_root is not None:
-        owned.append(staging_root)
-    drafts_root = getattr(session, "_skill_drafts_root", None)
-    if isinstance(drafts_root, (str, Path)):
-        owned.append(Path(drafts_root))
-    # Both hosts stage skill drafts here; the desktop host keeps its own draft
-    # tool and does not pass `_skill_drafts_root`.
-    owned.append(base / ".anton" / "skill_drafts")
-    return base, tuple(owned)
+    roots = file_access.read_roots(session=session)
+    _, artifacts = _image_roots(session)
+    parts = Path(str(path).replace("\\", "/")).parts
+    if roots.project is None:
+        if artifacts is not None and parts[: len(_PROJECT_ARTIFACTS)] == _PROJECT_ARTIFACTS:
+            return map_pad_path(
+                str(path), artifacts_root=artifacts, staging_root=artifact_staging_root_of(session),
+                workspace=roots.base,
+            )
+        return roots.base / path
+    if parts[:1] != (".anton",):
+        return roots.base / path
+    project = roots.project
+    output = project / ".anton" / "output"
+    directories = {
+        _PROJECT_ARTIFACTS: artifacts,
+        (".anton", "skill_drafts"): project / ".anton" / "skill_drafts",
+        (".anton", "uploads"): project / ".anton" / "uploads",
+        (".anton", "output"): output if output in roots.owned else None,
+    }
+    target = project.joinpath(*parts)
+    root = directories.get(parts[:2])
+    if root is not None:
+        target = root.joinpath(*parts[2:])
+    elif artifacts is not None and target.is_relative_to(artifacts):
+        root = artifacts
+    if root is not None and ".." not in parts and file_access.project_input_root(project=project, root=root):
+        if target.resolve().is_relative_to(root.resolve()):
+            return target
+    raise PermissionError("This path is outside the Project's readable artifacts, drafts, uploads and output folder.")
 
 
 def _line_arg(value) -> "int | None":
@@ -4065,16 +4195,18 @@ def _read_text_file(
 ) -> ToolOutcome:
     import stat
 
-    from anton.core.tools import file_access, text_file
+    from anton.core.tools import text_file
 
-    base, owned_roots = _read_roots(session)
+    roots = file_access.read_roots(session=session)
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
     reader = read_policy_of(getattr(session, "_scratchpads", None))
     try:
         path = _expand_home(raw, policy)
         if not path.is_absolute():
-            path = base / path
+            path = _checkout_path(session=session, path=path)
         resolved = path.resolve()
+    except PermissionError as exc:
+        return ToolOutcome(content=f"Error: access denied: {exc}", ok=False, reason="access_denied")
     except (ValueError, RuntimeError, OSError) as exc:
         return ToolOutcome(
             content=f"Error: invalid path {raw!r}: {exc}", ok=False, reason="invalid_path"
@@ -4082,9 +4214,15 @@ def _read_text_file(
     shown = _shown_path(path, display_root)
 
     refusal = file_access.under_policy(
-        file_access.read_refusal(resolved, workspace=base, owned_roots=owned_roots),
-        resolved, reader, outside=file_access.REFUSED_OUTSIDE,
+        file_access.read_refusal(resolved, workspace=roots.base, owned_roots=roots.owned, project=roots.project),
+        resolved, reader, outside=roots.outside,
     )
+    if refusal == file_access.REFUSED_CHECKOUT:
+        _log.debug("read_text_file refused %s: %s", resolved, refusal)
+        instead = file_access.checkout_instead(resolved=resolved, roots=roots)
+        if instead is not None:
+            return ToolOutcome(content=f"Error: {instead}", ok=False, reason="access_denied")
+        refusal = roots.outside
     if refusal is not None:
         _log.debug("read_text_file refused %s: %s", resolved, refusal)
         resolved_shown = _shown_path(resolved, display_root)
@@ -4093,7 +4231,7 @@ def _read_text_file(
         same = resolved_shown == shown or policy is not None
         where = shown if same else f"{shown} (it resolves to {resolved_shown})"
         message = f"Error: access denied: {where} is {refusal}."
-        if refusal == file_access.REFUSED_OUTSIDE:
+        if refusal == roots.outside:
             message += (
                 " If the user wants you to use this file, ask them to attach it"
                 " to the conversation."
@@ -4169,9 +4307,8 @@ _SELECTION_SCAN_LIMIT = 5000
 
 
 def _selection_root(session: "ChatSession") -> "Path":
-    """The directory candidates are confined to: the project root (or cwd)."""
-    workspace = getattr(session, "_workspace", None)
-    return (workspace.base if workspace is not None else Path.cwd()).resolve()
+    """The default directory when searching the session's assigned checkouts."""
+    return file_access.read_roots(session=session).base.resolve()
 
 
 def _is_within(root: "Path", candidate: "Path") -> bool:
@@ -4183,7 +4320,7 @@ def _is_within(root: "Path", candidate: "Path") -> bool:
         return False
 
 
-def _collect_selection_candidates(tc_input: dict, root: "Path", kind: str) -> "list[Path]":
+def _collect_selection_candidates(tc_input: dict, root: Path, kind: str, *, other_roots: tuple[Path, ...] = ()) -> list[Path]:
     """Resolve candidate paths: confined to *root*, deduped, kind-filtered, capped.
 
     Prefers the model's explicit ``candidates`` list; otherwise globs
@@ -4192,15 +4329,17 @@ def _collect_selection_candidates(tc_input: dict, root: "Path", kind: str) -> "l
     """
     seen: set[Path] = set()
     found: list[Path] = []
+    allowed_roots = (root, *(p.resolve() for p in other_roots))
 
     def consider(path: Path) -> bool:
         """Add *path* if it qualifies. Returns False once the cap is hit."""
         if len(found) >= _SELECTION_MAX_CANDIDATES:
             return False
         resolved = path.resolve()
-        if resolved in seen or not _is_within(root, resolved) or not resolved.exists():
+        owner = next((r for r in allowed_roots if _is_within(r, resolved)), None)
+        if resolved in seen or owner is None or not resolved.exists():
             return True
-        if ".anton" in resolved.relative_to(root).parts:
+        if ".anton" in resolved.relative_to(owner).parts:
             return True
         if (kind == "file" and not resolved.is_file()) or (kind == "folder" and not resolved.is_dir()):
             return True
@@ -4226,7 +4365,7 @@ def _collect_selection_candidates(tc_input: dict, root: "Path", kind: str) -> "l
             if base_dir:
                 rel = Path(base_dir).expanduser()
                 search_root = (rel if rel.is_absolute() else root / rel).resolve()
-            if _is_within(root, search_root):
+            if any(_is_within(r, search_root) for r in allowed_roots):
                 for scanned, match in enumerate(search_root.glob(pattern)):
                     if scanned >= _SELECTION_SCAN_LIMIT or not consider(match):
                         break
@@ -4500,7 +4639,9 @@ async def handle_select_path(session: "ChatSession", tc_input: dict) -> str:
         return _finalize_browse_choice(_chosen_path(answer), kind, browse_root)
 
     # ── pick — disambiguate concrete candidates within the project ───────
-    candidates = _collect_selection_candidates(tc_input, root, kind)
+    candidates = _collect_selection_candidates(
+        tc_input, root, kind, other_roots=file_access.assigned_worktrees(session=session),
+    )
     if not candidates:
         # The browse suggestion is only honest where browse can actually run —
         # on a host without a path elicitor it leads straight to

@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 
@@ -98,6 +99,7 @@ def test_seatbelt_lint_serves_authorized_page_and_assets_over_http(tmp_path, mon
         visited.append(target)
         assert target.startswith("http://127.0.0.1:")
         assert env["ANTON_HTML_LINT_HTTP_ONLY"] == "1"
+        assert env["ANTON_HTML_LINT_STATIC"] == "1"
         assert "COWORK_AUTH_TOKEN" not in env
         with urlopen(target, timeout=2) as response:
             assert response.read() == page.read_bytes()
@@ -177,11 +179,13 @@ def test_lint_url_hands_the_runner_the_url_as_target(monkeypatch):
 
     def fake_run(cmd, env, **kw):
         seen["target"] = env["ANTON_HTML_LINT_TARGET"]
+        seen["static"] = env.get("ANTON_HTML_LINT_STATIC")
         return subprocess.CompletedProcess(cmd, 0, stdout="RESULT_JSON_START\n{}\nRESULT_JSON_END\n", stderr="")
     monkeypatch.setattr(html_lint, "discover_browser", lambda: "/usr/bin/electron")
     monkeypatch.setattr(html_lint.subprocess, "run", fake_run)
     assert lint_url("http://127.0.0.1:5000", cell_sandbox=None) == []
     assert seen["target"] == "http://127.0.0.1:5000"
+    assert seen["static"] == "0"
 
 
 def test_browser_starts_without_x11_and_keeps_the_runner_first(monkeypatch, clean_page: Path):
@@ -386,9 +390,57 @@ def test_a_static_page_reaching_another_host_is_blocked_like_the_preview(tmp_pat
     )
     findings = lint_html(page, cell_sandbox=None)
     blocked = [f.detail for f in findings if f.kind == "blocked_request"]
-    assert any("query1.finance.yahoo.com" in d for d in blocked)
-    assert any("stream.example.com" in d for d in blocked)
+    hosts = {urlparse(d).hostname for d in blocked}
+    assert {"query1.finance.yahoo.com", "stream.example.com"} <= hosts
     assert not any(d.startswith("data:") for d in blocked)
+
+
+@requires_browser
+def test_a_static_page_served_over_http_is_held_to_the_same_hosts(tmp_path: Path):
+    """Under Seatbelt the page is served from a loopback URL, so only the
+    static-page flag tells the runner it is not a running app."""
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    project = tmp_path / "project"
+    project.mkdir()
+    page = project / "index.html"
+    page.write_text(
+        "<!doctype html><html><body><p>NVDA</p><script>"
+        "fetch('https://query1.finance.yahoo.com/v8/finance/chart/NVDA').catch(()=>{});"
+        "</script></body></html>"
+    )
+    policy = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "denied",))
+    findings = lint_html(page, cell_sandbox=policy)
+    blocked = [f.detail for f in findings if f.kind == "blocked_request"]
+    assert {"query1.finance.yahoo.com"} <= {urlparse(d).hostname for d in blocked}
+
+
+@requires_browser
+def test_a_static_page_reaches_the_hosts_it_is_given_and_no_other(tmp_path: Path):
+    page = tmp_path / "index.html"
+    page.write_text(
+        "<!doctype html><html><body><p>x</p><script>"
+        "fetch('https://allowed.example.test/a.json').catch(()=>{});"
+        "fetch('https://cdn.jsdelivr.net/npm/x@1.0.0/a.json').catch(()=>{});"
+        "</script></body></html>"
+    )
+    blocked = [f.detail for f in lint_html(page, cell_sandbox=None, hosts=("allowed.example.test",))
+               if f.kind == "blocked_request"]
+    hosts = {urlparse(d).hostname for d in blocked}
+    assert {"cdn.jsdelivr.net"} <= hosts
+    assert not {"allowed.example.test"} & hosts
+
+
+@requires_browser
+def test_a_static_page_given_no_host_reaches_none(tmp_path: Path):
+    page = tmp_path / "index.html"
+    page.write_text(
+        "<!doctype html><html><body><p>x</p><script>"
+        "fetch('https://cdn.jsdelivr.net/npm/x@1.0.0/a.json').catch(()=>{});"
+        "</script></body></html>"
+    )
+    blocked = [f.detail for f in lint_html(page, cell_sandbox=None, hosts=()) if f.kind == "blocked_request"]
+    assert {"cdn.jsdelivr.net"} <= {urlparse(d).hostname for d in blocked}
 
 
 def test_overlapping_text_becomes_a_finding():

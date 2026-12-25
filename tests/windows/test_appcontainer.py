@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -146,6 +147,237 @@ def test_a_venv_agent_code_can_write_never_names_a_grant(layout):
                     Path(appcontainer.__file__).resolve().parents[2]]
 
 
+def test_worktrees_in_one_project_use_distinct_container_grants(tmp_path):
+    project = tmp_path / "project"
+    first, second = tmp_path / "one", tmp_path / "two"
+    first.mkdir()
+    second.mkdir()
+    project.mkdir()
+
+    def sandbox(*worktrees):
+        return AppContainerSandbox(project_dir=project, private_dir=tmp_path / "private",
+                                   denied_roots=(tmp_path / "protected",), worktree_dirs=worktrees)
+
+    ordinary, one, two = sandbox(), sandbox(first), sandbox(second)
+    assert len({ordinary.container_name, one.container_name, two.container_name}) == 3
+    assert one.container_name == sandbox(first).container_name
+    assert one.private_dir.parent.name == appcontainer.WORKTREE_PROFILES_DIR
+    assert ordinary.private_dir.parent.name == appcontainer.PROJECTS_DIR
+    from dataclasses import replace
+    copied = replace(ordinary, worktree_dirs=(first,))
+    assert copied.private_dir == one.private_dir and copied.ledger_dir == one.ledger_dir
+    assert one.allows_read(first / "change.txt")
+    assert not one.allows_read(second / "change.txt")
+    assert not ordinary.allows_read(first / "change.txt")
+
+
+def test_worktree_profile_reclaims_previous_grants_only_after_last_user(tmp_path):
+    from anton.core.backends.appcontainer_profiles import ProfileLease, sweep
+
+    directory, private = tmp_path / "leases", tmp_path / "private"
+    first = ProfileLease(directory=directory, name="scope", private_dir=private)
+    second = ProfileLease(directory=directory, name="scope", private_dir=private)
+    first.record([tmp_path / "first"])
+    second.record([tmp_path / "second"])
+    retired = []
+
+    def retire(name, folder, paths):
+        retired.append((name, folder, set(paths)))
+
+    first.release(cleanup=retire)
+    assert not retired
+    sweep(directory=directory, cleanup=retire)
+    assert not retired
+    # Windows closes the handle even if this sidecar exits before release.
+    second.handle.close()
+    sweep(directory=directory, cleanup=retire)
+    assert retired == [("scope", private, {tmp_path / "first", tmp_path / "second"})]
+    sweep(directory=directory, cleanup=retire)
+    assert len(retired) == 1
+
+
+def test_a_failed_retirement_is_logged_and_left_for_the_next_sweep(tmp_path, caplog):
+    """The host still lets the worktree go; the ledger keeps what to revoke."""
+    from anton.core.backends import appcontainer_profiles
+    from anton.core.backends.appcontainer_profiles import ProfileLease, sweep
+
+    directory = tmp_path / "leases"
+    lease = ProfileLease(directory=directory, name="scope", private_dir=tmp_path / "private")
+    lease.record([tmp_path / "checkout"])
+
+    def refuse(name, folder, paths):
+        raise SeatbeltUnavailable("could not retire a worktree grant")
+
+    with caplog.at_level(logging.WARNING, logger=appcontainer_profiles.__name__):
+        lease.release(cleanup=refuse)
+    warnings = [record for record in caplog.records
+                if record.name == appcontainer_profiles.__name__ and record.levelno == logging.WARNING]
+    assert [(record.getMessage(), record.container) for record in warnings] == [
+        ("Could not retire a worktree AppContainer; it will be retried", "scope")]
+    assert not list(directory.glob("*.active"))
+    retired = []
+    sweep(directory=directory, cleanup=lambda name, folder, paths: retired.append((name, set(paths))))
+    assert retired == [("scope", {tmp_path / "checkout"})]
+
+
+@pytest.fixture
+def retired_profiles(monkeypatch):
+    """A fresh registry of kept profiles, and a retirement that records the
+    container instead of revoking its ACLs and deleting its profile."""
+    monkeypatch.setattr(appcontainer, "_kept_profiles", {})
+    retired: list[str] = []
+    monkeypatch.setattr(AppContainerSandbox, "_retire_profile", lambda self, name, private, paths: retired.append(name))
+    return retired
+
+
+def _worktree_policy(tmp_path, *worktrees):
+    (tmp_path / "project").mkdir(exist_ok=True)
+    return AppContainerSandbox(project_dir=tmp_path / "project", private_dir=tmp_path / "private",
+                               denied_roots=(tmp_path / "protected",), worktree_dirs=worktrees)
+
+
+def test_a_chat_s_next_turn_takes_back_its_worktree_profile(tmp_path, retired_profiles, monkeypatch):
+    """A host builds a session for each turn. The turn end keeps the profile,
+    its caches and its grants, and the next turn on the same folders takes it
+    back instead of granting a new one."""
+    forgotten = []
+    monkeypatch.setattr(appcontainer, "_forget_grants", forgotten.append)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    first = _worktree_policy(tmp_path, checkout)
+    first._remember_grants([checkout])
+    lease = first._lease
+    (first.private_dir / "pip-cache").mkdir(parents=True)
+    first.keep_worktree_profile()
+    assert first._lease is None and retired_profiles == []
+    assert len(list(first.ledger_dir.glob("*.active"))) == 1
+
+    second = _worktree_policy(tmp_path, checkout)
+    second._remember_grants([checkout])
+    assert second._lease is lease and forgotten == [first.container_name]
+    assert len(list(second.ledger_dir.glob("*.active"))) == 1
+    assert (second.private_dir / "pip-cache").is_dir()
+
+    second.release_worktree_profile()
+    assert retired_profiles == [second.container_name] and second._lease is None
+    assert not list(second.ledger_dir.glob("*.active"))
+
+
+def _make_again(folder):
+    """Remove ``folder`` and make a new one at its path. The old one is moved
+    aside first, so the file system can't hand the new one its number."""
+    folder.rename(folder.with_name(f"{folder.name}-removed"))
+    folder.mkdir()
+
+
+def test_a_worktree_made_again_at_its_path_gets_a_new_profile_and_fresh_grants(tmp_path, retired_profiles,
+                                                                                monkeypatch):
+    """The host may remove an agent's branch folder and make it again where it
+    was. The new folder has none of the kept profile's ACEs, so the next turn
+    retires that profile and grants afresh rather than take it back."""
+    forgotten = []
+    monkeypatch.setattr(appcontainer, "_forget_grants", forgotten.append)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    first = _worktree_policy(tmp_path, checkout)
+    first._remember_grants([checkout])
+    kept = first._lease
+    first.keep_worktree_profile()
+    _make_again(checkout)
+    forgotten.clear()
+
+    second = _worktree_policy(tmp_path, checkout)
+    second._remember_grants([checkout])
+
+    assert retired_profiles == [first.container_name]
+    assert second._lease is not None and second._lease is not kept
+    # The cached grants are dropped, so the next prepare runs icacls on the new folder.
+    assert forgotten == [second.container_name]
+    assert appcontainer._kept_profiles == {}
+    assert len(list(second.ledger_dir.glob("*.active"))) == 1
+
+
+@pytest.mark.parametrize("removal", ["removed", "made-again"])
+def test_a_kept_profile_whose_worktree_is_gone_retires_at_the_next_turn_end(tmp_path, retired_profiles, removal):
+    ended, running = tmp_path / "ended", tmp_path / "running"
+    ended.mkdir()
+    running.mkdir()
+    done = _worktree_policy(tmp_path, ended)
+    done._remember_grants([ended])
+    done.keep_worktree_profile()
+    # The agent ended, and its host removed the worktree, or removed it and
+    # made another at the same path.
+    if removal == "removed":
+        ended.rmdir()
+    else:
+        _make_again(ended)
+    other = _worktree_policy(tmp_path, running)
+    other._remember_grants([running])
+    other.keep_worktree_profile()
+    assert retired_profiles == [done.container_name]
+    assert set(appcontainer._kept_profiles) == {other.container_name}
+
+
+def test_a_second_session_on_the_same_folders_keeps_one_profile(tmp_path, retired_profiles):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    one, two = _worktree_policy(tmp_path, checkout), _worktree_policy(tmp_path, checkout)
+    one._remember_grants([checkout])
+    two._remember_grants([checkout])
+    one.keep_worktree_profile()
+    two.keep_worktree_profile()
+    # The second lease ends; the kept one still holds the profile.
+    assert retired_profiles == [] and len(list(one.ledger_dir.glob("*.active"))) == 1
+
+
+def test_a_session_drops_its_lease_even_when_the_release_fails(tmp_path, retired_profiles):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    policy = _worktree_policy(tmp_path, checkout)
+
+    class Broken(Exception):
+        pass
+
+    class Lease:
+        def release(self, cleanup):
+            raise Broken
+
+    object.__setattr__(policy, "_lease", Lease())
+    with pytest.raises(Broken):
+        policy.release_worktree_profile()
+    assert policy._lease is None
+
+
+async def test_a_turn_end_keeps_the_worktree_profile_and_the_chat_end_retires_it(tmp_path, retired_profiles):
+    """What the sidecar does: a session per turn, close_worktree_backends at each
+    turn end. A host that ends the chat with close() retires the profile."""
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.workspace import Workspace
+    from tests.conftest import make_mock_llm
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    def turn():
+        session = ChatSession(ChatSessionConfig(
+            llm_client=make_mock_llm(), workspace=Workspace(tmp_path / "project"), cell_working_directory=checkout,
+            worktree_dirs=(checkout,), seatbelt_sandbox=_worktree_policy(tmp_path, checkout),
+        ))
+        policy = session._scratchpads.seatbelt_sandbox
+        # What a cell's prepare does first on Windows.
+        policy._remember_grants([checkout])
+        return session, policy
+
+    first, policy = turn()
+    lease = policy._lease
+    await first.close_worktree_backends()
+    assert retired_profiles == []
+    second, again = turn()
+    assert again._lease is lease
+    await second.close()
+    assert retired_profiles == [again.container_name]
+
+
 def test_each_project_has_a_container_of_its_own(tmp_path):
     """A container's grants stay on its SID, so a shared one would let projects reach each other."""
     def sandbox(account, project):
@@ -224,6 +456,31 @@ def test_a_cell_cannot_list_the_person_s_home(layout):
             print("refused")
     """)
     assert result.stdout.strip() == "refused", result.stderr
+
+
+@windows
+def test_a_retired_worktree_removes_its_sid_from_the_checkout(layout, tmp_path):
+    _, project, private, denied = layout
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    policy = AppContainerSandbox(project_dir=project, private_dir=private, denied_roots=(denied,),
+                                 worktree_dirs=(checkout,))
+    policy.prepare()
+    sid = appcontainer.container_sid(policy.container_name)
+
+    def saved_acl():
+        export = tmp_path / "acl.txt"
+        subprocess.run(["icacls", str(checkout), "/save", str(export), "/Q"], check=True)
+        # icacls /save writes UTF-16 LE with no byte order mark.
+        return export.read_text(encoding="utf-16-le")
+
+    try:
+        assert sid in saved_acl()
+    finally:
+        policy.release_worktree_profile()
+    assert sid not in saved_acl()
+    assert not policy.private_dir.exists()
+    assert checkout.is_dir()
 
 
 @windows
