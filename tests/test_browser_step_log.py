@@ -7,7 +7,20 @@ import pytest
 
 from anton.core.browser import tool as browser_tool
 from anton.core.browser.config import SiteLessonsConfig
-from anton.core.browser.step_log import PAGE_UNCHANGED, VALUE_NOT_APPLIED, StepRecord, site_key, user_texts
+from anton.core.browser.step_log import (
+    LOOP,
+    PAGE_UNCHANGED,
+    REPEAT,
+    UNDONE_CHOICE,
+    VALUE_NOT_APPLIED,
+    StepRecord,
+    flag_wasted,
+    host_visits,
+    place,
+    site_key,
+    template_matches,
+    user_texts,
+)
 from tests.test_browser_tool import PAGE, FakeHost, _slider_page, fake_jev, jev_answers, make_session
 
 RESULTS = {**PAGE, "url": "https://shop.example/s?k=lamp", "title": "Results"}
@@ -106,3 +119,134 @@ def test_user_texts_leave_tool_results_out():
         {"role": "user", "content": [{"type": "tool_result", "content": "page text"}]},
     ]
     assert user_texts(history) == ["Hotels in Rome", "9+ only"]
+
+
+# ── wasted stretches and visits ────────────────────────────────────────────
+
+KAYAK = "https://www.kayak.com/flights/BER-PAR/2027-03-12?sort=price_a"
+BOOKING = "https://www.booking.com/searchresults.html?ss=Rome"
+
+
+def step(action="click", url=BOOKING, after=None, **kw) -> StepRecord:
+    return StepRecord(action=action, url_before=url, url_after=after or url, **kw)
+
+
+def signals(records):
+    return [(s.signal, s.start, s.end) for s in flag_wasted(records)]
+
+
+def test_kayak_slider_that_did_not_take_its_value_is_flagged():
+    records = [step("select", KAYAK, role="slider", name="Maximum layover", value="180", signals=(VALUE_NOT_APPLIED,))]
+    assert signals(records) == [(VALUE_NOT_APPLIED, 0, 0)]
+
+
+def test_booking_enter_in_the_city_field_is_flagged_on_the_typing():
+    form = "https://www.booking.com/"
+    records = [
+        step("type", form, role="combobox", name="Where are you going?", value="Rome", signals=(VALUE_NOT_APPLIED,)),
+        step("press", form, after="https://www.booking.com/searchresults.html?ss=Yerevan", key="Enter"),
+        step("navigate", "https://www.booking.com/searchresults.html?ss=Yerevan", after=form),
+    ]
+    assert signals(records) == [(VALUE_NOT_APPLIED, 0, 0)]
+
+
+def test_booking_8_then_9_is_an_undone_choice():
+    records = [
+        step(role="checkbox", name="Very good: 8+", checked_before=False),
+        step(role="checkbox", name="Very good: 8+", checked_before=True),
+        step(role="checkbox", name="Wonderful: 9+", checked_before=False),
+    ]
+    assert signals(records) == [(UNDONE_CHOICE, 0, 1)]
+
+
+def test_a_select_changed_on_the_same_page_is_an_undone_choice():
+    records = [step("select", role="combobox", name="Sort by", value="Price"), step("select", role="combobox", name="Sort by", value="Rating")]
+    assert signals(records) == [(UNDONE_CHOICE, 0, 1)]
+
+
+def test_gomail_form_filled_twice_is_a_loop():
+    inbox = "https://gomail.example/inbox"
+    chain = [step(url=inbox, role="button", name="Compose"), step("type", inbox, role="textbox", name="To", value="x"),
+             step("type", inbox, role="textbox", name="Subject", value="y")]
+    assert signals(chain + chain) == [(LOOP, 0, 5)]
+
+
+def test_a_filter_set_and_taken_back_by_address_is_a_loop():
+    base = "https://www.kayak.com/flights/BER-PAR/2027-03-12"
+    records = [step(url=base, after=base + "?fs=stops=0", name="Nonstop"), step(url=base + "?fs=stops=0", after=base, name="Nonstop x")]
+    assert signals(records) == [(LOOP, 0, 1)]
+
+
+def test_a_detail_page_and_back_is_reading():
+    records = [step(after="https://www.booking.com/hotel/it/sol.html", name="Hotel Sol"), step("back", "https://www.booking.com/hotel/it/sol.html", after=BOOKING)]
+    assert signals(records) == []
+
+
+def test_calendar_next_month_repeats_are_not_flagged():
+    records = [step(role="button", name="Next month") for _ in range(3)]
+    assert signals(records) == []
+
+
+def test_details_toggled_open_and_closed_are_not_flagged():
+    records = [step(role="button", name="Show details"), step(role="button", name="Hide details")] * 2
+    assert signals(records) == []
+
+
+def test_the_same_click_with_no_effect_is_a_repeat():
+    records = [step(role="button", name="Apply", signals=(PAGE_UNCHANGED,)), step(role="button", name="Apply", signals=(PAGE_UNCHANGED,))]
+    assert signals(records) == [(REPEAT, 0, 1)]
+
+
+def test_scrolls_alone_are_not_flagged():
+    records = [step("scroll", signals=(PAGE_UNCHANGED,)) for _ in range(3)]
+    assert signals(records) == []
+
+
+def test_tool_failures_never_count():
+    records = [step(role="button", name="Apply", result="browser_stale_element") for _ in range(2)]
+    assert signals(records) == []
+
+
+def test_a_template_that_worked():
+    template = "https://www.kayak.com/flights/{route}/{date}?sort=price_a"
+    records = [step("navigate", "", after=KAYAK), step(url=KAYAK, after=KAYAK + "&fs=stops=0", role="checkbox", name="Nonstop", checked_before=False)]
+    visit = host_visits(records, flag_wasted(records), {"www.kayak.com": template})["www.kayak.com"]
+    assert visit.template_used and not visit.template_failed and visit.ended_well
+    assert visit.success_url == KAYAK + "&fs=stops=0"
+    assert visit.passed_places == {"/flights checkbox Nonstop"}
+
+
+def test_a_template_used_then_reset_to_the_form_failed():
+    template = "https://www.kayak.com/flights/{route}/{date}?sort=price_a"
+    records = [step("navigate", "", after=KAYAK), step("navigate", KAYAK, after="https://www.kayak.com/flights")]
+    visit = host_visits(records, flag_wasted(records), {"www.kayak.com": template})["www.kayak.com"]
+    assert visit.template_used and visit.template_failed
+
+
+def test_failed_places_and_a_visit_that_did_not_end_well():
+    records = [
+        step(role="checkbox", name="Very good: 8+", checked_before=False),
+        step(role="checkbox", name="Very good: 8+", checked_before=True),
+    ]
+    visit = host_visits(records, flag_wasted(records))["www.booking.com"]
+    assert visit.failed_places == {"/searchresults.html checkbox Very good: 8+"} and not visit.ended_well
+
+
+def test_user_steps_end_a_visit_and_never_give_the_success_address():
+    records = [step("navigate", "", after=BOOKING), StepRecord(action="hand_over", url_before=BOOKING, url_after=BOOKING + "&x=1", by_user=True)]
+    visit = host_visits(records, flag_wasted(records))["www.booking.com"]
+    assert visit.success_url is None and not visit.ended_well
+
+
+def test_template_matching():
+    template = "https://www.kayak.com/flights/{route}/{date}?sort=price_a&fs={filters}"
+    assert template_matches(template, "https://www.kayak.com/flights/BER-PAR/2027-03-12?fs=stops=0&sort=price_a")
+    assert not template_matches(template, "https://www.kayak.com/flights/BER-PAR/2027-03-12?sort=price_a")
+    assert not template_matches(template, "https://www.kayak.com/flights/BER-PAR?sort=price_a&fs=x")
+    assert not template_matches(template, "https://www.kayak.nl/flights/BER-PAR/2027-03-12?sort=price_a&fs=x")
+    assert not template_matches(template, "https://www.kayak.com/flights/BER-PAR/2027-03-12?sort=price_d&fs=x")
+
+
+def test_place_is_the_first_path_section_and_the_element():
+    assert place("https://www.booking.com/searchresults.html?ss=x", "checkbox", "9+") == "/searchresults.html checkbox 9+"
+    assert place("https://a.example/", "button", "Go") == "/ button Go"
