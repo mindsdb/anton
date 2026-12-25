@@ -1028,7 +1028,10 @@ def _zone_changes(before: Page, page: Page) -> tuple[list[str], list[str]] | Non
     lines = [CHANGES_HEADING]
     # Elements that only moved between the screen and its margin keep their
     # lines, so after a scroll the model learns which are on the screen here.
-    if scrolled:
+    # A panel's scroll leaves the page's own unchanged: elements coming onto the screen tell it.
+    was_on_screen = {el.id for el in was.screen}
+    came_on_screen = any(el.id in seen and el.id not in was_on_screen for el in now.screen)
+    if scrolled or came_on_screen:
         lines.append(f"On screen now: {_id_runs([el.id for el in now.screen]) or 'no numbered element'}")
     if added:
         on_screen = [el for el in added if not el.offscreen]

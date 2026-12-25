@@ -742,6 +742,18 @@ def test_format_diff_after_a_scroll_names_what_is_on_screen_now():
     assert "No element changed" not in diff
 
 
+def test_format_diff_after_a_panel_scroll_names_what_is_on_screen_now():
+    # The page itself stays at the top: only a panel inside it scrolled.
+    slider = {"id": 10, "role": "slider", "name": "Take-off", "value": "1:30 AM"}
+    buttons = [{"id": n, "role": "button", "name": f"Button {n}"} for n in range(1, 4)]
+    before = {"url": "https://x.example/", "title": "X", "scroll": {"y": 0, "height": 3000, "viewport": VIEWPORT},
+              "elements": [*buttons, {**slider, "offscreen": True, "y": VIEWPORT + 50}]}
+    after = {**before, "elements": [*buttons[1:], slider, {**buttons[0], "offscreen": True, "y": -30}]}
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert "On screen now: [2]–[3], [10]" in diff
+
+
 def test_format_diff_reports_what_a_scroll_took_out_of_view(monkeypatch):
     monkeypatch.setattr(page_module, "DETAIL_BYTES", 400)
     before = results_page(screen_links=10, cards=0)
