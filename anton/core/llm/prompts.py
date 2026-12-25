@@ -728,11 +728,12 @@ def without_web_search(prompt: str) -> str:
 # In place of the cell output rule where the scratchpad's print_to_user()
 # reaches the user (`ChatSession.offers_user_text`).
 PRINT_TO_USER_RULE = (
-    "- The user does not see what a cell prints. When they asked for output or need it to follow your "
-    "answer, show it: short output (up to about 15 lines) goes in your reply; for longer output call "
-    '`print_to_user(text, format="text")` in the cell. `text` keeps it as is (trees, logs, command output), '
-    "`md` renders tables and formatting. The user sees it above your reply, so mention it in a line and "
-    "don't repeat it: what it lists counts as given in full. Never refer to `print()` output as if they "
+    "- The user does not see what a cell or `run_command` prints. When they asked for output or need it to "
+    "follow your answer, show it: short output (up to about 15 lines) goes in your reply; for longer output "
+    'call `print_to_user(text, format="text")` in a cell. For a command\'s long output, run it in that cell '
+    "with `subprocess`; don't shorten it in your reply instead. `text` keeps it as is (trees, logs, command "
+    "output), `md` renders tables and formatting. The user sees it above your reply, so mention it in a line "
+    "and don't repeat it: what it lists counts as given in full. Never refer to printed output as if they "
     "can see it. Don't show checks or debug output."
 )
 

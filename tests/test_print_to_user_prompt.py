@@ -19,8 +19,10 @@ def _prompt(**kwargs) -> str:
 ])
 def test_the_rule_replaces_the_visibility_rule_in_every_prompt(variant):
     offered = _prompt(print_to_user=True, **variant)
-    assert offered.count("The user does not see what a cell prints.") == 1
-    assert 'call `print_to_user(text, format="text")` in the cell' in offered
+    assert offered.count("The user does not see what a cell or `run_command` prints.") == 1
+    assert "The user does not see what a cell prints." not in offered
+    assert 'call `print_to_user(text, format="text")` in a cell' in offered
+    assert "run it in that cell with `subprocess`" in offered
     assert "don't repeat it: what it lists counts as given in full." in offered
     assert "put it in your reply as a code block" not in offered
     assert "print_to_user" not in _prompt(**variant)
