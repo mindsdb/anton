@@ -23,6 +23,7 @@ from anton.core.browser.page import (
     PAGE_TEXT_HEADING,
     PERIPHERY_BYTES,
     STOPPED_LINE,
+    TEXT_CHANGES_HEADING,
     format_diff,
     format_gone,
     format_page,
@@ -476,6 +477,18 @@ def test_format_diff_lists_only_what_changed_and_leads_with_the_url_count_and_sc
     retitled = format_diff(model(HOTELS), model(hotels(text="3 hotels in Lisbon")))
     assert "No element changed." in retitled
     assert f"{PAGE_TEXT_HEADING}\n3 hotels in Lisbon" in retitled
+
+
+def test_format_diff_sends_only_the_changed_lines_of_a_mostly_unchanged_text():
+    before = "Flights\nBerlin to London\nor plan a trip\nNonstop flights to London\nDeals"
+    after = "Flights\nBerlin to London\nor explore destinations\nNonstop flights to London\nDeals\nCompare prices"
+    text = format_diff(model(hotels(text=before)), model(hotels(text=after)))
+    assert f"{TEXT_CHANGES_HEADING}\nNew:\nor explore destinations\nCompare prices\nNo longer shown:\nor plan a trip" in text
+    assert PAGE_TEXT_HEADING not in text and "Berlin to London" not in text
+    # Less than half kept: the whole text is the better read.
+    rewritten = format_diff(model(hotels(text=before)), model(hotels(text="Results\n120 flights\nBerlin to London")))
+    assert f"{PAGE_TEXT_HEADING}\nResults\n120 flights\nBerlin to London" in rewritten
+    assert TEXT_CHANGES_HEADING not in rewritten
 
 
 def test_format_diff_tells_a_scroll_from_a_removal():
