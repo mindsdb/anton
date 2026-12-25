@@ -195,6 +195,8 @@ async def show_and_confirm(state: PrdState) -> str:
     # answerable after the turn. Leaving the brief unconfirmed makes their
     # later "Accept" a repeat call, which `run_discovery` takes as agreement.
     if answer.status == "timeout":
+        # The brief closes on its own question, in the user's language.
+        state.unanswered_question = state.brief.strip().splitlines()[-1].strip()
         state.record_qa("Show PRD brief for confirmation", "user did not respond (timeout)")
         state.trace_log.node("show_and_confirm", "unconfirmed", detail="answer status: timeout")
         return "unconfirmed"

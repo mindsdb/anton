@@ -167,6 +167,11 @@ class AntonSettings(CoreSettings):
     # inline instead of stopping to ask. False = cautious ask-first discipline.
     act_first: bool = True
 
+    # Proactive mode (ENG-5349): after real work, end with one short offer of
+    # the obvious next step, and steer a new person toward making something.
+    # Off here (standalone anton, benchmarks); cowork-server turns it on.
+    proactive_mode: bool = False
+
     # False drops the DIRECT REPORTS path from the prompts and tool texts, so
     # every web artifact goes through `generate_artifact`.
     direct_reports: bool = True

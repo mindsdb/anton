@@ -16,6 +16,7 @@ from anton.core.backends.wire import (
     CELL_TRACE_MARKER,
     CLASSIFY_ENV,
     ARTIFACTS_ROOT_ENV,
+    ARTIFACTS_STAGING_ENV,
     EXPLAINABILITY_QUERIES_NAME,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
@@ -23,6 +24,7 @@ from anton.core.backends.wire import (
     MISSING_MODULE_HINT,
     USAGE_MARKER,
     USAGE_MARKER_ENV,
+    WEB_SEARCH_ENV,
     cell_stopped_at,
     heal_surrogate_source,
     result_markers,
@@ -64,8 +66,8 @@ except ValueError:
 _SESSION_EXCLUDE_ALWAYS = frozenset({"__builtins__", EXPLAINABILITY_QUERIES_NAME})
 
 # Helpers this module injects. They are excluded because they are rebuilt fresh each
-# boot and some (`get_llm`, `web_search`, `query_minds_data`, `call_minds_api`) close over live network
-# clients that must not be pickled or carried between processes.
+# boot and some (`get_llm`, `web_search`, `query_minds_data`, `list_minds_schema`, `call_minds_api`)
+# close over live network clients that must not be pickled or carried between processes.
 #
 # Excluded BY IDENTITY, not by name (`_INJECTED_HELPERS` below). Excluding by name
 # silently destroyed agent data: `sample` and `progress` are perfectly ordinary
@@ -922,6 +924,13 @@ if _scratchpad_model:
                 "unavailable. Answer from the connected data sources and the user's files."
             )
 
+        def _web_search_zdr_off(query, *, max_tokens=4096):
+            """Raise: zero data retention drops the model's native web search."""
+            raise RuntimeError(
+                "Web search is off because your organization has zero data retention, "
+                "so web_search() is unavailable."
+            )
+
         def _send_image_event(record):
             with _wire_lock:
                 _real_stdout.write(IMAGE_MARKER + " " + json.dumps(record) + "\n")
@@ -929,18 +938,16 @@ if _scratchpad_model:
 
         def _pad_path(value):
             """A path argument as an absolute path, mapped like the host tool's `_image_path`:
-            `.anton/artifacts/...` under the artifacts root (a cloud pod's mount), else the workspace."""
-            from pathlib import Path as _Path
+            `.anton/artifacts/...` under the artifacts root (a cloud pod's mount), or in the
+            staging folder for a new artifact staged there, else the workspace."""
+            from anton.core.artifacts.staging import map_pad_path
 
-            text = os.fspath(value)
-            path = _Path(text).expanduser()
-            if path.is_absolute():
-                return path
-            parts = _Path(text.replace("\\", "/")).parts
-            artifacts_root = os.environ.get(ARTIFACTS_ROOT_ENV)
-            if artifacts_root and parts[:2] == (".anton", "artifacts"):
-                return _Path(artifacts_root).joinpath(*parts[2:])
-            return _Path(_resolved_workspace() or os.getcwd()) / path
+            return map_pad_path(
+                os.fspath(value),
+                artifacts_root=os.environ.get(ARTIFACTS_ROOT_ENV),
+                staging_root=os.environ.get(ARTIFACTS_STAGING_ENV),
+                workspace=_resolved_workspace() or os.getcwd(),
+            )
 
         def generate_image(prompt, *, size=None, quality=None, reference_images=None, path=None):
             """Generate one image with the configured image model, save it, return its path.
@@ -979,6 +986,18 @@ if _scratchpad_model:
                     f"not {len(reference_images)}"
                 )
             refs = [_images.load_reference_image(_pad_path(ref)) for ref in reference_images]
+            if path:
+                # Like the tool, refuse a read-only artifact folder before any request is sent.
+                from anton.core.artifacts.staging import folder_is_read_only
+
+                parent = _pad_path(path).parent
+                while not parent.exists() and parent != parent.parent:
+                    parent = parent.parent
+                if folder_is_read_only(parent):
+                    raise RuntimeError(
+                        f"generate_image() refused: {parent} is read-only for you in this turn, so no request "
+                        "was sent. Nothing was written."
+                    )
             api_key = _current_llm_api_key() or _llm_provider_kwargs.get("api_key")
             model = _images.resolve_image_model(
                 os.environ.get(IMAGE_MODEL_ENV) or os.environ.get("ANTON_IMAGE_MODEL"),
@@ -1040,9 +1059,9 @@ if _scratchpad_model:
             # An image artifact of its own, like the tool's: the artifacts
             # folder is the one every host keeps and shows, where a cloud
             # pod's workspace may be a copy nothing syncs back.
-            from anton.core.artifacts.store import ArtifactStore
+            from anton.core.artifacts.staging import pad_artifact_store
 
-            store = ArtifactStore(str(_pad_path(".anton/artifacts")))
+            store = pad_artifact_store(os.environ, workspace=_resolved_workspace() or os.getcwd())
             stem = _images.file_stem(None, prompt)
             title = _images.image_title(None, prompt)
             artifact = store.create(
@@ -1073,7 +1092,8 @@ if _scratchpad_model:
                 from anton.utils.nofollow import rmtree_nofollow
 
                 with contextlib.suppress(OSError, ValueError):
-                    rmtree_nofollow(store.root, directory)
+                    root, _folder = store.root_for(artifact.slug)
+                    rmtree_nofollow(root, directory)
                 raise
             return str(saved.resolve())
 
@@ -1081,10 +1101,13 @@ if _scratchpad_model:
         _inject_helper("agentic_loop", agentic_loop)
         _inject_helper("generate_image", generate_image)
         # A stub rather than no name: a NameError would read as a missing package.
-        _inject_helper(
-            "web_search",
-            _web_search_off if os.environ.get(INTERNET_RESEARCH_ENV) == "off" else web_search,
-        )
+        if os.environ.get(INTERNET_RESEARCH_ENV) == "off":
+            _web_search_helper = _web_search_off
+        elif os.environ.get(WEB_SEARCH_ENV) == "off":
+            _web_search_helper = _web_search_zdr_off
+        else:
+            _web_search_helper = web_search
+        _inject_helper("web_search", _web_search_helper)
 
         from anton.core.llm import jev as _jev
         from anton.core.llm.endpoints import ENDPOINT_MINDSHUB, classify_base_url
@@ -1334,20 +1357,45 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             "unauthorized", "gateway_disabled", "invalid_request", "invalid_connection",
             "adapter_unavailable", "timed_out", "execution_failed", "authorization_unavailable",
             "capability_denied", "capability_conflict", "concurrency_limited",
+            "connection_busy", "access_removed",
             "authentication_failed", "connection_failed", "destination_forbidden",
             "insufficient_privileges", "operation_refused", "parameters_too_large",
             "query_too_large", "tls_failed", "unsupported_server",
         })
 
-        def _gateway_error_code(body):
-            """The gateway's own code when the body carries one of its codes; any
-            other body, including a proxy's page, is an outage to the agent."""
+        def _gateway_refusal(body):
+            """The agent's error for a refused operation: {'type': 'error', 'error_code'}
+            with the gateway's own code when the body carries one of its codes, plus
+            'retry_after' (whole seconds, 1 to 60) when a connection_busy body gives
+            one. Any other body, including a proxy's page, is an outage to the agent."""
+            unavailable = {"type": "error", "error_code": "datasource_unavailable"}
             try:
                 error = json.loads(body.decode("utf-8")) if len(body) <= 65_536 else None
             except ValueError:
-                return "datasource_unavailable"
+                return unavailable
             code = error.get("code") if isinstance(error, dict) else None
-            return code if code in _cloud_gateway_codes else "datasource_unavailable"
+            if not isinstance(code, str) or code not in _cloud_gateway_codes:
+                return unavailable
+            refusal = {"type": "error", "error_code": code}
+            retry_after = error.get("retry_after")
+            # type(), not isinstance(): a JSON true must not pass as one second.
+            if code == "connection_busy" and type(retry_after) is int and 1 <= retry_after <= 60:
+                refusal["retry_after"] = retry_after
+            return refusal
+
+        def _gateway_base_is_safe():
+            """Whether the turn key may go to the configured inference base: https,
+            a host, no user info, exactly the /v1 path, no query or fragment."""
+            parsed_url = _cloud_parse.urlsplit(_cloud_gateway_url)
+            return not (
+                parsed_url.scheme != "https"
+                or not parsed_url.hostname
+                or parsed_url.username is not None
+                or parsed_url.password is not None
+                or parsed_url.path != "/v1"
+                or parsed_url.query
+                or parsed_url.fragment
+            )
 
         def _post_execute(payload):
             """One POST over a verified TLS connection. http.client never follows
@@ -1373,16 +1421,73 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             finally:
                 connection.close()
 
-        def _echoes_the_request(result, connection_id):
+        def _echoes_the_request(result, connection_id, operation):
+            """Whether a gateway result names this exact request: protocol 1, the
+            operation sent ('query' or 'schema'), the connection and its credential
+            version, each with the exact type, so True never passes for 1."""
             expected = {
                 "protocol_version": 1,
-                "operation": "query",
+                "operation": operation,
                 "connection_id": connection_id,
                 "credential_version": _cloud_versions[connection_id],
             }
             return all(
                 type(result.get(key)) is type(value) and result.get(key) == value for key, value in expected.items()
             )
+
+        def _checked_result(status, body, connection_id, operation):
+            """The agent's answer for one gateway reply to an operation on connection_id.
+
+            Input: the HTTP status, the body read, cut at one byte past the limit,
+            and the operation sent ('query' or 'schema'). Output: the rows as
+            {'type': operation, ...} only when the body
+            echoes this binding and stays inside every bound; otherwise
+            {'type': 'error', 'error_code'} with no text from the body, plus
+            'retry_after' for a busy connection. Raises ValueError on a body that
+            is not JSON, which the caller maps.
+            """
+            if status != 200:
+                return _gateway_refusal(body)
+            if len(body) > 8_388_608:
+                return {"type": "error", "error_code": "result_too_large"}
+            result = json.loads(body.decode("utf-8"))
+            if not isinstance(result, dict):
+                return {"type": "error", "error_code": "invalid_datasource_response"}
+            # A result that does not echo this exact binding is not this request's answer.
+            if not _echoes_the_request(result, connection_id, operation):
+                return {"type": "error", "error_code": "datasource_unavailable"}
+            rows = result.get("rows")
+            columns = result.get("columns")
+            truncated = result.get("truncated", False)
+            truncation_reason = result.get("truncation_reason")
+            if not isinstance(rows, list) or not isinstance(columns, list) or not isinstance(truncated, bool):
+                return {"type": "error", "error_code": "invalid_datasource_response"}
+            if truncation_reason is not None and not (
+                isinstance(truncation_reason, str) and len(truncation_reason) <= 256
+            ):
+                return {"type": "error", "error_code": "invalid_datasource_response"}
+            if len(rows) > 10_000:
+                return {"type": "error", "error_code": "result_too_large"}
+            if len(columns) > 256:
+                return {"type": "error", "error_code": "result_too_large"}
+            for column in columns:
+                if len(json.dumps(column).encode("utf-8")) > 262_144:
+                    return {"type": "error", "error_code": "result_too_large"}
+            for row in rows:
+                if not isinstance(row, list):
+                    return {"type": "error", "error_code": "invalid_datasource_response"}
+                if len(row) > 256:
+                    return {"type": "error", "error_code": "result_too_large"}
+                for value in row:
+                    if len(json.dumps(value).encode("utf-8")) > 262_144:
+                        return {"type": "error", "error_code": "result_too_large"}
+            return {
+                "type": operation,
+                "columns": columns,
+                "data": rows,
+                "truncated": truncated,
+                "truncation_reason": truncation_reason,
+            }
 
         def query_minds_data(connection_id, sql, parameters=None):
             """Execute one typed, read-only datasource operation for this turn."""
@@ -1407,16 +1512,7 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
                     return {"type": "error", "error_code": "invalid_datasource_request"}
                 if parameters_size > 262_144:
                     return {"type": "error", "error_code": "parameters_too_large"}
-                parsed_url = _cloud_parse.urlsplit(_cloud_gateway_url)
-                if (
-                    parsed_url.scheme != "https"
-                    or not parsed_url.hostname
-                    or parsed_url.username is not None
-                    or parsed_url.password is not None
-                    or parsed_url.path != "/v1"
-                    or parsed_url.query
-                    or parsed_url.fragment
-                ):
+                if not _gateway_base_is_safe():
                     return {"type": "error", "error_code": "gateway_unavailable"}
                 payload = json.dumps(
                     {
@@ -1429,55 +1525,58 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
                     separators=(",", ":"),
                 ).encode("utf-8")
                 status, body = _post_execute(payload)
-                if status != 200:
-                    return {"type": "error", "error_code": _gateway_error_code(body)}
-                if len(body) > 8_388_608:
-                    return {"type": "error", "error_code": "result_too_large"}
-                result = json.loads(body.decode("utf-8"))
-                if not isinstance(result, dict):
-                    return {"type": "error", "error_code": "invalid_datasource_response"}
-                # A result that does not echo this exact binding is not this query's answer.
-                if not _echoes_the_request(result, connection_id):
-                    return {"type": "error", "error_code": "datasource_unavailable"}
-                rows = result.get("rows")
-                columns = result.get("columns")
-                truncated = result.get("truncated", False)
-                truncation_reason = result.get("truncation_reason")
-                if not isinstance(rows, list) or not isinstance(columns, list) or not isinstance(truncated, bool):
-                    return {"type": "error", "error_code": "invalid_datasource_response"}
-                if truncation_reason is not None and not (
-                    isinstance(truncation_reason, str) and len(truncation_reason) <= 256
+                return _checked_result(status, body, connection_id, "query")
+            except (_cloud_http.HTTPException, TimeoutError, ValueError, OSError):
+                return {"type": "error", "error_code": "datasource_unavailable"}
+
+        def _is_listing_target(name):
+            """Whether a schema or table name may be sent: None, or a string of 1 to
+            255 characters that is not only whitespace. Never stripped: the gateway
+            matches names exactly."""
+            return name is None or (isinstance(name, str) and 0 < len(name) <= 255 and bool(name.strip()))
+
+        def list_minds_schema(connection_id, schema=None, table=None):
+            """List what a turn connection holds: its schemas; with schema, that
+            schema's tables and views; with schema and table, that table's columns.
+            Returns {'type': 'schema', 'columns', 'data', 'truncated',
+            'truncation_reason'} or {'type': 'error', 'error_code'}."""
+            try:
+                if (
+                    isinstance(connection_id, bool)
+                    or not isinstance(connection_id, int)
+                    or connection_id not in _cloud_versions
+                    or not _is_listing_target(schema)
+                    or not _is_listing_target(table)
+                    or (table is not None and schema is None)
                 ):
-                    return {"type": "error", "error_code": "invalid_datasource_response"}
-                if len(rows) > 10_000:
-                    return {"type": "error", "error_code": "result_too_large"}
-                if len(columns) > 256:
-                    return {"type": "error", "error_code": "result_too_large"}
-                for column in columns:
-                    if len(json.dumps(column).encode("utf-8")) > 262_144:
-                        return {"type": "error", "error_code": "result_too_large"}
-                for row in rows:
-                    if not isinstance(row, list):
-                        return {"type": "error", "error_code": "invalid_datasource_response"}
-                    if len(row) > 256:
-                        return {"type": "error", "error_code": "result_too_large"}
-                    for value in row:
-                        if len(json.dumps(value).encode("utf-8")) > 262_144:
-                            return {"type": "error", "error_code": "result_too_large"}
-                return {
-                    "type": "query",
-                    "columns": columns,
-                    "data": rows,
-                    "truncated": truncated,
-                    "truncation_reason": truncation_reason,
-                }
+                    return {"type": "error", "error_code": "invalid_datasource_request"}
+                if not _gateway_base_is_safe():
+                    return {"type": "error", "error_code": "gateway_unavailable"}
+                operation = {"kind": "schema"}
+                if schema is not None:
+                    operation["schema"] = schema
+                if table is not None:
+                    operation["table"] = table
+                payload = json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "connection_id": connection_id,
+                        "credential_version": _cloud_versions[connection_id],
+                        "correlation_id": _cloud_correlation_id,
+                        "operation": operation,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                status, body = _post_execute(payload)
+                return _checked_result(status, body, connection_id, "schema")
             except (_cloud_http.HTTPException, TimeoutError, ValueError, OSError):
                 return {"type": "error", "error_code": "datasource_unavailable"}
 
         _inject_helper("query_minds_data", query_minds_data)
+        _inject_helper("list_minds_schema", list_minds_schema)
     except (KeyError, TypeError, ValueError) as exc:
-        # The prompt still advertises the helper, so say on the controller's
-        # stderr why the agent will meet a NameError instead of it.
+        # The prompt still advertises the helpers, so say on the controller's
+        # stderr why the agent will meet a NameError instead of them.
         print(f"cloud datasource helper not injected: malformed connection references ({type(exc).__name__})",
               file=sys.stderr)
 
@@ -1727,18 +1826,130 @@ import threading
 
 from anton.core.backends.wire import (
     HEARTBEAT_MARKER,
+    LAST_OUTPUT_NAME,
     MAX_OUTPUT,
     TAIL_OUTPUT,
-    truncation_note,
+    WHOLE_OUTPUT_MAX,
+    cut_output,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
 )
 
+
+_saved_output: str | None = None
+
+
+def _holds_saved_output() -> bool:
+    """Whether `LAST_OUTPUT_NAME` is the output saved there, not a value the agent's code set."""
+    return _saved_output is not None and namespace.get(LAST_OUTPUT_NAME) is _saved_output
+
+
+def _save_last_output(text: str) -> bool:
+    """Bind `text` to `LAST_OUTPUT_NAME` for later cells; False when the agent has its own value there."""
+    global _saved_output
+    if LAST_OUTPUT_NAME in namespace and not _holds_saved_output():
+        return False
+    _saved_output = namespace[LAST_OUTPUT_NAME] = text
+    return True
+
+
 # All _real_stdout writes go through this lock: the heartbeat thread writes
 # concurrently with the main thread's progress()/result emission, and a torn
 # line would corrupt the parent's line-oriented protocol.
 _wire_lock = threading.Lock()
+
+class _CellStream(io.StringIO):
+    """A cell's stdout or stderr. Each write first takes in what programs have
+    already printed, so the cell's own output and theirs keep their order."""
+
+    take_in = None
+
+    def write(self, text):
+        if self.take_in is not None:
+            self.take_in()
+        return super().write(text)
+
+
+def _capture_fd(fd: int, buf: _CellStream):
+    """Point `fd` at a new pipe a thread reads into `buf`. Returns a function
+    that ends the capture: what is written after it is read and dropped."""
+    import codecs
+
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    os.dup2(write_fd, fd)
+    os.close(write_fd)
+    target = [buf]
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    lock = threading.RLock()
+    pad_pid = os.getpid()
+    closed = [False]
+
+    def read_waiting() -> bool:
+        """Copy what is in the pipe now, up to one pipe's worth. False at its end."""
+        taken = 0
+        while taken < 65536:
+            try:
+                data = os.read(read_fd, 65536)
+            except BlockingIOError:
+                return True
+            except OSError:
+                data = b""
+            if target[0] is not None:
+                io.StringIO.write(target[0], decoder.decode(data, not data))
+            if not data:
+                return False
+            taken += len(data)
+        return True
+
+    def take_in() -> None:
+        # A forked child has a copy of this, and must not read the pad's pipe.
+        if os.getpid() == pad_pid:
+            with lock:
+                if not closed[0]:
+                    read_waiting()
+
+    def pump() -> None:
+        ready = select.poll()
+        ready.register(read_fd, select.POLLIN)
+        more = True
+        while more:
+            ready.poll()
+            with lock:
+                more = read_waiting()
+                if not more:
+                    closed[0] = True
+                    os.close(read_fd)
+
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    buf.take_in = take_in
+
+    def end(deadline: float) -> None:
+        # The pad's end of the pipe closes here. The thread then reads to the
+        # end, unless a program the cell left running still holds the pipe.
+        os.dup2(_null_out, fd)
+        thread.join(max(0.0, deadline - time.monotonic()))
+        buf.take_in = None
+        target[0] = None
+
+    return end
+
+
+# A program a cell starts with no capture writes to the pad's fd 1 and fd 2.
+# The host drops such lines from its pipe, so while a cell runs they go to
+# its output, and the host's pipe moves to a descriptor no child inherits.
+_capture_fds = sys.platform != "win32"
+if _capture_fds:
+    import select
+    import time
+
+    sys.stdout.flush()
+    _real_stdout = open(os.dup(sys.stdout.fileno()), "w", buffering=1 if sys.stdout.line_buffering else -1,
+                        encoding=sys.stdout.encoding, errors=sys.stdout.errors, newline="\n")
+    sys.stdout = sys.__stdout__ = _real_stdout
+    _null_out = os.open(os.devnull, os.O_WRONLY)
 
 # Env override exists for tests only; <= 0 disables the heartbeat entirely
 # (restoring pre-heartbeat watchdog behavior). Same guard as SESSION_MAX_BYTES:
@@ -2138,8 +2349,8 @@ while True:
         _hb_thread.start()
     try:
         _cwd_before = os.getcwd()
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
+        out_buf = _CellStream()
+        err_buf = _CellStream()
         log_buf = io.StringIO()
         # Reset "shipped" BEFORE re-pointing "buf": the heartbeat thread may
         # read between the two assignments, and the worst case must be a
@@ -2169,6 +2380,12 @@ while True:
 
         sys.stdout = out_buf
         sys.stderr = err_buf
+        _fd_ends = []
+        if _capture_fds:
+            try:
+                _fd_ends = [_capture_fd(1, out_buf), _capture_fd(2, err_buf)]
+            except OSError:
+                pass
         try:
             compiled = compile(code, CELL_FILENAME, "exec")
             exec(compiled, namespace)
@@ -2185,6 +2402,9 @@ while True:
             error = traceback.format_exc()
             stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
         finally:
+            _fd_deadline = time.monotonic() + 0.5 if _fd_ends else 0.0
+            for _end in _fd_ends:
+                _end(_fd_deadline)
             sys.stdout = _real_stdout
             sys.stderr = sys.__stderr__
             _cell_log_handler.buf = None
@@ -2200,10 +2420,18 @@ while True:
                 "or ranking them.\n" + stdout_full
             )
         stdout_val = stdout_full
-        if len(stdout_val) > MAX_OUTPUT:
-            stdout_val = (
-                stdout_val[:MAX_OUTPUT]
-                + truncation_note(len(stdout_val))
+        last_output_saved = False
+        if len(stdout_full) > WHOLE_OUTPUT_MAX:
+            last_output_saved = _save_last_output(stdout_full)
+            # For readers other than LocalScratchpadRuntime. They scrub after
+            # this cut, so only the start is kept: a cut start of the end could
+            # open with the rest of a secret.
+            stdout_val = cut_output(
+                stdout_full[:MAX_OUTPUT],
+                "",
+                omitted=len(stdout_full) - MAX_OUTPUT,
+                rest=(MAX_OUTPUT, min(2 * MAX_OUTPUT, len(stdout_full))) if last_output_saved else None,
+                partial=len(stdout_full) > 2 * MAX_OUTPUT,
             )
 
         # Warn-only chdir visibility (ENG-578 fix #5): a cell's os.chdir
@@ -2227,7 +2455,13 @@ while True:
 
         # Persist session after each cell. Keep the return value: a swallowed failure here
         # is exactly how ENG-1124 stayed invisible for two months.
-        _session_dump_note = _dump_namespace(namespace)
+        # Out of the namespace meanwhile: dill stores a function with all its globals.
+        _kept_output = namespace.pop(LAST_OUTPUT_NAME) if _holds_saved_output() else None
+        try:
+            _session_dump_note = _dump_namespace(namespace)
+        finally:
+            if _kept_output is not None:
+                namespace[LAST_OUTPUT_NAME] = _kept_output
         if _session_dump_note:
             _session_notes.append(_session_dump_note)
 
@@ -2247,17 +2481,22 @@ while True:
             _hb_thread.join(timeout=2)
         _cell_out["buf"] = None
 
+    stderr_full = err_buf.getvalue()
     result = {
         "stdout": stdout_val,
-        "stderr": err_buf.getvalue(),
+        # One result line has to fit the host's read, so only the end of a long stderr goes.
+        "stderr": stderr_full[-MAX_OUTPUT:],
         "logs": logs_val,
         "error": error,
         "stopped_at": stopped_at,
         "explainability_queries": list(namespace.get(EXPLAINABILITY_QUERIES_NAME, [])),
     }
-    if len(stdout_full) > MAX_OUTPUT:
+    if len(stderr_full) > MAX_OUTPUT:
+        result["stderr_total"] = len(stderr_full)
+    if len(stdout_full) > WHOLE_OUTPUT_MAX:
         # For LocalScratchpadRuntime, which scrubs before it cuts. Only for cut
         # output: every reader of this result gets it, and "stdout" is unchanged.
+        result["last_output_saved"] = last_output_saved
         result["stdout_head"] = stdout_full[: MAX_OUTPUT + STDOUT_SCRUB_MARGIN]
         result["stdout_tail"] = stdout_full[-(TAIL_OUTPUT + STDOUT_SCRUB_MARGIN) :]
         result["stdout_total"] = len(stdout_full)

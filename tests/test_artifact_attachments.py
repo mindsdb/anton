@@ -29,6 +29,7 @@ def _unsandboxed_session() -> AsyncMock:
     """A mock session whose scratchpads carry no sandbox policy, as on the desktop."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     return session
 
 def _state(tmp_path: Path, **kw) -> GenState:
@@ -501,6 +502,7 @@ async def test_generate_records_kept_and_dropped_attachments(tmp_path: Path, mon
     monkeypatch.setattr(orchestrator, "_datasource_catalog", lambda session: None)
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._workspace = SimpleNamespace(base=tmp_path)
     secret = tmp_path / ".anton" / ".env"
     secret.parent.mkdir()

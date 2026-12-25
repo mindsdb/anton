@@ -139,12 +139,49 @@ _BLOCKED_NETWORKS = [
 ]
 
 
+# IPv6 prefixes that carry an IPv4 address in their last 32 bits (NAT64): the
+# embedded address is what a translator connects to, so it is the one checked.
+_NAT64_NETWORKS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
+
+
+def _embedded_v4(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> "ipaddress.IPv4Address | None":
+    """The IPv4 address an IPv6 one stands for (mapped, 6to4, Teredo, NAT64), or None."""
+    if ip.version != 6:
+        return None
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip.sixtofour is not None:
+        return ip.sixtofour
+    if ip.teredo is not None:
+        return ip.teredo[1]
+    if any(ip in net for net in _NAT64_NETWORKS):
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return None
+
+
 def _is_blocked_ip(addr: str) -> bool:
+    """Whether a server-side fetch must not reach `addr`: anything that is not
+    a globally routable unicast address (private, loopback, link-local and
+    cloud metadata, carrier-grade NAT, benchmarking, documentation, reserved,
+    multicast, unspecified), checked again for the IPv4 address an IPv6 one
+    embeds (`::ffff:127.0.0.1`, NAT64 `64:ff9b::a9fe:a9fe`)."""
     try:
-        ip = ipaddress.ip_address(addr)
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
     except ValueError:
         return True  # unparseable address → block
-    return any(ip in net for net in _BLOCKED_NETWORKS)
+    embedded = _embedded_v4(ip)
+    if embedded is not None:
+        # The translation prefixes are not "global" themselves: the address
+        # they carry decides.
+        return _is_blocked_ip(str(embedded))
+    if any(ip in net for net in _BLOCKED_NETWORKS):
+        return True
+    if ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        return True
+    return not ip.is_global
 
 
 def _check_url_ssrf(url: str) -> str | None:

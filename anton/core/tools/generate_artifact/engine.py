@@ -26,7 +26,8 @@ from typing import TYPE_CHECKING
 
 from anton.core.artifacts.internal_files import API_SPEC_FILENAME, PRD_FILENAME
 from anton.core.artifacts.models import GENERATOR_ARTIFACT_TYPES
-from anton.core.backends.sandbox import cell_sandbox_of
+from anton.core.artifacts.staging import owned_artifact_roots
+from anton.core.backends.sandbox import read_policy_of
 from anton.utils.datasources import scrub_credentials
 from anton.core.llm.client import asked_model, routed_model
 from anton.core.llm.effort import WRITE_BUDGET_BY_EFFORT, client_stream_budget
@@ -36,7 +37,10 @@ from anton.core.utils.scratchpad import CELL_NOT_RUN_REASONS, scratchpad_action
 from . import sub_tools
 from .debug_trace import NullTrace
 from .spend import WIND_DOWN_ROUNDS
-from .state import GEN_WRITE_MAX_TOKENS, SPEC_MAX_TOKENS, SPEC_MAX_TOKENS_RETRY, BrowserCheckFailed, SkippedStep
+from .state import (
+    GEN_WRITE_MAX_TOKENS, SPEC_MAX_TOKENS, SPEC_MAX_TOKENS_RETRY, BrowserCheckFailed, SkippedStep,
+    scratchpad_switches,
+)
 from .streaming import _call_with_stream_retry, _drain_stream
 from .verifiers import normalise_api_path
 from .prompts import (
@@ -58,6 +62,7 @@ if TYPE_CHECKING:
 
     from anton.chat_session import ChatSession
     from anton.core.tools.tool_handlers import PageKey
+    from anton.core.artifacts.style_reference import StyleReference
 
 logger = logging.getLogger(__name__)
 
@@ -346,12 +351,14 @@ def _load_prd(state) -> None:
     modes ran is recorded, so a wrong-looking artifact can be traced back to
     the requirements it was actually built from.
     """
-    path = state.artifact_path / PRD_FILENAME
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
     try:
-        if not path.is_file():
+        text = read_artifact_text(state.artifact_path, PRD_FILENAME, getattr(state.session, "_scratchpads", None))
+        if text is None:
             state.record("read_prd", "skipped", f"no {PRD_FILENAME} in the artifact folder")
             return
-        body = path.read_text(encoding="utf-8").strip()
+        body = text.strip()
     except OSError as exc:
         state.record("read_prd", "error", f"{PRD_FILENAME} could not be read: {exc}")
         return
@@ -373,12 +380,14 @@ def _load_api_spec(state) -> None:
     recorded and the run goes on with what it has — the file's absence at
     this entry is itself the thing worth seeing in the trace.
     """
-    path = state.artifact_path / API_SPEC_FILENAME
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
     try:
-        if not path.is_file():
+        text = read_artifact_text(state.artifact_path, API_SPEC_FILENAME, getattr(state.session, "_scratchpads", None))
+        if text is None:
             state.record("read_api_spec", "skipped", f"no {API_SPEC_FILENAME} in the artifact folder")
             return
-        body = path.read_text(encoding="utf-8").strip()
+        body = text.strip()
     except OSError as exc:
         state.record("read_api_spec", "error", f"{API_SPEC_FILENAME} could not be read: {exc}")
         return
@@ -410,6 +419,8 @@ async def generate(
     primary: str | None = None,
     progress: "asyncio.Queue[str | None] | None" = None,
     attachments: "list[str] | tuple[str, ...]" = (),
+    style_reference: "StyleReference | None" = None,
+    catalog_style: str = "",
     previous_page: "tuple[PageKey, str] | None" = None,
     page_lock: "threading.Lock | None" = None,
     abandoned: "threading.Event | None" = None,
@@ -433,6 +444,13 @@ async def generate(
 
     ``attachments`` are absolute paths of files the user attached to the
     conversation (S-01); see `attachments.py` for what happens to each kind.
+
+    ``style_reference`` is the look of a site the user pointed at
+    (`capture_site_style`, ENG-5524): its files go into the artifact and its
+    CSS and screenshot to the builder.
+
+    ``catalog_style`` is the catalog style the user chose (ENG-5738, a slug
+    from `artifacts.styles`); "" lets the build choose (`design.settle`).
 
     ``previous_page`` is the artifact's main page as the turn found it, which
     each build's browser check is compared with. ``page_lock`` and
@@ -493,23 +511,24 @@ async def generate(
     # supposed to be inside of; a session without one (bench, some tests)
     # gets the strict reading, not a permissive one.
     ws_base = getattr(getattr(session, "_workspace", None), "base", None)
-    # The artifacts root is anton's own, so an image `generate_image` saved
-    # there can go into the page.
-    artifacts_root = getattr(getattr(session, "_workspace", None), "artifacts_dir", None)
+    # The artifacts root and the staging folder are anton's own, so an image
+    # `generate_image` saved in either can go into the page.
     kept, dropped = resolve_attachments(
         attachments,
         workspace=ws_base if isinstance(ws_base, Path) else None,
-        policy=cell_sandbox_of(getattr(session, "_scratchpads", None)),
-        owned_roots=(artifacts_root,) if isinstance(artifacts_root, Path) else (),
+        policy=read_policy_of(getattr(session, "_scratchpads", None)),
+        owned_roots=owned_artifact_roots(session),
     )
     state.attachments = kept
+    state.style_reference = style_reference
+    state.catalog_style_requested = catalog_style
     if kept or dropped:
         state.record(
             "attachments", "done" if kept else "skipped",
             "; ".join([*(f"{a.name} ({a.kind})" for a in kept), *dropped]),
         )
 
-    stored = cp.load(artifact_path)
+    stored = cp.load(artifact_path, policy=read_policy_of(getattr(session, "_scratchpads", None)))
     entry = cp.decide_entry(
         stored, request_fp=cp.request_fingerprint(user_request)
     )
@@ -527,6 +546,7 @@ async def generate(
     # draining the progress queue, so the two have to be told about each
     # other; the channel is the only thing they share.
     session._artifact_progress = progress
+    result = None
     try:
         from . import fast_static
 
@@ -537,6 +557,10 @@ async def generate(
             if result is None:
                 fast_static.reset_discovery(state)
                 result = await run(state, entry=entry)
+        elif state.unanswered_question:
+            # Asked by `prepare`, before anything was written: the repeat call
+            # carrying the answer starts over.
+            result = {"status": "question_unanswered", "unanswered_question": state.unanswered_question}
         else:
             result = await run(state, entry=entry)
     except BaseException as exc:
@@ -552,6 +576,14 @@ async def generate(
         raise
     finally:
         session._artifact_progress = None
+        # The site's files and the brand logo the page does not keep
+        # (ENG-5524, ENG-5738): copies of the embedded ones, or every one
+        # when the run built no page.
+        from . import design, style
+
+        failed = not isinstance(result, (dict, BrowserCheckFailed))
+        style.cleanup(state, failed=failed)
+        design.cleanup(state, failed=failed)
     # The one place every ending of the run passes, so none drops a skipped step.
     result = with_skipped_steps(state=state, result=result)
     if isinstance(result, str):
@@ -600,7 +632,7 @@ def _record_page_check(session, *, state, result: "dict | str | BrowserCheckFail
         if turn_pages is not None:
             turn_pages.record({key: result.comparison} if result.comparison is not None else {}, edited={key})
         return
-    if isinstance(result, dict) and result.get("status") in ("cancelled", "needs_confirmation"):
+    if isinstance(result, dict) and result.get("status") in ("cancelled", "needs_confirmation", "question_unanswered"):
         return
     wrote_page = any(name.endswith(".html") for name in state.files_written)
     if state.browser_status is None and not wrote_page:
@@ -991,7 +1023,7 @@ async def _run_loop(
     drop, so this happens at most once per loop; a second refusal raises.
     """
     trace = trace or NullTrace()
-    tools = sub_tools.tool_schemas()
+    tools = sub_tools.tool_schemas(**scratchpad_switches(session))
     default_cap = _output_token_cap(session)
     messages: list[dict] = [{"role": "user", "content": kickoff}]
 
@@ -1150,6 +1182,7 @@ async def _run_loop(
                     inp.get("path", ""),
                     inp["content"],
                     mode=inp.get("mode", "w"),
+                    policy=read_policy_of(getattr(session, "_scratchpads", None)),
                 )
                 msg = res["message"]
                 if not res.get("ok"):

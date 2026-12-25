@@ -35,11 +35,15 @@ class ToolOutcome:
     ``reason`` is a short, machine-comparable cause (exception type, missing
     library name). Unused by the streak itself today; it is the input the
     ENG-1286 root-cause thrash breaker keys on.
+
+    ``question`` is the question nobody answered, set when ``reason`` is one
+    of ``UNANSWERED_QUESTION_REASONS``; the turn ends on a line naming it.
     """
 
     content: str | list[dict]
     ok: bool | None = None
     reason: str = field(default="")
+    question: str = ""
 
 
 class ToolRegistry:

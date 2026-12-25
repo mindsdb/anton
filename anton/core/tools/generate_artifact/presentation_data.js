@@ -27,11 +27,20 @@
         if (!edges || !edges.count()) return;
         const endpoint = value => typeof value === 'number' ? data.getName(value) : value;
         const rows = [];
+        let hasAnyVal = false;
         for (let i = 0; i < edges.count(); i++) {
-          const raw = edges.getRawDataItem(i);
-          rows.push([endpoint(raw.source), endpoint(raw.target), edges.get('value', i)]);
+          const raw = edges.getRawDataItem(i) || {};
+          let v = edges.get('value', i);
+          if (v == null || (typeof v === 'number' && !Number.isFinite(v))) {
+            v = raw.shipmentCount ?? raw.count ?? raw.detail ?? raw.label?.formatter ?? null;
+            if (typeof v === 'function') v = null;
+          }
+          if (v != null && v !== '') hasAnyVal = true;
+          rows.push([endpoint(raw.source), endpoint(raw.target), v]);
         }
-        groups.push({label, defaultLabel, columns: [labels.source, labels.target, labels.value], rows});
+        const cols = hasAnyVal ? [labels.source, labels.target, labels.value] : [labels.source, labels.target];
+        const outRows = hasAnyVal ? rows : rows.map(r => r.slice(0, 2));
+        groups.push({label, defaultLabel, columns: cols, rows: outRows});
         return;
       }
       const dimensions = data.dimensions.map(name => data.getDimensionInfo(name))

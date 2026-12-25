@@ -150,7 +150,8 @@ _pending_lock = threading.Lock()
 #
 #   turn_completed   ended_by, verification_skipped ("true" when the turn
 #                    completed without a verifier verdict — denied, latched,
-#                    or skipped for a page out of repair cells,
+#                    skipped for a page out of repair cells, or ended on the
+#                    single-action fast path,
 #                    ENG-1632 — so honest-stop denominators can exclude it),
 #                    tokens_total, input_tokens, output_tokens,
 #                    cache_read_tokens, cache_creation_tokens, llm_calls,
@@ -169,7 +170,8 @@ _pending_lock = threading.Lock()
 #                    latched_{hard,truncated,denied,mixed} for a turn that made
 #                    no call because an earlier one latched, out_of_repairs
 #                    for a turn that skipped it for a page out of repair
-#                    cells, plus the
+#                    cells, fast_path_single_action_round for a clean turn of
+#                    one substantive round that skipped it, plus the
 #                    content-free exception type; "" on verified turns; ENG-1858),
 #                    harness, surface (desktop / web / cli — WHERE
 #                    the user was, "" when the host did not say; ENG-1945),
@@ -261,6 +263,14 @@ _pending_lock = threading.Lock()
 #                    a checkbox or toggle to be checked or a field to be
 #                    filled (anton/core/browser/tool.py::_do_hand_to_user)
 #
+#   ask_user_asked   select ("one"/"many"), options (how many): a question card
+#                    went to the user, from `ask_user` or the page builder. One
+#                    of these follows it, with the same properties:
+#                    ask_user_answered, ask_user_cancelled (skipped),
+#                    ask_user_timeout, ask_user_limit and ask_user_unavailable
+#                    (never shown), ask_user_error. Never the question or the
+#                    answer (anton/core/tools/tool_handlers.py::_send_ask_user_event)
+#
 # Every event listed here also carries `environment`: the deployment that sent
 # it, from ANTON_DEPLOYMENT_ENV (`prod`, `staging`, `dev`, ...). It is "" wherever
 # no host set it, such as the CLI, so "" means unknown, not production. Absent
@@ -277,6 +287,13 @@ _POSTHOG_EVENTS = frozenset(
         "browser_jev_step",
         "browser_human_check",
         "browser_hand_over_waits",
+        "ask_user_asked",
+        "ask_user_answered",
+        "ask_user_cancelled",
+        "ask_user_timeout",
+        "ask_user_limit",
+        "ask_user_unavailable",
+        "ask_user_error",
     }
 )
 

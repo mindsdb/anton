@@ -3,15 +3,8 @@ name: CI
 permissions:
   contents: read
 
-# Unit + stub-e2e validation. Runs directly on pull requests, and is CALLED as a
-# reusable (workflow_call) by the release publishers — release.yml on main and
-# publish-staging.yml on staging — so a branch push validates exactly once,
-# inside the release run tree, instead of as a second disconnected push run.
-# Failure notification lives in the calling publisher, not here (mirrors the
-# cowork-server tests-unit.yml reusable pattern).
+# PRs and both release publishers call the same suite and terminal check.
 on:
-  pull_request:
-    branches: [main, staging]
   workflow_call:
 
 jobs:
@@ -61,9 +54,10 @@ jobs:
         run: uv run --locked --group dev pytest tests/e2e/ -v --durations=20
 
   sandbox-packages:
-    # The scratchpad image installs the `scratchpad` dependency group; the
-    # unit-test jobs do not. Tests that exercise those packages skip without
-    # them, so they run here, with the group installed.
+    # The unit-test jobs install neither the `scratchpad` dependency group,
+    # which the scratchpad image installs, nor the `app-backend` group, which a
+    # generated app's backend imports, nor LibreOffice. Tests that need them
+    # skip there, so they run here, where a skipped case fails the job.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -73,10 +67,84 @@ jobs:
           version: "0.11.30"
       - name: Set up Python
         run: uv python install 3.12
-      - name: Run tests that need the sandbox packages
+      - name: Install LibreOffice for the office checks
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install --yes --no-install-recommends libreoffice-calc-nogui libreoffice-impress-nogui
+      - name: Run tests that need the sandbox packages, the app backend, or LibreOffice
         env:
           ANTON_REQUIRE_SANDBOX_PACKAGES: "1"
-        run: uv run --locked --group dev --group scratchpad pytest tests/test_reading_files_skill.py tests/test_image_smoke.py tests/test_artifact_editor_ooxml.py -v -rs
+        run: |
+          uv run --locked --group dev --group scratchpad --group app-backend pytest -v -rs \
+            tests/test_reading_files_skill.py tests/test_image_smoke.py tests/test_artifact_editor_ooxml.py \
+            tests/test_artifact_verify_backend.py tests/test_xlsx_office_check.py tests/test_office_open_check.py \
+            "tests/test_cloud_turn_attachments.py::test_bmp_bytes_named_png_are_converted_not_shipped_as_raw" \
+            "tests/test_tool_reads_under_sandbox.py::test_the_size_comes_from_the_bytes_read" \
+            --junitxml="$RUNNER_TEMP/sandbox-packages.xml"
+          python3 .github/scripts/require_no_skips.py "$RUNNER_TEMP/sandbox-packages.xml"
+
+  native-browser:
+    # The Linux shards skip the HTML checks (no browser), the launcher's
+    # refusal (their kernels have Landlock) and the cases that need a file
+    # system that ignores letter case. This macOS job runs them, and a skipped
+    # case fails it.
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.30"
+          python-version: "3.12"
+      - name: Install the pinned Electron binary
+        working-directory: ${{ runner.temp }}
+        # v45.2.3 is the Electron the Cowork desktop app ships. The digest is the
+        # darwin-arm64 line of that release's SHASUMS256.txt; macos-15 runs on arm64.
+        run: |
+          if [ "$(uname -m)" != arm64 ]; then
+            echo "::error::native-browser installs the arm64 Electron, and this runner is $(uname -m)"
+            exit 1
+          fi
+          curl --fail --location --retry 3 --output electron.zip "https://github.com/electron/electron/releases/download/v45.2.3/electron-v45.2.3-darwin-arm64.zip"
+          echo "4d7c429064087a47b855d9bd06c76ead4819b7f02b385de232d4a5c37ecef55f  electron.zip" | shasum -a 256 -c -
+          ditto -x -k electron.zip html-lint-electron
+          binary="$RUNNER_TEMP/html-lint-electron/Electron.app/Contents/MacOS/Electron"
+          test -x "$binary"
+          # The unpacked binary starts and reports the pinned release.
+          test "$("$binary" --version)" = v45.2.3
+          echo "ANTON_HTML_LINT_BROWSER=$binary" >> "$GITHUB_ENV"
+      - name: Load one page before the timed cases
+        # A fresh binary's first page load is its slow one: in a hosted run, the
+        # first browser case took 5.19 s of the HTML lint's 8-second budget and
+        # later cases took about 1 s. This step makes that first load through
+        # lint_html, the call the tests make, so no case's budget pays for it.
+        # In the desktop app, the browser is the running app's own binary, which
+        # has already started.
+        run: |
+          uv run --locked --group dev python - <<'EOF'
+          import tempfile
+          import time
+          from pathlib import Path
+
+          from anton.core.artifacts.html_lint import lint_html
+
+          page = Path(tempfile.mkdtemp()) / "warm-up.html"
+          page.write_text("<!doctype html><p>warm-up</p>")
+          started = time.monotonic()
+          findings = lint_html(page, cell_sandbox=None)
+          print(f"The first page load took {time.monotonic() - started:.2f} s and returned {findings!r}.")
+          EOF
+      - name: Run the browser, refusal and case-insensitive file system cases
+        run: |
+          uv run --locked --group dev pytest -v -rs tests/test_html_lint.py tests/test_tool_handlers_html_lint.py \
+            "tests/test_landlock_launcher.py::test_the_launcher_refuses_where_landlock_is_unavailable" \
+            "tests/test_local_venv_provisioning.py::test_case_variant_pad_names_share_one_venv_lock" \
+            "tests/test_write_check.py::test_a_swapped_run_stops_when_the_step_changes_the_file_after_the_write_the_check_read[written-again-in-another-case]" \
+            "tests/test_write_check.py::test_a_project_root_given_in_another_letter_case_runs_its_scripts" \
+            "tests/test_write_check.py::test_a_saved_script_run_in_a_folder_spelled_in_another_case_stays_unread" \
+            "tests/test_write_check.py::test_a_saved_script_whose_own_folder_or_file_is_another_spelling_stays_unread[in-a-folder-spelled-in-another-case]" \
+            --junitxml="$RUNNER_TEMP/native.xml"
+          python3 .github/scripts/require_no_skips.py "$RUNNER_TEMP/native.xml"
 
   windows-installer:
     runs-on: windows-latest
@@ -90,13 +158,14 @@ jobs:
         run: uv python install 3.12
       - name: Check PowerShell release installation
         run: uv run --locked --group dev pytest tests/test_release_installers.py -k powershell -v
-      - name: Check a cell's environment on Windows
-        run: uv run --locked --group dev pytest tests/test_agent_env.py tests/test_cell_env.py -v -rs
+      - name: Run the Windows tests
+        run: uv run --locked --group dev pytest tests/windows/ -v -rs
 
-  # Preserve the required check name, and fail even if a dependency was skipped.
+  # Each caller's terminal check. pr-tests.yml selects the staging run's
+  # "unit-tests / run-tests" by name. Fail even if a dependency was skipped.
   run-tests:
     if: always()
-    needs: [unit-tests, stub-e2e, sandbox-packages, windows-installer]
+    needs: [unit-tests, stub-e2e, sandbox-packages, native-browser, windows-installer]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -105,9 +174,17 @@ jobs:
           UNIT_RESULT: ${{ needs.unit-tests.result }}
           E2E_RESULT: ${{ needs.stub-e2e.result }}
           SANDBOX_RESULT: ${{ needs.sandbox-packages.result }}
+          BROWSER_RESULT: ${{ needs.native-browser.result }}
           WINDOWS_RESULT: ${{ needs.windows-installer.result }}
         run: |
+          for result in "$UNIT_RESULT" "$E2E_RESULT" "$SANDBOX_RESULT" "$BROWSER_RESULT" "$WINDOWS_RESULT"; do
+            if [[ "$result" == cancelled ]]; then
+              echo '::error title=Tests canceled::A cancel or a job timeout stopped these tests before they finished.'
+              break
+            fi
+          done
           test "$UNIT_RESULT" = success &&
           test "$E2E_RESULT" = success &&
           test "$SANDBOX_RESULT" = success &&
+          test "$BROWSER_RESULT" = success &&
           test "$WINDOWS_RESULT" = success

@@ -22,6 +22,7 @@ import pytest
 
 from anton.core.llm.provider import (
     ModelRestrictedError,
+    WorkspaceReadOnlyError,
     ModelUnavailableError,
     ProviderOverloadedError,
     TokenLimitExceeded,
@@ -533,6 +534,32 @@ async def test_an_admin_model_restriction_fails_the_turn_on_the_first_attempt():
 
     assert ei.value.model == "latest:sonnet"
     assert calls["n"] == 1, f"the restriction was retried {calls['n'] - 1} time(s)"
+    assert s._backoff_sleep.await_count == 0
+
+
+async def test_a_view_only_workspace_fails_the_turn_on_the_first_attempt():
+    """Another model or a retry can't help: the key's owner may only view its workspace."""
+    s = _session()
+    calls = {"n": 0}
+    body = {
+        "message": "You can only view the workspace this API key belongs to.",
+        "type": "permission_error",
+        "code": "permission_denied",
+        "deny_detail": "workspace_read_only",
+    }
+
+    async def _gen(user_msg):
+        calls["n"] += 1
+        raise _mapped_denial(status=403, body=body)
+        yield  # pragma: no cover  (makes this an async generator)
+
+    s._stream_and_handle_tools = _gen
+    s._backoff_sleep = AsyncMock(return_value=False)
+
+    with pytest.raises(WorkspaceReadOnlyError):
+        _ = [e async for e in s.turn_stream("do it")]
+
+    assert calls["n"] == 1, f"the refusal was retried {calls['n'] - 1} time(s)"
     assert s._backoff_sleep.await_count == 0
 
 

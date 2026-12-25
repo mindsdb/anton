@@ -135,6 +135,8 @@ _SENTINEL_REASONS = {
     "scratchpad_missing_name": (TIER_SELF, "missing_name"),
     # No `action` and no `code`, or an action the tool does not have.
     "scratchpad_unknown_action": (TIER_SELF, "invalid_argument"),
+    # `run_command` with no command, or a cwd or timeout of the wrong type.
+    "run_command_bad_input": (TIER_SELF, "invalid_argument"),
     "missing_name": (TIER_SELF, "missing_argument"),
     "missing_slug": (TIER_SELF, "missing_argument"),
     "missing_description": (TIER_SELF, "missing_argument"),
@@ -155,6 +157,10 @@ _SENTINEL_REASONS = {
     # (cloud turns): the agent's own argument, and the message says why.
     "port_not_allowed": (TIER_SELF, "invalid_argument"),
     "invalid_display": (TIER_SELF, "invalid_argument"),
+    # `update_artifact`: a doc renames through its own rename_doc op, and a
+    # blank or too long name is the agent's own argument.
+    "doc_rename": (TIER_SELF, "invalid_argument"),
+    "invalid_name": (TIER_SELF, "invalid_argument"),
     "invalid_health_timeout": (TIER_SELF, "invalid_argument"),
     "invalid_datasources": (TIER_SELF, "invalid_argument"),
     # A refused package spec (flag/URL/path-shaped entry) is the agent's own
@@ -174,6 +180,7 @@ _SENTINEL_REASONS = {
     # with no card because the page builder only reads. The builder's own
     # choice of step, never an environment wall; it is told not to retry.
     "write_refused_read_only": (TIER_SELF, "invalid_argument"),
+    "artifact_read_only": (TIER_SELF, "invalid_argument"),
     # `read_image`, ENG-2248: both are the agent's own file choice, and both
     # messages tell it what to do instead (use a real image / resize).
     "not_an_image": (TIER_SELF, "invalid_argument"),
@@ -209,6 +216,17 @@ _SENTINEL_REASONS = {
     # template in one turn. The message says which field or the cap.
     "invalid_draft": (TIER_SELF, "invalid_argument"),
     "draft_limit": (TIER_SELF, "invalid_argument"),
+    # `capture_site_style` (ENG-5524). A missing address or an id the
+    # conversation never got is the agent's own argument to fix.
+    "missing_url": (TIER_SELF, "missing_argument"),
+    "unknown_style_reference": (TIER_SELF, "unknown_resource"),
+    # The site could not be read (refused, down, not a page, private), or its
+    # HTML is an empty shell its scripts fill in. Ambiguous between the site
+    # and the agent's choice of address, and the message tells the agent to
+    # ask the user instead of retrying, so it stays out of every trip rung.
+    "capture_failed": (TIER_UNCLASSIFIED, "unclassified"),
+    "site_is_js_shell": (TIER_UNCLASSIFIED, "unclassified"),
+    "capture_crashed": (TIER_UNCLASSIFIED, "unclassified"),
     # Genuine walls: the environment is missing something the agent cannot add.
     "package_install_failed": (TIER_WALL, "missing_dependency"),
     "store_unavailable": (TIER_WALL, "service_unavailable"),
@@ -345,6 +363,29 @@ _SENTINEL_REASONS = {
     # Any other error the browser reported, or an answer the tool couldn't
     # read; its code doesn't say whose fault.
     "browser_error": (TIER_UNCLASSIFIED, "unclassified"),
+    # The computer tool (the user's Mac or PC, through the desktop app's bridge). A
+    # malformed action or line: the agent fixes it itself.
+    "computer_bad_input": (TIER_SELF, "invalid_argument"),
+    # The user stopped the run (Esc twice, or took the mouse or keyboard): their
+    # call, never a wall.
+    "computer_stopped": (TIER_SELF, "invalid_argument"),
+    # The bridge rejected the session's key: the desktop app restarted or the
+    # key rotated. Retrying cannot fix it (same as a 401).
+    "computer_unauthorized": (TIER_WALL, "auth_missing"),
+    # The bridge is starting, restarting or unreachable for a moment.
+    "computer_unavailable": (TIER_TRANSIENT, "service_unavailable"),
+    "computer_unreachable": (TIER_TRANSIENT, "service_unavailable"),
+    # macOS has not given the app Screen Recording or Accessibility permission
+    # (on Windows: the app in front runs as administrator), or no screenshot
+    # came back. Only the user can change that, but the cause is
+    # not certain, so it does not trip.
+    "computer_permission_missing": (TIER_UNCLASSIFIED, "unclassified"),
+    # The app couldn't be brought to the front before a pointer or key action
+    # (another window holds the foreground): the agent tries opening it or asks.
+    "computer_not_front": (TIER_UNCLASSIFIED, "unclassified"),
+    "computer_no_screen": (TIER_UNCLASSIFIED, "unclassified"),
+    # Any other error the bridge reported; its code doesn't say whose fault.
+    "computer_error": (TIER_UNCLASSIFIED, "unclassified"),
 }
 
 # Identifier extraction, per class. Kept narrow on purpose: a wrong identifier

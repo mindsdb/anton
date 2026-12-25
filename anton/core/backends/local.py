@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import logging
@@ -15,26 +16,36 @@ import sys
 import tempfile
 import threading
 import venv
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TypeVar
+from typing import TextIO, TypeVar
 
+from anton.core.artifacts.preview_policy import PreviewPolicy, preview_policy_json
+from anton.core.artifacts.staging import cloud_staging_root
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
+from anton.core.backends.index_proxy import IndexProxy, Transport
+from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable
 from anton.core.backends.sandbox import (
     CellSandbox,
     SandboxUnavailable,
     SandboxedSpawn,
     agent_env,
-    overlay_key_allowed,
+    index_insecure_hosts,
+    server_index_urls,
+    index_transport,
+    routed_index_options,
+    overlay_for_agent_code,
     parent_value_passes,
     validate_pad_name,
 )
+from anton.core.backends.uv_config import routed_uv_config
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
     ARTIFACTS_ROOT_ENV,
+    ARTIFACTS_STAGING_ENV,
     HEARTBEAT_MARKER,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
@@ -42,10 +53,14 @@ from anton.core.backends.wire import (
     INSTALL_START_MARKER,
     CLASSIFY_ENV,
     INTERNET_RESEARCH_ENV,
-    HEAD_OUTPUT,
+    PREVIEW_POLICY_ENV,
+    WEB_SEARCH_ENV,
+    LAST_OUTPUT_NAME,
     MAX_OUTPUT,
+    SAVED_WHOLE_NOTE,
     TAIL_OUTPUT,
-    truncation_note,
+    WHOLE_OUTPUT_MAX,
+    cut_output,
     NOTHING_KEPT,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
@@ -69,11 +84,13 @@ from anton.utils.datasources import (
     exact_secret_prefix_at_end,
     exact_secret_suffix_at_start,
     longest_exact_secret,
+    redact_cut_exact_secrets,
     scrub_output,
 )
 from anton.core.backends.utils import compute_timeouts
 from anton.utils.nofollow import (
     make_dirs_nofollow,
+    open_read_nofollow,
     replace_text_nofollow,
     rmtree_nofollow,
     unlink_matching_nofollow,
@@ -92,6 +109,9 @@ _SALVAGE_MAX = MAX_OUTPUT
 
 # Raw salvage kept for the scrub, past which the oldest whole chunks are dropped.
 _SALVAGE_RAW_MAX = 4 * _SALVAGE_MAX
+# The longest line read from a pad. A cell's result is one JSON line, where a
+# character outside ASCII takes 6 or 12 bytes, so asyncio's 64 KiB is too short.
+_PAD_LINE_MAX = 16 * 1024 * 1024
 
 
 def _add_salvage_chunk(chunks: list[str], chunk: str) -> bool:
@@ -164,6 +184,21 @@ def _salvage_tail(chunks: list[str], dropped: bool) -> str:
     if tail and (dropped or cut or len(scrubbed) > _SALVAGE_MAX):
         return "(truncated to most recent output)\n" + tail
     return tail
+
+
+def _stderr_end(raw: str, total: object) -> str:
+    """A cell's stderr. When the pad sent only its end (`total` is the whole
+    length), the cut start may hold part of a secret, so that edge goes."""
+    if not isinstance(total, int) or isinstance(total, bool) or not isinstance(raw, str) or total <= len(raw):
+        return raw
+    scrubbed = scrub_output(raw)
+    scrubbed = _without_orphan_region(scrubbed[exact_secret_suffix_at_start(scrubbed) :])
+    if not scrubbed:
+        return (
+            "... (stderr withheld: its last characters hold too few line breaks to scrub safely, "
+            f"as with very long lines; {total} chars total)"
+        )
+    return f"(stderr cut to its last {len(scrubbed):,} of {total:,} characters)\n{scrubbed}"
 
 
 def _without_orphan_region(text: str) -> str:
@@ -278,17 +313,18 @@ def _overlay_where_the_filter_drops_the_parent(
 _WINDOWS = sys.platform == "win32"
 
 
-def _overlay_for_agent_code(overlay: dict[str, str], *, windows: bool) -> dict[str, str]:
-    """The workspace ``.env`` keys agent code may get, before they are laid over the env.
+def _seatbelt_refusal(stderr: str) -> str | None:
+    """The reason sandbox-exec gave for not starting the target, or None.
 
-    A key that could repoint the interpreter, the loader or the folders of
-    agent code is dropped (``overlay_key_allowed``). On Windows, where
-    ``os.environ`` names are uppercase, keys are uppercased first, because
-    every later rule compares names exactly.
+    It prints its own errors (a profile it can't apply, a sandbox it can't
+    enter) as ``sandbox-exec: ...`` before running anything. One that couldn't
+    exec the target itself (``execvp() ... failed``) is about the venv, not
+    the sandbox, so it is not a refusal.
     """
-    if windows:
-        overlay = {key.upper(): value for key, value in overlay.items()}
-    return {key: value for key, value in overlay.items() if overlay_key_allowed(key)}
+    first = stderr.splitlines()[0] if stderr else ""
+    if first.startswith("sandbox-exec:") and "execvp()" not in first:
+        return first
+    return None
 
 
 def _utf8_env(base: "os._Environ[str] | dict[str, str]") -> dict[str, str]:
@@ -319,40 +355,103 @@ def _replace_ds_env(env: dict[str, str], *, ds_env: dict[str, str]) -> None:
     env.update(ds_env)
 
 
-def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str | None = None) -> str:
-    """Scrub a cell's stdout, cut it to `MAX_OUTPUT`, then append the cwd note.
+def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str, *, saved: bool) -> str:
+    """Scrub a cell's stdout over `WHOLE_OUTPUT_MAX`, cut it to `MAX_OUTPUT`, then append the cwd note.
 
-    When `total` is longer, the worker cut `raw` at `MAX_OUTPUT +
-    STDOUT_SCRUB_MARGIN`, which can split a secret the scrub then cannot match.
-    That piece is in the last margin, or the longest exact-match secret if
-    longer, of the scrubbed text; measured from the end because the scrub
-    changes lengths, so it goes. `raw_tail`, the output's end, gets the same
-    care at its cut start as `_salvage_tail`, and fills the last `TAIL_OUTPUT`.
+    The worker sends the start and the end of the output. When they do not
+    make up all of it, the cut at the end of `raw` can split a secret the
+    scrub then cannot match. That piece is in the last margin, or the longest
+    exact-match secret if longer, of the scrubbed text; measured from the end
+    because the scrub changes lengths, so it goes. `raw_tail` gets the same
+    care at its cut start as `_salvage_tail`, which leaves little or none of
+    it when lines are long; the start of the output then fills the limit.
+    `saved` says whether the pad kept the whole output in `LAST_OUTPUT_NAME`.
+    The pad decides that by the length before the scrub, so output the scrub
+    brings within `WHOLE_OUTPUT_MAX` is shown whole with `SAVED_WHOLE_NOTE`.
     """
+    if total <= len(raw) + len(raw_tail):
+        raw += raw_tail[len(raw) - total :] if total > len(raw) else ""
+        raw_tail = raw
+    whole = total == len(raw)
     text = scrub_output(raw)
-    if total > MAX_OUTPUT:
-        whole = total <= len(raw)
-        tail = ""
-        if raw_tail is not None:
-            if whole:
-                tail = text[HEAD_OUTPUT:][-TAIL_OUTPUT:]
-            else:
-                tail = scrub_output(raw_tail)
-                tail = tail[exact_secret_suffix_at_start(tail) :]
-                tail = _without_orphan_region(tail)[-TAIL_OUTPUT:]
-        keep = HEAD_OUTPUT if tail else MAX_OUTPUT
+    if not whole or len(text) > WHOLE_OUTPUT_MAX:
+        if whole:
+            tail = text[-TAIL_OUTPUT:]
+        else:
+            tail = scrub_output(raw_tail)
+            tail = tail[exact_secret_suffix_at_start(tail) :]
+            tail = _without_orphan_region(tail)[-TAIL_OUTPUT:]
+        if not tail.strip():
+            tail = ""
+        keep = MAX_OUTPUT - len(tail)
         if not whole:
             unsafe_tail = max(STDOUT_SCRUB_MARGIN, longest_exact_secret())
             keep = min(keep, max(len(text) - unsafe_tail, 0))
         if keep:
-            text = text[:keep] + truncation_note(total)
-            if tail:
-                text += f"\nThe last {len(tail):,} characters of the output follow.\n{tail}"
+            head = text[:keep]
+            shown_to, line_start = _cut_in_raw(raw, head)
+            tail_from = _tail_start_in_raw(raw_tail, tail, total)
+            rest = _next_slice(raw, line_start, tail_from) if saved else None
+            text = cut_output(head, tail, omitted=tail_from - shown_to, rest=rest, partial=bool(rest) and rest[1] < tail_from)
         else:
             text = f"... (output withheld: it could not be scrubbed safely, {total} chars total)"
+    elif saved:
+        text += ("\n" if text and not text.endswith("\n") else "") + SAVED_WHOLE_NOTE
     if cwd_note:
         text += ("\n" if text and not text.endswith("\n") else "") + cwd_note
     return text
+
+
+def _redact_cut_secrets(text: str) -> str:
+    """Scrub `text` a cell printed or raised from a slice of `LAST_OUTPUT_NAME`, where a cut can split a secret."""
+    return redact_cut_exact_secrets(scrub_output(text))
+
+
+def _cut_in_raw(raw: str, head: str) -> tuple[int, int]:
+    """Return where in `raw` its scrubbed start `head` ends, and where a slice that goes on from there starts.
+
+    The slice starts with the line the cut fell in, so a row stays readable
+    and a token on it keeps the key the scrub knows it by. A line longer than
+    `STDOUT_SCRUB_MARGIN` is not repeated. The scrub changes lengths but adds
+    no line breaks, so counting those finds the line. Where the exact place in
+    it is unknown, both positions are at or before it: the slice can repeat
+    text, not skip it.
+    """
+    line_start = 0
+    for _ in range(head.count("\n")):
+        line_start = raw.index("\n", line_start) + 1
+    if raw.startswith(head):
+        end = len(head)
+    else:
+        last = head[head.rfind("\n") + 1 :][-64:]
+        found = raw.find(last, line_start)
+        end = found + len(last) if found != -1 else line_start
+    return end, line_start if end - line_start <= STDOUT_SCRUB_MARGIN else end
+
+
+def _tail_start_in_raw(raw_tail: str, tail: str, total: int) -> int:
+    """Return where in the whole stdout its scrubbed end `tail` starts, or a later place when the scrub changed it."""
+    if not raw_tail.endswith(tail):
+        start = len(raw_tail)
+        for _ in range(tail.count("\n")):
+            start = raw_tail.rindex("\n", 0, start)
+        tail = raw_tail[start + 1 :]
+    return total - len(tail)
+
+
+def _next_slice(raw: str, start: int, tail_from: int) -> tuple[int, int]:
+    """Return the slice from `start` to the kept end, or when that is over `MAX_OUTPUT`, to the last line that fits.
+
+    Whole lines, so the slice after it does not start between a key and its value,
+    unless that would leave under half of `MAX_OUTPUT`; then the whole limit.
+    """
+    end = start + MAX_OUTPUT
+    if tail_from <= end:
+        return start, tail_from
+    # `raw` holds only part of the output, so a very long line after the cut
+    # can leave a line break just after `start`: a slice that short is no use.
+    line_end = raw.rfind("\n", start, end) + 1
+    return start, line_end if line_end - start >= MAX_OUTPUT // 2 else end
 
 
 def _inherited_requirements(requirements: list[str]) -> list[str]:
@@ -534,8 +633,12 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         coding_flavor: str | None = None,
         internet_research_enabled: bool = True,
         classify_enabled: bool = True,
+        scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
         inherit_server_env: bool = False,
+        seatbelt_sandbox: SeatbeltSandbox | None = None,
+        artifact_staging_root: Path | None = None,
+        preview_policy: PreviewPolicy | None = None,
         _venvs_base: Path | None = None,
     ) -> None:
         # The name becomes a folder the host deletes and recreates, so one that
@@ -578,14 +681,24 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._internet_research_enabled = internet_research_enabled
         # False: the boot script injects a classify() that only raises.
         self._classify_enabled = classify_enabled
+        # False: the boot script injects a web_search() that raises for zero data retention.
+        self._scratchpad_web_search_enabled = scratchpad_web_search_enabled
         # The model the pad's generate_image() asks for; None lets the boot
         # script resolve it (`anton.core.llm.images.resolve_image_model`).
         self._image_model: str | None = image_model
+        # The session's staging folder; None reads it from this process's environment.
+        self._artifact_staging_root: Path | None = artifact_staging_root
+        # The hosts the pad's report_tools.check() allows; None is the default policy.
+        self._preview_policy: PreviewPolicy | None = preview_policy
         self._credential_path: Path | None = None
         self._credential_written: str | None = None
         # The Landlock policy every spawn of agent code runs under; None runs
         # them unlocked.
         self._cell_sandbox: CellSandbox | None = cell_sandbox
+        # The macOS desktop's sandbox for the same spawns; never with a policy.
+        if seatbelt_sandbox is not None and cell_sandbox is not None:
+            raise ValueError("a pad runs agent code under one sandbox, not both")
+        self._seatbelt_sandbox: SeatbeltSandbox | None = seatbelt_sandbox
         # True only for the CLI, whose cells run in the person's own shell
         # environment. Every other host's cells get the allowlisted one.
         self._inherit_server_env = inherit_server_env
@@ -597,6 +710,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # disposed of its launch descriptors, including subprocess creation.
         self._pending_starts: set[asyncio.Future[object]] = set()
         self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_drain: asyncio.Task | None = None
         # The code of the cell the process runs now, which a cancel records
         # as the cell it stopped; None between cells.
         self._running_code: str | None = None
@@ -627,6 +741,80 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         """The sandbox policy this pad's agent code runs under, or None for none."""
         return self._cell_sandbox
 
+    @property
+    def seatbelt_sandbox(self) -> SeatbeltSandbox | None:
+        """The desktop's Seatbelt sandbox this pad's agent code runs under, or None."""
+        return self._seatbelt_sandbox
+
+    def _confined(self, argv: list[str], env: dict[str, str] | None) -> tuple[list[str], dict[str, str] | None]:
+        """``argv`` and ``env`` for a spawn of agent code with no Landlock policy.
+
+        Under the desktop's Seatbelt sandbox, the command starts through
+        ``sandbox-exec`` with the person's own temp folder and caches; it
+        raises rather than return an unconfined command. Otherwise both come
+        back as given.
+        """
+        sandbox = self._seatbelt_sandbox
+        if sandbox is None:
+            return argv, env
+        sandbox.prepare()
+        return sandbox.wrap(argv), sandbox.child_env(env if env is not None else os.environ)
+
+    @property
+    def inherit_server_env(self) -> bool:
+        """Whether this pad's agent code keeps the server's environment (the CLI)."""
+        return self._inherit_server_env
+
+    def _unsandboxed_check_env(self) -> dict[str, str]:
+        """The environment for a health check or install started with no policy.
+
+        Both run the venv's Python, where agent code can plant a ``.pth`` file
+        or a package build backend, so they get the allowlist a cell gets,
+        with only this pad's own ``DS_*``. A host that keeps the server's
+        environment (the CLI) keeps it here too.
+        """
+        env, applied = self._unsandboxed_parent_env()
+        if self._inherit_server_env:
+            return env
+        return agent_env(env, overlay_keys=applied, ds_env=self._scratchpad_ds_env or {}, host_basics=True)
+
+    def _installer_pip_settings(self) -> dict[str, str]:
+        """Read pip files with the same filesystem permissions as the installer."""
+        import subprocess
+
+        # Use the host interpreter without site initialization or Python env
+        # overrides. The helper imports only the standard library.
+        argv = [sys.executable, "-I", "-S", str(Path(__file__).with_name("pip_config.py")), self._venv_dir]
+        argv, env = self._confined(argv, self._unsandboxed_check_env())
+        # A reader that fails leaves pip with the settings it reads for itself:
+        # the install runs unrouted rather than raising out of the install call.
+        try:
+            result = subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+            settings = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            logger.warning("Could not read pip configuration for index routing: %s", type(exc).__name__)
+            return {}
+        return settings if isinstance(settings, dict) else {}
+
+    def _unsandboxed_parent_env(self) -> tuple[dict[str, str], list[str]]:
+        """The server's environment with the project .env laid over it, before the allowlist.
+
+        The .env is judged as a cell's is, so a setting a person puts there
+        (UV_NATIVE_TLS, a proxy, a private index) reaches the install as it
+        reaches a cell. Returns the environment and the keys the .env set. A host that keeps the server's environment (the CLI)
+        gets it as it is.
+        """
+        env = _utf8_env(os.environ)
+        if self._inherit_server_env:
+            return env, []
+        overlay = overlay_for_agent_code(
+            {k: v for k, v in (self._workspace_env_overlay or {}).items() if not k.startswith("ANTON_CLOUD_")},
+            windows=_WINDOWS,
+        )
+        applied = _apply_workspace_overlay(env, overlay)
+        applied += _overlay_where_the_filter_drops_the_parent(env, overlay, applied, host_basics=True)
+        return env, applied
+
     def _sandboxed_check_env(self) -> dict[str, str]:
         """The server's environment for a sandboxed health check or install, before the allowlist.
 
@@ -653,6 +841,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             )
         return venv_path
 
+    def _confined_host_writes(self) -> bool:
+        """Whether agent code runs under a sandbox policy (Landlock or Seatbelt).
+
+        Either one can write below the workspace, so the host's venv and
+        snapshot writes then start from the workspace and refuse a link planted
+        anywhere below it.
+        """
+        return self._cell_sandbox is not None or self._seatbelt_sandbox is not None
+
     def _host_write_root(self) -> Path:
         """The trusted folder the host's venv writes start from.
 
@@ -664,7 +861,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         cases (`anton/utils/nofollow.py`).
         """
         workspace = self._explicit_workspace_path
-        if self._cell_sandbox is not None and workspace is not None:
+        if self._confined_host_writes() and workspace is not None:
             base, root = os.path.normpath(self._venvs_base), os.path.normpath(workspace)
             if base.startswith(root.rstrip(os.sep) + os.sep):
                 return Path(workspace)
@@ -684,9 +881,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         """The uv binary to build and install with, or None for stdlib venv and pip.
 
         Never uv under a sandbox policy: _find_uv searches the server's home,
-        which unlocked agent code can write, and uv would run unlocked.
+        which unlocked agent code can write, and uv would run unlocked. Nor in
+        a Windows AppContainer: uv names the interpreter by its drive letter,
+        which a container may not look up, so it can't install there.
         """
         if self._cell_sandbox is not None:
+            return None
+        if type(self._seatbelt_sandbox).__name__ == "AppContainerSandbox":
             return None
         return self._find_uv()
 
@@ -714,7 +915,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if path is None or not create:
             return path
         try:
-            if self._cell_sandbox is None:
+            if not self._confined_host_writes():
                 path.parent.mkdir(parents=True, exist_ok=True)
             else:
                 root = self._snapshot_write_root()
@@ -752,7 +953,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         path = self._session_snapshot_path()
         if path is None:
             return
-        if self._cell_sandbox is not None:
+        if self._confined_host_writes():
             # The writer suffixes its temp file with a pid, so match any of them.
             try:
                 unlink_matching_nofollow(
@@ -803,7 +1004,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     raise RuntimeError(
                         f"venv Python binary at {self._venv_python} is not functional{detail}"
                     )
-                except SandboxUnavailable:
+                except (SandboxUnavailable, SeatbeltUnavailable):
                     # The sandbox refused, not the venv: keep it for when the
                     # sandbox works again.
                     raise
@@ -869,27 +1070,27 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         uv = self._uv()
         if uv:
+            argv = [uv, "venv", self._venv_dir, "--python", sys.executable, "--system-site-packages", "--quiet"]
+        elif self._seatbelt_sandbox is not None:
+            argv = [sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", "--clear",
+                    "--copies" if sys.platform == "win32" else "--symlinks", self._venv_dir]
+        else:
+            argv = []
+        if argv:
+            # Under the desktop sandbox the create runs confined too: the venv
+            # sits in the workspace, where a running cell could swap a folder
+            # for a link between the checks above and the write, and only a
+            # confined create keeps a redirected write inside the sandbox.
+            argv, env = self._confined(argv, self._unsandboxed_check_env() if self._seatbelt_sandbox else None)
             try:
-                _sp.run(
-                    [
-                        uv,
-                        "venv",
-                        self._venv_dir,
-                        "--python",
-                        sys.executable,
-                        "--system-site-packages",
-                        "--quiet",
-                    ],
-                    check=True,
-                    capture_output=True,
-                    timeout=30,
-                )
+                _sp.run(argv, check=True, capture_output=True, timeout=60, env=env)
             except (_sp.CalledProcessError, _sp.TimeoutExpired) as exc:
                 # CalledProcessError/TimeoutExpired.__str__ omits the captured
-                # stderr, so uv's actual reason (bad --python, disk full) was
+                # stderr, so the actual reason (bad --python, disk full) was
                 # never seen — only "returned non-zero exit status N".
                 stderr = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"uv venv failed: {stderr}" if stderr else str(exc)) from exc
+                tool = "uv venv" if uv else "venv"
+                raise RuntimeError(f"{tool} failed: {stderr}" if stderr else str(exc)) from exc
         else:
             # symlinks=False is venv.create()'s own default on every platform
             # (only the `python -m venv` CLI defaults it per-OS); a copied
@@ -932,16 +1133,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         try:
             import subprocess
 
-            result = subprocess.run(
-                [self._venv_python, "-c", "print('ok')"],
-                capture_output=True,
-                timeout=5,
+            check_argv, check_env = self._confined(
+                [self._venv_python, "-c", "print('ok')"], self._unsandboxed_check_env()
             )
+            result = subprocess.run(check_argv, capture_output=True, timeout=5, env=check_env)
+            stderr = result.stderr.decode("utf-8", errors="replace").strip()
+            if self._seatbelt_sandbox is not None and result.returncode != 0:
+                # sandbox-exec itself failing (a profile it rejects) says
+                # nothing about the venv either.
+                refusal = _seatbelt_refusal(stderr)
+                if refusal is not None:
+                    raise SeatbeltUnavailable(refusal)
             ok = result.returncode == 0 and "ok" in result.stdout.decode("utf-8", errors="replace")
             if not ok:
-                stderr = result.stderr.decode("utf-8", errors="replace").strip()
                 self._last_verify_error = f"exit {result.returncode}" + (f": {stderr}" if stderr else "")
             return ok
+        except SeatbeltUnavailable:
+            # The sandbox could not start, not the venv: False would make the
+            # caller delete a healthy venv and every package in it.
+            raise
         except Exception as exc:
             self._last_verify_error = str(exc)
             return False
@@ -1106,10 +1316,23 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             self._load_requirements()
             self._setup_parent_site_packages()
             return True
-        except SandboxUnavailable:
+        except (SandboxUnavailable, SeatbeltUnavailable):
             raise
         except Exception:
             return False
+
+    def _open_venv_text(self, path: str) -> TextIO | None:
+        """Open a saved venv file, refusing links when the host is confined."""
+        if self._confined_host_writes():
+            try:
+                fd = open_read_nofollow(self._host_write_root(), path)
+            except (OSError, ValueError):
+                return None
+            return os.fdopen(fd, "r", encoding="utf-8")
+        try:
+            return open(path, encoding="utf-8")
+        except FileNotFoundError:
+            return None
 
     def _save_requirements(self) -> None:
         if not self._venv_dir or not self._installed_packages:
@@ -1128,14 +1351,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if not self._venv_dir:
             return
         req_path = os.path.join(self._venv_dir, "requirements.txt")
+        handle = self._open_venv_text(req_path)
+        if handle is None:
+            return
         try:
-            with open(req_path, encoding="utf-8") as f:
-                for line in f:
-                    pkg = line.strip()
-                    if pkg:
-                        self._installed_packages.add(pkg)
-        except FileNotFoundError:
-            pass
+            with handle:
+                packages = {pkg for line in handle if (pkg := line.strip())}
+        except UnicodeError:
+            if self._confined_host_writes():
+                return
+            raise
+        self._installed_packages.update(packages)
 
     def _save_python_version(self) -> None:
         if not self._venv_dir:
@@ -1154,13 +1380,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if not self._venv_dir:
             return False
         ver_path = os.path.join(self._venv_dir, ".python_version")
-        try:
-            with open(ver_path, encoding="utf-8") as f:
-                saved = f.read().strip()
-            expected = f"{sys.version_info.major}.{sys.version_info.minor}"
-            return saved == expected
-        except FileNotFoundError:
+        handle = self._open_venv_text(ver_path)
+        if handle is None:
             return False
+        try:
+            with handle:
+                saved = handle.read(65)
+        except UnicodeError:
+            if self._confined_host_writes():
+                return False
+            raise
+        return len(saved) <= 64 and saved.strip() == f"{sys.version_info.major}.{sys.version_info.minor}"
 
     async def _refresh_credential(self) -> None:
         """Write the supplier's current key to the pad's credential file if it changed.
@@ -1220,7 +1450,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         await self._run_venv_work(self._ensure_venv)
 
         policy = self._cell_sandbox
-        if policy is None:
+        if policy is None and self._seatbelt_sandbox is None:
             boot_code = _read_boot_script()
             fd, path = tempfile.mkstemp(suffix=".py", prefix="anton_scratchpad_")
             os.write(fd, boot_code.encode("utf-8"))
@@ -1230,7 +1460,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         else:
             # The installed copy, with -P: a temp copy would put the shared
             # temp folder first on the cell's sys.path, and the script's own
-            # folder would shadow top-level names.
+            # folder would shadow top-level names. A desktop sandbox also may
+            # not reach the server's temp folder (Windows' AppContainer can't).
             argv = [self._venv_python, "-P", str(_BOOT_SCRIPT_PATH)]
 
         # Force UTF-8 in the child (ENG-824).
@@ -1238,7 +1469,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         filtered = policy is not None or not self._inherit_server_env
         overlay = self._workspace_env_overlay
         if filtered and overlay:
-            overlay = _overlay_for_agent_code(overlay, windows=_WINDOWS)
+            overlay = overlay_for_agent_code(overlay, windows=_WINDOWS)
         # Before the DS_* strip, so a project .env cannot smuggle a credential.
         overlaid = _apply_workspace_overlay(env, overlay)
         # The pad's log is the cell output the model reads, so its calls send
@@ -1281,6 +1512,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env[ARTIFACTS_ROOT_ENV] = cloud_artifacts
         else:
             env.pop(ARTIFACTS_ROOT_ENV, None)
+        # From this process's environment, as the session decides it, so a
+        # project .env cannot point new artifacts elsewhere.
+        staging_root = self._artifact_staging_root or cloud_staging_root()
+        if staging_root is not None:
+            env[ARTIFACTS_STAGING_ENV] = str(staging_root)
+        else:
+            env.pop(ARTIFACTS_STAGING_ENV, None)
+        if self._preview_policy is not None:
+            env[PREVIEW_POLICY_ENV] = preview_policy_json(self._preview_policy)
+        else:
+            env.pop(PREVIEW_POLICY_ENV, None)
         # Set or cleared here, after the workspace overlay, so neither an
         # inherited value nor a project .env decides it.
         if self._internet_research_enabled:
@@ -1291,6 +1533,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env.pop(CLASSIFY_ENV, None)
         else:
             env[CLASSIFY_ENV] = "off"
+        if self._scratchpad_web_search_enabled:
+            env.pop(WEB_SEARCH_ENV, None)
+        else:
+            env[WEB_SEARCH_ENV] = "off"
         # Propagate provider credentials from the ANTON_* names into the SDK
         # names the scratchpad's nested get_llm() expects.
         if "ANTHROPIC_API_KEY" not in env and "ANTON_ANTHROPIC_API_KEY" in env:
@@ -1447,15 +1693,19 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         async def spawn() -> asyncio.subprocess.Process:
             if policy is None:
-                return await asyncio.create_subprocess_exec(
-                    *argv,
+                cell_argv, cell_env = self._confined(argv, env)
+                proc = await asyncio.create_subprocess_exec(
+                    *cell_argv,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    env=env,
+                    limit=_PAD_LINE_MAX,
+                    env=cell_env,
                     cwd=proc_cwd,
                     start_new_session=(sys.platform != "win32"),
                 )
+                self._drain_stderr(proc)
+                return proc
             launch: SandboxedSpawn | None = None
             launch_lock = threading.Lock()
             launch_abandoned = False
@@ -1480,6 +1730,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    limit=_PAD_LINE_MAX,
                     env=launch.env,
                     cwd=proc_cwd,
                     start_new_session=(sys.platform != "win32"),
@@ -1496,6 +1747,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     launch.close()
             self._release_cell_launch()
             self._cell_launch = launch
+            self._drain_stderr(proc)
             return proc
 
         if policy is not None:
@@ -1603,7 +1855,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 await self.reset()
             except Exception as exc:
                 self._last_resume_error = str(exc)
-                self._last_resume_refused = isinstance(exc, SandboxUnavailable)
+                self._last_resume_refused = isinstance(exc, (SandboxUnavailable, SeatbeltUnavailable))
                 return False
             if self._proc is None or self._proc.returncode is not None:
                 self._last_resume_error = "process not running after reset"
@@ -1619,7 +1871,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._consecutive_deaths += 1
         try:
             await self.resume()
-        except SandboxUnavailable as exc:
+        except (SandboxUnavailable, SeatbeltUnavailable) as exc:
             # The sandbox refused, not the pad: a refusal never counts toward
             # the reset that discards the saved namespace.
             self._consecutive_deaths -= 1
@@ -1820,6 +2072,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             # leads with its cause like every other kill.
             error_msg = f"{str(exc) or 'Cancelled'}. {state_note}"
             salvaged = _salvage_tail(self._salvage, self._salvage_dropped)
+            if LAST_OUTPUT_NAME in code:
+                salvaged = _redact_cut_secrets(salvaged)
             if salvaged:
                 error_msg += (
                     "\n\nPartial output from before the kill was recovered "
@@ -1905,13 +2159,20 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 result_data["stdout_head"],
                 result_data["stdout_total"],
                 result_data.get("cwd_note", ""),
-                result_data.get("stdout_tail"),
+                result_data["stdout_tail"],
+                saved=result_data["last_output_saved"],
             )
+        error = result_data.get("error")
+        stderr = _stderr_end(result_data.get("stderr", ""), result_data.get("stderr_total"))
+        if LAST_OUTPUT_NAME in code:
+            stdout, stderr, logs = (_redact_cut_secrets(text) for text in (stdout, stderr, logs))
+            if error:
+                error = _redact_cut_secrets(error)
         cell = Cell(
             code=code,
             stdout=stdout,
-            stderr=result_data.get("stderr", ""),
-            error=result_data.get("error"),
+            stderr=stderr,
+            error=error,
             description=description,
             estimated_time=estimated_time,
             logs=logs,
@@ -2241,62 +2502,205 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         await self._run_venv_work(self._ensure_venv)
 
         uv = self._uv()
-        if uv:
-            cmd = [uv, "pip", "install", "--python", self._venv_python, *needed]
-        else:
-            cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *needed]
-
-        _install_timeout = CoreSettings().cell_install_timeout
         policy = self._cell_sandbox
-        launch: SandboxedSpawn | None = None
-        if policy is None:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                # Same UTF-8 mode as the scratchpad process, so pip/uv output on a
-                # non-UTF-8 host locale doesn't come back as mojibake (ENG-824).
-                env=_utf8_env(os.environ),
+        # With no policy, an index that needs credentials is reached through an
+        # IndexProxy in this process, which holds them: the installer, and the
+        # build code it starts, see only a local URL (routed_index_options).
+        # Under a policy the credentials are stripped as before.
+        index_options: list[str] = []
+        pip_source_env: dict[str, str] = {}
+        moved: set[str] = set()
+        proxies = contextlib.ExitStack()
+        proxy: IndexProxy | None = None
+        installer_http_proxy: str | None = None
+        config_override: str | None = None
+        # The environment as the install will see it before the allowlist: a
+        # credentialed index the project .env sets is routed like one the
+        # server holds, not left to lose its credentials at the filter.
+        routing_env: Mapping[str, str] = os.environ
+        host_indexes: set[str] = set()
+        # The relay alone presents host certificates, including on indexes
+        # that have no password. Local wheel sources stay with the installer.
+        cert_indexes: set[str] = set()
+        installer = "uv" if uv else "pip"
+        if policy is None and not self._inherit_server_env:
+            routing_env, _ = self._unsandboxed_parent_env()
+            host_indexes = server_index_urls(os.environ, installer)
+            if index_transport(os.environ, installer=installer)[1]:
+                cert_indexes = {url for url in host_indexes if url.lower().startswith("https://")}
+
+        def route(url: str, *, username: str | None, password: str | None) -> str:
+            nonlocal proxy
+            if proxy is None:
+                # The proxy sends the server's credentials upstream, so it
+                # reaches the index as the server would: a proxy or client
+                # certificate the project .env names never joins that leg.
+                ca, client_cert, http_proxy = index_transport(os.environ, installer=installer)
+                transport = Transport(
+                    ca=ca,
+                    client_cert=client_cert,
+                    proxy=http_proxy,
+                    insecure_hosts=index_insecure_hosts(os.environ, installer=installer),
+                )
+                proxy = proxies.enter_context(IndexProxy(transport))
+            return proxy.route(url, username=username, password=password, host_index=url in host_indexes)
+
+        def build_routes() -> tuple[list[str], set[str], str | None]:
+            nonlocal installer_http_proxy
+            pip_settings = {}
+            if installer == "pip":
+                pip_settings = self._installer_pip_settings()
+                installer_http_proxy = self._unsandboxed_check_env().get("PIP_PROXY") or pip_settings.get("PIP_PROXY")
+            options, replaced = routed_index_options(
+                routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ,
+                always_route=cert_indexes, pip_settings=pip_settings,
             )
-        else:
-            # pip runs the venv's Python and any build backend it fetches, so
-            # it is agent code too.
-            launch = policy.launch(cmd, env=policy.child_env(self._sandboxed_check_env()))
+            if installer == "pip":
+                # pip appends CLI list options to its config-file list. An
+                # environment setting replaces that list with the routed URLs.
+                list_vars = {"--extra-index-url": "PIP_EXTRA_INDEX_URL", "--find-links": "PIP_FIND_LINKS"}
+                scalar_options = []
+                sources: dict[str, list[str]] = {}
+                for option, value in zip(options[::2], options[1::2]):
+                    if option in list_vars:
+                        sources.setdefault(list_vars[option], []).append(value)
+                    else:
+                        scalar_options.extend((option, value))
+                pip_source_env.update({name: " ".join(values) for name, values in sources.items()})
+                options = scalar_options
+            override = (
+                proxies.enter_context(routed_uv_config(routing_env, os.environ, route, always_route=cert_indexes))
+                if uv else None
+            )
+            return options, replaced, override
+
+        if policy is None and not self._inherit_server_env:
             try:
+                # Looking up a stored password may run the keyring command, so
+                # the routing stays off the event loop.
+                index_options, moved, config_override = await self._run_venv_work(build_routes)
+            except BaseException:
+                proxies.close()
+                raise
+        if uv:
+            cmd = [uv, "pip", "install", "--python", self._venv_python, *index_options, *needed]
+        else:
+            # An empty --proxy also clears the one a pip config file sets: with
+            # a proxy of its own pip ignores NO_PROXY and would send the local
+            # index URL to it (the index proxy uses that proxy itself).
+            cmd = [self._venv_python, "-m", "pip", "install", "--no-input"]
+            if not self._inherit_server_env:
+                # pip also reads client-cert from its config files.
+                cmd.extend(["--client-cert", ""])
+            if proxy is not None:
+                cmd.extend(["--proxy", ""])
+            cmd.extend([*index_options, *needed])
+
+        # The proxy serves until the install has finished.
+        with proxies:
+            _install_timeout = CoreSettings().cell_install_timeout
+            launch: SandboxedSpawn | None = None
+            if policy is None:
+                # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale doesn't
+                # come back as mojibake (ENG-824).
+                install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
+                install_env.update(pip_source_env)
+                if uv and not self._inherit_server_env:
+                    # The routing judged the config files these two variables
+                    # select, so uv reads the same ones: the server's own.
+                    for name in ("UV_CONFIG_FILE", "UV_NO_CONFIG"):
+                        install_env.pop(name, None)
+                        if name in os.environ:
+                            install_env[name] = os.environ[name]
+                    if config_override is not None:
+                        install_env["UV_CONFIG_FILE"] = config_override
+                if proxy is not None:
+                    # The installer reaches the index proxy on this computer
+                    # directly, never through a corporate HTTP proxy. pip
+                    # ignores NO_PROXY for its own PIP_PROXY, so that setting
+                    # becomes the plain proxy variables, which honour it; the
+                    # index proxy uses it for its own leg (index_transport).
+                    if not uv:
+                        install_env.pop("PIP_PROXY", None)
+                        pip_proxy = installer_http_proxy
+                        if pip_proxy:
+                            for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                                install_env[name] = pip_proxy if "://" in pip_proxy else "http://" + pip_proxy
+                    # uv reads NO_PROXY before no_proxy and pip the other way
+                    # round, so both carry every host of either, once.
+                    bypass: list[str] = []
+                    for name in ("NO_PROXY", "no_proxy"):
+                        bypass += [h.strip() for h in install_env.get(name, "").split(",") if h.strip()]
+                    bypass.append("127.0.0.1")
+                    merged = ",".join(dict.fromkeys(bypass))
+                    install_env["NO_PROXY"] = install_env["no_proxy"] = merged
+                install_argv, install_env = self._confined(cmd, install_env)
                 proc = await asyncio.create_subprocess_exec(
-                    *launch.argv,
+                    *install_argv,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
-                    env=launch.env,
-                    cwd=str(policy.project_dir),
-                    pass_fds=launch.pass_fds,
+                    env=install_env,
                 )
-            except BaseException:
-                launch.refusal()
-                raise
+            else:
+                # pip runs the venv's Python and any build backend it fetches, so
+                # it is agent code too.
+                launch = policy.launch(cmd, env=policy.child_env(self._sandboxed_check_env()))
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *launch.argv,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        env=launch.env,
+                        cwd=str(policy.project_dir),
+                        pass_fds=launch.pass_fds,
+                    )
+                except BaseException:
+                    launch.refusal()
+                    raise
+                finally:
+                    launch.close()
+            try:
+                stdout, _ = await asyncio.wait_for(
+                    proc.communicate(), timeout=_install_timeout
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return f"Install timed out after {_install_timeout}s."
             finally:
-                launch.close()
-        try:
-            stdout, _ = await asyncio.wait_for(
-                proc.communicate(), timeout=_install_timeout
-            )
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return f"Install timed out after {_install_timeout}s."
-        finally:
-            if launch is not None:
-                # Closes the refusal pipe; the launcher's stderr line in the
-                # output already names a refusal.
-                launch.refusal()
-        output = stdout.decode("utf-8", errors="replace")
-        if proc.returncode != 0:
-            return f"Install failed (exit {proc.returncode}):\n{output}"
-        for p in needed:
-            self._installed_packages.add(p.lower())
-        return output
+                if launch is not None:
+                    # Closes the refusal pipe; the launcher's stderr line in the
+                    # output already names a refusal.
+                    launch.refusal()
+            output = stdout.decode("utf-8", errors="replace")
+            if proc.returncode != 0:
+                return f"Install failed (exit {proc.returncode}):\n{output}"
+            for p in needed:
+                self._installed_packages.add(p.lower())
+            return output
+
+    def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        """Read and drop the pad's stderr, so a program a cell starts can't
+        fill the pipe and block on its next write."""
+        stream = getattr(proc, "stderr", None)
+        if stream is None:
+            return
+
+        async def drain() -> None:
+            try:
+                while await stream.read(65536):
+                    pass
+            except (OSError, ValueError):
+                pass
+
+        if self._stderr_drain is not None:
+            self._stderr_drain.cancel()
+        self._stderr_drain = asyncio.create_task(drain())
 
     async def _stop_process(self) -> None:
+        if self._stderr_drain is not None:
+            self._stderr_drain.cancel()
+            self._stderr_drain = None
         if self._proc is not None and self._proc.returncode is None:
             try:
                 self._kill_tree()
@@ -2356,8 +2760,12 @@ def local_scratchpad_runtime_factory(
     coding_flavor: str | None = None,
     internet_research_enabled: bool = True,
     classify_enabled: bool = True,
+    scratchpad_web_search_enabled: bool = True,
     image_model: str | None = None,
     inherit_server_env: bool = False,
+    seatbelt_sandbox: SeatbeltSandbox | None = None,
+    artifact_staging_root: Path | None = None,
+    preview_policy: PreviewPolicy | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2377,6 +2785,10 @@ def local_scratchpad_runtime_factory(
         coding_flavor=coding_flavor,
         internet_research_enabled=internet_research_enabled,
         classify_enabled=classify_enabled,
+        scratchpad_web_search_enabled=scratchpad_web_search_enabled,
         image_model=image_model,
         inherit_server_env=inherit_server_env,
+        seatbelt_sandbox=seatbelt_sandbox,
+        artifact_staging_root=artifact_staging_root,
+        preview_policy=preview_policy,
     )
