@@ -14,10 +14,12 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
+from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
 from anton.core.tools.registry import ToolOutcome
+from anton.core.utils.quoting import code_span as _code_span
 from anton.core.utils.write_check import (
     PACKAGE_FILE_SUFFIXES,
     CellWrites,
@@ -224,7 +226,6 @@ def refusal_why(cause: RefusalCause) -> str:
 # or the data changes with no SQL text. The card names every one.
 _REFUSAL_PATHS = 20
 _TILDE_RUN = re.compile("~{3,}")
-_BACKTICK_RUN = re.compile("`+")
 
 
 @dataclass
@@ -301,13 +302,6 @@ def _fence(text: str) -> str:
     if "```" not in text:
         return "```\n" + text + "\n```"
     return "~~~\n" + _TILDE_RUN.sub(lambda m: "\u200b".join(m.group()), text) + "\n~~~"
-
-
-def _code_span(text: str) -> str:
-    """`text` in a code span longer than any run of backticks inside it."""
-    ticks = max((len(run) for run in _BACKTICK_RUN.findall(text)), default=0) + 1
-    pad = " " if text[:1] in ("`", " ") or text[-1:] in ("`", " ") else ""
-    return "`" * ticks + pad + text + pad + "`" * ticks
 
 
 def _shown_path(path: str) -> str:
@@ -1357,6 +1351,10 @@ _LLM_LOGS_MAX = 1_200
 _LLM_STDERR_MAX = 2_500
 
 
+#: A part format_cell_result writes after [output].
+_LAST_PART_AFTER_OUTPUT = re.compile(r"^\[(?:logs|stderr|error)\]\n", re.MULTILINE)
+
+
 def format_cell_result(cell) -> str:
     """Format a Cell into a tool result string.
 
@@ -1391,3 +1389,24 @@ def format_cell_result(cell) -> str:
     if not parts:
         return "Code executed successfully (no output)."
     return "\n".join(parts)
+
+
+def cell_result_for_model(cell, pad: object) -> str:
+    """``format_cell_result``, with the desktop sandbox's note on a file it refused.
+
+    ``pad`` is the scratchpad that ran ``cell``; only a pad under the desktop
+    sandbox (``seatbelt_sandbox``) gets a note. The note goes in the result's
+    last part. A result that is printed output alone gets it as ``[logs]``,
+    so a host replaying ``[output]`` as what the cell printed leaves it out.
+    """
+    text = format_cell_result(cell)
+    # Read leniently: this only explains a refusal, it enforces nothing.
+    sandbox = getattr(pad, "seatbelt_sandbox", None)
+    if not isinstance(sandbox, SeatbeltSandbox):
+        return text
+    note = sandbox.refusal_note(cell.error or "", cell.stderr or "", cell.stdout or "")
+    if note is None:
+        return text
+    if text.startswith("[output]\n") and not _LAST_PART_AFTER_OUTPUT.search(text):
+        return f"{text}\n[logs]\n{note}"
+    return f"{text}\n{note}"

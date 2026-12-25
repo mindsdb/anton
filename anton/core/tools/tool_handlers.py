@@ -36,7 +36,7 @@ from anton.core.utils.scratchpad import (
     log_builder_pad_refusal,
     scratchpad_action,
     prepare_scratchpad_exec,
-    format_cell_result,
+    cell_result_for_model,
     observe_scratchpad_cell,
     cell_failure_reason,
     install_call_installed_something,
@@ -3298,7 +3298,7 @@ async def handle_scratchpad(
         # the machine-comparable key ENG-1286's thrash breaker will consume.
         error = (cell.error or "").strip() if cell is not None else ""
         return ToolOutcome(
-            content=cell_content_with_lint(format_cell_result(cell), lint, cell_ok=not error),
+            content=cell_content_with_lint(cell_result_for_model(cell, pad), lint, cell_ok=not error),
             ok=not error,
             reason=cell_failure_reason(error),
         )

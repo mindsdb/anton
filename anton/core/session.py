@@ -185,7 +185,7 @@ from anton.core.utils.scratchpad import (
     workspace_discovery_names,
     cell_failure_reason,
     prepare_scratchpad_exec,
-    format_cell_result,
+    cell_result_for_model,
     observe_scratchpad_cell,
     fill_in_scratchpad_action,
     scratchpad_action,
@@ -8307,7 +8307,7 @@ class ChatSession:
                                     id=tc.id,
                                 )
                                 result_text = (
-                                    format_cell_result(cell)
+                                    cell_result_for_model(cell, pad)
                                     if cell
                                     else "No result produced."
                                 )

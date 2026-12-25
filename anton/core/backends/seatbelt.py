@@ -42,11 +42,16 @@ rest of anton.
 
 from __future__ import annotations
 
+import ast
 import os
+import re
 import sys
-from collections.abc import Mapping, Sequence
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from anton.core.utils.quoting import code_span
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
@@ -89,6 +94,110 @@ CACHE_ENV = {
     "XDG_CACHE_HOME": "cache",
     "MPLCONFIGDIR": "matplotlib",
 }
+
+
+_QUOTED = r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\""
+#: A permission error that names its file: Python's OSError text (macOS
+#: ``Errno 1``, POSIX ``Errno 13``, Windows ``WinError 5``) with the path as a
+#: quoted literal, and a rename's or move's target after ``->``; or a
+#: command-line tool's ``<path>: Operation not permitted``.
+_PERMISSION_ERROR = re.compile(
+    rf"\[(?:Errno (?:1|13)|WinError 5)\] [^:\n]*: (?P<literal>{_QUOTED})(?: -> (?P<target>{_QUOTED}))?"
+    r"|(?:^|: )(?P<bare>/[^:\n]+): (?:Operation not permitted|Permission denied)$",
+    re.MULTILINE,
+)
+#: What the agent reads for a file in another Cowork project. Code in this
+#: chat can neither open nor save there, so the note covers both. Moving the
+#: chat keeps its history; a new chat doesn't.
+OTHER_PROJECT_NOTE = (
+    "Cowork sandbox: {path} is in another Cowork project, and code in this chat can't open or "
+    "save files there. To use it, move this chat to that project first (\"Move to project\u2026\"), "
+    "which keeps this chat's history, or else start a new chat in that project. "
+    "No system privacy setting changes this."
+)
+#: What the agent reads for Cowork's own data (its data folders, app profiles,
+#: login keychains) that is not in a project. Never advice to attach it: a
+#: file there can hold the person's provider keys.
+PRIVATE_NOTE = (
+    "Cowork sandbox: {path} is private Cowork data, so code in this chat can't open or change it. "
+    "Don't ask the person to attach it. No system privacy setting changes this."
+)
+#: What the agent reads on a platform whose policy grants only a list of
+#: folders (Windows), for a file outside them. The error doesn't say whether
+#: the cell was reading or saving, so the note covers both.
+UNGRANTED_NOTE = (
+    "Cowork sandbox: code in this chat can open and save files only in this chat's project, {project}, "
+    "and open the files attached to this chat, so it can't use {path}. "
+    "To read the file, attach it to this chat. To save a file, save it in the project instead. "
+    "No system privacy setting changes this."
+)
+#: What the agent reads when this chat's project is a folder the person
+#: adopted, outside Cowork's data: other projects can't be told apart from
+#: Cowork's private data there, so the note covers both and never suggests
+#: attaching.
+PROJECT_OR_PRIVATE_NOTE = (
+    "Cowork sandbox: {path} is either in another Cowork project or Cowork's private data, and code in this "
+    "chat can't open or save it. If it's in another Cowork project, move this chat to that project first "
+    "(\"Move to project\u2026\"), which keeps this chat's history, or else start a new chat in that project. "
+    "Otherwise it's private: don't ask the person to attach it. No system privacy setting changes this."
+)
+#: What the agent reads for a file its code may read but not write: the
+#: error doesn't say which was tried, so the read case is ruled out first.
+WRITE_REFUSED_NOTE = (
+    "Cowork sandbox: Cowork doesn't block reading {path}, so a failed read there comes from "
+    "the operating system. Code in this chat can save files only in this chat's project, "
+    "{project}: save the file there instead."
+)
+
+
+def _refused_paths(texts: Iterable[str]) -> list[str]:
+    """The paths named by permission errors in ``texts``, in order, as written.
+
+    The text can be anything a cell printed, so the note quotes a path with
+    ``_quoted``, never as written.
+    """
+    paths: list[str] = []
+    for text in texts:
+        for match in _PERMISSION_ERROR.finditer(text or ""):
+            if match.group("bare"):
+                found = [match.group("bare")]
+            else:
+                found = []
+                for literal in (match.group("literal"), match.group("target")):
+                    if not literal:
+                        continue
+                    try:
+                        found.append(ast.literal_eval(literal))
+                    except (SyntaxError, ValueError):
+                        continue
+            paths += [path for path in found if isinstance(path, str) and path]
+    return paths
+
+
+#: Characters a note writes as an escape instead of as themselves: controls
+#: and lone surrogates (which no JSON request body can carry), line and
+#: paragraph separators, and Unicode's Bidi_Control set, which can make text
+#: display in another order than it is ("Trojan Source").
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp"})
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+
+
+def _escaped(char: str) -> str:
+    """``char`` as a note writes it: itself, or ``\\xXX`` / ``\\uXXXX`` when it would hide or reorder text."""
+    if unicodedata.category(char) not in _ESCAPED_CATEGORIES and char not in _BIDI_CONTROLS:
+        return char
+    code = ord(char)
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+def _quoted(path: str | Path) -> str:
+    """``path`` as a note names it: as the platform writes it (Windows
+    backslashes single, every space and emoji joiner kept), with only the
+    characters ``_escaped`` names written as escapes, in a code span nothing
+    inside can end."""
+    return code_span("".join(_escaped(char) for char in str(path)))
 
 
 class SeatbeltUnavailable(RuntimeError):
@@ -174,6 +283,76 @@ class SeatbeltSandbox:
         if any(_inside(real, grant) for grant in self._read_grants()):
             return True
         return not any(_inside(real, root) for root in self.denied_roots)
+
+    def _writes(self, real: Path) -> bool:
+        """Whether agent code may write ``real``, a resolved path."""
+        return any(_inside(real, grant) for grant in self._writable)
+
+    def refusal_note(self, *texts: str) -> str | None:
+        """What to tell the agent about a file this sandbox refused, or None.
+
+        ``texts`` are a cell's error, stderr and printed output. The first
+        absolute path a permission error names that this sandbox refuses
+        gets one of five notes. A file in another Cowork project gets
+        ``OTHER_PROJECT_NOTE``. Cowork's other private data gets
+        ``PRIVATE_NOTE``, which never suggests attaching it. When this
+        project lies outside Cowork's data, the two can't be told apart, so
+        both get ``PROJECT_OR_PRIVATE_NOTE``. A file the policy
+        grants nowhere, on a platform that lists its grants, gets
+        ``UNGRANTED_NOTE``, unless it lies in a folder named ``.anton`` in any
+        letter case (another project's memory and keys), which is private. A
+        file code may read but not write gets ``WRITE_REFUSED_NOTE``. A path inside the writable folders is skipped:
+        whatever refused it, it wasn't this sandbox. A relative path is
+        skipped too, because the cell may have changed folders, and so is one
+        the system can't look up (a NUL in printed text): this only explains
+        a refusal, so it never raises.
+        """
+        for written in _refused_paths(texts):
+            if not os.path.isabs(written):
+                continue
+            try:
+                readable = self.allows_read(written)
+                real = Path(os.path.realpath(written))
+                if self._writes(real):
+                    continue
+                if readable:
+                    return WRITE_REFUSED_NOTE.format(path=_quoted(written), project=_quoted(self.project_dir))
+                if any(_inside(real, root) for root in self.denied_roots):
+                    if not self._places_projects():
+                        return PROJECT_OR_PRIVATE_NOTE.format(path=_quoted(written))
+                    if self._in_another_project(real):
+                        return OTHER_PROJECT_NOTE.format(path=_quoted(written))
+                    return PRIVATE_NOTE.format(path=_quoted(written))
+            except (OSError, ValueError):
+                continue
+            if any(part.casefold() == ".anton" for part in real.parts):
+                return PRIVATE_NOTE.format(path=_quoted(written))
+            return UNGRANTED_NOTE.format(path=_quoted(written), project=_quoted(self.project_dir))
+        return None
+
+    def _places_projects(self) -> bool:
+        """Whether this project lies in a denied root, so other projects sit beside it."""
+        return any(_inside(self.project_dir, root) for root in self.denied_roots)
+
+    def _in_another_project(self, real: Path) -> bool:
+        """Whether ``real`` is in a folder beside this project's, in Cowork's data home.
+
+        Cowork keeps its projects side by side, so when this project lies
+        inside a denied root (``_places_projects``), a folder next to it holds
+        another project. A dot-named folder there (``.trash``) holds none.
+        """
+        projects = self.project_dir.parent
+        projects_id = _identity(projects)
+        for ancestor in (real, *real.parents):
+            parent = ancestor.parent
+            beside = _identity(parent) == projects_id if projects_id is not None else parent == projects
+            if beside:
+                return (
+                    ancestor.is_dir()
+                    and not ancestor.name.startswith(".")
+                    and _identity(ancestor) != _identity(self.project_dir)
+                )
+        return False
 
     def _read_grants(self) -> tuple[Path, ...]:
         return (*self._writable, *self.read_only_dirs, *self.attachment_dirs)
