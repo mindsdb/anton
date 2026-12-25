@@ -71,7 +71,12 @@ from anton.core.llm.liveness import (
     arm_turn_tracker,
     disarm_turn_tracker,
 )
-from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext, renders_chart_blocks
+from anton.core.llm.prompt_builder import (
+    INLINE_PAGES_SKILL,
+    ChatSystemPromptBuilder,
+    SystemPromptContext,
+    renders_chart_blocks,
+)
 from anton.core.memory.acc import AnteriorCingulate
 from anton.core.root_cause import RootCauseLedger
 from anton.core.root_cause import classify as classify_root_cause
@@ -173,6 +178,7 @@ from anton.core.tools.tool_defs import (
     scratchpad_tool as _scratchpad_tool_def,
     ToolDef,
     without_display,
+    without_inline_pages_skill,
 )
 from anton.core.interaction.elicit import Elicitor, asks_approvals
 from anton.core.interaction.emitter import TurnEmitter
@@ -2693,6 +2699,8 @@ class ChatSession:
             extra_roots=getattr(s, "skills_extra_roots", None),
             artifact_roots=getattr(s, "skills_artifact_roots", None),
         )
+        # label -> whether it can be recalled (`_skill_available`).
+        self._skill_availability: dict[str, bool] = {}
         # Where `create_skill_draft` stages skills the agent builds. None means
         # the host stages none, and the tool is not registered at all.
         self._skill_drafts_root = getattr(s, "skill_drafts_root", None)
@@ -3698,7 +3706,9 @@ class ChatSession:
             # ENG-2423. Cache-stable like the identity lines above: the surface
             # is fixed for the life of the session.
             product_lines=product_lines(
-                getattr(self, "_surface", None), getattr(self, "_deployment_identity", None)
+                getattr(self, "_surface", None),
+                getattr(self, "_deployment_identity", None),
+                product_skill=self._skill_available("cowork-product"),
             ),
             deployment_identity=getattr(self, "_deployment_identity", None),
             fullstack_offered=getattr(self, "_fullstack_offered", True),
@@ -3726,6 +3736,7 @@ class ChatSession:
             ui_locale_context=ui_locale_line(getattr(self, "_ui_locale", None)),
             # ENG-4684. Declared by the host and fixed for the session.
             chart_blocks=renders_chart_blocks(self),
+            inline_pages_skill=self._skill_available(INLINE_PAGES_SKILL),
             volatile_marker=True,
         )
 
@@ -3797,6 +3808,18 @@ class ChatSession:
         scratchpads = getattr(self, "_scratchpads", None)
         installed = {p.lower() for p in (getattr(scratchpads, "available_packages", None) or [])}
         return self._READING_FILES_PACKAGES <= installed
+
+    def _skill_available(self, label: str) -> bool:
+        """Whether a skill the prompt or a tool names can be recalled. Checked once
+        per session, so the cached prompt never changes with it."""
+        if label not in self._skill_availability:
+            try:
+                self._skill_availability[label] = self._skill_store.load(label) is not None
+            except Exception:
+                # A damaged skill can't be recalled either, and must not fail the turn.
+                logger.warning("skill %r could not be read", label, exc_info=True)
+                self._skill_availability[label] = False
+        return self._skill_availability[label]
 
     def _build_tools(self) -> list[dict]:
         if not self.tool_registry:
@@ -4055,6 +4078,8 @@ class ChatSession:
             inline_pages = renders_chart_blocks(self)
             if not inline_pages:
                 create, update, listing = (without_display(t) for t in (create, update, listing))
+            elif not self._skill_available(INLINE_PAGES_SKILL):
+                create = without_inline_pages_skill(create)
             self.tool_registry.register_tool(create)
             self.tool_registry.register_tool(listing)
             if inline_pages:

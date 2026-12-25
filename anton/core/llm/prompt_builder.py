@@ -416,11 +416,15 @@ class ChatSystemPromptBuilder:
         direct_generation: bool = False,
         direct_reports: bool = True,
         chart_blocks: bool = False,
+        inline_pages_skill: bool = True,
     ) -> str:
         """``chart_blocks`` (`renders_chart_blocks`) adds the IN-REPLY VISUALS
         block: chart fences and inline artifacts, only where the chat draws
         them."""
-        in_reply = f"\n\n{in_reply_visuals(proactive=proactive_dashboards)}" if chart_blocks else ""
+        in_reply = ""
+        if chart_blocks:
+            block = in_reply_visuals(proactive=proactive_dashboards, inline_pages_skill=inline_pages_skill)
+            in_reply = f"\n\n{block}"
         if direct_generation:
             from .static_artifact_prompt import visualizations
 
@@ -463,6 +467,7 @@ class ChatSystemPromptBuilder:
         reading_files_offered: bool = True,
         ui_locale_context: str = "",
         chart_blocks: bool = False,
+        inline_pages_skill: bool = True,
         app_backends_reachable: bool = True,
         lean: bool = False,
         volatile_marker: bool = False,
@@ -479,7 +484,8 @@ class ChatSystemPromptBuilder:
         the language line (`anton.core.llm.ui_locale.ui_locale_line`); empty
         adds nothing. ``chart_blocks`` True (`renders_chart_blocks` of the
         session's `inline_visuals`) teaches ```chartjs / ```mermaid blocks and inline
-        artifacts, which only the Cowork chat draws.
+        artifacts, which only the Cowork chat draws. ``inline_pages_skill`` False
+        leaves the `inline-pages` skill's name out of that block.
         ``app_backends_reachable`` False (`ChatSessionConfig.app_backends_reachable`)
         leaves out the instruction to hand out a running backend's URL.
         ``proactive_mode`` (ENG-5349) adds the PROACTIVE NEXT STEPS rules to
@@ -494,6 +500,7 @@ class ChatSystemPromptBuilder:
             direct_generation=direct_generation,
             direct_reports=direct_reports,
             chart_blocks=chart_blocks,
+            inline_pages_skill=inline_pages_skill,
         )
         if fullstack_offered and app_backends_reachable:
             artifacts_section = ARTIFACTS_PROMPT if direct_reports else NO_DIRECT_REPORTS_ARTIFACTS_PROMPT

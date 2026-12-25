@@ -1555,7 +1555,9 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             f"Write output files under: {folder}"
             + (f" (primary: {artifact.primary})" if artifact.primary else "")
             + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}: "
-               "follow `recall_skill(\"inline-pages\")` and `recall_skill(\"build-html-dashboard\")`."
+               "follow "
+               + ("`recall_skill(\"inline-pages\")` and " if _inline_pages_skill(session) else "")
+               + "`recall_skill(\"build-html-dashboard\")`."
                if artifact.display else "")
         ),
         resource_id=artifact.slug,
@@ -1570,6 +1572,13 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             "display": artifact.display,
         },
     ).to_outcome()
+
+
+def _inline_pages_skill(session: "ChatSession") -> bool:
+    from anton.core.llm.prompt_builder import INLINE_PAGES_SKILL
+
+    available = getattr(session, "_skill_available", None)
+    return available(INLINE_PAGES_SKILL) if callable(available) else True
 
 
 def _artifact_display(
