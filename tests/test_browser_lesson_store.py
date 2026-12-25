@@ -167,3 +167,12 @@ def test_hints_carry_no_metadata():
     hints = render_hints(full(), TODAY)
     assert "<!--" not in hints and "created" not in hints and "place" not in hints
     assert "- hotel search: City by option click" in hints
+
+
+def test_after_the_pause_one_failure_does_not_pause_again():
+    lessons = full()
+    template_failed(lessons, TODAY)
+    template_failed(lessons, TODAY)
+    later = TODAY + timedelta(days=31)
+    template_failed(lessons, later)
+    assert (lessons.template.fails, lessons.template.until) == (1, None)

@@ -249,6 +249,9 @@ def template_failed(lessons: SiteLessons, today: date) -> None:
     template = lessons.template
     if template is None:
         return
+    if template.until is not None and template.until <= today:
+        # The pause is over: counting starts again.
+        template.fails, template.until = 0, None
     template.fails += 1
     if template.fails >= TEMPLATE_MAX_FAILS:
         template.until = today + TEMPLATE_PAUSE
