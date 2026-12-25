@@ -408,11 +408,43 @@ async def test_unusable_call_verdict_reports_hard_unusable_call(workspace):
 
 
 async def test_transient_verdict_reports_transient_class(workspace):
-    # A provider blip is the opposite claim from a capability failure: it
-    # hands back (ENG-1079) but must not read as "this model can't verify".
-    assert await _handback_with(
-        workspace, TransientProviderError("overloaded", provider="minds-cloud")
-    ) == ("transient", "TransientProviderError")
+    # A provider blip is the opposite claim from a capability failure: it must
+    # not read as "this model can't verify". The reply answered, so the turn
+    # ends on it, unverified, with no hand-back.
+    mock_llm = _verdict_llm("COMPLETE")
+    mock_llm.generate_object_code = AsyncMock(
+        side_effect=TransientProviderError("overloaded", provider="minds-cloud")
+    )
+    session = ChatSession(ChatSessionConfig(llm_client=mock_llm, workspace=workspace, session_id="conv-t"))
+    _stub_tools(session)
+    with patch("anton.analytics.send_event") as send:
+        async for _ in session.turn_stream("run my script"):
+            pass
+    assert _ended_by(send) == "completed"
+    assert send.call_args.kwargs["verification_skipped"] == "true"
+    assert _verifier_fields(send) == ("transient", "TransientProviderError")
+
+
+@pytest.mark.parametrize("tool_rounds", [0, 1], ids=["no_tools", "single_action_round"])
+async def test_a_scheduled_short_reply_with_no_verdict_books_unverified(workspace, monkeypatch, tool_rounds):
+    # A scheduled run checks even a short reply. When that check fails, the turn ends
+    # on the reply, and the books must not read like a verified pass.
+    monkeypatch.setenv("ANTON_VERIFY_MIN_TOOL_ROUNDS", "2")
+    mock_llm = _verdict_llm("COMPLETE", tool_rounds=tool_rounds)
+    mock_llm.generate_object_code = AsyncMock(
+        side_effect=TransientProviderError("overloaded", provider="minds-cloud")
+    )
+    session = ChatSession(ChatSessionConfig(
+        llm_client=mock_llm, workspace=workspace, session_id="conv-t", scheduled_run=True,
+    ))
+    _stub_tools(session)
+    with patch("anton.analytics.send_event") as send:
+        async for _ in session.turn_stream("run my script"):
+            pass
+    assert mock_llm.generate_object_code.await_count == 1
+    assert _ended_by(send) == "completed"
+    assert send.call_args.kwargs["verification_skipped"] == "true"
+    assert _verifier_fields(send) == ("transient", "TransientProviderError")
 
 
 async def test_verified_turn_carries_no_verifier_failure(workspace):
