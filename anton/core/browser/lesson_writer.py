@@ -182,7 +182,9 @@ def _changes(
         if step is None or not 1 <= step <= len(visit.steps):
             return ""
         record = records[visit.steps[step - 1]]
-        return place(record.url_before, record.role, record.name) if record.name else ""
+        where = place(record.url_before, record.role, record.name) if record.name else ""
+        # Element names come from the page and can hold the user's own data.
+        return where if where and drop_reason(where, site, values) is None else ""
 
     def kept(text: str, kind: str) -> bool:
         reason = drop_reason(text, site, values)

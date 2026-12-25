@@ -122,6 +122,17 @@ async def test_a_pitfall_stays_when_its_trap_is_hit_again():
     assert [p.text for p in parse(BOOKING, storage.texts[BOOKING]).pitfalls] == ["The 8+ chip is not the 9+ filter"]
 
 
+async def test_a_place_with_the_users_data_is_not_stored():
+    steps = [
+        StepRecord(action="click", url_before=RESULTS, url_after=RESULTS, role="button", name="Signed in as ada@example.test", signals=(PAGE_UNCHANGED,)),
+        StepRecord(action="click", url_before=RESULTS, url_after=RESULTS, role="button", name="Signed in as ada@example.test", signals=(PAGE_UNCHANGED,)),
+    ]
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps), storage, FakeLLM(SiteLessonsDraft(pitfalls=[{"text": "The account button does nothing here", "step": 1}])), today=TODAY)
+    assert "ada@" not in storage.texts[BOOKING]
+    assert parse(BOOKING, storage.texts[BOOKING]).pitfalls[0].place == ""
+
+
 async def test_a_lesson_with_an_email_or_a_task_value_is_dropped():
     storage = MemoryStorage()
     llm = FakeLLM(SiteLessonsDraft(pitfalls=[
