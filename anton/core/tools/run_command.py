@@ -3,11 +3,13 @@ gets the cell sandbox, the write check, the timeouts and the output caps."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from anton.core.settings import CoreSettings
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
+from anton.core.utils.scratchpad import CELL_NOT_RUN_REASONS
 
 if TYPE_CHECKING:
     from anton.core.session import ChatSession
@@ -182,6 +184,16 @@ def _pad_name(session: ChatSession) -> str:
     return live[-1] if live else min(known)
 
 
+def _with_pad_name(outcome: str | ToolOutcome, pad: str) -> str | ToolOutcome:
+    """The result with the scratchpad named: only there does `last_output` hold the text of cut output."""
+    if not isinstance(outcome, ToolOutcome) or outcome.reason in CELL_NOT_RUN_REASONS:
+        return outcome
+    note = f"[scratchpad: {pad}]"
+    if isinstance(outcome.content, str):
+        return replace(outcome, content=f"{outcome.content.rstrip()}\n{note}")
+    return replace(outcome, content=[*outcome.content, {"type": "text", "text": note}])
+
+
 async def handle_run_command(session: ChatSession, tc_input: dict) -> str | ToolOutcome:
     command = tc_input.get("command")
     if not isinstance(command, str) or not command.strip():
@@ -204,23 +216,26 @@ async def handle_run_command(session: ChatSession, tc_input: dict) -> str | Tool
 
     from anton.core.tools.tool_handlers import handle_scratchpad
 
-    return await handle_scratchpad(session, {
+    pad = _pad_name(session)
+    outcome = await handle_scratchpad(session, {
         "action": "exec",
-        "name": _pad_name(session),
+        "name": pad,
         "code": command_cell(command=command, cwd=cwd or None, timeout_s=timeout_s),
         "one_line_description": "Run: " + " ".join(command.split())[:80],
         # The cell's own budget comes from this, and is above the command's.
         "estimated_execution_time_seconds": timeout_s,
-    })
+    }, agent_cell=False)
+    return _with_pad_name(outcome, pad)
 
 
 RUN_COMMAND_TOOL = ToolDef(
     name="run_command",
     description=(
         "Run one shell command line and get its output (stdout and stderr together, 10,000-char cap) "
-        "and exit code. Runs in your scratchpad's sandbox, working folder and environment; a command "
-        "that changes or deletes files may need the user's approval first. Not interactive: stdin is "
-        "empty. Use the scratchpad for Python."
+        "and exit code. Runs in your scratchpad's sandbox, working folder and environment, or in a new "
+        f"scratchpad `{DEFAULT_PAD}` when you have none; the result names it. "
+        "A command that changes or deletes files may need the user's approval first. Not interactive: "
+        "stdin is empty. Use that scratchpad for Python."
     ),
     input_schema={
         "type": "object",

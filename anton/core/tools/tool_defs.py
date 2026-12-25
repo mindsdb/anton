@@ -169,7 +169,7 @@ LEAN_TOOL_DESCRIPTIONS = {
     ),
     "connect_new_datasource": "Save user-pasted credentials via known_variables; use via DS_<ENGINE>_<NAME>__<FIELD>.",
     "publish_or_preview": "Check/preview/publish an HTML artifact ('publish' publishes directly when asked).",
-    "run_command": "Run one shell command line; get stdout+stderr and exit code. Not interactive. Use the scratchpad for Python.",
+    "run_command": "Run one shell command line; get stdout+stderr, exit code and the scratchpad it ran in. Not interactive. Use that scratchpad for Python.",
     "create_skill_draft": "Claim a skill staging folder and write SKILL.md to skill_file (never project skills/).",
 }
 
