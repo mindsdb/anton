@@ -1,0 +1,190 @@
+"""Writing site lessons after a turn, with a fake model and an in-memory storage."""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from anton.core.browser.config import SiteLessonsConfig
+from anton.core.browser.lesson_store import Lesson, SiteLessons, parse, render
+from anton.core.browser.lesson_writer import SiteLessonsDraft, write_site_lessons
+from anton.core.browser.step_log import PAGE_UNCHANGED, LessonJob, StepRecord
+from anton.core.session import ChatSession, ChatSessionConfig
+from tests.conftest import make_mock_llm
+
+TODAY = date(2026, 12, 25)
+BOOKING = "www.booking.com"
+RESULTS = "https://www.booking.com/searchresults.html?ss=Rome"
+KAYAK_SITE = "www.kayak.com"
+KAYAK = "https://www.kayak.com/flights/BER-PAR/2027-03-12?sort=price_a"
+KAYAK_TEMPLATE = "https://www.kayak.com/flights/{route}/{date}?sort={sort}"
+
+
+class MemoryStorage:
+    def __init__(self, texts: dict[str, str] | None = None) -> None:
+        self.texts = dict(texts or {})
+        self.saves = 0
+
+    def load(self, site: str) -> str | None:
+        return self.texts.get(site)
+
+    def save(self, site: str, text: str, *, expected: str | None) -> bool:
+        self.saves += 1
+        if self.texts.get(site) != expected:
+            return False
+        self.texts[site] = text
+        return True
+
+
+class FakeLLM:
+    """Answers every lessons call with ``draft``; ``during`` runs inside the call."""
+
+    def __init__(self, draft: SiteLessonsDraft | None = None, during=None, error: Exception | None = None) -> None:
+        self.draft = draft or SiteLessonsDraft()
+        self.during = during
+        self.error = error
+        self.prompts: list[str] = []
+
+    async def generate_object_router(self, schema_class, *, system, messages, max_tokens=None):
+        self.prompts.append(messages[0]["content"])
+        if self.during is not None:
+            self.during()
+        if self.error is not None:
+            raise self.error
+        return self.draft
+
+
+def job(steps, user_texts=("Hotels in Rome, rating 9+",)) -> LessonJob:
+    return LessonJob(steps=list(steps), user_texts=list(user_texts), config=SiteLessonsConfig(dir=Path("/unused")))
+
+
+def lesson(text, days_ago=10, **kw) -> Lesson:
+    day = TODAY - timedelta(days=days_ago)
+    return Lesson(text=text, created=day, last_success=day, **kw)
+
+
+def booking_8_then_9() -> list[StepRecord]:
+    return [
+        StepRecord(action="navigate", url_before="", url_after=RESULTS),
+        StepRecord(action="click", url_before=RESULTS, url_after=RESULTS + "&nflt=8", role="checkbox", name="Very good: 8+", checked_before=False),
+        StepRecord(action="click", url_before=RESULTS + "&nflt=8", url_after=RESULTS, role="checkbox", name="Very good: 8+", checked_before=True),
+        StepRecord(action="click", url_before=RESULTS, url_after=RESULTS + "&nflt=9", role="checkbox", name="Wonderful: 9+", checked_before=False),
+    ]
+
+
+async def test_no_flags_and_the_stored_template_means_no_model_call():
+    stored = SiteLessons(site=KAYAK_SITE, template=lesson(KAYAK_TEMPLATE), pitfalls=[lesson("Use Apply", place="/flights button Apply")])
+    storage = MemoryStorage({KAYAK_SITE: render(stored)})
+    llm = FakeLLM()
+    steps = [
+        StepRecord(action="navigate", url_before="", url_after=KAYAK),
+        StepRecord(action="click", url_before=KAYAK, url_after=KAYAK, role="button", name="Apply"),
+    ]
+    await write_site_lessons(job(steps), storage, llm, today=TODAY)
+    assert llm.prompts == []
+    saved = parse(KAYAK_SITE, storage.texts[KAYAK_SITE])
+    # The template worked and the lesson's place was passed in a good visit.
+    assert saved.template.last_success == TODAY and saved.pitfalls[0].last_success == TODAY
+
+
+async def test_a_flagged_booking_stretch_writes_a_pitfall_with_its_place():
+    storage = MemoryStorage()
+    llm = FakeLLM(SiteLessonsDraft(pitfalls=[{"text": 'Set 9+ under "Review score", not the 8+ chip', "step": 2}]))
+    await write_site_lessons(job(booking_8_then_9()), storage, llm, today=TODAY)
+    prompt = llm.prompts[0]
+    assert "undone_choice" in prompt and "Rome" not in prompt and "ss={ss}" in prompt
+    saved = parse(BOOKING, storage.texts[BOOKING])
+    assert [p.text for p in saved.pitfalls] == ['Set 9+ under "Review score", not the 8+ chip']
+    assert saved.pitfalls[0].place == "/searchresults.html checkbox Very good: 8+"
+
+
+async def test_a_failed_lesson_is_replaced_when_the_visit_ends_well():
+    stored = SiteLessons(site=BOOKING, paths=[
+        lesson("Tick Very good 8+ for top rated", goal="rating filter", place="/searchresults.html checkbox Very good: 8+"),
+        lesson("Old way", goal="sorting", place="/searchresults.html button Sort"),
+    ])
+    storage = MemoryStorage({BOOKING: render(stored)})
+    llm = FakeLLM(SiteLessonsDraft(pitfalls=[{"text": "The 8+ chip is not the 9+ filter", "step": 2}], replace=["path2"]))
+    await write_site_lessons(job(booking_8_then_9()), storage, llm, today=TODAY)
+    saved = parse(BOOKING, storage.texts[BOOKING])
+    assert saved.paths == [] and [p.text for p in saved.pitfalls] == ["The 8+ chip is not the 9+ filter"]
+
+
+async def test_a_lesson_with_an_email_or_a_task_value_is_dropped():
+    storage = MemoryStorage()
+    llm = FakeLLM(SiteLessonsDraft(pitfalls=[
+        {"text": "Sign in as ada@example.test first"},
+        {"text": "Type Rome and pick the option"},
+        {"text": "Pick the city by clicking its option"},
+    ]))
+    await write_site_lessons(job(booking_8_then_9()), storage, llm, today=TODAY)
+    assert [p.text for p in parse(BOOKING, storage.texts[BOOKING]).pitfalls] == ["Pick the city by clicking its option"]
+
+
+async def test_a_template_is_kept_only_in_the_sites_own_words():
+    steps = [StepRecord(action="click", url_before="https://www.kayak.com/", url_after=KAYAK + "&hl=en", role="button", name="Search")]
+    llm = FakeLLM(SiteLessonsDraft(url_template=KAYAK_TEMPLATE + "&hl={hl}"))
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps), storage, llm, today=TODAY)
+    assert parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).template.text == KAYAK_TEMPLATE
+
+    bad = MemoryStorage()
+    await write_site_lessons(job(steps), bad, FakeLLM(SiteLessonsDraft(url_template="https://www.kayak.com/flights/BER-PAR/{date}?sort={sort}")), today=TODAY)
+    assert bad.texts == {}
+
+
+async def test_a_file_changed_during_the_model_call_is_merged_without_a_new_call():
+    storage = MemoryStorage()
+
+    def another_writer():
+        storage.texts[BOOKING] = render(SiteLessons(site=BOOKING, pitfalls=[lesson("Close the map before filtering")]))
+
+    llm = FakeLLM(SiteLessonsDraft(pitfalls=[{"text": "The 8+ chip is not the 9+ filter", "step": 2}]), during=another_writer)
+    await write_site_lessons(job(booking_8_then_9()), storage, llm, today=TODAY)
+    saved = parse(BOOKING, storage.texts[BOOKING])
+    assert {p.text for p in saved.pitfalls} == {"Close the map before filtering", "The 8+ chip is not the 9+ filter"}
+    assert len(llm.prompts) == 1 and storage.saves == 2
+
+
+async def test_a_template_that_failed_twice_is_paused():
+    stored = SiteLessons(site=KAYAK_SITE, template=lesson(KAYAK_TEMPLATE, fails=1))
+    storage = MemoryStorage({KAYAK_SITE: render(stored)})
+    steps = [
+        StepRecord(action="navigate", url_before="", url_after=KAYAK),
+        StepRecord(action="navigate", url_before=KAYAK, url_after="https://www.kayak.com/flights"),
+    ]
+    await write_site_lessons(job(steps), storage, FakeLLM(), today=TODAY)
+    assert parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).template.until == TODAY + timedelta(days=30)
+
+
+async def test_a_model_failure_is_logged_and_never_raises(caplog):
+    storage = MemoryStorage()
+    await write_site_lessons(job(booking_8_then_9()), storage, FakeLLM(error=RuntimeError("down")), today=TODAY)
+    assert storage.texts == {} and "RuntimeError" in caplog.text
+
+
+async def test_steps_that_change_nothing_never_write_an_empty_file():
+    steps = [StepRecord(action="scroll", url_before=RESULTS, url_after=RESULTS, signals=(PAGE_UNCHANGED,))]
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps), storage, FakeLLM(), today=TODAY)
+    assert storage.texts == {}
+
+
+@pytest.mark.parametrize("write", [True, False])
+async def test_the_turn_schedules_the_writer_only_when_it_may_write(monkeypatch, tmp_path, write):
+    import anton.core.session as session_module
+
+    started = []
+
+    async def fake_writer(job, storage, llm):
+        started.append(job)
+
+    monkeypatch.setattr(session_module, "write_site_lessons", fake_writer)
+    session = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), workspace=MagicMock(base=tmp_path)))
+    session._site_lessons_job = LessonJob(steps=[], user_texts=[], config=SiteLessonsConfig(dir=tmp_path, write=write))
+    session._start_background_work("hi", trace=None)
+    await session_module.asyncio.sleep(0)
+    assert len(started) == (1 if write else 0) and session._site_lessons_job is None

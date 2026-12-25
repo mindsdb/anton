@@ -71,6 +71,8 @@ from anton.core.llm.liveness import (
     disarm_turn_tracker,
 )
 from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext, renders_chart_blocks
+from anton.core.browser.lesson_store import FileLessonStorage
+from anton.core.browser.lesson_writer import write_site_lessons
 from anton.core.browser.step_log import LessonJob, user_texts
 from anton.core.memory.acc import AnteriorCingulate
 from anton.core.root_cause import RootCauseLedger
@@ -7680,6 +7682,10 @@ class ChatSession:
         # immediately while supervised error learning runs in the background.
         self._schedule_cerebellum_flush(trace)
         self._schedule_acc_flush()
+        # Site lessons have their own setting, apart from memory.
+        job, self._site_lessons_job = self._site_lessons_job, None
+        if job is not None and job.config.write:
+            self._spawn_background(write_site_lessons(job, FileLessonStorage(job.config.dir), self._llm), trace)
 
     def _turn_max_tokens(self) -> int:
         """Output-token budget the turn's planning calls actually run with.

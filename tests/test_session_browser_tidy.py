@@ -109,10 +109,19 @@ def _learning_session(workspace, mock_llm, tmp_path) -> ChatSession:
     return session
 
 
-async def test_a_turn_that_used_the_browser_leaves_its_steps_for_the_lessons(workspace, tidied, tmp_path):
+async def test_a_turn_that_used_the_browser_leaves_its_steps_for_the_lessons(workspace, tidied, tmp_path, monkeypatch):
+    import anton.core.session as session_module
+
+    jobs = []
+
+    async def writer(job, storage, llm):
+        jobs.append(job)
+
+    monkeypatch.setattr(session_module, "write_site_lessons", writer)
     session = _learning_session(workspace, make_mock_llm(), tmp_path)
     await _turn(session)
-    job = session._site_lessons_job
+    await asyncio.sleep(0)
+    [job] = jobs
     assert [s.url_after for s in job.steps] == ["https://a.example/b"]
     assert [text.endswith("find the cheapest flight") for text in job.user_texts] == [True]
     assert job.config.dir == tmp_path and job.run_inputs == ["Rome"]
