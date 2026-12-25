@@ -40,7 +40,7 @@ def _is_inert_statement(node: ast.stmt) -> bool:
     return (
         isinstance(value, ast.Call)
         and isinstance(value.func, ast.Name)
-        and value.func.id in ("print", "progress")
+        and value.func.id in ("print", "progress", "print_to_user")
         and all(isinstance(arg, ast.Constant) for arg in value.args)
         and all(isinstance(kw.value, ast.Constant) for kw in value.keywords)
     )
@@ -48,8 +48,8 @@ def _is_inert_statement(node: ast.stmt) -> bool:
 
 def is_idle_scratchpad_call(name: str, tool_input: Any) -> bool:
     """A scratchpad call that does no work: removing a pad, or running code
-    that is comments only or prints only literals (with `print` or
-    `progress`). Anything that computes, reads a variable or fails to parse
+    that is comments only or prints only literals (with `print`, `progress` or
+    `print_to_user`). Anything that computes, reads a variable or fails to parse
     counts as real work, and so does empty or non-text `code`: an oversized
     cell can arrive empty, and the size nudge asks for the scratchpad again."""
     if name != SCRATCHPAD or not isinstance(tool_input, dict):

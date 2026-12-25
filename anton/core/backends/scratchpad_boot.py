@@ -14,6 +14,7 @@ from anton.core.backends.wire import (
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CELL_USER_TEXT_MARKER,
     CLASSIFY_ENV,
     ARTIFACTS_ROOT_ENV,
     ARTIFACTS_STAGING_ENV,
@@ -1834,6 +1835,9 @@ from anton.core.backends.wire import (
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
+    USER_TEXT_FORMATS,
+    USER_TEXT_MARKER,
+    USER_TEXT_MAX,
 )
 
 
@@ -2001,6 +2005,47 @@ def progress(message=""):
 
 
 _inject_helper("progress", progress)
+
+
+# The last cell's print_to_user() allowance: its result token if its text reaches
+# the user, else None, and the characters it can still send. print_to_user() reads
+# it when called, so a thread left running by an earlier cell sends the current
+# cell's token and its text shows under that cell, as print() does. Between cells
+# it sends the last cell's token, and the host drops its text.
+_cell_user_text = {"token": None, "left": 0}
+_pad_pid = os.getpid()
+
+
+def print_to_user(text, format="text"):
+    """Show `text` to the user in the chat: as is (`format="text"`) or as markdown (`format="md"`)."""
+    if format not in USER_TEXT_FORMATS:
+        raise ValueError(f"format must be one of {', '.join(map(repr, USER_TEXT_FORMATS))}, not {format!r}")
+    if os.getpid() != _pad_pid:
+        # A forked child has copies of the cell's buffers and of the wire lock.
+        message = "print_to_user() works only in the cell's own process: return the text and call it there"
+        os.write(2, (message + "\n").encode())
+        raise RuntimeError(message)
+    text = str(text)
+    if not text.strip():
+        return
+    with _wire_lock:
+        token = _cell_user_text["token"]
+        if token is not None:
+            left = _cell_user_text["left"]
+            _cell_user_text["left"] = left - min(len(text), left)
+            # The margin lets the host scrub a secret that crosses the limit.
+            sent = text[: left + STDOUT_SCRUB_MARGIN] if left else ""
+            line = {"text": sent, "format": format, "total": len(text)}
+            _real_stdout.write(f"{USER_TEXT_MARKER} {token} {json.dumps(line)}\n")
+            _real_stdout.flush()
+    if token is None:
+        print(
+            "[print_to_user] The user can't see this: text can't be shown directly here. "
+            f"Put what they need in your reply.\n{text}"
+        )
+
+
+_inject_helper("print_to_user", print_to_user)
 
 
 def _send_result(result: dict, token: str | None) -> None:
@@ -2309,6 +2354,11 @@ while True:
             _cell_token = _token
             lines.pop(0)
 
+    _cell_shows_text = False
+    if lines and lines[0].startswith(CELL_USER_TEXT_MARKER + " {"):
+        lines.pop(0)
+        _cell_shows_text = _cell_token is not None
+
     _cell_image_allowance = None
     _cell_spend_limit = False
     if lines and lines[0].startswith(CELL_IMAGES_MARKER + " {"):
@@ -2361,6 +2411,9 @@ while True:
             _cell_images["made"] = 0
             _cell_images["allowed"] = _cell_image_allowance
             _cell_images["spend_limit"] = _cell_spend_limit
+        with _wire_lock:
+            _cell_user_text["token"] = _cell_token if _cell_shows_text else None
+            _cell_user_text["left"] = USER_TEXT_MAX
         # Bound only while the host offers it this turn; an agent's own binding of the name stays.
         _image_helper = _INJECTED_HELPERS.get("generate_image")
         if _image_helper is not None:

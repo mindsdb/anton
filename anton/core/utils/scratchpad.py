@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
+from anton.core.backends.user_text import SHOWN_LABEL
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
@@ -1357,14 +1358,16 @@ _LLM_LOGS_MAX = 1_200
 _LLM_STDERR_MAX = 2_500
 
 
-def format_cell_result(cell) -> str:
+def format_cell_result(cell, *, shown_to_user: str = "") -> str:
     """Format a Cell into a tool result string.
 
     Every section is labeled so the LLM can tell what came from where:
     [output] — print() / stdout from the cell code
     [logs]   — library logging (httpx, urllib3, etc.) captured at INFO+
     [stderr] — warnings and stderr writes
-    [error]  — Python traceback if the cell raised an exception
+    [shown to user] — `shown_to_user`, about the text the cell showed the user
+    [error]  — Python traceback if the cell raised an exception; last, because
+               what clips a long result keeps its end
 
     cowork-server's figure sources read these labels and the no-output
     sentence (cowork/harnesses/anton_harness/stream_formatter.py),
@@ -1386,8 +1389,10 @@ def format_cell_result(cell) -> str:
             half = _LLM_STDERR_MAX // 2
             stderr = stderr[:half] + "\n... (stderr truncated)\n" + stderr[-half:]
         parts.append(f"[stderr]\n{stderr}")
+    if not parts and not cell.error:
+        parts.append("Code executed successfully (no output).")
+    if shown_to_user:
+        parts.append(f"{SHOWN_LABEL}\n{shown_to_user}")
     if cell.error:
         parts.append(f"[error]\n{cell.error}")
-    if not parts:
-        return "Code executed successfully (no output)."
     return "\n".join(parts)
