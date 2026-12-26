@@ -764,3 +764,57 @@ class TestWriterLock:
         ):
             hc.encode_lesson("first", topic="t")
         assert {e.text for e in hc.get_lessons()} == {"first", "from the other process"}
+
+
+def test_merge_missing_identity_preserves_existing_global_key(tmp_path):
+    hc = Hippocampus(tmp_path / "global")
+    hc.rewrite_identity(["Name: Alice (Global)", "Role: Engineer"])
+    hc.merge_missing_identity(["Name: Alice (Stale Project)", "Team: Data"])
+    texts = [e.text for e in hc.get_identities()]
+    assert "Name: Alice (Global)" in texts
+    assert "Name: Alice (Stale Project)" not in texts
+    assert "Team: Data" in texts
+
+
+def test_atomic_rewrite_keeps_the_umask_file_mode(tmp_path):
+    import os
+    import stat
+
+    um = os.umask(0o022)
+    try:
+        hc = Hippocampus(tmp_path / "memory")
+        hc.rewrite_identity(["Name: Alice"])
+    finally:
+        os.umask(um)
+    assert stat.S_IMODE((tmp_path / "memory" / "profile.md").stat().st_mode) == 0o644
+
+
+def test_atomic_write_survives_a_filesystem_that_rejects_chmod(tmp_path, monkeypatch):
+    import os
+
+    def no_chmod(*a, **kw):
+        raise PermissionError("chmod not supported")
+
+    monkeypatch.setattr(os, "chmod", no_chmod)
+    hc = Hippocampus(tmp_path / "memory")
+    hc.rewrite_identity(["Name: Alice"])
+    hc.rewrite_identity(["Team: Data"])
+    assert "Team: Data" in (tmp_path / "memory" / "profile.md").read_text(encoding="utf-8")
+
+
+def test_atomic_write_opens_temp_file_in_binary_mode_on_windows(tmp_path, monkeypatch):
+    """O_BINARY must be passed to os.open so Windows doesn't double newlines."""
+    import os
+
+    monkeypatch.setattr(os, "O_BINARY", 0x8000, raising=False)
+    seen = []
+    real_open = os.open
+
+    def spy_open(path, flags, mode=0o777, **kw):
+        seen.append(flags)
+        # Strip the fake flag before hitting the real syscall.
+        return real_open(path, flags & ~0x8000, mode, **kw)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    Hippocampus(tmp_path / "memory").rewrite_identity(["Name: Alice"])
+    assert seen and all(f & 0x8000 for f in seen)

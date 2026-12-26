@@ -149,6 +149,11 @@ class HippocampusProtocol(Protocol):
         """Merge new entries into the identity snapshot and rewrite."""
         ...
 
+    def merge_missing_identity(self, entries: list[str]) -> None:
+        """Import identity facts whose key does not already exist, never
+        overwriting an existing key."""
+        ...
+
     def clear_identity(self) -> None:
         """Delete the identity snapshot file if present."""
         ...

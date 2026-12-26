@@ -184,6 +184,40 @@ def writer_lock_name(file_name: str) -> str:
     return file_name + ".lock"
 
 
+def write_text_atomic(path: Path, text: str, prefix: str) -> None:
+    """Write `text` to `path` via a unique temp file and an atomic rename.
+
+    The temp file is created with mode 0666 so the kernel applies the umask
+    (no process-wide umask change, which is not thread-safe). An existing
+    file's mode is carried over on a best-effort basis: a filesystem that
+    rejects chmod must not fail the write.
+    """
+    import os
+    import uuid
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = str(path.parent / f"{prefix}{uuid.uuid4().hex}.tmp")
+    # O_BINARY (Windows only) keeps the CRT from translating newlines a second
+    # time on top of the translation os.fdopen(..., "w") already does.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp_name, flags, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+        try:
+            os.chmod(tmp_name, os.stat(path).st_mode & 0o777)
+        except OSError:
+            pass
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 class Hippocampus:
     """Reads and writes memory traces at a single scope (global OR project).
 
@@ -242,12 +276,13 @@ class Hippocampus:
 
     def clear(self) -> None:
         for path in (self._profile_path, self._rules_path, self._lessons_path):
-            if path.is_file():
-                path.unlink()
+            with self._file_lock(path):
+                path.unlink(missing_ok=True)
         topics_dir = self._dir / "topics"
         if topics_dir.is_dir():
             for f in topics_dir.glob("*.md"):
-                f.unlink()
+                with self._file_lock(f):
+                    f.unlink(missing_ok=True)
 
     # ---------- identity -------------------
 
@@ -350,9 +385,38 @@ class Hippocampus:
         content = "# Profile\n" + "\n".join(f"- {_entry_text(e.text)}" for e in entries) + "\n"
         self._write_unlocked(self._profile_path, content, mode="write")
 
+    def merge_missing_identity(self, entries: list[str]) -> None:
+        """Atomically import identity facts whose key prefix does not already exist.
+
+        Unlike `rewrite_identity`, this checks existing keys under `_file_lock`
+        and never overwrites a key that already exists globally (used when
+        migrating stale project-scope identity lines upward).
+        """
+        with self._file_lock(self._profile_path):
+            existing_entries = [item.text for item in self.get_identities()]
+            existing_keys = {
+                e.split(":", 1)[0].strip().lower()
+                for e in existing_entries
+                if ":" in e
+            }
+            changed = False
+            for fact in entries:
+                fact = _entry_text(fact) if isinstance(fact, str) else fact
+                if not isinstance(fact, str) or not fact or fact in existing_entries:
+                    continue
+                if ":" in fact:
+                    key = fact.split(":", 1)[0].strip().lower()
+                    if key in existing_keys:
+                        continue
+                    existing_keys.add(key)
+                existing_entries.append(fact)
+                changed = True
+            if changed:
+                self._save_identities_unlocked([Engram(text) for text in existing_entries])
+
     def clear_identity(self) -> None:
-        if self._profile_path.is_file():
-            self._profile_path.unlink()
+        with self._file_lock(self._profile_path):
+            self._profile_path.unlink(missing_ok=True)
 
 
     # ---------  lessons --------------
@@ -756,17 +820,14 @@ class Hippocampus:
 
     @staticmethod
     def _write_unlocked(path: Path, text: str, mode: str) -> None:
-        """Replace the file atomically (temp file + rename) or append; the
-        caller holds the writer lock."""
+        """Replace the file atomically (unique temp file + rename) or append;
+        the caller holds the writer lock."""
         if mode == "write":
-            tmp_path = path.with_suffix(path.suffix + ".tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(text)
-                f.flush()
-            tmp_path.replace(path)
+            write_text_atomic(path, text, prefix=f".{path.name}.")
         else:
             with open(path, "a", encoding="utf-8") as f:
                 f.write(text)
+                f.flush()
 
     @staticmethod
     def _extract_entry_texts(content: str) -> set[str]:
