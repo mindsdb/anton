@@ -8,7 +8,7 @@ from mcp_types import ToolAnnotations
 
 from anton.core.mcp.access import TOOL_ACCESS
 from anton.core.mcp.client import McpSession
-from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError
+from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError, McpTransientError
 from anton.core.mcp.names import (
     ToolNameParts,
     namespaced_tool_name,
@@ -381,3 +381,51 @@ async def test_a_rejected_token_message_names_the_server_by_its_label(stub_mcp_s
     assert outcome.reason == "mcp_permanent_error"
     assert "The Acme Tracker connection needs to be reconnected" in outcome.content
     assert "custom_mcp" not in outcome.content
+
+
+async def test_write_tool_does_not_retry_on_transport_error():
+    server = MCPServer(name="write-retry-stub")
+
+    @server.tool()
+    def create_order(amount: int) -> str:
+        return f"created:{amount}"
+
+    calls = 0
+    async with McpSession(server=server) as session:
+        defs = await discover_tool_defs(session, engine="hubspot", access_mode="write")
+        handler = next(d for d in defs if d.name == "hubspot__create_order").handler
+
+        class _FlakyClient:
+            async def call_tool(self, name, arguments):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("socket reset after POST")
+
+            async def __aexit__(self, *exc_info):
+                # The session reconnects (without replaying the write); closing
+                # the dead client closes the real one it stood in for.
+                await real_client.__aexit__(*exc_info)
+
+        real_client = session._client
+        session._client = _FlakyClient()  # type: ignore[assignment]
+        outcome = await handler(None, {"amount": 50})
+        assert session._client is not real_client
+        assert outcome.ok is False
+        assert outcome.reason == "mcp_transient_error"
+        assert calls == 1
+
+
+async def test_write_tool_transient_message_warns_the_action_may_have_applied(stub_mcp_server, monkeypatch):
+    async with McpSession(server=stub_mcp_server) as session:
+        defs = await discover_tool_defs(
+            session, engine="custom_mcp", access_mode="write", allowed_tools=frozenset({"add"}), display_name="Acme"
+        )
+
+        async def hiccup(name, arguments):
+            raise McpTransientError("socket reset")
+
+        monkeypatch.setattr(session, "call_tool", hiccup)
+        outcome = await defs[0].handler(None, {"a": 1, "b": 1})
+    assert outcome.reason == "mcp_transient_error"
+    assert "may already have been applied" in outcome.content
+    assert "Try again shortly" not in outcome.content
