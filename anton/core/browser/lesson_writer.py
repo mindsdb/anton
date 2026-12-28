@@ -78,9 +78,10 @@ class _ShortcutDraft(BaseModel):
     template: str = Field(description=(
         "The address as a template: each part that changes with the task as a placeholder, named as in the "
         "address list ({from}, {date}) or after its query key or meaning (e.g. {checkin}), each name once, literal "
-        "only the site's own fixed words. Keep only the query keys that set the search, its filters or its sort, "
-        "and that the agent can fill from the task; leave out the site's internal ids (e.g. a destination id), "
-        "tracking, session and analytics keys."
+        "only the site's own fixed words. The search text the user gave is one placeholder for the whole value "
+        "(e.g. _nkw={query}), never split into pieces. Keep only the query keys that set the search, its filters or "
+        "its sort, and that the agent can fill from the task; leave out the site's internal ids (e.g. a destination "
+        "id), tracking, session and analytics keys."
     ))
     step: int = Field(description="The number of the step in the address list this template is built from.")
     opens: str = Field(description=(
