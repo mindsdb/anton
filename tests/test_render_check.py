@@ -32,6 +32,7 @@ from anton.core.artifacts.render_check import (
 )
 from anton.core.backends.sandbox import CellSandbox
 from anton.core.tools import tool_handlers
+from anton.core.artifacts.page_checker import LocalBrowserChecker
 from anton.core.tools.generate_artifact import orchestrator, verifiers
 from anton.core.tools.generate_artifact.state import GenState, VerifyResult
 
@@ -1604,7 +1605,7 @@ async def test_a_page_on_a_deployment_with_no_browser_check_is_not_called_unveri
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
     monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
     # The generator's own reason, so a changed wording there cannot slip past the filter.
-    skipped = prefix + verifiers.browser_check_skip_reason(sandboxed=False)
+    skipped = prefix + LocalBrowserChecker().skip_reason(sandboxed=False)
     _, out = await _handler_result(tmp_path, monkeypatch, {
         "status": "generated", "files_written": ["index.html"], "warnings": [],
         "checks_skipped": [skipped, "deck fit: the page could not be rewritten"],

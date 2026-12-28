@@ -11,7 +11,7 @@ cache keeps it: anything that varies goes in the messages, after it.
 
 from __future__ import annotations
 
-from anton.core.artifacts.preview_policy import DEFAULT, PreviewPolicy, no_host_but
+from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, no_host_but
 
 MAX_READ_PATHS = 12
 
@@ -219,11 +219,11 @@ data/<name>.json with its data/<name>.js is the page's bound source data: never 
 """
 
 
-def instructions(*, multi_file: bool = False, policy: PreviewPolicy = DEFAULT) -> str:
+def instructions(*, multi_file: bool = False, page: PagePolicy = DEFAULT.static) -> str:
     """The editor's system instructions; ``multi_file`` (ENG-5509) lets an html-app hold text files."""
     return _INSTRUCTIONS_TEMPLATE.replace(
         "{html_app_rule}", MULTI_FILE_HTML_RULE if multi_file else SINGLE_FILE_HTML_RULE
-    ).replace("{no_host_but}", no_host_but(policy.static.connect_hosts))
+    ).replace("{no_host_but}", no_host_but(page.connect_hosts))
 
 
 INSTRUCTIONS = instructions()

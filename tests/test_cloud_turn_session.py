@@ -1394,7 +1394,7 @@ def test_surrogate_text_does_not_fail_the_turn(tmp_path, monkeypatch, skills_tmp
     assert not (root / "ok-skill" / "bad.md").exists()
 
 
-def test_wire_skill_shadowing_a_builtin_warns(tmp_path, monkeypatch, skills_tmp, caplog):
+def test_wire_skill_shadowing_a_builtin_is_logged_without_a_warning(tmp_path, monkeypatch, skills_tmp, caplog):
     import logging
 
     import anton.core.memory.skills as skills_mod
@@ -1406,9 +1406,10 @@ def test_wire_skill_shadowing_a_builtin_warns(tmp_path, monkeypatch, skills_tmp,
     skills = {"build-html-dashboard": {"files": {
         "SKILL.md": "---\nname: build-html-dashboard\ndescription: d\n---\nmine",
     }}}
-    with caplog.at_level(logging.WARNING, logger="anton.cloud_turn.session"):
+    with caplog.at_level(logging.INFO, logger="anton.cloud_turn.session"):
         _build(tmp_path, monkeypatch, skills=skills)
-    assert any("overrides the packaged builtin" in r.message for r in caplog.records)
+    [record] = [r for r in caplog.records if "overrides the packaged builtin" in r.message]
+    assert record.levelno == logging.INFO
 
 
 def test_empty_skills_still_resolve_builtins(tmp_path, monkeypatch, skills_tmp):

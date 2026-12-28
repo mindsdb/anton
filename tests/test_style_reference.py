@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from anton.core.artifacts import style_reference as sr
+from anton.core.browser.client import Screenshot
 from anton.core.tools.generate_artifact import attachments, orchestrator, style
 from anton.core.tools.generate_artifact.state import GenState
 
@@ -483,7 +484,7 @@ async def test_the_capture_tool_does_not_register_a_js_shell(site):
 async def test_the_capture_tool_uses_the_browser_only_when_it_shows_the_site(site, monkeypatch):
     from anton.core.tools import capture_site_style as tool
 
-    client = SimpleNamespace(screenshot=AsyncMock(return_value=(PNG, (10, 10))))
+    client = SimpleNamespace(screenshot=AsyncMock(return_value=Screenshot(PNG, (10, 10))))
     on_site = SimpleNamespace(opened=True, page=SimpleNamespace(url=site.url + "about"), client=client, session_id="p")
     session = SimpleNamespace(_browser_config=object(), _browser_state=on_site)
     outcome = await tool.handle_capture_site_style(session, {"url": site.url})
@@ -904,7 +905,7 @@ async def test_a_js_shell_with_a_screenshot_is_a_screenshot_only_reference(site)
     from anton.core.tools.capture_site_style import handle_capture_site_style
 
     site.routes["/"] = ("text/html", b'<html><body><div id="root"></div><script src="/app.js"></script></body></html>')
-    client = SimpleNamespace(screenshot=AsyncMock(return_value=(PNG, (10, 10))))
+    client = SimpleNamespace(screenshot=AsyncMock(return_value=Screenshot(PNG, (10, 10))))
     state = SimpleNamespace(opened=True, page=SimpleNamespace(url=site.url), client=client, session_id="p")
     session = SimpleNamespace(_browser_config=object(), _browser_state=state)
     outcome = await handle_capture_site_style(session, {"url": site.url})

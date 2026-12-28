@@ -24,8 +24,8 @@ from anton.cloud_turn.contract import (
 _LIMITS_FILE = Path(__file__).parent / "fixtures" / "custom_mcp_limits_v1.json"
 #: Copied byte for byte from auth's docs/contracts/custom-mcp-limits-v1.json at this commit.
 #: Copy again, and update both, when auth's file changes.
-_LIMITS_SOURCE = "b5f60d2d5304c53ce4728f93e6ca2bc1b420e241"
-_LIMITS_SHA256 = "f1bc62f45c6accdb358172cdf2a75ebe9d7ff410121874e5c9e4e2727cb4db1e"
+_LIMITS_SOURCE = "ac10ce4b0f04400701f4d092e5b131a2ba594082"
+_LIMITS_SHA256 = "fdf077acdcca9ef6056f0eaddc72dfdfddafe38563adb8dcef103cd9d280251f"
 _LIMITS = json.loads(_LIMITS_FILE.read_text(encoding="utf-8"))
 _SAMPLES = {sample["name"]: sample for sample in _LIMITS["samples"]}
 _USABLE = [name for name, sample in _SAMPLES.items() if sample["usable"]]

@@ -57,7 +57,7 @@ async def _browser_screenshot(session: "ChatSession", url: str) -> tuple[bytes, 
     if state is None or not getattr(state, "opened", False) or page is None or not _same_site(page.url, url):
         return None
     try:
-        image, _size = await state.client.screenshot(session_id=state.session_id, annotate=False)
+        image = (await state.client.screenshot(session_id=state.session_id, annotate=False)).image
     except Exception:  # noqa: BLE001 — a screenshot is a bonus, never the capture's failure
         _log.info("no browser screenshot for the style capture", exc_info=True)
         return None

@@ -96,10 +96,36 @@ def no_host_but(hosts: tuple[str, ...]) -> str:
 
 
 def fill_hosts(text: str, policy: PreviewPolicy, *, live_app: bool = False) -> str:
-    """Fill a prompt's `{library_base}` and `{data_files}` for one kind of page."""
+    """Fill a prompt's host placeholders for one kind of page.
+
+    The `{more_...}` ones name what the policy allows beyond the fixed text, so they are empty by default."""
     page = policy.page(live_app=live_app)
+    library = page.script_hosts[0]
+    more_scripts = _also_allowed("scripts", page.script_hosts[1:])
+    # A live app's own prompt section already says its library host serves stylesheets.
+    more_styles = _also_allowed(
+        "stylesheets", tuple(host for host in page.style_hosts if not (live_app and host == library))
+    )
+    more_images = _also_allowed("images", page.img_hosts)
     data_files = f" and data files from {host_names(page.connect_hosts)}" if page.connect_hosts else ""
-    return text.replace("{library_base}", page.library_base).replace("{data_files}", data_files)
+    data_bases = [f"https://{host}/npm/" for host in page.connect_hosts or (library,)]
+    fills = {
+        "{library_base}": page.library_base,
+        "{data_files}": f"{more_styles}{data_files}{more_scripts}{more_images}",
+        "{data_bases}": " or ".join(f"`{base}`" for base in data_bases),
+        "{data_packages}": " or ".join(f"`{base}<package>@<exact version>/...`" for base in data_bases),
+        "{more_scripts}": more_scripts,
+        "{more_styles}": more_styles,
+        "{more_images}": more_images,
+    }
+    for placeholder, value in fills.items():
+        text = text.replace(placeholder, value)
+    return text
+
+
+def _also_allowed(what: str, hosts: tuple[str, ...]) -> str:
+    urls = " or ".join(f"`{host_url(host)}`" for host in hosts)
+    return f" ({what} from {urls} are allowed too)" if hosts else ""
 
 
 def parse_preview_policy(value: object) -> PreviewPolicy:

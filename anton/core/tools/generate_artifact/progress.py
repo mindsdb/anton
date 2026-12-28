@@ -33,8 +33,8 @@ STEP_LABELS: dict[str, str] = {
     "verify_backend": "Verifying the backend",
     "generate_frontend": "Writing the frontend",
     "verify_frontend": "Verifying the frontend",
-    # Announced only when a browser will load the page (`verifiers.
-    # browser_can_load`), so no line claims a browser check that never runs.
+    # Announced only when a browser will load the page (`PageChecker.
+    # can_load`), so no line claims a browser check that never runs.
     "browser_check": "Loading the page in a browser",
     "run_app": "Starting the application",
     "verify_fullstack": "Checking the running application",

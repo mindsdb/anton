@@ -61,20 +61,10 @@ These are the same checks `generate_artifact` runs on its own output (see the `#
   import os
   from pathlib import Path
   from fastapi import FastAPI
-  from fastapi.middleware.cors import CORSMiddleware
   from fastapi.staticfiles import StaticFiles
   from mangum import Mangum
 
   app = FastAPI()
-
-  # CORS — frontend may be served from a different origin (e.g. CloudFront/S3
-  # in front of the Lambda). Tighten `allow_origins` in production.
-  app.add_middleware(
-      CORSMiddleware,
-      allow_origins=["*"],
-      allow_methods=["*"],
-      allow_headers=["*"],
-  )
 
   # === Secrets ===
   # Keys are the canonical DS_<ENGINE>_<NAME>__<FIELD> env-var names. Locally
@@ -124,8 +114,8 @@ These are the same checks `generate_artifact` runs on its own output (see the `#
       return {"hello": "world"}
 
   # Static mount MUST come AFTER all API routes (mount at "/" catches every
-  # remaining path). Used for local preview; in Lambda, statics are served
-  # by an external service (CloudFront/S3), so this mount is harmless there.
+  # remaining path). Used locally; once published, the gateway serves the
+  # statics on the same host as the API, so this mount sits unused there.
   STATIC_DIR = Path(__file__).parent / "static"
   if STATIC_DIR.exists():
       app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
@@ -147,10 +137,11 @@ These are the same checks `generate_artifact` runs on its own output (see the `#
   - Save the file as `<artifact_path>/backend.py` — the filename, the `handler` attribute, and the `SECRETS` dict are load-bearing (the cloud runner overlays secrets onto `backend.SECRETS` and invokes `backend.handler`). Do NOT rename any of them.
   - Keep `Mangum(app, lifespan="off")`. Without `lifespan="off"` Mangum warns and may fail cold start.
   - SECRETS: expose `SECRETS` as a module-level dict, keyed by the canonical `DS_<ENGINE>_<NAME>__<FIELD>` name, with each entry initialized from `os.environ.get(...)` (the local default). The cloud runner overlays the decrypted values onto this same dict before each request. Read a secret AT ITS POINT OF USE — `SECRETS["DS_..."]` inside the route — and NEVER hoist it into a module-level variable at import time: the import runs before the overlay, so the cloud value would be missed. If a credential-backed resource (DB pool, API client) is needed, build it LAZILY on first request, never at module level.
-  - ALL API endpoints MUST live under the `/api/*` path prefix (e.g. `/api/items`, `/api/users/{user_id}`, `/api/search`). This is a hard contract between backend and frontend: it separates API traffic from the static mount at `/`, and lets edge routing (CloudFront behaviors, API Gateway path-based routing) split frontend vs backend traffic by prefix in production. NEVER expose routes at the root (e.g. `/items`, `/login`) — they will collide with the static mount and break in deployment.
+  - ALL API endpoints MUST live under the `/api/*` path prefix (e.g. `/api/items`, `/api/users/{user_id}`, `/api/search`). This is a hard contract between backend and frontend: it separates API traffic from the static mount at `/`, and lets the gateway send `/api/*` to the backend and serve everything else from `static/` once published. NEVER expose routes at the root (e.g. `/items`, `/login`) — they will collide with the static mount and break in deployment.
   - MUST expose `GET /api/health` returning `200 {"status": "ok"}`. The `generate_artifact` launcher and the cloud runner use it as the readiness probe; pass `health_path="/api/health"` to `launch_backend` (step 6) so the hand-built launch waits for the same signal.
   - API routes MUST be registered BEFORE `app.mount("/", StaticFiles(...))`. FastAPI matches in registration order — a mount at `/` swallows everything after it.
   - Target Python >= 3.12 — that is the runtime the artifact is launched with locally and in the cloud.
+  - Do NOT add `CORSMiddleware` or `Access-Control-*` headers. The page and its API share one origin locally, in the app preview and once published, so the app needs none, and `allow_origins=["*"]` lets any other page the user opens read the app's data. If the user asks for another site to call this API, allow that exact origin, never `*`.
   - The backend MUST accept `--port` via argparse and bind to that port. NEVER hardcode the port — `launch_backend` picks a free one and passes it in.
   - Prefer `async def` for I/O-bound routes (DB queries, external HTTP calls via `httpx.AsyncClient`). Sync `def` is fine for trivial CPU work, but sync blocking I/O inside an async app stalls the event loop.
   - LOCAL STATE (the ONE rule that differs between the two fullstack types):
@@ -219,11 +210,11 @@ These are the same checks `generate_artifact` runs on its own output (see the `#
   - UI text and the `<html lang>` attribute follow the language the user writes in, unless they ask for another language for the page.
   - Save the entry-point to `<artifact_path>/static/index.html` (create the `static/` subfolder if needed). ANY additional frontend assets that don't end up inlined into `index.html` (separate CSS, JS, images, fonts, large data .js payloads, and any file the user uploaded or pasted that you bring into the artifact) MUST live under `<artifact_path>/static/` — never at the artifact root, since the backend only serves files from `static/` and publishing bundles nothing else. The page itself is in `static/`, so reference such a file by its name there: `app.js`, not `static/app.js` or `/static/app.js`.
   - All backend endpoints MUST be called under the `/api/*` prefix (matches the backend route convention from step 4). The frontend never calls bare paths like `/items` — always `api('/api/items')`.
-  - API base URL is supplied via a `<meta>` tag so the same HTML works locally AND when deployed with frontend and backend on different origins (e.g. CloudFront/S3 + API Gateway/Lambda). Include this line in `<head>`:
+  - API base URL is supplied via a `<meta>` tag so the same HTML works locally AND under the path prefix the app is served at in the app preview and once published. Include this line in `<head>`:
     ```html
     <meta name="api-base" content="">
     ```
-    Empty `content` is the local default: `api('/api/items')` is then `/api/items` on the same FastAPI process that serves the page. At deploy time the publisher rewrites `content=""` to the real API root (e.g. `content="https://abc123.execute-api.us-east-1.amazonaws.com"`).
+    Empty `content` is the local default: `api('/api/items')` is then `/api/items` on the same FastAPI process that serves the page. The publisher and the host rewrite `content=""` to the path prefix the app is served under (e.g. `content="/_t/<token>"`), so the same call becomes `/_t/<token>/api/items`. Never build or parse this value yourself.
   - Read the meta tag once at startup and prepend it to every API call. Use this exact pattern (or an equivalent helper) — do NOT scatter `document.querySelector` calls across the codebase:
     ```js
     const API_BASE = document.querySelector('meta[name="api-base"]')?.content || "";
@@ -243,7 +234,7 @@ These are the same checks `generate_artifact` runs on its own output (see the `#
 
 7. PREVIEW THE APPLICATION: Direct the user to the `external_url` returned by `launch_backend` (e.g. http://127.0.0.1:54321):
   - CRITICAL: Open that URL, NOT the HTML file from disk (file://...). The backend serves the frontend at `/`, so opening the URL loads the page and its `fetch()` calls land on the same origin.
-  - If the user opens the HTML file directly from disk, `fetch()` calls fail due to browser CORS/file:// restrictions.
+  - If the user opens the HTML file directly from disk, `fetch()` calls fail because no server stands behind a `file://` page.
 
 DEPLOYMENT NOTES:
 - Same `backend.py` runs in two modes:

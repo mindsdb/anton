@@ -179,8 +179,8 @@ VISUAL DESIGN (for every HTML file you produce):
   these rules (Tailwind, ECharts) and, for a map or globe, the recipe
   packages under MAPS AND GLOBES, each at exactly the version shown, are the
   ONLY external resources a page may load, besides the WEB FONTS
-  stylesheets and data files from
-  `{library_base}<package>@<exact version>/...`; a request to
+  stylesheets{more_styles} and data files from
+  {data_packages}{more_scripts}{more_images}; a request to
   any other host fails once the page is published. Scripts are fetched every
   time the page opens, so a page that must work OFFLINE or without external
   resources (brief or PRD says so) skips Tailwind and styles itself with
@@ -195,8 +195,8 @@ VISUAL DESIGN (for every HTML file you produce):
 - PREVIEW POLICY: the web app preview runs the page in a sandboxed frame
   under a content security policy that blocks what it does not allow. Build
   to that policy so the page renders on every deployment: no external
-  stylesheet or web font but those under WEB FONTS, no external image or map
-  tile (embed an image as a `data:` URI), no `eval` or `new Function`, and no
+  stylesheet or web font but those under WEB FONTS{more_styles}, no external image or map
+  tile (embed an image as a `data:` URI){more_images}, no `eval` or `new Function`, and no
   web workers.
 """ + WEB_FONTS_GUIDANCE + """
 - Chart type by purpose: line for change over time, bar for comparing
@@ -262,7 +262,7 @@ step and costs a regeneration, unless the item says it is only a warning:
 - A complete HTML document with an explicit `<body>`...`</body>`.
 - `<meta name="viewport" content="width=device-width, initial-scale=1.0">`.
 - No absolute URL in any `fetch()` or `new EventSource()` call, quoted or in
-  a template literal, except a data file from `{library_base}`,
+  a template literal, except a data file from {data_bases},
   and no data service in any script: no `ws://`/`wss://` address and no URL
   of an `api.` host or with an `/api/` or `/v1/`-style path on another host
   (a data service is called from the browser otherwise).
@@ -284,8 +284,8 @@ step and costs a regeneration, unless the item says it is only a warning:
 - Significant block containers (`div`, `section`, `table`, `main`,
   `article`) carry stable `id` attributes — the host app attaches comments
   to them. A missing `id` is only a warning.
-- A script from any host but `{library_base}`, an external
-  stylesheet other than a WEB FONTS one, or an external image is only a
+- A script from any host but `{library_base}`{more_scripts}, an external
+  stylesheet other than a WEB FONTS one{more_styles}, or an external image{more_images} is only a
   warning, but the app preview does not load it: keep styles in `<style>`
   and embed images as `data:` URIs.\
 """
@@ -438,18 +438,10 @@ import argparse
 import os
 from pathlib import Path
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from mangum import Mangum
 
 app = FastAPI()
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # === Secrets ===
 # Keys are the canonical DS_<ENGINE>_<NAME>__<FIELD> names from the
@@ -495,6 +487,11 @@ CRITICAL RULES:
 - MUST expose a health-check endpoint `GET /api/health` returning
   `200 {"status": "ok"}`. The launcher uses it as the readiness probe.
 - API routes MUST be registered BEFORE `app.mount("/", StaticFiles(...))`.
+- Do NOT add `CORSMiddleware` or `Access-Control-*` headers. The page and its
+  API share one origin locally, in the app preview and once published, so the
+  app needs none, and `allow_origins=["*"]` lets any other page the user opens
+  read the app's data. If the user asks for another site to call this API,
+  allow that exact origin, never `*`.
 - The backend MUST accept `--port` via argparse. NEVER hardcode a port.
 - Keep `Mangum(app, lifespan="off")`. Required for Lambda cold-start.
 - SECRETS: expose a module-level `SECRETS` dict keyed by the canonical

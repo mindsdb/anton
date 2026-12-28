@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from anton.core.artifacts.bundle import multi_file_artifacts_enabled
+from anton.core.artifacts.page_checker import page_checker_of
 from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.tools.registry import ToolOutcome
 
@@ -323,6 +324,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         read_policy=read_policy,
         preview_checker=None if published_only else getattr(session, "_preview_checker", None),
         live_app_address=live_address, preview_staged=store.is_staged(slug), backend=backend,
+        page_checker=page_checker_of(session),
         preview_policy=preview_policy_of(session),
     )
     settings = getattr(session, "_settings", None)

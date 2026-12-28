@@ -173,6 +173,20 @@ def test_the_page_fixture_places_elements_in_sections_and_cards():
     assert (month.sections, month.cards, month.elements[0].y) == ([], [], None)
 
 
+def test_the_page_fixture_carries_boxes_on_screen_and_the_open_window():
+    window = Page.model_validate(_load("page").examples["a page with an open window"].body)
+    assert window.dialog is not None
+    assert (window.dialog.title, window.dialog.modal) == ("New Message", True)
+    trash = next(el for el in window.elements if el.id == 15)
+    assert (trash.in_dialog, trash.in_window, trash.name, trash.box.x, trash.box.y) == (True, True, "", 1216, 706)
+    assert not next(el for el in window.elements if el.id == 1).in_window
+    archive = next(el for el in window.elements if el.id == 4)
+    assert archive.offscreen and archive.box is None
+    # A page without them, from an older host, reads as before.
+    cart = Page.model_validate(_load("page").examples["a page with no check"].body)
+    assert cart.dialog is None and all(el.box is None for el in cart.elements)
+
+
 def test_the_page_fixture_says_when_the_browser_stopped_the_loading():
     pages = _load("page").examples
     stopped = Page.model_validate(pages["a page whose loading was stopped"].body)

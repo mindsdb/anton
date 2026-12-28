@@ -29,7 +29,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
-from anton.core.artifacts import render_check
 from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.preview_policy import DEFAULT
 from anton.core.backends.sandbox import ReadPolicy, agent_env
@@ -303,18 +302,6 @@ def discover_browser() -> str | None:
     if os.path.isfile(browser) and os.access(browser, os.X_OK):
         return browser
     return shutil.which(browser)
-
-
-def page_check_exists(*, sandboxed: bool) -> bool:
-    """Whether this deployment has any browser to check a page with: the
-    render-check service, or a configured local browser where agent code runs
-    unlocked. A configured browser that fails still counts: that failure is
-    news, while a deployment with neither (the cloud pod) has nothing to say.
-    So it reads the setting, where `verifiers.browser_can_load` asks whether a
-    load will start and needs the browser found."""
-    if render_check.configured_url() is not None:
-        return True
-    return not sandboxed and bool(os.environ.get(BROWSER_ENV_VAR))
 
 
 def _extract_result(stdout: str) -> dict | None:

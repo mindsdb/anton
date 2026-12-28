@@ -20,6 +20,7 @@ import pytest
 
 import anton.core.backends.local as local
 from anton.core.artifacts import backend_launcher
+from anton.core.artifacts.page_checker import LocalBrowserChecker
 from anton.core.backends import sandbox
 from anton.core.backends.local import _BOOT_SCRIPT_PATH, LocalScratchpadRuntime, snapshot_file
 from anton.core.backends.manager import ScratchpadManager
@@ -949,7 +950,7 @@ def test_a_page_the_sandbox_cannot_load_says_so_even_with_no_browser_installed(t
 
 
 def test_the_generator_skips_its_browser_check_and_says_why():
-    assert "sandbox" in verifiers.browser_check_skip_reason(sandboxed=True)
+    assert "sandbox" in LocalBrowserChecker().skip_reason(sandboxed=True)
 
 
 # ── Refusals keep the venv and the saved state ───────────────────────────────
