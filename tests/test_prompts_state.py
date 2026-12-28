@@ -68,3 +68,13 @@ def test_store_api_shows_versioned_read_modify_write(T):
     assert 'if_version=game["_v"]' in T
     assert "ConditionalCheckFailed" in T
     assert 'games.put("current", new_game(), if_not_exists=True)' in T
+
+
+def test_store_api_sends_pk_to_the_methods_not_the_constructor(T):
+    assert "NEVER to the constructor" in T
+    assert 'votes.list(pk="poll1")' in T
+
+
+def test_store_api_shows_seeding_once(T):
+    assert "RAISES `ConditionalCheckFailed` when the item exists" in T
+    assert 'settings.put("main", {"title": "Lunch"}, if_not_exists=True)' in T

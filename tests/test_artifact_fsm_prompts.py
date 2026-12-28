@@ -312,6 +312,18 @@ def test_stateful_rules_show_versioned_read_modify_write():
     assert 'games.put("current", new_game(), if_not_exists=True)' in stateful
 
 
+def test_stateful_rules_send_pk_to_the_methods_not_the_constructor():
+    stateful = prompts.build_backend_system_prompt(Path("/tmp/a"), stateless=False)
+    assert "NEVER to the constructor" in " ".join(stateful.split())
+    assert 'votes.list(pk="poll1")' in stateful
+
+
+def test_stateful_rules_show_seeding_once():
+    stateful = prompts.build_backend_system_prompt(Path("/tmp/a"), stateless=False)
+    assert "RAISES `ConditionalCheckFailed` when the item exists" in " ".join(stateful.split())
+    assert 'settings.put("main", {"title": "Lunch"}, if_not_exists=True)' in stateful
+
+
 def test_stateful_rules_say_which_items_come_back_without_keys():
     """An app counted with `increment` and listed with `query`, read the option
     from `sk`, got None and showed every count as 0: the items those calls

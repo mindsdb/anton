@@ -15,7 +15,18 @@ _DEFAULT_PK = "_"
 
 
 class Collection:
-    def __init__(self, store: Store, name: str):
+    def __init__(self, store: Store, name: str, **unexpected: Any):
+        if unexpected:
+            # Generated backends often pass `pk` here; a bare TypeError does not
+            # say where it belongs.
+            hint = (
+                "; Collection takes no pk, pass pk= to its methods instead, "
+                "e.g. put(key, value, pk=...)" if "pk" in unexpected else ""
+            )
+            raise TypeError(
+                "Collection.__init__() got an unexpected keyword argument "
+                f"{next(iter(unexpected))!r}{hint}"
+            )
         self._store = store
         self._name = name
         self._pk = store.schema.pk.name

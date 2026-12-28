@@ -85,7 +85,11 @@ class SQLiteDriver:
             ).fetchone()
             cur = json.loads(existing["body"]) if existing else None
             if if_not_exists and existing is not None:
-                raise ConditionalCheckFailed(f"item already exists: {pk}/{sk}")
+                raise ConditionalCheckFailed(
+                    f"item already exists: {pk}/{sk} (if_not_exists=True raises "
+                    "instead of skipping; catch ConditionalCheckFailed to keep "
+                    "the existing item)"
+                )
             if if_version is not None:
                 if cur is None or cur.get(_VERSION_ATTR) != if_version:
                     raise ConditionalCheckFailed(
