@@ -483,8 +483,12 @@ def test_format_diff_sends_only_the_changed_lines_of_a_mostly_unchanged_text():
     before = "Flights\nBerlin to London\nor plan a trip\nNonstop flights to London\nDeals"
     after = "Flights\nBerlin to London\nor explore destinations\nNonstop flights to London\nDeals\nCompare prices"
     text = format_diff(model(hotels(text=before)), model(hotels(text=after)))
-    assert f"{TEXT_CHANGES_HEADING}\nNew:\nor explore destinations\nCompare prices\nNo longer shown:\nor plan a trip" in text
-    assert PAGE_TEXT_HEADING not in text and "Berlin to London" not in text
+    changes = (
+        f'{TEXT_CHANGES_HEADING}\nNew:\nor explore destinations (after "Berlin to London")\nCompare prices (after "Deals")'
+        '\nNo longer shown:\nor plan a trip (after "Berlin to London")'
+    )
+    assert changes in text
+    assert PAGE_TEXT_HEADING not in text and "Flights" not in text
     # Less than half kept: the whole text is the better read.
     rewritten = format_diff(model(hotels(text=before)), model(hotels(text="Results\n120 flights\nBerlin to London")))
     assert f"{PAGE_TEXT_HEADING}\nResults\n120 flights\nBerlin to London" in rewritten
@@ -496,6 +500,16 @@ def test_format_diff_does_not_call_lines_past_the_text_cut_gone():
     after = format_diff(model(hotels(text=cards)), model(hotels(text=f"Prices updated just now\n{cards}")))
     assert f"{TEXT_CHANGES_HEADING}\nNew:\nPrices updated just now" in after
     assert "No longer shown" not in after and "https:/\n" not in after
+
+
+def test_format_diff_names_whose_text_changed_and_sends_a_resorted_text_whole():
+    fares = "KLM\n€120\nNonstop\nLufthansa\n€120\n1 stop\nIberia\n€150\nNonstop\nAir France\n€160\n1 stop"
+    priced = format_diff(model(hotels(text=fares)), model(hotels(text=fares.replace("KLM\n€120", "KLM\n€130"))))
+    assert 'New:\n€130 (after "KLM")\nNo longer shown:\n€120 (after "KLM")' in priced
+    resorted = fares.replace("KLM\n€120\nNonstop", "Iberia\n€150\nNonstop", 1)
+    resorted = resorted.replace("Iberia\n€150\nNonstop\nAir", "KLM\n€120\nNonstop\nAir", 1)
+    text = format_diff(model(hotels(text=fares)), model(hotels(text=resorted)))
+    assert f"{PAGE_TEXT_HEADING}\n{resorted}" in text and TEXT_CHANGES_HEADING not in text
 
 
 def test_format_diff_tells_a_scroll_from_a_removal():

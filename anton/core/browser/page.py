@@ -901,24 +901,45 @@ def _whole_lines(text: str, max_text: int) -> list[str]:
 def _text_changes(old_text: str, full_text: str, max_text: int) -> list[str]:
     """Only the new and gone lines of the page text when at least half of it
     stayed, else the whole text: a small change on the page then costs a few lines.
-    A line pushed past the cut is not gone while the page still has it."""
+    A line pushed past the cut is not gone: the page still has it."""
     text = full_text[:max_text]
     old, new = _whole_lines(old_text, max_text), _whole_lines(full_text, max_text)
     blocks = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
     kept = sum(i2 - i1 for op, i1, i2, _, _ in blocks if op == "equal")
     if 2 * kept < len(new):
         return [PAGE_TEXT_HEADING, text]
-    added = [line for op, _, _, j1, j2 in blocks if op != "equal" for line in new[j1:j2]]
-    still = set(full_text.splitlines())
-    gone = [line for op, i1, i2, _, _ in blocks if op != "equal" for line in old[i1:i2] if line not in still]
-    if not added and not gone:
+    past_cut = set(full_text.splitlines()[len(new):])
+    changed = [block for block in blocks if block[0] != "equal"]
+    added = {line for _, _, _, j1, j2 in changed for line in new[j1:j2]}
+    gone = {line for _, i1, i2, _, _ in changed for line in old[i1:i2] if line not in past_cut}
+    # A line both new and gone moved: a re-sort reads better as the whole text.
+    if added & gone:
+        return [PAGE_TEXT_HEADING, text]
+    added_lines = [line for _, _, _, j1, j2 in changed for line in _placed(new, j1, j2)]
+    gone_lines = [line for _, i1, i2, _, _ in changed for line in _placed(old, i1, i2, skip=past_cut)]
+    if not added_lines and not gone_lines:
         return []
     lines = [TEXT_CHANGES_HEADING]
-    if added:
-        lines += ["New:", *added]
-    if gone:
-        lines += ["No longer shown:", *gone]
+    if added_lines:
+        lines += ["New:", *added_lines]
+    if gone_lines:
+        lines += ["No longer shown:", *gone_lines]
     return lines
+
+
+#: How much of the line before a change names where it is.
+_PLACE_CHARS = 60
+
+
+def _placed(lines: list[str], start: int, end: int, *, skip: set[str] | None = None) -> list[str]:
+    """``lines[start:end]`` but those in ``skip``, the first with the line before
+    it: a price that changed says whose it is, ``€130 (after "KLM")``."""
+    out: list[str] = []
+    for i in range(start, end):
+        if skip and lines[i] in skip:
+            continue
+        out.append(f'{lines[i]} (after "{lines[i - 1][:_PLACE_CHARS]}")' if not out and i > 0 else lines[i])
+    return out
 
 
 def _changes(before: Page, page: Page) -> tuple[list[str], list[str]] | None:
