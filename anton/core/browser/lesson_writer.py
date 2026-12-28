@@ -25,6 +25,7 @@ from anton.core.browser.lesson_filters import (
     task_roles,
     task_values,
     template_drop_reason,
+    without_bad_query_keys,
 )
 from anton.core.browser.lesson_store import (
     MAX_TEMPLATES,
@@ -246,6 +247,10 @@ def _changes(
             logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": "template", "reason": "template_step"})
             continue
         template = strip_language(shortcut.template.strip())
+        trimmed = without_bad_query_keys(template, site, values)
+        if trimmed != template:
+            logger.info("site lesson key dropped", extra={"event": "site_lesson_dropped", "kind": "template_key", "reason": "template_literal"})
+            template = trimmed
         reason = template_drop_reason(template, reached[index], site, values)
         if reason is not None:
             logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": "template", "reason": reason})

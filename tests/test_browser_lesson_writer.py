@@ -307,3 +307,13 @@ async def test_a_shortcut_whose_description_fails_is_kept_without_it():
     await write_site_lessons(job(steps), storage, llm, today=TODAY)
     [saved] = parse(BOOKING, storage.texts[BOOKING]).templates
     assert (saved.text, saved.goal) == (template, "")
+
+
+async def test_a_shortcut_loses_a_key_with_an_internal_id_and_is_kept():
+    source = "https://www.booking.com/searchresults.html?ss=Rome&dest_id=-2167973&order=price"
+    steps = [StepRecord(action="click", url_before="https://www.booking.com/", url_after=source, role="button", name="Search")]
+    llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut("https://www.booking.com/searchresults.html?ss={ss}&dest_id=-2167973&order=price", 1)]))
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps), storage, llm, today=TODAY)
+    [saved] = parse(BOOKING, storage.texts[BOOKING]).templates
+    assert saved.text == "https://www.booking.com/searchresults.html?ss={ss}&order=price"

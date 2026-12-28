@@ -7,6 +7,7 @@ import pytest
 from anton.core.browser.lesson_filters import (
     Placeholders,
     task_roles,
+    without_bad_query_keys,
     drop_reason,
     shown_template_drop_reason,
     strip_language,
@@ -169,6 +170,15 @@ def test_numbers_in_a_query_literal_by_length():
     assert template_drop_reason("https://www.booking.com/searchresults.html?radius=500", source, BOOKING, values) is None
     assert template_drop_reason("https://www.booking.com/searchresults.html?radius=500", source, BOOKING, {"500"}) == "template_literal"
     assert template_drop_reason("https://www.booking.com/searchresults.html?year=2027", source, BOOKING) == "template_literal"
+
+
+def test_a_bad_query_key_is_removed_and_the_rest_kept():
+    template = "https://www.booking.com/searchresults.html?ss={ss}&dest_id=-2167973&sort=PRICE&city=Rome&order=price"
+    assert without_bad_query_keys(template, BOOKING, {"Rome"}) == "https://www.booking.com/searchresults.html?ss={ss}&order=price"
+    good = "https://www.kayak.com/flights/{route}/{date}?fs=stops%3D~0&sort=price_a"
+    assert without_bad_query_keys(good, KAYAK, {"Rome"}) == good
+    # A bad path part is not this function's to fix.
+    assert without_bad_query_keys("https://www.kayak.com/flights/BER-PAR/{date}", KAYAK) == "https://www.kayak.com/flights/BER-PAR/{date}"
 
 
 def test_a_placeholder_named_after_a_task_value_is_dropped():

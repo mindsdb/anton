@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 from anton.core.browser.step_log import StepRecord, site_key, template_matches
 from anton.utils.datasources import redact_key_material
@@ -279,6 +279,25 @@ def _query_literal_ok(literal: str, values: Iterable[str]) -> bool:
         return False
     letters_ok = any(c.islower() for c in literal) or not any(c.isalpha() for c in literal)
     return letters_ok and not _has_task_value(literal, values)
+
+
+def without_bad_query_keys(template: str, site: str, values: Iterable[str] = ()) -> str:
+    """``template`` without the query keys whose literal value fails the
+    checks (an internal id, a year, a task value): the rest can still be a
+    shortcut. A bad path part is left for ``template_drop_reason``."""
+    values = _not_site_words(values, site)
+    try:
+        parts = urlsplit(template)
+    except ValueError:
+        return template
+    pieces = [piece for piece in parts.query.split("&") if piece]
+    kept = [
+        piece for piece in pieces
+        if all(_query_literal_ok(lit, values) for lit in _literals(unquote_plus(piece.partition("=")[2])))
+    ]
+    if len(kept) == len(pieces):
+        return template
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "&".join(kept), parts.fragment))
 
 
 def _literals(part: str) -> list[str]:
