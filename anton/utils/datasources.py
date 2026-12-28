@@ -821,6 +821,39 @@ def exact_secret_suffix_at_start(text: str) -> int:
     return longest
 
 
+# A shorter match is more likely ordinary text than part of a secret.
+_CUT_SECRET_MIN_LENGTH = 8
+
+
+def redact_cut_exact_secrets(text: str) -> str:
+    """Redact the parts of exact-match secrets that a cut left anywhere in `text`.
+
+    For text printed from slices of unscrubbed output, where a cut can fall on
+    any line. A part counts when it starts or completes a secret and whitespace
+    or the edge of the text is on the side of the cut. Call it on scrubbed text.
+    """
+    for form in _exact_secret_forms():
+        if len(form) > _CUT_SECRET_MIN_LENGTH:
+            text = _redact_secret_starts(text, form, "[REDACTED_TOKEN]")
+            text = _redact_secret_starts(text[::-1], form[::-1], "[REDACTED_TOKEN]"[::-1])[::-1]
+    return text
+
+
+def _redact_secret_starts(text: str, form: str, marker: str) -> str:
+    """Replace each start of `form` in `text` that whitespace or the end of `text` follows."""
+    anchor = form[:_CUT_SECRET_MIN_LENGTH]
+    start = text.find(anchor)
+    while start != -1:
+        end = start + len(os.path.commonprefix([form, text[start : start + len(form)]]))
+        if end == len(text) or text[end].isspace():
+            text = text[:start] + marker + text[end:]
+            end = start + len(marker)
+        else:
+            end = start + 1
+        start = text.find(anchor, end)
+    return text
+
+
 @functools.cache
 def _value_end_pattern(quote: str, depth: int) -> re.Pattern[str]:
     """Return the pattern for what ends a value opened by `quote` after `depth` backslashes.

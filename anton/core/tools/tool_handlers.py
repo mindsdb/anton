@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts import geography_pages
+from anton.core.artifacts.page_checker import PageChecker, PageCheckRequest, environment_checker, page_checker_of
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, preview_policy_of
 from anton.core.artifacts.store import normalize_artifact_name
 from anton.core.artifacts.staging import (
     artifact_staging_root_of,
@@ -332,12 +334,15 @@ _RENDER_CHECK_CELL_BUDGET_SECONDS = 45.0
 _RENDER_CHECK_MIN_SECONDS = 5.0
 
 
-# Said once per file when a check that would start a browser or LibreOffice
-# is skipped because agent code runs in a sandbox on this host.
-_SANDBOX_BROWSER_SKIP = (
-    "not checked in a browser: agent code runs in a sandbox on this deployment, "
-    "which starts no browser"
+# Said for a page on a deployment with no browser check at all (the cloud pod):
+# there an unchecked page is the norm, so the user hears nothing about it.
+_NO_PAGE_CHECK = (
+    "not checked in a browser: this deployment has no browser check, so that says nothing about the page. "
+    "Do not tell the user it is unverified or may not display correctly, and do not call it "
+    "browser-verified, tested or working"
 )
+# Said once per file when a LibreOffice check is skipped because agent code
+# runs in a sandbox on this host.
 _SANDBOX_OFFICE_SKIP = "LibreOffice check skipped: agent code runs in a sandbox on this deployment"
 # The cells that may repair one page in one turn: cells that change a page
 # whose last browser check this turn failed, however it came to fail. Past
@@ -623,6 +628,8 @@ def _check_pages(
     geography_requirements: dict[PageKey, GeographyRequirement] | None = None,
     held_back: frozenset[PageKey] = frozenset(),
     editor: bool = False,
+    hosts: tuple[str, ...] = DEFAULT_PREVIEW_POLICY.static.hosts,
+    page_checker: PageChecker | None = None,
 ) -> ArtifactLint:
     """Load the changed artifacts' pages in a browser.
 
@@ -696,9 +703,9 @@ def _check_pages(
     the agent must not edit again.
     """
     from anton.core.artifacts import render_check
-    from anton.core.artifacts.html_lint import discover_browser, lint_html
     from anton.core.artifacts.page_copies import page_order
 
+    page_checker = page_checker or environment_checker()
     held = [page for page in pages if page.edited and page.key(store) in held_back]
     held_lines = [f"{page.slug}/{page.path.name} — {_HELD_BACK}" for page in held]
     pages = [page for page in pages if page not in held]
@@ -786,7 +793,7 @@ def _check_pages(
         ]
         return held_lines + warnings + messages
 
-    if render_check.configured_url() is None:
+    if not page_checker.renders_preview:
         for page in to_check:
             label = f"{page.slug}/{page.path.name}"
             if page.key(store) in static_findings:
@@ -799,8 +806,8 @@ def _check_pages(
                 messages.append(f"{label} — {static_findings[page.key(store)]}")
                 messages.append(f"{label} — {_repairs_left_line(left, editor=editor)}")
                 continue
-            if cell_sandbox is not None:
-                messages.append(f"{label} — {_SANDBOX_BROWSER_SKIP}")
+            if not page_checker.exists(sandboxed=cell_sandbox is not None):
+                messages.append(f"{label} — {_NO_PAGE_CHECK}")
                 page_checks[page.key(store)] = "unverified"
                 continue
             if page.size > _ARTIFACT_LINT_SIZE_CEILING:
@@ -810,10 +817,10 @@ def _check_pages(
                 )
                 page_checks[page.key(store)] = "unverified"
                 continue
-            findings = lint_html(page.path, cell_sandbox=read_policy)
+            findings = page_checker.check(PageCheckRequest(path=page.path, read_policy=read_policy, hosts=hosts))
             if findings is None:
                 reason = (
-                    "no browser on this deployment" if discover_browser() is None
+                    "the configured browser was not found" if not page_checker.can_load(sandboxed=False)
                     else "the local browser check gave no answer"
                 )
                 messages.append(f"{label} — not checked in a browser: {reason}")
@@ -869,11 +876,11 @@ def _check_pages(
                 previous_html = None
             # Read in this process, so held to the session's read policy;
             # `cell_sandbox` alone switches the local browser.
-            outcome = render_check.check_file(
-                page.path, cell_sandbox=read_policy if read_policy is not None else cell_sandbox,
+            outcome = page_checker.check(PageCheckRequest(
+                path=page.path, read_policy=read_policy if read_policy is not None else cell_sandbox,
                 screenshot=screenshot and not shot_failed,
-                timeout=min(render_check.TIMEOUT_SECONDS, remaining), previous_html=previous_html,
-            )
+                timeout=min(render_check.TIMEOUT_SECONDS, remaining), previous_html=previous_html, hosts=hosts,
+            ))
         left = _repairs_left_after(page)
         removed = _removed_views(failed_views.get(key, ()), outcome)
         status: "RenderStatus" = "failed" if removed or key in static_findings else outcome.status
@@ -987,6 +994,8 @@ def lint_changed_artifact_files(
     geography_requirements: dict[PageKey, GeographyRequirement] | None = None,
     held_back: frozenset[PageKey] = frozenset(),
     editor: bool = False,
+    hosts: tuple[str, ...] = DEFAULT_PREVIEW_POLICY.static.hosts,
+    page_checker: PageChecker | None = None,
 ) -> ArtifactLint:
     """Run the format-appropriate checker on artifact folders this cell
     changed (any content file written, replaced, added or removed since
@@ -1044,7 +1053,7 @@ def lint_changed_artifact_files(
         findings_listed_earlier=findings_listed_earlier,
         failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
         geography_request=geography_request, geography_requirements=geography_requirements, held_back=held_back,
-        editor=editor,
+        editor=editor, hosts=hosts, page_checker=page_checker,
     )
     return replace(checked, messages=messages + checked.messages)
 
@@ -1184,15 +1193,20 @@ def record_render_screenshots_refused(session: "ChatSession") -> None:
     session._builder_screenshots_refused = {*getattr(session, "_builder_screenshots_refused", ()), builder}
 
 
-def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[str]:
+def page_check_lines(
+    store, *, checks: "dict[PageKey, RenderStatus]", sandboxed: bool, page_checker: PageChecker | None = None
+) -> list[str]:
     """One line for each artifact with a page that did not pass its last
     browser check, naming the artifact, for the end of the agent's final
-    message. A failed page wins over an unverified one."""
+    message. A failed page wins over an unverified one. An unverified page
+    gets no line where the deployment has no browser check at all;
+    `sandboxed` says whether agent code runs under a cell sandbox here."""
     by_slug: "dict[str, RenderStatus]" = {}
     for key, status in checks.items():
         by_slug[key.slug] = _worse(by_slug.get(key.slug), status)
     from anton.core.artifacts.live_app_slots import live_apps_enabled
 
+    page_checker = page_checker or environment_checker()
     live_apps = live_apps_enabled()
     lines: list[str] = []
     for slug, status in by_slug.items():
@@ -1205,7 +1219,7 @@ def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[st
             lines.append(f"“{name}” was not checked in a browser: it is a live app, so open it at its address to check it.")
         elif status == "failed":
             lines.append(f"“{name}” failed the browser check, so it may not display correctly in the preview.")
-        else:
+        elif page_checker.exists(sandboxed=sandboxed):
             lines.append(f"“{name}” was not verified in a browser, so it may not display correctly in the preview.")
     return lines
 
@@ -1247,7 +1261,8 @@ async def capture_turn_pages(session: "ChatSession", store) -> None:
         return
     try:
         await asyncio.to_thread(
-            turn_pages.capture, store, cell_sandbox=read_policy_of(getattr(session, "_scratchpads", None))
+            turn_pages.capture, store, cell_sandbox=read_policy_of(getattr(session, "_scratchpads", None)),
+            page_checker=page_checker_of(session),
         )
     except Exception:
         _log.warning("keeping the turn's copies of the artifacts' pages failed", exc_info=True)
@@ -1332,7 +1347,8 @@ async def _check_cell_artifacts(
             failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
             geography_request=getattr(session, "_artifact_geography_request", ""),
             geography_requirements=geography_pages.requirements_of(session), held_back=held_back,
-            editor=editor_offered(session),
+            editor=editor_offered(session), hosts=preview_policy_of(session).static.hosts,
+            page_checker=page_checker_of(session),
         )
     except Exception:
         # Best-effort: a lint crash must never fail the cell's own result.
@@ -1538,7 +1554,9 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             f"Write output files under: {folder}"
             + (f" (primary: {artifact.primary})" if artifact.primary else "")
             + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}: "
-               "follow `recall_skill(\"inline-pages\")` and `recall_skill(\"build-html-dashboard\")`."
+               "follow "
+               + ("`recall_skill(\"inline-pages\")` and " if _inline_pages_skill(session) else "")
+               + "`recall_skill(\"build-html-dashboard\")`."
                if artifact.display else "")
         ),
         resource_id=artifact.slug,
@@ -1553,6 +1571,13 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             "display": artifact.display,
         },
     ).to_outcome()
+
+
+def _inline_pages_skill(session: "ChatSession") -> bool:
+    from anton.core.llm.prompt_builder import INLINE_PAGES_SKILL
+
+    available = getattr(session, "_skill_available", None)
+    return available(INLINE_PAGES_SKILL) if callable(available) else True
 
 
 def _artifact_display(
@@ -1825,6 +1850,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         ds_env=ds_env,
         health_path=health_path,
         health_timeout=health_timeout,
+        preferred_port=artifact.port,
     )
     # The launcher rolls back on failure (kills the process, never tracks it),
     # so a string result means nothing committed.
@@ -2056,13 +2082,14 @@ def _rolls_back(result) -> bool:
     as it was when the run started: a failure (str) or a budget stop, not a
     built page (`generated`), a page left for the agent to repair
     (`BrowserCheckFailed`) or an outcome that wrote nothing (`cancelled`,
-    `needs_confirmation`)."""
+    `needs_confirmation`, `question_unanswered`)."""
     from anton.core.tools.generate_artifact.state import BrowserCheckFailed
 
     if isinstance(result, BrowserCheckFailed):
         return False
     if isinstance(result, dict):
-        return result.get("status", "generated") not in ("generated", "cancelled", "needs_confirmation")
+        return result.get("status", "generated") not in (
+            "generated", "cancelled", "needs_confirmation", "question_unanswered")
     return True
 
 
@@ -2197,7 +2224,7 @@ _PUBLISHED_APP_REPORTING = (
 # browser or not.
 _GENERATED_REPORTING = _URL_REPORTING + (
     "`checks_skipped` lists verifier checks that "
-    "could not run (for example, no headless browser to load the page) "
+    "could not run (for example, a check that ran out of time) "
     "and `warnings` what the verifier flagged without failing the step: "
     "when either is non-empty, tell the user in one sentence what was "
     "not checked or flagged — never present a skipped check as passed."
@@ -2238,6 +2265,17 @@ _STATUS_INSTRUCTIONS = {
         "correctly. "
         + _GENERATED_REPORTING
     ),
+    # `generated` unverified on a deployment with no browser check at all.
+    "generated_unchecked": (
+        "The files listed passed the pipeline's static checks. This deployment "
+        "has no browser check, so no browser loaded the page, and that says "
+        "nothing about the page. Do not tell the user the page is unverified or "
+        "may not display correctly, and never say it works, was tested or "
+        "renders correctly. Reading the files again cannot show how they render, "
+        "so do not open them looking for problems; report the result to the "
+        "user and otherwise act only on problems the user actually reports. "
+        + _GENERATED_REPORTING
+    ),
     # `generated` for a live app: it opens only at its own address, so no
     # browser checked it and the preview never shows it.
     "generated_live_app": (
@@ -2260,6 +2298,12 @@ _STATUS_INSTRUCTIONS = {
     "cancelled": (
         "The user declined the brief. Do NOT write prd.md yourself and do "
         "NOT build the artifact by hand — report back to the user."
+    ),
+    "question_unanswered": (
+        "The user has not answered the page builder's question, so nothing was "
+        "built. Once they answer, call this tool again with this `slug` and the "
+        "SAME `user_request` and `user_language`, and their answer in "
+        "`agent_understanding`."
     ),
     "needs_confirmation": (
         "A brief was drafted but the user could not be asked to confirm it, "
@@ -2344,7 +2388,7 @@ def _published_apps_variant(text: str) -> str:
 
 _STATUS_INSTRUCTIONS_PUBLISHED_APPS = {
     key: _published_apps_variant(_STATUS_INSTRUCTIONS[key])
-    for key in ("generated", "generated_unverified")
+    for key in ("generated", "generated_unverified", "generated_unchecked")
 }
 
 
@@ -2500,6 +2544,13 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
             )
             return
 
+    from anton.core.artifacts.styles.catalog import requested_style
+
+    catalog_style, style_error = requested_style(tc_input)
+    if style_error:
+        yield style_error
+        return
+
     folder = store.folder_for(slug)
     from anton.core.llm.client import model_route
     from anton.core.tools.generate_artifact import generate
@@ -2608,6 +2659,7 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
                     progress=queue,
                     attachments=attachments,
                     style_reference=style_ref,
+                    catalog_style=catalog_style,
                     previous_page=previous_page,
                     page_lock=page_lock,
                     abandoned=abandoned,
@@ -2684,6 +2736,7 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
         for name in _REPLACED_BUILD_FIELDS:
             result.pop(name, None)
 
+    unanswered_question = result.pop("unanswered_question", "")
     status = result.get("status", "generated")
     # `cancelled` is the one outcome that wrote nothing at all: the user
     # declined the brief before phase C, so there is no prd.md and no
@@ -2703,7 +2756,19 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
         screenshot = None
     instruction_key = status
     if status == "generated" and not result.get("verified_in_browser"):
-        instruction_key = "generated_live_app" if result.get("live_app") else "generated_unverified"
+        page_checker = page_checker_of(session)
+        sandboxed = cell_sandbox_of(getattr(session, "_scratchpads", None)) is not None
+        if result.get("live_app"):
+            instruction_key = "generated_live_app"
+        elif page_checker.exists(sandboxed=sandboxed):
+            instruction_key = "generated_unverified"
+        else:
+            instruction_key = "generated_unchecked"
+            # The generator's browser-skip line, bare or prefixed: relayed, it is the warning this case drops.
+            no_browser = page_checker.skip_reason(sandboxed=sandboxed)
+            result["checks_skipped"] = [
+                line for line in result.get("checks_skipped") or [] if not line.endswith(no_browser)
+            ]
     from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
 
     # Only a full-stack app waits for its publish; an html-app's preview shows the file on disk.
@@ -2773,8 +2838,12 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     # retry), which the legacy classifier counted as an error and fed into the
     # per-tool error streak.
     ok, reason = _not_launched_verdict(result) if status == "not_launched" else (True, "")
+    # The user is away: the turn ends here, or the agent could call again at
+    # once, and that repeat call counts as the user's agreement.
+    if unanswered_question:
+        reason = QUESTION_TIMED_OUT
     if screenshot is None:
-        yield ToolOutcome(content=text, ok=ok, reason=reason)
+        yield ToolOutcome(content=text, ok=ok, reason=reason, question=unanswered_question)
         return
     from anton.core.artifacts import render_check
 
@@ -3589,6 +3658,7 @@ _IMAGE_FAILURE_REASONS = {
     "model_not_found": "image_unavailable",
     "model_restricted": "image_unavailable",
     "zdr_restricted": "image_unavailable",
+    "workspace_read_only": "image_unavailable",
     "model_access_denied": "image_unavailable",
     "model_disabled": "image_unavailable",
     "wallet_empty": "image_unavailable",
@@ -4624,22 +4694,22 @@ _ASK_USER_UNANSWERED = {
     ),
 }
 
-# The `ToolOutcome.reason` of a question that timed out, and of one the user
-# skipped. The text above only asks the model to stop, so
-# `ChatSession._stream_and_handle_tools` stops the turn itself on either: no
-# later call in the turn runs, and the turn ends on `unanswered_question_line`.
+# The `ToolOutcome.reason` of a question that timed out (from `ask_user` or
+# `generate_artifact`), and of an `ask_user` one the user skipped. The text
+# above only asks the model to stop, so `ChatSession._stream_and_handle_tools`
+# stops the turn itself on either: no later call in the turn runs, and the turn
+# ends on `unanswered_question_line`.
 QUESTION_TIMED_OUT = "question_timed_out"
 QUESTION_SKIPPED = "question_skipped"
 UNANSWERED_QUESTION_REASONS = frozenset({QUESTION_TIMED_OUT, QUESTION_SKIPPED})
 _UNANSWERED_QUESTION_REASON = {"timeout": QUESTION_TIMED_OUT, "cancelled": QUESTION_SKIPPED}
 
 
-def unanswered_question_line(tc_input: dict, reason: str) -> str:
-    """The line a turn ends on when its `ask_user` question went unanswered.
+def unanswered_question_line(question: str, reason: str) -> str:
+    """The line a turn ends on when *question* went unanswered.
 
     anton writes it, not the model, so it names the open question every time.
     """
-    question = (tc_input.get("question") or "").strip()
     if reason == QUESTION_SKIPPED:
         return (
             f'You skipped my question: "{question}", so I\'ve stopped here without '
@@ -4712,6 +4782,7 @@ async def handle_ask_user(session: "ChatSession", tc_input: dict) -> str | ToolO
             content=_status(answer.status, _ASK_USER_UNANSWERED[answer.status]),
             ok=True,
             reason=_UNANSWERED_QUESTION_REASON[answer.status],
+            question=request.prompt,
         )
 
     if answer.status == "answered":

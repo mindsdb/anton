@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from anton.core.artifacts import ArtifactStore
+from anton.core.artifacts import report_tools as rt
 from anton.core.artifacts.refresh_data import refresh_data
 from anton.core.memory import skills
 from anton.core.tools.generate_artifact import observed_data
@@ -105,3 +106,70 @@ def test_a_field_only_some_old_rows_carry_stays_optional(tmp_path):
     refresh_data(folder, {"rows": [{"count": 3}]})
     with pytest.raises(ValueError, match="count is missing"):
         refresh_data(folder, {"rows": [{"note": "x"}]})
+
+
+async def test_a_report_with_its_figures_as_text_is_refreshed_in_place(make_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(skills, "_BUILTIN_SKILLS_ROOT", Path(skills.__file__).parent / "builtin_skills")
+    monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    workspace = Workspace(tmp_path)
+    workspace.initialize()
+    store = ArtifactStore(workspace.artifacts_dir)
+    artifact = store.create(name="Weekly", description="Totals", type="html-app", primary="weekly.html")
+    folder = store.folder_for(artifact.slug)
+    page = folder / "weekly.html"
+    rt.save(page, rt.page("Weekly", rt.section("Total", rt.para("The total is 12.")),
+                          rt.section("Days", rt.table(["Day", "Count"], [["Monday", 12]], id="days")),
+                          rt.section("Method", rt.para("Counted by hand."))))
+    original = page.read_text()
+    with pytest.raises(ValueError, match="exactly one"):
+        refresh_data(folder, {"total": 24})
+
+    session = make_session(workspace=workspace)
+    session._skill_store = skills.SkillStore(root=tmp_path / "skills")
+    try:
+        recalled = await handle_recall_skill(session, {"label": "refresh-artifact-data"})
+        assert recalled.ok and "from anton.core.artifacts import report_tools as rt" in recalled.content
+        result = await handle_scratchpad(session, {
+            "action": "exec", "name": "report",
+            "code": "from pathlib import Path\nfrom anton.core.artifacts import report_tools as rt\n"
+                    f"page = Path({str(page)!r})\noriginal = page.read_bytes()\n"
+                    "rt.update(page, {'total-section': rt.para('The total is 24.'), "
+                    "'days': rt.table(['Day', 'Count'], [['Monday', 24]], id='days')})",
+        })
+        assert result.ok, result.content
+        assert page.read_text() == original.replace("is 12.", "is 24.").replace(">12<", ">24<")
+        assert folder.name in session._artifacts_touched
+        undone = await handle_scratchpad(session, {
+            "action": "exec", "name": "report", "code": "page.write_bytes(original)"})
+        assert undone.ok and page.read_text() == original
+    finally:
+        await session.close()
+
+
+async def test_a_page_with_a_dataset_and_figures_as_text_is_refreshed_and_undone_whole(make_session, tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    workspace = Workspace(tmp_path)
+    workspace.initialize()
+    folder, key, _ = dashboard(workspace.artifacts_dir)
+    page, data = folder / "counts.html", folder / "observed-data.json"
+    page.write_text(page.read_text().replace("<body>", "<body><p id=\"note\">Monday had 12.</p>"))
+    before = [page.read_bytes(), data.read_bytes()]
+    fresh = {"rows": [{"count": 24, "label": "Monday"}]}
+    session = make_session(workspace=workspace)
+    try:
+        for code in (
+            f"from anton.core.artifacts.refresh_data import refresh_data\nundo_refresh = refresh_data({str(folder)!r}, {fresh!r})",
+            "from pathlib import Path\nfrom anton.core.artifacts import report_tools as rt\n"
+            f"page = Path({str(page)!r})\noriginal = page.read_bytes()",
+            "rt.update(page, {'note': 'Monday had 24.'})",
+        ):
+            result = await handle_scratchpad(session, {"action": "exec", "name": "mixed", "code": code})
+            assert result.ok, result.content
+        html = page.read_text()
+        assert "Monday had 24." in html and observed_data.previous_data(html, fresh) == {key: fresh}
+        undone = await handle_scratchpad(session, {
+            "action": "exec", "name": "mixed", "code": "page.write_bytes(original)\nundo_refresh()"})
+        assert undone.ok, undone.content
+        assert [page.read_bytes(), data.read_bytes()] == before
+    finally:
+        await session.close()

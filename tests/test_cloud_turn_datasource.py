@@ -537,3 +537,62 @@ print("ok")
         [{"connection_id": 7, "credential_version": 3}, {"connection_id": 1, "credential_version": 1}]
     )
     _assert_cell_printed_ok(_run_cell(cell, tmp_path, env))
+
+
+@pytest.mark.parametrize("helper", ['query_minds_data(7, "SELECT 1")', "list_minds_schema(7)"], ids=["read", "list"])
+def test_each_helper_hands_a_busy_or_unshared_connection_to_the_agent(tmp_path, helper):
+    """A busy connection reaches the agent as connection_busy, with retry_after
+    only when the body gives a whole number of seconds from 1 to 60; a removed
+    share reaches it as access_removed. A code that is not a string is an outage."""
+    cell = f"""
+import http.client
+import json
+
+BODIES = [
+    {{"code": "connection_busy", "detail": "fixed", "request_id": "r-1", "retry_after": 15}},
+    {{"code": "connection_busy", "detail": "fixed", "request_id": "r-1"}},
+    {{"code": "connection_busy", "detail": "fixed", "request_id": "r-1", "retry_after": 0}},
+    {{"code": "connection_busy", "detail": "fixed", "request_id": "r-1", "retry_after": 61}},
+    {{"code": "connection_busy", "detail": "fixed", "request_id": "r-1", "retry_after": True}},
+    {{"code": "connection_busy", "detail": "fixed", "request_id": "r-1", "retry_after": 15.0}},
+    {{"code": "connection_busy", "detail": "fixed", "request_id": "r-1", "retry_after": "15"}},
+    {{"code": "access_removed", "detail": "fixed", "request_id": "r-1", "retry_after": 15}},
+    {{"code": ["connection_busy"], "detail": "fixed", "request_id": "r-1"}},
+]
+STATUSES = [429, 429, 429, 429, 429, 429, 429, 404, 429]
+SEEN = []
+
+class Connection:
+    def __init__(self, *args, **kwargs):
+        pass
+    def request(self, method, url, body=None, headers=None):
+        index = len(SEEN)
+        SEEN.append(index)
+        payload = json.dumps(BODIES[index]).encode()
+        self.response = type("Response", (), {{"status": STATUSES[index]}})()
+        self.response.read = lambda size=-1: payload
+    def getresponse(self):
+        return self.response
+    def close(self):
+        pass
+
+http.client.HTTPSConnection = Connection
+
+def busy(**extra):
+    return {{"type": "error", "error_code": "connection_busy", **extra}}
+
+results = [{helper} for _ in BODIES]
+assert results == [
+    busy(retry_after=15),
+    busy(),
+    busy(),
+    busy(),
+    busy(),
+    busy(),
+    busy(),
+    {{"type": "error", "error_code": "access_removed"}},
+    {{"type": "error", "error_code": "datasource_unavailable"}},
+], results
+print("ok")
+"""
+    _assert_cell_printed_ok(_run_cell(cell, tmp_path))

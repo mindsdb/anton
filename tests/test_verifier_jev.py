@@ -60,12 +60,12 @@ async def _classify(handler, timeout_s=2.0):
 
 def test_questions_carry_the_production_rubric():
     q = _jev_questions()
-    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "INCOMPLETE", "STUCK"]
+    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK"]
     # The criteria are the verifier's own bullets, not a second copy.
     assert q["status"]["criteria"]["STUCK"] in _VerifierVerdict.model_fields["status"].description
 
 
-def test_questions_refuse_a_rubric_without_all_four_bullets():
+def test_questions_refuse_a_rubric_without_all_bullets():
     with pytest.raises(ValueError):
         jev.build_questions("Classify:\n- COMPLETE: done\n- WAITING: asks\n", "rubric", "small")
 
@@ -81,6 +81,13 @@ async def test_classify_reads_the_verdict_and_sends_the_request():
     result = await _classify(handler)
     assert (result.status, result.p_status, result.p_complete, result.error) == ("INCOMPLETE", 0.01, 0.12, "")
     assert seen == {"url": "https://api.example/v1/decisions", "auth": "Bearer k"}
+
+
+async def test_classify_accepts_a_refusal():
+    result = await _classify(lambda _: _answer(body={"answers": {"status": {
+        "choice": "FULL_REFUSAL", "probabilities": {"FULL_REFUSAL": 0.99, "COMPLETE": 0.01},
+    }}}))
+    assert (result.status, result.p_status, result.error) == ("FULL_REFUSAL", 0.99, "")
 
 
 @pytest.mark.parametrize(
@@ -180,12 +187,12 @@ class _Stream:
         return self._items.pop(0)
 
 
-def _one_turn():
+def _one_turn(reply="Done: 1."):
     """A turn's model calls: one tool call, then the answer."""
     calls = iter([
         LLMResponse(content="Running.", tool_calls=[ToolCall(id="t1", name="scratchpad", input={"action": "exec", "name": "m", "code": "print(1)"})],
                     usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
-        LLMResponse(content="Done: 1.", tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+        LLMResponse(content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
     ])
     return lambda **kwargs: _Stream([StreamComplete(response=next(calls))])
 
@@ -268,6 +275,41 @@ async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, 
         await session.close()
 
 
+@pytest.mark.parametrize("backend", ["jev", "llm"])
+@pytest.mark.parametrize("with_tools", [True, False])
+@pytest.mark.parametrize("status, expected", [
+    ("FULL_REFUSAL", "task_refused"),
+    ("PARTIAL_REFUSAL", "partial_refusal"),
+    ("WAITING", "question_unanswered"),
+])
+async def test_scheduled_terminal_verdict(workspace, backend, with_tools, status, expected):
+    from anton.core.llm.provider import StreamTurnEnded
+
+    session, llm = _session(workspace, scheduled_run=True, llm_status=status)
+    reply = {
+        "FULL_REFUSAL": "I cannot post as someone else.",
+        "PARTIAL_REFUSAL": "I saved the draft, but I cannot post as someone else.",
+        "WAITING": "Please confirm before I post.",
+    }[status]
+    if with_tools:
+        session._verify_min_tool_rounds = 1
+        llm.plan_stream = _one_turn(reply)
+    else:
+        session._verify_min_tool_rounds = 2
+        llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=LLMResponse(
+            content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn",
+        ))])
+    decision = _jev(status, 0.97) if backend == "jev" else jev.JevVerdict(error="timeout")
+    try:
+        with patch("anton.core.llm.jev.classify", new=AsyncMock(return_value=decision)):
+            endings = [event.ended_by async for event in session.turn_stream("Post the update")
+                       if isinstance(event, StreamTurnEnded)]
+        assert endings == [expected]
+        assert llm.generate_object_code.call_count == int(backend == "llm" or status != "WAITING")
+    finally:
+        await session.close()
+
+
 @pytest.mark.parametrize("status", ["COMPLETE", "WAITING"])
 async def test_a_confident_jev_verdict_skips_the_llm(workspace, status):
     session, llm = _session(workspace)
@@ -280,6 +322,8 @@ async def test_a_confident_jev_verdict_skips_the_llm(workspace, status):
 @pytest.mark.parametrize(
     "result",
     [
+        _jev("FULL_REFUSAL", 0.99),
+        _jev("PARTIAL_REFUSAL", 0.99),
         _jev("COMPLETE", 0.6),  # below the threshold
         _jev("INCOMPLETE", 0.95, p_complete=0.02),  # needs the LLM's reason
         _jev("STUCK", 0.95, p_complete=0.01),

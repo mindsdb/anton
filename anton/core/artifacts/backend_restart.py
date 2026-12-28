@@ -36,7 +36,8 @@ class AppBackend:
         self._code_before = backend_record.code_digest(folder, self._seen.script) if self._seen else ""
         # The code that did not start, and why.
         self._failed: tuple[str, str] | None = None
-        self.restarted = False
+        # Where the app answers since its last restart here; None while there was none.
+        self.restarted_at: str | None = None
 
     def running(self) -> bool:
         return backend_record.find_recorded_process(self._folder) is not None
@@ -66,21 +67,18 @@ class AppBackend:
             return self._failed[1]
         error = await self._start()
         self._failed = None if error is None else (code, error)
-        self.restarted = error is None
         return error
 
     async def _start(self) -> str | None:
         from anton.core.tools.tool_handlers import handle_launch_backend
 
+        self.restarted_at = None  # also when the launch raises
         outcome = await handle_launch_backend(self._session, {
             "slug": self._slug,
             "path": self._seen.script,
             "extra_args": list(self._seen.extra_args),
             "health_timeout": max(_MIN_START_TIMEOUT_S, self._seen.health_timeout),
         })
-        if outcome.ok:
-            return None
-        try:
-            return str(json.loads(outcome.content)["message"])
-        except (ValueError, TypeError, KeyError):
-            return str(outcome.content)
+        result = json.loads(outcome.content)
+        self.restarted_at = result["external_url"] if outcome.ok else None
+        return None if outcome.ok else str(result["message"])

@@ -28,6 +28,7 @@ import pytest
 
 import anton.core.llm.client as llm_client_mod
 import anton.core.session as session_mod
+from anton.core.llm.identity import MISSING_DATASOURCE_RULE
 from anton.cloud_turn.contract import TurnRequestV1
 from anton.config.settings import AntonSettings
 from anton.cloud_turn.session import (
@@ -394,6 +395,14 @@ def test_web_search_sets_the_scratchpad_web_search(tmp_path, monkeypatch, web_se
     assert cfg.web_search_enabled is False
 
 
+def test_the_requests_preview_policy_reaches_the_session(tmp_path, monkeypatch):
+    from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy
+
+    policy = PreviewPolicy(static=PagePolicy(script_hosts=("cdn.example.test",)), live_app=DEFAULT.live_app)
+    _, cfg = _build(tmp_path, monkeypatch, preview_policy=policy)
+    assert cfg.preview_policy is policy
+
+
 @pytest.mark.parametrize("ui_locale", ["es", None])
 def test_ui_locale_reaches_the_session(tmp_path, monkeypatch, ui_locale):
     """ENG-4149: the request's UI language is the session's."""
@@ -637,8 +646,9 @@ _DAY_TWO = _stdlib_datetime(2030, 1, 2, 0, 5)
 
 
 # Withheld by a pod turn that reports no surface: `generate_image` with no images
-# API (ENG-4024), `inspect_artifact` outside a Cowork surface (ENG-4684).
-_WITHHELD_WITHOUT_SURFACE = {"generate_image", "inspect_artifact"}
+# API (ENG-4024), `inspect_artifact` and the style cards outside a Cowork
+# surface (ENG-4684, ENG-5738).
+_WITHHELD_WITHOUT_SURFACE = {"generate_image", "inspect_artifact", "show_style_options"}
 
 
 def _real_cloud_session(tmp_path, monkeypatch, **req_overrides):
@@ -818,7 +828,8 @@ def test_the_tool_list_without_extra_tools_has_one_order_and_the_same_bytes_each
 
     assert first == second
     assert [tool["name"] for tool in json.loads(first)] == [
-        "scratchpad", "read_image", "read_text_file", "memorize", "recall_skill", "create_skill_draft",
+        "scratchpad", "read_image", "read_text_file", "run_command", "memorize", "recall_skill",
+        "create_skill_draft",
         "create_artifact", "list_artifacts", "update_artifact", "edit_artifact", "generate_artifact",
         "capture_site_style",
     ]
@@ -1383,7 +1394,7 @@ def test_surrogate_text_does_not_fail_the_turn(tmp_path, monkeypatch, skills_tmp
     assert not (root / "ok-skill" / "bad.md").exists()
 
 
-def test_wire_skill_shadowing_a_builtin_warns(tmp_path, monkeypatch, skills_tmp, caplog):
+def test_wire_skill_shadowing_a_builtin_is_logged_without_a_warning(tmp_path, monkeypatch, skills_tmp, caplog):
     import logging
 
     import anton.core.memory.skills as skills_mod
@@ -1395,9 +1406,10 @@ def test_wire_skill_shadowing_a_builtin_warns(tmp_path, monkeypatch, skills_tmp,
     skills = {"build-html-dashboard": {"files": {
         "SKILL.md": "---\nname: build-html-dashboard\ndescription: d\n---\nmine",
     }}}
-    with caplog.at_level(logging.WARNING, logger="anton.cloud_turn.session"):
+    with caplog.at_level(logging.INFO, logger="anton.cloud_turn.session"):
         _build(tmp_path, monkeypatch, skills=skills)
-    assert any("overrides the packaged builtin" in r.message for r in caplog.records)
+    [record] = [r for r in caplog.records if "overrides the packaged builtin" in r.message]
+    assert record.levelno == logging.INFO
 
 
 def test_empty_skills_still_resolve_builtins(tmp_path, monkeypatch, skills_tmp):
@@ -1701,18 +1713,39 @@ def test_pod_injects_a_configured_llm_block_for_the_runtime_identity(tmp_path, m
     assert str(tmp_path) not in ctx  # the workspace path never rides along (security note)
 
 
-def test_the_pod_suffix_is_exactly_the_two_deployment_blocks(tmp_path, monkeypatch):
-    """The suffix is those two blocks and nothing else, so a third has to be
-    added deliberately rather than riding in unnoticed."""
+def test_the_pod_suffix_is_exactly_the_two_deployment_blocks_and_the_missing_connection_rule(
+    tmp_path, monkeypatch
+):
+    """The suffix of a turn with no database connection is those blocks and
+    nothing else, so another has to be added deliberately rather than riding
+    in unnoticed."""
     from anton.cloud_turn.session import (
         _CREDENTIAL_CONTEXT,
+        _NO_DATASOURCE_HEADER,
         CLOUD_ARTIFACT_DELIVERY_GUIDANCE,
     )
 
     _, cfg = _build(tmp_path, monkeypatch)
     assert cfg.system_prompt_context.suffix == "\n\n".join(
-        (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT)
+        (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT, f"{_NO_DATASOURCE_HEADER} {MISSING_DATASOURCE_RULE}")
     )
+
+
+def test_a_turn_with_connections_keeps_the_rule_out_of_its_suffix(tmp_path, monkeypatch):
+    """Its datasource block states the rule, so the suffix does not repeat it."""
+    from anton.cloud_turn.contract import DatasourceBlockV1, DatasourceConnectionRefV1
+    from anton.cloud_turn.session import _POD_PROMPT_SUFFIX
+
+    block = DatasourceBlockV1(1, (DatasourceConnectionRefV1(connection_id=69, credential_version=1, label="qadb"),))
+    # A datasource turn runs only on its own minds-cloud inference connection.
+    for name in ("ANTON_OPENAI_API_KEY", "ANTON_OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    llm = {"provider": "minds-cloud", "api_key": "mdb_turnkey.secret", "base_url": "https://minds.internal/v1"}
+    _, cfg = _build(
+        tmp_path, monkeypatch, datasource=block, llm=llm, correlation_id="3f1c9a2e-8b7d-4e6f-a5c4-2d1b0e9f8a7c"
+    )
+    assert cfg.system_prompt_context.suffix == _POD_PROMPT_SUFFIX
+    assert MISSING_DATASOURCE_RULE in cfg.system_prompt_context.runtime_context
 
 
 def test_the_credential_context_reaches_the_built_prompt(tmp_path, monkeypatch):
@@ -1793,11 +1826,15 @@ _POD_SUFFIX_SHA256 = "c5cce3dfec00358a98374853dbf2c84fb78ffeb37df2121ed023ec2ff8
 
 
 def test_without_connector_drafts_the_credential_text_is_unchanged(tmp_path, monkeypatch):
-    from anton.cloud_turn.session import _CREDENTIAL_CONTEXT
+    from anton.cloud_turn.session import _CREDENTIAL_CONTEXT, _NO_DATASOURCE_HEADER
 
     _, cfg = _build(tmp_path, monkeypatch)
+    rule = f"\n\n{_NO_DATASOURCE_HEADER} {MISSING_DATASOURCE_RULE}"
+    suffix = cfg.system_prompt_context.suffix
     assert hashlib.sha256(_CREDENTIAL_CONTEXT.encode()).hexdigest() == _CREDENTIAL_CONTEXT_SHA256
-    assert hashlib.sha256(cfg.system_prompt_context.suffix.encode()).hexdigest() == _POD_SUFFIX_SHA256
+    # The turn has no database connection, so the missing-connection rule follows the pinned text.
+    assert suffix.endswith(rule)
+    assert hashlib.sha256(suffix.removesuffix(rule).encode()).hexdigest() == _POD_SUFFIX_SHA256
     assert "create_connector_draft" not in cfg.system_prompt_context.suffix
 
 
@@ -1869,6 +1906,11 @@ def test_no_pod_tool_can_capture_a_credential(tmp_path, monkeypatch):
         # goes to that site only, and nothing keeps its query or credentials
         # (`style_reference.display_url`); no field asks for a credential.
         "capture_site_style",
+        # Takes the request's words, a page kind and a title: no credential field.
+        "show_style_options",
+        # Takes a command line, a folder and a timeout, and runs it as a
+        # scratchpad cell: no field asks for a credential.
+        "run_command",
     }
 
 
@@ -1988,6 +2030,17 @@ def test_a_minds_cloud_turn_does_not_import_the_anthropic_sdk(tmp_path):
         capture_output=True, text=True, env=env, cwd=str(_REPO_ROOT),
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_the_session_reads_the_brand_and_drops_its_bad_keys(tmp_path, monkeypatch):
+    """ENG-5738: parsed once, in the session; a bad key never fails the turn."""
+    session = _real_cloud_session(tmp_path, monkeypatch, brand={
+        "name": "Acme", "accent": "#00AA77", "background_light": "white", "font": "mono", "radius": 8,
+        "house_style": "swiss", "allowed_styles": ["swiss", "nope"], "logo_data_uri": "https://x/logo.png",
+    })
+    assert session._brand == {"name": "Acme", "accent": "#00aa77", "font": "mono", "radius": 8,
+                              "house_style": "swiss", "allowed_styles": ["swiss"]}
+    assert _real_cloud_session(tmp_path, monkeypatch, brand={"accent": 3})._brand is None
 
 
 # ── ENG-4684: inspect_artifact only where the request sets inline_visuals ─────

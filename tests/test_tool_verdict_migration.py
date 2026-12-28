@@ -500,8 +500,10 @@ _ALL_HANDLERS = frozenset({
     "handle_read_text_file",
     "handle_recall",
     "handle_recall_skill",
+    "handle_run_command",
     "handle_scratchpad",
     "handle_select_path",
+    "handle_show_style_options",
     "handle_update_artifact_metadata",
     "handle_web_fetch_fallback",
     "handle_web_search_fallback",
@@ -538,6 +540,12 @@ _VERDICT_DECLARING_HANDLERS = frozenset({
     "handle_read_image",
     "handle_read_text_file",
     "handle_recall_skill",
+    # ENG-5738: tier 1 when the cards are shown or need not be (the user
+    # turned them off, the org has a house style); tier 2 with no store.
+    "handle_show_style_options",
+    # Tier 2 on bad arguments; a command that runs returns the scratchpad
+    # exec's own verdict, and a non-zero exit code is not a tool failure.
+    "handle_run_command",
     "handle_scratchpad",          # partially migrated before this ticket
     "handle_web_fetch_fallback",  # ENG-2677: 2xx only; non-2xx stays tier 3
     "handle_web_search_fallback", # ENG-2677: hits only; no-results stays tier 3

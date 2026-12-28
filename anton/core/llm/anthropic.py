@@ -7,6 +7,7 @@ from typing import NoReturn
 import anthropic
 
 from .effort import LONGEST_SILENCE_S
+from .transport import model_http_client
 from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
 from .provider import register_provider, safe_parse_tool_input, unregister_provider
 from .provider import (
@@ -92,7 +93,8 @@ def _raise_for_status_error(
       402s stay generic.
     - 403 with the gateway's ``model_restricted`` deny detail
       (``X-MindsHub-Deny-Detail`` header or ``error.deny_detail``)
-      → ModelRestrictedError from ``mindshub_model_restriction``. A 403
+      → ModelRestrictedError from ``mindshub_model_restriction`` (``zdr_restricted`` and
+      ``workspace_read_only`` get their own types there). A 403
       ``permission_denied`` without the detail stays generic.
     - 404 → ModelUnavailableError or EndpointConfigurationError via the
       shared ``classify_404`` (ENG-1139) — permanent, non-duplicated copy
@@ -347,7 +349,11 @@ class AnthropicProvider(LLMProvider):
         kwargs = {}
         if api_key:
             kwargs["api_key"] = api_key
-        self._client = anthropic.AsyncAnthropic(**kwargs, timeout=_SDK_TIMEOUT)
+        self._client = anthropic.AsyncAnthropic(
+            **kwargs,
+            timeout=_SDK_TIMEOUT,
+            http_client=model_http_client(anthropic.DefaultAsyncHttpxClient),
+        )
         register_provider(self)
 
     def export_connection_info(self) -> ProviderConnectionInfo:

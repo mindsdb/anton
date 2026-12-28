@@ -38,9 +38,10 @@ class ToolDef:
 SCRATCHPAD_TOOL = ToolDef(
     name="scratchpad",
     description=(
-        "Persistent Python pad (`exec`/`view`/`dump`/`install`/`reset`/`remove`; 10k `print()` cap; "
+        "Persistent Python pad (`exec`/`view`/`dump`/`install`/`reset`/`remove`; "
         "kept alive automatically; after a kill it restarts and restores everything else automatically — "
-        "you do not need to reset; never print credentials). Globals: get_llm(), agentic_loop(), "
+        "you do not need to reset; never print credentials). Output over 12,000 characters is cut to its first 6,000 and last 4,000 (only its start when lines are very long); "
+        "`last_output` holds the whole text until other output is cut: search it or print a slice before you rely on cut output. Globals: get_llm(), agentic_loop(), "
         "classify(texts, categories) / classify_yes_no(texts, question), "
         "web_search(query), sample(var), progress(msg), search_pdfs(query, root='.', max_hits=30, max_seconds=20) (PDF docs only)."
     ),
@@ -114,6 +115,7 @@ LEAN_TOOL_DESCRIPTIONS = {
     ),
     "connect_new_datasource": "Save user-pasted credentials via known_variables; use via DS_<ENGINE>_<NAME>__<FIELD>.",
     "publish_or_preview": "Check/preview/publish an HTML artifact ('publish' publishes directly when asked).",
+    "run_command": "Run one shell command line; get stdout+stderr and exit code. Not interactive. Use the scratchpad for Python.",
     "create_skill_draft": "Claim a skill staging folder and write SKILL.md to skill_file (never project skills/).",
 }
 
@@ -169,7 +171,9 @@ def lean_scratchpad_description(*, internet_research: bool = True, classify: boo
         helpers.append("web_search(query)")
     helpers.append("sample(var)")
     text = (
-        "Persistent Python scratchpad (print cap 10k; set estimated_execution_time_seconds). "
+        "Persistent Python scratchpad (set estimated_execution_time_seconds). Printed output over "
+        "12,000 chars is cut to its first 6,000 and last 4,000 (only its start when lines are very long); "
+        "`last_output` holds all of it until other output is cut. "
         "Globals: " + ", ".join(helpers) + "."
     )
     if classify:
@@ -332,6 +336,13 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
             "user_preferences": {"type": "string", "description": "Only preferences the user stated themselves. Never infer a preference from an artifact you built before."},
             "attachments": {"type": "array", "items": {"type": "string"}, "description": "Only files the user actually provided (never paths outside the workspace, `.anton/`, or images you generated)."},
             "style_reference": {"type": "string", "description": "Id from `capture_site_style` when the user wants a site's look. Pass it on every call of this build."},
+            "style": {
+                "type": "string",
+                "description": (
+                    "Catalog style slug the user picked on the style cards or named (\"make it Bauhaus\"). "
+                    "Omit to let the build choose."
+                ),
+            },
         },
         "required": ["slug", "user_request", "user_language", "agent_understanding"],
     },

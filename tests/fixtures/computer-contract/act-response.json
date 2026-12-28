@@ -1,0 +1,9 @@
+{"ok": true,
+ "results": [
+   {"i": 0, "ok": true, "via": "ax-insert", "observed": {"value": "invoice"}, "at": 1734450001.2},
+   {"i": 1, "ok": true, "via": "hid-events", "observed": null, "at": 1734450001.3},
+   {"i": 2, "ok": false, "error": "stale_target", "message": "The element moved since the screenshot."},
+   {"i": 3, "ok": false, "error": "skipped"}
+ ],
+ "stopped": null,
+ "last_seq": 43}

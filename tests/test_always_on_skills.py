@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from anton.cloud_turn import session as cloud_session
 from anton.cloud_turn.contract import parse_turn_skills
+from anton.core.llm.identity import MISSING_DATASOURCE_RULE
 from anton.core.memory import (
     ALWAYS_ON_SKILL_MAX_CHARS,
     ALWAYS_ON_TOTAL_MAX_CHARS,
@@ -11,6 +12,9 @@ from anton.core.memory import (
     render_always_on_skills,
 )
 from tests.test_cloud_turn_session import _build
+
+#: What follows the pod's suffix on these turns, which offer no database connection.
+_NO_DATASOURCE = f"\n\n{cloud_session._NO_DATASOURCE_HEADER} {MISSING_DATASOURCE_RULE}"
 
 _HEADER = (
     "\n\n## Organization and team skills (always apply)\n"
@@ -184,7 +188,7 @@ def test_pod_suffix_carries_always_on_skills_and_still_stages_them(
     }
     _, cfg = _build(tmp_path, monkeypatch, skills=skills)
     assert cfg.system_prompt_context.suffix == (
-        cloud_session._POD_PROMPT_SUFFIX + _HEADER + _block("tone", "Be brief.")
+        cloud_session._POD_PROMPT_SUFFIX + _NO_DATASOURCE + _HEADER + _block("tone", "Be brief.")
     )
     # Always-on skills stay recallable: _stage_skills still writes them.
     staged = cloud_session._stage_skills(parse_turn_skills(skills))
@@ -197,7 +201,7 @@ def test_pod_suffix_is_unchanged_without_always_on_skills(
     monkeypatch.delenv(cloud_session._SKILLS_ROOT_ENV, raising=False)
     skills = {"recall-only": {"files": {"SKILL.md": _skill_md("recall-only", "Nope.")}}}
     _, cfg = _build(tmp_path, monkeypatch, skills=skills)
-    assert cfg.system_prompt_context.suffix == cloud_session._POD_PROMPT_SUFFIX
+    assert cfg.system_prompt_context.suffix == cloud_session._POD_PROMPT_SUFFIX + _NO_DATASOURCE
 
 
 def test_a_skill_marked_with_anything_but_json_true_stays_recall_only(
@@ -207,5 +211,5 @@ def test_a_skill_marked_with_anything_but_json_true_stays_recall_only(
     monkeypatch.delenv(cloud_session._SKILLS_ROOT_ENV, raising=False)
     skills = {"tone": {"files": {"SKILL.md": _skill_md("tone", "Be brief.")}, "always_on": "true"}}
     _, cfg = _build(tmp_path, monkeypatch, skills=skills)
-    assert cfg.system_prompt_context.suffix == cloud_session._POD_PROMPT_SUFFIX
+    assert cfg.system_prompt_context.suffix == cloud_session._POD_PROMPT_SUFFIX + _NO_DATASOURCE
     assert (cfg.settings.skills_root / "tone" / "SKILL.md").is_file()

@@ -37,6 +37,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from anton.core.artifacts.bundle import multi_file_artifacts_enabled
+from anton.core.artifacts.page_checker import page_checker_of
+from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.tools.registry import ToolOutcome
 
 if TYPE_CHECKING:
@@ -248,6 +250,13 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "turn: tell the user what its last browser check found.", ok=False, reason="out_of_repairs")
         return
 
+    from anton.core.artifacts.styles.catalog import requested_style
+
+    catalog_style, style_error = requested_style(tc_input)
+    if style_error:
+        yield ToolOutcome(style_error, ok=False, reason="invalid_type")
+        return
+
     folder = store.folder_for(slug)
     sandbox = cell_sandbox_of(getattr(session, "_scratchpads", None))
     read_policy = read_policy_of(getattr(session, "_scratchpads", None))
@@ -315,13 +324,22 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         read_policy=read_policy,
         preview_checker=None if published_only else getattr(session, "_preview_checker", None),
         live_app_address=live_address, preview_staged=store.is_staged(slug), backend=backend,
+        page_checker=page_checker_of(session),
+        preview_policy=preview_policy_of(session),
     )
     settings = getattr(session, "_settings", None)
     queue: asyncio.Queue = asyncio.Queue()
+    # The page's catalog style and the org brand (ENG-5738): edits stay in
+    # the style; `style`, or "make it <style>" in the task, restyles.
+    from anton.core.artifacts.styles.render import render_for_edit
+    from anton.core.tools.generate_artifact.design import brand_of
+
+    design, restyled = render_for_edit(artifact.model_dump(), task, brand=brand_of(session), target=catalog_style)
     editor = ArtifactEditor(
         ws, getattr(session, "_llm"), checker, _QueueProgress(queue), role=editor_role(settings), slug=slug,
         name=artifact.name, images=screenshots and not images_refused(session),
-        conversation_id=str(getattr(session, "_session_id", "") or ""),
+        conversation_id=str(getattr(session, "_session_id", "") or ""), design=design,
+        preview_policy=preview_policy_of(session),
     )
     checks_before = getattr(session, "_page_checks", None)
     was_failing = isinstance(checks_before, dict) and checks_before.get(key) == "failed"
@@ -358,6 +376,9 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     after = await snapshot_cell_artifacts(session=session, store=store)
     label = f"{slug}/{key.page}"
     name = _display_name(artifact, slug)
+    restarted_at = backend.restarted_at if backend is not None else None
+    back_at = (f"The app was restarted on its current files at {restarted_at}. Give the user this address, "
+               "never an earlier one.") if restarted_at else ""
 
     if outcome.status == "restored":
         failed_check = outcome.check is not None and outcome.check.status == "failed"
@@ -374,6 +395,8 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         if start_error is not None:
             lines.append(
                 f"The app did not start again on those files, so it may be down. Tell the user. {start_error}")
+        if back_at:
+            lines.append(back_at)
         if failed_check:
             failed_at = ("The app could not be restarted on the changed code." if outcome.check.channel == "backend"
                          else "The change failed its browser check twice.")
@@ -394,9 +417,11 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         yield ToolOutcome(
             f"The artifact editor changed nothing in “{name}” (`{slug}`) and said:\n{outcome.reply}\n\n"
             "Relay that to the user. If the request needs data or work the artifact's files cannot provide, say "
-            "so; do not make the change another way unless the user asks.", ok=True)
+            "so; do not make the change another way unless the user asks." + (f"\n{back_at}" if back_at else ""), ok=True)
         return
 
+    if restyled:
+        store.update(slug, style=restyled)
     _track_artifact(session, store, slug, summary=f"Edited: {task[:160]}")
     track_edits_since(session, store, before, after=after)
     live_lines = await _relaunch_live_apps(session, store, before, after=after)
@@ -404,9 +429,9 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     status = check.status if check is not None else "unverified"
     # A page-level record only for a page; non-web artifacts have none. An
     # unverified check of a page that was not failing records nothing: on a
-    # sandboxed deployment every recorded non-pass becomes a "may not display
-    # correctly" line under the reply, and the user's own viewer shows the
-    # page anyway. A failing page's record is replaced, so a repair the check
+    # sandboxed deployment with a browser check a recorded non-pass becomes a
+    # "may not display correctly" line under the reply, and the user's own
+    # viewer shows the page anyway. A failing page's record is replaced, so a repair the check
     # could not see still counts as one.
     unremarkable = status == "unverified" and not was_failing
     if kind in ("html-app", "fullstack-stateless-app", "fullstack-stateful-app") and not unremarkable:
@@ -435,8 +460,9 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "Fix it with edit_artifact, or tell the user the change does not work yet and why.")
         yield ToolOutcome("\n".join(lines), ok=False, reason="launch_failed")
         return
-    if backend is not None and backend.restarted:
-        lines.append("The running app was restarted on the new backend code.")
+    if restarted_at:
+        lines.append(f"The running app was restarted on the new backend code at {restarted_at}. "
+                     "Give the user this address, never an earlier one.")
     if status == "passed":
         lines.append(
             "The change is applied and a browser loaded the page without finding a problem. Do NOT re-read, "
@@ -501,6 +527,10 @@ def _tool():
                 "style_reference": {
                     "type": "string",
                     "description": "Id from `capture_site_style` when the change should take a site's look.",
+                },
+                "style": {
+                    "type": "string",
+                    "description": "Catalog style slug to restyle the page into (picked on the style cards).",
                 },
             },
             "required": ["slug", "task"],

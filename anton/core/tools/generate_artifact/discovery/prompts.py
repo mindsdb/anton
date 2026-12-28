@@ -6,9 +6,10 @@ neither has to re-derive it — only the task-specific instructions differ.
 
 from __future__ import annotations
 
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import geography_guidance
+from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_CHOICE, LIVE_DATA_GATHER
-from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
+from anton.core.llm.prompt_builder import with_session_context
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.utils.scratchpad import WriteGate
 
@@ -105,7 +106,7 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "external web geocoders during gathering; the page builder resolves "
         "unambiguous place names offline."
         + fullstack_choice
-        + "\n\n" + GEOGRAPHY_GUIDANCE
+        + "\n\n" + geography_guidance(preview_policy_of(getattr(state, "session", None)))
     )
     project_blocks: list[str] = []
     if state.project_rules:
@@ -154,9 +155,7 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
                     )
             except Exception:
                 pass
-    if project_blocks:
-        return static_prompt + SESSION_CONTEXT_MARKER + "\n\n".join(project_blocks)
-    return static_prompt
+    return with_session_context(static_prompt, *project_blocks)
 
 
 SCRATCHPADS_HEADER = "## Scratchpads already in this session"

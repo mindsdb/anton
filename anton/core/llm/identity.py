@@ -52,6 +52,17 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from anton.cloud_turn.contract import CustomApiBlockV1, DatasourceBlockV1, DatasourceConnectionRefV1
     from anton.config.settings import AntonSettings
 
+#: What a cloud turn says about a database connection it does not offer. The pod
+#: cannot tell why one is missing, so the reasons are listed and none is picked.
+MISSING_DATASOURCE_RULE = (
+    "A database connection the user asks about that this turn does not offer, including "
+    "one used earlier in this conversation, is not available to them in this chat. Say so "
+    "plainly and give the possible reasons: it may not be connected yet, it may be switched "
+    "off for this chat, or it may no longer be shared with them. Do not guess which one, and "
+    "do not say the database is down. A connection is added in Connect Apps and Data; one "
+    "that someone shared with them can be shared again only by that person."
+)
+
 #: The MindsHub free-tier alias. Same literal as ``minds_client.MINDS_FREE_TIER_MODEL``;
 #: duplicated rather than imported so this module stays import-light.
 MINDSHUB_AIR_ALIAS = "mindshub_air"
@@ -231,14 +242,25 @@ _SURFACE_LINES: dict[str, str] = {
     "cli": "- This conversation is running in the anton command-line interface.",
 }
 
-_PRODUCT_RULE_LINE = (
+_PRODUCT_QUESTIONS = (
     "- If asked what Cowork is, who makes it, how to install, update or remove it, "
     "which platforms or editions exist, where a setting or feature lives, which models "
     "it can use (including local models such as Ollama or LM Studio), what it costs "
     "or how much is free, what it can make, or which files and computers it can reach, "
+)
+_PRODUCT_RULE_LINE = (
+    f"{_PRODUCT_QUESTIONS}"
     "call `recall_skill(\"cowork-product\")` and answer from it. Do not answer "
     "those from general knowledge, and do not guess or web-search for them. If it "
     "does not cover the question, say so plainly and point the user at "
+    "https://docs.mindshub.ai — never fill the gap with a guess."
+)
+#: The same rule where no ``cowork-product`` skill is available to recall.
+_PRODUCT_RULE_LINE_NO_SKILL = (
+    f"{_PRODUCT_QUESTIONS}"
+    "answer only from the PRODUCT lines above. Do not answer "
+    "those from general knowledge, and do not guess or web-search for them. If they "
+    "do not cover the question, say so plainly and point the user at "
     "https://docs.mindshub.ai — never fill the gap with a guess."
 )
 
@@ -262,7 +284,7 @@ class DeploymentIdentity(BaseModel):
 
 
 def product_lines(
-    surface: object, deployment_identity: DeploymentIdentity | None = None
+    surface: object, deployment_identity: DeploymentIdentity | None = None, *, product_skill: bool = True
 ) -> list[str]:
     """The PRODUCT sub-block's lines for a given surface.
 
@@ -270,7 +292,8 @@ def product_lines(
     ``cli``), or None when the host reported none — in which case the
     surface-specific line is omitted and the rest still stands. A
     ``deployment_identity`` replaces all of these lines and ignores ``surface``:
-    a self-hosted deployment is always accessed in the browser.
+    a self-hosted deployment is always accessed in the browser. ``product_skill``
+    False names no ``cowork-product`` skill, for a session that has none.
     """
     if deployment_identity is not None:
         # Quote the name as data, including quotes and backslashes supplied by
@@ -295,14 +318,17 @@ def product_lines(
             "apply hosted-service restrictions or infer capabilities from the browser alone.",
             "- For other product questions call `recall_skill(\"cowork-product\")`. Keep the "
             "deployment facts above authoritative after recall. If neither source answers the "
-            "question, say what is unknown and ask the operator; never guess a feature or edition.",
+            "question, say what is unknown and ask the operator; never guess a feature or edition."
+            if product_skill else
+            "- Answer other product questions only from the deployment facts above. If they do not "
+            "answer the question, say what is unknown and ask the operator; never guess a feature or edition.",
         ]
     lines = [*_PRODUCT_LINES, _CANNOT_MAKE_LINE]
     if isinstance(surface, str):
         line = _SURFACE_LINES.get(surface)
         if line:
             lines.append(line)
-    lines.append(_PRODUCT_RULE_LINE)
+    lines.append(_PRODUCT_RULE_LINE if product_skill else _PRODUCT_RULE_LINE_NO_SKILL)
     return lines
 
 
@@ -430,8 +456,10 @@ def build_runtime_context(
         )
         ctx += (
             "\n\n**VERIFIED CLOUD DATASOURCES:**\n"
-            "- Authorized connections for this turn, each as its connection ID, then the "
-            "name the user gave it and its engine when known:\n"
+            "- Authorized connections for this turn, each as its connection ID, then its "
+            "name and its engine when known. One marked 'shared with you, read-only' is "
+            "managed by another member of the organization; query it as usual, but the "
+            "user cannot change its settings:\n"
             f"{connection_lines}"
             "- Use the pre-loaded `query_minds_data(connection_id, sql, parameters=None)` "
             "helper for read-only queries, passing the connection ID, never a name.\n"
@@ -439,8 +467,15 @@ def build_runtime_context(
             "- When a name the user mentions matches more than one connection, ask which "
             "one they mean before querying.\n"
             "- It returns {'type': 'query', 'columns', 'data' (rows as lists), 'truncated', "
-            "'truncation_reason'} or {'type': 'error', 'error_code'}; there is no "
+            "'truncation_reason'} or {'type': 'error', 'error_code'}, with 'retry_after' "
+            "(seconds) when the code is `connection_busy`; there is no "
             "'column_names' or 'error_message' key.\n"
+            "- `connection_busy` or `concurrency_limited` means the database is busy, not "
+            "down: wait `retry_after` seconds (a few seconds when it is absent), then send "
+            "what is left as fewer, larger queries. Never retry in a loop.\n"
+            "- `access_removed` means the connection is no longer available to the user, for "
+            "example because it was unshared or deleted: say so plainly and do not retry it.\n"
+            f"- {MISSING_DATASOURCE_RULE}\n"
             "- Before guessing at table names, list what a connection holds with the pre-loaded "
             "`list_minds_schema(connection_id, schema=None, table=None)` helper. List only as far "
             "as you need: the schemas, then the tables of the one schema you need, then the "
@@ -448,7 +483,7 @@ def build_runtime_context(
             "A table is always named with its schema. On MySQL the only schema is the connected "
             "database.\n"
             "- It returns {'type': 'schema', 'columns', 'data' (rows as lists), 'truncated', "
-            "'truncation_reason'} or {'type': 'error', 'error_code'}. Each row holds "
+            "'truncation_reason'} or the same error shape. Each row holds "
             "`schema_name` for schemas; `table_name`, `table_type` for a schema's tables; "
             "`column_name`, `type_name`, `is_nullable` (the text 'YES' or 'NO') for a "
             "table's columns.\n"
@@ -556,12 +591,14 @@ def _cloud_connection_line(ref: DatasourceConnectionRefV1) -> str:
     """One prompt line for a cloud datasource connection: ``69: "qadb" (postgres)``.
 
     Input: a parsed connection reference, whose label is already one clean line.
-    Output: the id, then the JSON-quoted label and the engine when present. The
-    label keeps non-ASCII characters as typed. No side effects.
+    Output: the id, then the JSON-quoted label, then in parentheses the engine
+    and, for a shared connection, ``shared with you, read-only``, each when
+    present. The label keeps non-ASCII characters as typed. No side effects.
     """
     line = str(ref.connection_id)
     if ref.label:
         line += f": {json.dumps(ref.label, ensure_ascii=False)}"
-    if ref.engine:
-        line += f" ({ref.engine})"
+    notes = [note for note in (ref.engine, "shared with you, read-only" if ref.shared else None) if note]
+    if notes:
+        line += f" ({', '.join(notes)})"
     return line

@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field
 
 from anton.core.artifacts.bundle import multi_file_artifacts_enabled
+from anton.core.artifacts.page_checker import page_checker_of
+from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.backends.sandbox import read_policy_of
 
 from . import attachments
@@ -225,11 +227,12 @@ async def _repair(state: "GenState", differences: list[str]):
     )
     checker = select_checker(
         "html-app", slug=state.slug, cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None)),
-        screenshot=False, read_policy=read_policy,
+        screenshot=False, read_policy=read_policy, preview_policy=preview_policy_of(session),
+        page_checker=page_checker_of(session),
     )
     editor = ArtifactEditor(
         ws, session._llm, checker, None, role=editor_role(getattr(session, "_settings", None)),
-        slug=state.slug, images=False, max_fix_rounds=1,
+        slug=state.slug, images=False, max_fix_rounds=1, preview_policy=preview_policy_of(session),
     )
     from anton.core.artifacts.style_reference import render_for_generation
 

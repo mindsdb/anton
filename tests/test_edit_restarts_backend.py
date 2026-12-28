@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import socket
 import sys
 import urllib.request
 from pathlib import Path
 
 import pytest
 
-from anton.core.artifacts import ArtifactStore, backend_record
+from anton.core.artifacts import ArtifactStore, backend_launcher, backend_record
+from anton.core.artifacts.store import BACKEND_LOG_FILENAME
 from anton.core.tools.tool_handlers import handle_launch_backend
 
 from tests.test_artifact_editor_loop import PAGE, ScriptedLLM, diff, reply
@@ -87,9 +90,12 @@ class _App:
         found = backend_record.find_recorded_process(self.folder)
         return None if found is None else found.process.pid
 
+    def port(self) -> int:
+        return self.store.open(self.slug).port
+
     def answer(self) -> str:
         """What the app says on the port the preview opens."""
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.store.open(self.slug).port}/", timeout=2) as response:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port()}/", timeout=2) as response:
             return response.read().decode().strip()
 
 
@@ -117,7 +123,7 @@ async def test_a_backend_edit_restarts_the_running_app_before_the_preview_is_ask
     assert seen == ["v2"]
     assert await asyncio.to_thread(app.answer) == "v2"
     assert app.pid() != old_pid
-    assert "restarted on the new backend code" in outcome.content
+    assert f"restarted on the new backend code at http://127.0.0.1:{app.port()}" in outcome.content
 
 
 async def test_a_backend_edit_restarts_the_app_when_no_preview_is_open(app):
@@ -293,3 +299,125 @@ async def test_a_second_cancel_still_brings_the_old_app_back(app):
                 return
         await asyncio.sleep(0.1)
     pytest.fail("the old app did not come back")
+
+
+async def test_a_restart_keeps_the_address_the_user_was_given(app):
+    await app.start()
+    given = app.port()
+    # A visit leaves a just-closed connection on the port, as a browser does.
+    assert await asyncio.to_thread(app.answer) == "v1"
+    await app.edit(app.session(reply(diff(V2))))
+    assert app.port() == given
+    assert await asyncio.to_thread(app.answer) == "v2"
+
+
+async def test_an_edit_given_up_on_keeps_the_address(app):
+    await app.start()
+    given = app.port()
+    outcome = await app.edit(app.session(reply(diff(DOES_NOT_START)), RuntimeError("boom")))
+    assert f"restarted on its current files at http://127.0.0.1:{given}" in outcome.content
+    assert app.port() == given
+    assert await asyncio.to_thread(app.answer) == "v1"
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", ""], ids=["loopback", "every-interface"])
+async def test_a_taken_address_is_left_alone_and_the_new_one_is_given(app, host):
+    await app.start()
+    given = app.port()
+    found = backend_record.find_recorded_process(app.folder)
+    await asyncio.to_thread(backend_record.stop_process_tree, found.process)
+    with socket.create_server((host, given)):
+        await app.start()
+        assert app.port() != given
+        outcome = await app.edit(app.session(reply(diff(V2))))
+        assert f"at http://127.0.0.1:{app.port()}" in outcome.content
+        assert await asyncio.to_thread(app.answer) == "v2"
+
+
+@pytest.mark.parametrize("port", [0, -1, 6000, 70_000])
+async def test_a_saved_port_no_browser_can_open_is_ignored(app, port):
+    app.store.update(app.slug, port=port)
+    await app.start()
+    assert app.port() not in (0, port)
+    assert await asyncio.to_thread(app.answer) == "v1"
+
+
+async def test_a_server_that_cannot_reuse_a_visited_port_starts_on_a_new_one(app):
+    strict = BACKEND.replace(
+        "http.server.HTTPServer((", "import socketserver\nsocketserver.TCPServer((")
+    (app.folder / "backend.py").write_text(strict)
+    await app.start()
+    assert await asyncio.to_thread(app.answer) == "v1"
+    outcome = await app.edit(app.session(reply(diff(V2))))
+    assert outcome.ok is True, outcome.content
+    assert f"at http://127.0.0.1:{app.port()}" in outcome.content
+    assert await asyncio.to_thread(app.answer) == "v2"
+
+
+async def test_a_backend_that_crashes_is_started_once(app):
+    await app.start()
+    runs = app.folder / "runs.txt"
+    (app.folder / "backend.py").write_text(f"open({str(runs)!r}, 'a').write('x')\nraise SystemExit(1)\n")
+    with (app.folder / BACKEND_LOG_FILENAME).open("a") as log:
+        log.write("OSError: Address already in use\n")  # from an earlier run
+    outcome = await handle_launch_backend(app.session(), {"slug": app.slug})
+    assert outcome.ok is False
+    assert runs.read_text() == "x"
+    assert "already in use" not in outcome.content
+
+
+async def test_two_apps_saved_with_one_port_both_run(tmp_path):
+    apps = [_App(tmp_path / name) for name in ("a", "b")]
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        shared = probe.getsockname()[1]
+    for one in apps:
+        one.store.update(one.slug, port=shared)
+    try:
+        await asyncio.gather(*(one.start(extra_args=[name]) for one, name in zip(apps, "ab")))
+        assert apps[0].port() != apps[1].port()
+        assert [await asyncio.to_thread(one.answer) for one in apps] == ["v1 a", "v1 b"]
+    finally:
+        for one in apps:
+            found = backend_record.find_recorded_process(one.folder)
+            if found is not None:
+                await asyncio.to_thread(backend_record.stop_process_tree, found.process, timeout=1)
+
+
+async def test_launches_waiting_on_each_other_end_on_one_address(app):
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        app.store.update(app.slug, port=taken.getsockname()[1])
+        outcomes = await asyncio.gather(*(
+            handle_launch_backend(app.session(), {"slug": app.slug}) for _ in range(2)))
+    assert len({json.loads(outcome.content)["external_url"] for outcome in outcomes}) == 1
+    assert await asyncio.to_thread(app.answer) == "v1"
+
+
+async def test_an_app_that_moves_away_from_a_taken_port_does_not_hold_it():
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        port = taken.getsockname()[1]
+        async with backend_launcher._kept_port(port) as moved:
+            assert moved is None
+            taken.close()
+            async with backend_launcher._kept_port(port) as owner:
+                assert owner == port
+
+
+async def test_a_rollback_restart_that_raises_gives_no_address(app, monkeypatch):
+    await app.start()
+    launch = backend_launcher.launch_artifact_backend
+    calls = []
+
+    async def second_raises(**kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError("no link")
+        return await launch(**kwargs)
+
+    async def preview(slug, timeout_s):
+        return {"status": "failed", "errors": [{"message": "x"}], "ms": 5}
+
+    monkeypatch.setattr(backend_launcher, "launch_artifact_backend", second_raises)
+    outcome = await app.edit(app.session(reply(diff(V2)), RuntimeError("boom"), _preview_checker=preview))
+    assert outcome.ok is False
+    assert "no link" in outcome.content
+    assert "restarted on its current files" not in outcome.content

@@ -57,11 +57,16 @@ const EMPTY_PAGE_CHECK = `(() => {
 // aria-hidden and form-option text, anything nearly transparent, anything
 // clipped away by an overflow ancestor, and text under a fixed or sticky
 // bar with an opaque background (the bar covers it; the reader sees one).
-// Running animations are finished first, so the final frame is measured.
+// Web fonts are waited for (at most a second) and running animations are
+// finished first, so the final frame is measured in its own type.
 // At most five pairs, each named by the start of both texts.
-const OVERLAP_CHECK = `(() => {
+const OVERLAP_CHECK = `(async () => {
   const root = document.body;
   if (!root) return [];
+  // A web font that arrives late resets every line it sets.
+  if (document.fonts) {
+    await Promise.race([document.fonts.ready, new Promise((done) => setTimeout(done, 1000))]);
+  }
   // Measure the final frame: an entrance animation still running at the
   // check (staggered words sliding in) is not an overlap. An infinite
   // animation cannot finish and is measured where it is.
@@ -150,6 +155,10 @@ app.whenReady().then(() => {
   // its /api/*, so a failing route counts as the page's own problem).
   const httpOnly = process.env.ANTON_HTML_LINT_HTTP_ONLY === '1';
   const isUrl = /^https?:\/\//i.test(targetPath);
+  // A file served over HTTP (desktop Seatbelt) is still a static page.
+  const staticPage = !isUrl || process.env.ANTON_HTML_LINT_STATIC === '1';
+  // The hosts a static page may reach, comma-separated; unset means jsDelivr alone.
+  const allowedHosts = (process.env.ANTON_HTML_LINT_HOSTS ?? 'cdn.jsdelivr.net').split(',').filter(Boolean);
   if (httpOnly && !isUrl) {
     app.exit(2);
     return;
@@ -235,11 +244,11 @@ app.whenReady().then(() => {
     }
     const isLocal = url.protocol === 'file:';
     const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1';
-    // A static page (a file) is loaded the way the app preview and a published
-    // page load it: they reach no host but jsDelivr (ENG-5126). Without this a
+    // A static page is loaded the way the app preview and a published
+    // page load it: they reach only the preview policy's hosts. Without this a
     // page that fetched a market API passed here and showed nothing there.
     const isWeb = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol);
-    if (!isUrl && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net') {
+    if (staticPage && isWeb && !isLoopback && !allowedHosts.includes(url.hostname)) {
       result.blockedRequests.push({ url: details.url });
       callback({ cancel: true });
       return;

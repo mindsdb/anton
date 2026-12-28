@@ -101,7 +101,7 @@ def test_oracle_is_skipped_when_the_structure_is_already_broken(monkeypatch, sto
     calls: list[Path] = []
     monkeypatch.setattr(
         "anton.core.artifacts.office_open_check.check_opens_via_office",
-        lambda path, *, cell_sandbox: calls.append(path) or [],
+        lambda path, *, cell_sandbox, hosts=(): calls.append(path) or [],
     )
     folder = _make_artifact(store, "deck-abc12345")
     (folder / "deck.pptx").write_text("not a zip")

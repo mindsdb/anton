@@ -156,6 +156,7 @@ async def _capture_cell_spawn(tmp_path, monkeypatch, **pad_kwargs) -> tuple[dict
         "stdin": asyncio.subprocess.PIPE,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
+        "limit": local._PAD_LINE_MAX,
         "cwd": str(tmp_path / "project"),
         "start_new_session": sys.platform != "win32",
     }

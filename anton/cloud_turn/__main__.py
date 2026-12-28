@@ -40,7 +40,7 @@ from anton.cloud_turn.elicitor import (
     ask_user_event,
 )
 from anton.cloud_turn.history_rows import split_turn_into_rows
-from anton.cloud_turn.launcher import forbid_same_user_access
+from anton.cloud_turn.launcher import forbid_same_user_access, refuse_turn
 from anton.cloud_turn.session import (
     build_cloud_chat_session,
     build_turn_content,
@@ -627,8 +627,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             forbid_same_user_access()
         except OSError as exc:
-            # The launcher makes the same choice: losing it is not worth losing the turn.
-            print(f"cloud turn: could not close /proc access: {exc}", file=sys.stderr, flush=True)
+            return refuse_turn(exc, "cloud turn")
     with _isolated_protocol_stdout() as emit:
         # A private reader over a dup of fd 0, never `sys.stdin` (why: see the
         # cloud_turn/stdin.py docstring).

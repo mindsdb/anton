@@ -51,11 +51,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from anton.core.artifact_editor import prompts
-from anton.core.artifact_editor.checkers import CheckResult, Checker
+from anton.core.artifact_editor.checkers import CheckResult, Checker, edited_page_policy
 from anton.core.artifact_editor.page_shape import page_damage
 from anton.core.artifact_editor.patch import Diagnosis, PatchParseError, apply_patch, parse_patch
 from anton.core.artifact_editor.records import EditRecord
 from anton.core.artifact_editor.workspace import HTML_SUFFIXES, ArtifactWorkspace, Snapshot, WorkspaceError
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 
 if TYPE_CHECKING:
     from anton.core.llm.provider import LLMResponse, ToolCall
@@ -280,6 +281,8 @@ class ArtifactEditor:
         conversation_id: str = "",
         escalation: bool = False,
         max_fix_rounds: int | None = None,
+        preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
+        design: str = "",
     ) -> None:
         self.ws = workspace
         self.llm = llm
@@ -297,9 +300,14 @@ class ArtifactEditor:
         # checks of any channel go back for repair; the next one gives up.
         self.max_fix_rounds = max_fix_rounds
         self._base_system = prompts.instructions(
-            multi_file=getattr(workspace, "multi_file", False) is True
+            multi_file=getattr(workspace, "multi_file", False) is True,
+            page=edited_page_policy(preview_policy, workspace.kind),
         ) + (prompts.QUICK_EDIT_INSTRUCTIONS if escalation else "")
-        self.system = self._base_system
+        # The page's style and the org brand (ENG-5738,
+        # `artifacts.styles.render`): after the static instructions, so those
+        # stay one cached prefix for every page.
+        self.design = design
+        self.system = self._system()
         self._has_cowork_page = False
         self.tools = [*prompts.TOOLS, prompts.HAND_TO_AGENT_TOOL] if escalation else prompts.TOOLS
         self._reset()
@@ -330,8 +338,15 @@ class ArtifactEditor:
         self._snapshots: list[Snapshot] = []
         self._snapshotted: set[str] = set()
         self._restored = False
-        self.system = self._base_system
+        self.system = self._system()
         self._has_cowork_page = False
+
+    def _system(self, *, cowork_page: bool = False) -> str:
+        from anton.core.llm.prompt_builder import with_session_context
+
+        if cowork_page:  # the component runtime keeps its own theme
+            return self._base_system + prompts.COWORK_PAGE_API
+        return with_session_context(self._base_system, self.design)
 
     # ── the run ──────────────────────────────────────────────────────
 
@@ -430,7 +445,7 @@ class ArtifactEditor:
                 if shape:
                     shapes.append(f"{entry.path}: window.ARTIFACT_DATA = {shape}")
         self._has_cowork_page = has_cowork_page
-        self.system = self._base_system + (prompts.COWORK_PAGE_API if has_cowork_page else "")
+        self.system = self._system(cowork_page=has_cowork_page)
         if shapes:
             intro += ("\n\nEMBEDDED DATA (shown in the page as an anton:keep line; its shape, with the first item "
                       "of each list):\n" + "\n".join(shapes))
