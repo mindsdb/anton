@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, ScratchpadRuntimeFactory
 from anton.core.backends.sandbox import CellSandbox
 from anton.core.backends.seatbelt import SeatbeltSandbox
@@ -90,6 +91,7 @@ class ScratchpadManager:
         scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
         artifact_staging_root: Path | None = None,
+        preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
         self._runtime_factory = runtime_factory
@@ -138,6 +140,8 @@ class ScratchpadManager:
         self._factory_takes_artifact_staging_root = self._probe_factory_kwarg(
             runtime_factory, "artifact_staging_root"
         )
+        self._preview_policy = preview_policy
+        self._factory_takes_preview_policy = self._probe_factory_kwarg(runtime_factory, "preview_policy")
         # Only a runtime that names `image_model` (the local one) speaks the pad's image protocol.
         self.pads_offer_images = self._factory_names_kwarg(runtime_factory, "image_model")
         global _warned_no_internet_research_kwarg
@@ -457,6 +461,11 @@ class ScratchpadManager:
                 **(
                     {"artifact_staging_root": self._artifact_staging_root}
                     if self._factory_takes_artifact_staging_root and self._artifact_staging_root is not None
+                    else {}
+                ),
+                **(
+                    {"preview_policy": self._preview_policy}
+                    if self._factory_takes_preview_policy and self._preview_policy != DEFAULT_PREVIEW_POLICY
                     else {}
                 ),
             )

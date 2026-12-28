@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
 
 from anton.core.browser.config import LOOPBACK_HOST, DecisionsProxy, DecisionsTarget
+from anton.core.computer.per_os import PLATFORMS
 
 #: The bridge protocol version this anton speaks (contract §0).
 PROTOCOL_VERSION = 1
@@ -38,6 +39,12 @@ class ComputerConfig(BaseModel):
     send, multi-line text, starting another agent) still hold, and so do the
     floors of the kinds ``ask_before_*`` turns on.
 
+    ``platform`` is the OS the bridge runs on, as the desktop app registered
+    it (contract §2): ``"darwin"`` or ``"win32"``. None is a Mac, as before
+    Windows existed. It picks the OS's words in the prompts, its shortcut
+    keys and its chord rules in the gate (``per_os.py``); the tool, the gate
+    and the loop are the same on every OS.
+
     Validation errors never echo the input and ``repr`` masks the key, so a
     refused config can be logged.
     """
@@ -59,6 +66,7 @@ class ComputerConfig(BaseModel):
     ask_before_delete: bool | None = True
     ask_before_buy: bool | None = None
     ask_before_send: bool | None = None
+    platform: str | None = None
 
     def ask_before(self) -> dict[str, bool | None]:
         """The switches by risk kind, as ``Gate(ask_before=...)`` takes them."""
@@ -74,6 +82,13 @@ class ComputerConfig(BaseModel):
     def _key_is_a_token(cls, value: SecretStr) -> SecretStr:
         if not _TOKEN.fullmatch(value.get_secret_value()):
             raise ValueError("the bridge needs its launch key: visible ASCII, no spaces")
+        return value
+
+    @field_validator("platform")
+    @classmethod
+    def _platform_is_known(cls, value: str | None) -> str | None:
+        if value is not None and value not in PLATFORMS:
+            raise ValueError(f"the computer bridge's platform must be one of {', '.join(PLATFORMS)}")
         return value
 
     @field_validator("version")

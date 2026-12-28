@@ -4,7 +4,7 @@
 
     move X Y | click X Y [left|right|middle] [xN] | double X Y
     drag X1 Y1 X2 Y2 | scroll X Y DX DY
-    type "text" | press KEY[+KEY] | wait MS | open "Safari" | open "https://…"
+    type "text" | press KEY[+KEY] | wait MS | open "App" | open "https://…"
     say "…" | done "summary"
     press #N | click #N | focus #N | type #N "text"
 
@@ -13,6 +13,13 @@ left, and a point outside it is rejected, never clamped. ``#N`` names an
 element of the table shown with that screenshot; it must be in that table.
 Lines parse to the bridge's commands (``Command.wire``); ``say`` and
 ``done`` stay in anton.
+
+Key names are the OS's own (``platform``): a Mac's cmd, ctrl, alt, shift
+and fn; Windows' ctrl, alt, shift and win, where Delete is the key that
+deletes forward and Backspace the one that deletes back. Inside anton a key
+has one name on every OS (a Mac's: ``delete`` is Backspace,
+``forwarddelete`` Delete), so the gate reads one vocabulary; on the wire and
+on screen each OS's own names are used (contract v1.6, ``os_keys``).
 
 The parser is lenient with what models write: bullets, numbering,
 backticks, code fences, smart quotes, commas between numbers and call
@@ -29,7 +36,8 @@ from dataclasses import dataclass, field
 from typing import Any, Union
 from urllib.parse import unquote, urlsplit
 
-from anton.core.computer.models import Element, Elements
+from anton.core.computer.models import TERMINAL_ROLE, Element, Elements
+from anton.core.computer.per_os import DARWIN, WIN32, os_of, vocabulary
 
 MAX_TYPE_CHARS = 2_000
 MAX_WAIT_MS = 10_000
@@ -87,19 +95,54 @@ KEY_ALIASES = {
 }
 
 
-def normalize_key(name: str) -> str | None:
-    """The canonical key name (contract: modifiers cmd ctrl alt shift fn), or None."""
+#: Windows' keys (ENG-5822): ctrl, alt, shift and win are the modifiers, sent
+#: as written ("win" is the Windows key). A Mac habit still reads right: cmd
+#: is ctrl, which is what the Windows helper presses for it. Delete is the
+#: key that deletes forward (``forwarddelete`` on the wire) and Backspace
+#: the one that deletes back (``delete``). There is no fn key.
+WIN32_MODIFIERS = frozenset({"ctrl", "alt", "shift", "win"})
+WIN32_KEYS = WIN32_MODIFIERS | _NAMED_KEYS | _CHAR_KEYS
+WIN32_KEY_ALIASES = {
+    **KEY_ALIASES,
+    "cmd": "ctrl", "command": "ctrl", "⌘": "ctrl", "rightcmd": "ctrl",
+    "win": "win", "windows": "win", "meta": "win", "super": "win", "⊞": "win", "lwin": "win", "rwin": "win",
+    "rightwin": "win",
+    "delete": "forwarddelete", "del": "forwarddelete",
+}
+#: Windows' names for the keys anton names a Mac's way (contract v1.6): on
+#: the wire and on screen Backspace is ``backspace`` and Delete is ``delete``.
+WIN32_KEY_NAMES = {"delete": "backspace", "forwarddelete": "delete"}
+
+
+def os_keys(keys, platform: str | None = None) -> list[str]:
+    """``keys`` as ``platform`` names them on the wire and on screen."""
+    if os_of(platform) != WIN32:
+        return list(keys)
+    return [WIN32_KEY_NAMES.get(k, k) for k in keys]
+
+
+#: Each OS's modifiers, keys and key aliases.
+MODIFIERS_BY_OS = {DARWIN: MODIFIERS, WIN32: WIN32_MODIFIERS}
+KEYS_BY_OS = {DARWIN: KEYS, WIN32: WIN32_KEYS}
+KEY_ALIASES_BY_OS = {DARWIN: KEY_ALIASES, WIN32: WIN32_KEY_ALIASES}
+
+
+def normalize_key(name: str, platform: str | None = None) -> str | None:
+    """The canonical key name on ``platform`` (a Mac's modifiers cmd ctrl alt
+    shift fn; Windows' ctrl alt shift win), or None."""
+    os_ = os_of(platform)
+    keys = KEYS_BY_OS[os_]
     k = name.strip().lower()
     if not k:
         return None
-    if len(k) == 1 and k in KEYS:
+    if len(k) == 1 and k in keys:
         return k
-    k = KEY_ALIASES.get(k, k)
-    return k if k in KEYS else None
+    k = KEY_ALIASES_BY_OS[os_].get(k, k)
+    return k if k in keys else None
 
 
-def parse_combo(combo: str) -> list[str] | None:
-    """``cmd+shift+t`` -> ["cmd", "shift", "t"]; None if any key is unknown."""
+def parse_combo(combo: str, platform: str | None = None) -> list[str] | None:
+    """``cmd+shift+t`` -> ["cmd", "shift", "t"]; None if any key is unknown on ``platform``."""
     text = combo.strip().replace(" ", "")
     if not text or text == "+":
         return None
@@ -109,7 +152,7 @@ def parse_combo(combo: str) -> list[str] | None:
         parts = parts[:-2] + ["+"]
     keys: list[str] = []
     for part in parts:
-        key = normalize_key(part) if part else None
+        key = normalize_key(part, platform) if part else None
         if key is None:
             return None
         if key not in keys:
@@ -130,10 +173,16 @@ class Command:
     raw: str
     index: int = 0
     element: Element | None = None
+    #: The OS the line was written for: its keys go to the bridge in that OS's names.
+    platform: str | None = None
 
     def wire(self) -> dict | None:
         """The bridge command, or None for ``say`` and ``done``."""
-        return None if self.verb in LOCAL_VERBS else {"op": self.verb, **self.args}
+        if self.verb in LOCAL_VERBS:
+            return None
+        if self.verb == "press":
+            return {"op": self.verb, **self.args, "keys": os_keys(self.args["keys"], self.platform)}
+        return {"op": self.verb, **self.args}
 
     def as_json(self) -> dict:
         """The structured form ``lines.expected.json`` pins."""
@@ -227,10 +276,11 @@ def _nums(tokens: list[str], n: int) -> list[int] | None:
     return out
 
 
-def open_target_error(target: str) -> str | None:
+def open_target_error(target: str, platform: str | None = None) -> str | None:
     """Why ``open`` refuses the target, or None. A name (app, bundle id,
-    folder) is the bridge's to resolve; a URL must be http(s) or a mailto
-    draft with only a subject and a body."""
+    folder; on Windows a Start menu app or a folder) is the bridge's to
+    resolve; a URL must be http(s) (on Windows https, which is all its
+    helper opens) or a mailto draft with only a subject and a body."""
     name = target.strip()
     if not name or len(name) > MAX_OPEN_CHARS or not name.isprintable():
         return f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable characters)"
@@ -240,6 +290,8 @@ def open_target_error(target: str) -> str | None:
         return None
     if name.partition(":")[0].lower() not in {"http", "https", "mailto"}:
         return "open takes only https://, http:// or mailto: links"
+    if os_of(platform) == WIN32 and name.partition(":")[0].lower() == "http":
+        return "open takes only https:// or mailto: links on Windows"
     if re.search(r'[\s\\"<>]|%(?![0-9a-fA-F]{2})', name) or not unquote(name).isprintable():
         return "open: check the address and encode spaces as %20"
     try:
@@ -297,6 +349,14 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
     el = elements.get(n)
     if el is None:
         return bad("no_element", f"no element #{n} in the table")
+    if (el.role or "").lower() == TERMINAL_ROLE:
+        # Contract v1.7: the output area is read only; typing goes to the
+        # terminal's own focus, through the gate's terminal rules.
+        return bad(
+            "read_only",
+            f"#{n} is the terminal's output and is read only; to type a command, use type \"…\" in the "
+            "focused terminal (click its window first if it isn't)",
+        )
     if kind != "el_focus" and not el.enabled:
         return bad("element_disabled", f"element #{n} is disabled")
     args: dict[str, Any] = {"n": n}
@@ -305,12 +365,16 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
     return Command(kind, args, raw, index, element=el)
 
 
-def parse_line(line: str, *, width: int | None = None, height: int | None = None, index: int = 0, elements: Elements | None = None) -> Parsed | None:
+def parse_line(
+    line: str, *, width: int | None = None, height: int | None = None, index: int = 0, elements: Elements | None = None,
+    platform: str | None = None,
+) -> Parsed | None:
     """One line as a Command or a Rejected; None for a blank line or prose.
 
     ``width``/``height`` are the screenshot's size in pixels, ``elements`` the
     element table shown with it. Without a table, ``#N`` lines are rejected
-    so the model falls back to coordinates."""
+    so the model falls back to coordinates. ``platform`` names the OS whose
+    keys ``press`` takes."""
     s = clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
         return None
@@ -356,7 +420,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
                 return bad("too_long", f"type text is longer than {MAX_TYPE_CHARS} characters")
             return Command("type", {"text": text}, raw, index)
         if verb == "open":
-            error = open_target_error(text)
+            error = open_target_error(text, platform)
             if error:
                 return bad("bad_target", error)
             return Command("open", {"target": text.strip()}, raw, index)
@@ -418,11 +482,12 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if not tokens:
             return bad("bad_args", "press needs KEY[+KEY]")
         if len(tokens) > 1 and "+" not in rest:
-            return None if verb_word[0].isupper() else bad("unknown_key", f"press takes one key or combo, e.g. press cmd+l; got {rest!r}")
-        keys = parse_combo(rest)
+            example = f"press {vocabulary(platform).mod}+l"
+            return None if verb_word[0].isupper() else bad("unknown_key", f"press takes one key or combo, e.g. {example}; got {rest!r}")
+        keys = parse_combo(rest, platform)
         if keys is None:
             return bad("unknown_key", f"unknown key in {rest!r}")
-        return Command("press", {"keys": keys}, raw, index)
+        return Command("press", {"keys": keys}, raw, index, platform=platform)
 
     if verb == "wait":
         v = _nums(tokens, 1)
@@ -439,11 +504,12 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
 class LineParser:
     """Feed streamed text; get complete, validated lines back as soon as each
     line ends. ``width``/``height`` are the screenshot's size, ``elements``
-    the table shown with it."""
+    the table shown with it, ``platform`` the OS whose keys ``press`` takes."""
 
     width: int | None = None
     height: int | None = None
     elements: Elements | None = None
+    platform: str | None = None
     buffer: str = ""
     count: int = 0
     in_fence: bool = False
@@ -470,7 +536,9 @@ class LineParser:
             if not rest or (re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS):
                 return []
             line = rest
-        parsed = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
+        parsed = parse_line(
+            line, width=self.width, height=self.height, index=self.count, elements=self.elements, platform=self.platform,
+        )
         if parsed is None:
             if stripped:
                 self.prose.append(stripped)
@@ -479,9 +547,12 @@ class LineParser:
         return [parsed]
 
 
-def parse_all(text: str, *, width: int | None = None, height: int | None = None, elements: Elements | None = None) -> tuple[list[Parsed], list[str]]:
+def parse_all(
+    text: str, *, width: int | None = None, height: int | None = None, elements: Elements | None = None,
+    platform: str | None = None,
+) -> tuple[list[Parsed], list[str]]:
     """Every line of ``text``, and the prose lines left out."""
-    parser = LineParser(width=width, height=height, elements=elements)
+    parser = LineParser(width=width, height=height, elements=elements, platform=platform)
     parsed = parser.feed(text) + parser.flush()
     return parsed, parser.prose
 

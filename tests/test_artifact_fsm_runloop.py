@@ -853,7 +853,8 @@ async def test_an_unresolvable_path_is_reported_without_ending_the_run(tmp_path:
 
 async def test_a_saved_key_in_a_read_file_reaches_the_builder_as_its_marker(tmp_path: Path, monkeypatch):
     """The main loop's filter for read_text_file results runs here too."""
-    key = "mdb_dI2OzIgO.5t7QUxqGPdgrdg2wNwvFFDTUHPyYUZRH"
+    # Key-shaped but never issued: auth's 8-character prefixes are alphanumeric, so no real key has `_` in it.
+    key = "mdb_test_key.notARealKeyOnlyForTests000000000"
     monkeypatch.setenv("ANTON_MINDS_API_KEY", key)
     (tmp_path / "config.js").write_text(f'const KEY = "{key}";\n')
     content = await _read_result_through_the_loop(tmp_path, "config.js")

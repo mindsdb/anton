@@ -81,6 +81,8 @@ const sidebars: SidebarsConfig = {
         'developer/scratchpad-runtime',
         'developer/llm-dispatch',
         'developer/tool-system',
+        'developer/host-integration',
+        'developer/write-check',
         'developer/adding-a-datasource',
         'developer/adding-a-tool',
         'developer/release-and-versioning',

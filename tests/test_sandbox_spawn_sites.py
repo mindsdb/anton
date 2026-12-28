@@ -20,6 +20,7 @@ import pytest
 
 import anton.core.backends.local as local
 from anton.core.artifacts import backend_launcher
+from anton.core.artifacts.page_checker import LocalBrowserChecker
 from anton.core.backends import sandbox
 from anton.core.backends.local import _BOOT_SCRIPT_PATH, LocalScratchpadRuntime, snapshot_file
 from anton.core.backends.manager import ScratchpadManager
@@ -929,7 +930,7 @@ def test_browser_and_office_lints_are_skipped_and_say_so(tmp_path, policy, monke
     before |= _artifact(store.root, "deck", "deck.pptx", b"not a zip")
 
     messages = tool_handlers.lint_changed_artifact_files(store, before, cell_sandbox=policy).messages
-    assert f"page/page.html — {tool_handlers._SANDBOX_BROWSER_SKIP}" in messages
+    assert f"page/page.html — {tool_handlers._NO_PAGE_CHECK}" in messages
     # The in-process structural lint still runs and reports the broken deck.
     assert any(m.startswith("deck/deck.pptx — ") and "LibreOffice" not in m for m in messages)
 
@@ -943,13 +944,13 @@ def test_a_page_the_sandbox_cannot_load_says_so_even_with_no_browser_installed(t
     store = _Store(tmp_path / "artifacts")
     before = _artifact(store.root, "page", "page.html", b"<html></html>")
     lint = tool_handlers.lint_changed_artifact_files(store, before, cell_sandbox=policy)
-    assert lint.messages == [f"page/page.html — {tool_handlers._SANDBOX_BROWSER_SKIP}"]
-    assert tool_handlers._SANDBOX_BROWSER_SKIP.startswith("not checked in a browser: ")
+    assert lint.messages == [f"page/page.html — {tool_handlers._NO_PAGE_CHECK}"]
+    assert tool_handlers._NO_PAGE_CHECK.startswith("not checked in a browser: ")
     assert lint.page_checks == {("page", "page.html"): "unverified"}
 
 
 def test_the_generator_skips_its_browser_check_and_says_why():
-    assert "sandbox" in verifiers.browser_check_skip_reason(sandboxed=True)
+    assert "sandbox" in LocalBrowserChecker().skip_reason(sandboxed=True)
 
 
 # ── Refusals keep the venv and the saved state ───────────────────────────────

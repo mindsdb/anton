@@ -14,6 +14,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 
+#: A terminal's output area's role, and its text lines' path (contract v1.7).
+TERMINAL_ROLE = "terminal"
+
+
 class _Answer(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -101,8 +105,25 @@ class Elements(_Answer):
     bundle: str | None = None
     pid: int | None = None
     items: list[Element] = []
-    #: Only when the observe asked for ``text`` (contract v1.5); anton doesn't yet.
+    #: Only when the observe asked for ``text`` (contract v1.5): anton asks
+    #: for a terminal's, whose output is the one field a read carries (v1.7).
     text: ElementsText | None = None
+    #: Why the app can't be read or acted on, when it can't: ``"elevated"``,
+    #: an app running as administrator on Windows (ENG-5822).
+    blocked: str | None = None
+    #: The titles of the app's other windows (contract v1.7): only the
+    #: focused window is read, these are named, never read. Untrusted text.
+    other_windows: list[str] = []
+
+    def terminal(self) -> Element | None:
+        """The terminal's output area (contract v1.7), read only, when the app is a terminal."""
+        return next((el for el in self.items if (el.role or "").lower() == TERMINAL_ROLE), None)
+
+    def terminal_lines(self) -> list[str]:
+        """The terminal's last lines, oldest first, as the desktop masked them."""
+        if self.text is None:
+            return []
+        return [line.text for line in self.text.lines if line.path == TERMINAL_ROLE]
 
     def get(self, n: int) -> Element | None:
         return next((el for el in self.items if el.n == n), None)

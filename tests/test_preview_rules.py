@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from anton.core.artifacts.preview_policy import DEFAULT, fill_hosts
 from anton.core.tools.generate_artifact import prompts, verifiers
 
 
@@ -182,7 +183,7 @@ def test_the_map_recipe_passes_the_static_check_it_is_written_for():
     """The recipe's own lines, put into a page, pass `verify_frontend`; the
     same atlas loaded with `fetch(...).then(r => r.json())` is a working page and
     passes too, and a `fetch()` of any other host fails."""
-    rules = prompts._DESIGN_RULES
+    rules = fill_hosts(prompts._DESIGN_RULES, DEFAULT)
     bullet = rules[rules.index("- MAPS AND GLOBES"):rules.index("- d3 into an")]
     code = re.findall(r"^\s*`(.+)`$", bullet, re.M)
     tags = [line for line in code if line.startswith("<script")]

@@ -15,6 +15,7 @@ relying on the LLM to emit a marker or follow any convention.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 import re
 from typing import TYPE_CHECKING
@@ -783,6 +784,7 @@ def _for_surface(session: "ChatSession", skill):
         published_apps_backend_skill,
     )
 
+    skill = _with_session_hosts(session, skill)
     if skill.label != BACKEND_SKILL_LABEL or app_backends_reachable(session):
         return skill, ""
     try:
@@ -790,6 +792,30 @@ def _for_surface(session: "ChatSession", skill):
     except ValueError:
         return skill, PUBLISHED_APPS_BACKEND_PREFACE
     return dataclasses.replace(skill, declarative_md=body), ""
+
+
+def _with_session_hosts(session, skill):
+    """The text anton ships for a skill with the session's preview hosts filled in; any other text as written."""
+    from anton.core.artifacts.preview_policy import fill_hosts, preview_policy_of
+
+    root = getattr(getattr(session, "_skill_store", None), "builtin_root", None)
+    if root is None or skill.declarative_md != _shipped_body(str(root), skill.label):
+        return skill
+    # Static hosts for both skills: a hand-built page, fullstack frontend included, is checked against them.
+    return dataclasses.replace(skill, declarative_md=fill_hosts(skill.declarative_md, preview_policy_of(session)))
+
+
+@functools.lru_cache(maxsize=64)
+def _shipped_body(builtin_root: str, label: str) -> str | None:
+    """The body of the built-in skill `label` under anton's own root, or None when there is none."""
+    from pathlib import Path
+
+    from anton.core.tools.skill_format import parse_skill_dir
+
+    if not label or "/" in label or "\\" in label or label.startswith("."):
+        return None
+    parsed = parse_skill_dir(Path(builtin_root) / label)
+    return parsed.instructions if parsed is not None else None
 
 
 def _recall_one(

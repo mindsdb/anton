@@ -11,6 +11,8 @@ cache keeps it: anything that varies goes in the messages, after it.
 
 from __future__ import annotations
 
+from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, no_host_but
+
 MAX_READ_PATHS = 12
 
 READ_FILES = "read_files"
@@ -111,7 +113,7 @@ metric, column, or section (for an empty view or all-zero rows).
 and phone, and the page's look, unless the user asked to change them. A fix changes the code that is wrong; it \
 never deletes a view or an error report to quiet a failure.
 - Live data: a page never calls an outside data service from the browser (the preview and a published page \
-reach no host but jsDelivr) and never fakes updates. A static page or a deck shows the data it has, labelled \
+reach {no_host_but}) and never fakes updates. A static page or a deck shows the data it has, labelled \
 "as of <time> from <source>"; only a fullstack app's own backend fetches live data, which its page polls. \
 When a request needs live data the artifact can't fetch, say so in response_comment_for_user.
 - Write source literals for their language; tool JSON encoding is a separate layer. Keep JSON files valid JSON.
@@ -217,11 +219,11 @@ data/<name>.json with its data/<name>.js is the page's bound source data: never 
 """
 
 
-def instructions(*, multi_file: bool = False) -> str:
+def instructions(*, multi_file: bool = False, page: PagePolicy = DEFAULT.static) -> str:
     """The editor's system instructions; ``multi_file`` (ENG-5509) lets an html-app hold text files."""
     return _INSTRUCTIONS_TEMPLATE.replace(
         "{html_app_rule}", MULTI_FILE_HTML_RULE if multi_file else SINGLE_FILE_HTML_RULE
-    )
+    ).replace("{no_host_but}", no_host_but(page.connect_hosts))
 
 
 INSTRUCTIONS = instructions()

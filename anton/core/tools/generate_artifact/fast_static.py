@@ -12,9 +12,11 @@ import copy
 import re
 
 from anton.core.artifacts.bundle import multi_file_artifacts_enabled
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import geography_guidance
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER, LIVE_DATA_PAGE
 from anton.core.artifacts.deck_fit import looks_like_deck, settle_deck_fit
+from anton.core.artifacts.page_checker import page_checker_of
+from anton.core.artifacts.preview_policy import host_urls, preview_policy_of
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
 from anton.core.artifacts.web_fonts import WEB_FONTS_GUIDANCE
 from anton.core.artifacts.geography_pages import generated_requirement
@@ -50,6 +52,29 @@ _GEO_REQUEST_RE = re.compile(
     r"mapas?|globos?|rutas?|ubicaci[oó]n(?:es)?|d[oó]nde|cartes?|karten?|routen|wo|o[uù])\b",
     re.I,
 )
+
+
+def _external_hosts_sentence(preview) -> str:
+    """The prompt's line on the hosts a static page may reach.
+
+    Under the default policy, which allows the library host alone, it is the
+    fixed sentence. A policy that allows more names it by type."""
+    page = preview.static
+    others = {
+        "scripts": host_urls(page.script_hosts[1:]),
+        "stylesheets": host_urls(page.style_hosts),
+        "images": host_urls(page.img_hosts),
+        # The page checks take a data file only from an npm path.
+        "pinned data files": " or ".join(
+            f"https://{h}/npm/" for h in page.connect_hosts if h != page.script_hosts[0]
+        ),
+    }
+    others = {kind: urls for kind, urls in others.items() if urls}
+    base = "scripts, data files and WEB FONTS at pinned exact versions"
+    if not others:
+        return f"The only external host is {preview.library_base}, for {base}"
+    extra = "; ".join(f"{kind} from {urls}" for kind, urls in others.items())
+    return f"The library host is {preview.library_base}, for {base}, and the policy also allows {extra}"
 
 
 def _drop_images(messages: list[dict]) -> bool:
@@ -148,6 +173,7 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
     from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE
     from anton.core.tools.recall_skill import (
         _PROCEDURE_HEADER,
+        _for_surface,
         _format_skill_response,
         _hidden_labels,
     )
@@ -198,12 +224,15 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
                         if skill is None or skill.label in hidden:
                             all_static = False
                             break
-                        preface = (
+                        # The same text recall_skill sent: the session's hosts and the surface's cut.
+                        skill, surface_preface = _for_surface(session, skill)
+                        product_preface = (
                             DEPLOYMENT_PRODUCT_SKILL_PREFACE
                             if skill.label == "cowork-product"
                             and getattr(session, "_deployment_identity", None) is not None
                             else ""
                         )
+                        preface = "\n\n".join(p for p in (product_preface, surface_preface) if p)
                         rendered = scrub_output(
                             _format_skill_response(skill, preface=preface)
                         ).strip()
@@ -491,6 +520,7 @@ async def run(state):
     from .state import BrowserCheckFailed
 
     session = state.session
+    preview = preview_policy_of(session)
     if state.winding_down():
         return _stopped_over_budget(state, "stopped before direct page generation")
     primary = state.primary or "index.html"
@@ -596,16 +626,16 @@ async def run(state):
         "identifiers and codes intact. Include viewport meta, responsive layout, "
         "legible phone tables and an explicit body. Fulfil requested map or 3D views as actual views. "
         "The preview is an opaque sandboxed iframe: no localStorage, cookies, relative asset files, "
-        "backend, or external fonts but WEB FONTS. The only external host is "
-        "https://cdn.jsdelivr.net/npm/, for scripts, data files and WEB FONTS at pinned exact "
-        "versions; requests to any other host fail once the "
-        "page is published. Prefer SVG/CSS/native browser capabilities for non-geographic presentation where suitable. "
+        f"backend, or external fonts but WEB FONTS. {_external_hosts_sentence(preview)}; "
+        "requests to any other host fail once the page is published. Prefer SVG/CSS/native browser capabilities for non-geographic presentation where suitable. "
         "Factor repeated card, chart, and table builders into small helpers, omit dead CSS and verbose "
         "comments, and avoid infinite CSS animations or requestAnimationFrame loops unless the user "
         "explicitly asks for motion. Do not use placeholder data or print code as UI. When editing, make the requested change and "
         "keep existing correct figures, views and interactions. Do not claim a check you did not run."
     )
-    system += "\n\n" + GEOGRAPHY_GUIDANCE + "\n" + LIVE_DATA_PAGE + CRAFT_GUIDANCE + WEB_FONTS_GUIDANCE + "\n"
+    system += (
+        "\n\n" + geography_guidance(preview) + "\n" + LIVE_DATA_PAGE + CRAFT_GUIDANCE + WEB_FONTS_GUIDANCE + "\n"
+    )
     if deck:
         system += "\n## Slide presentation\n" + PRESENTATION_GUIDANCE
     if bound_data:
@@ -647,7 +677,7 @@ async def run(state):
         "D3 maps take routeMotion:true and globes take autoRotate:true with an optional "
         "rotationSpeed between -4 and 4. Motion respects the reader's reduced-motion setting."
     )
-    component_system += "\n\n" + GEOGRAPHY_GUIDANCE + (
+    component_system += "\n\n" + geography_guidance(preview) + (
         "\nFor component output, satisfy this geography guidance through the supported map/globe "
         "sections in CoworkPage(config). The runtime owns atlas loading and geographic rendering; "
         "do not add script tags, imports, custom HTML or library setup. Preserve the component writer "
@@ -692,7 +722,10 @@ async def run(state):
             state.record("component_writer", "fallback", "request requires the ordinary HTML writer")
             continue
         try:
-            html = component_page.document(response.content) if components else document(response.content)
+            html = (
+                component_page.document(response.content, library_base=preview.library_base)
+                if components else document(response.content)
+            )
             if bound_data:
                 # Only a page with a map or globe pays for the place lookup
                 found = places.index(bound_data) if places.needed(response.content) else None
@@ -713,7 +746,7 @@ async def run(state):
             attempt += 1
             continue
         verdict = await asyncio.to_thread(
-            verifiers.verify_frontend, html, is_fullstack=False,
+            verifiers.verify_frontend, html, is_fullstack=False, policy=preview,
             geography=generated_requirement(state, state.artifact_path / primary),
             presentation=is_presentation_request(state.user_request, state.agent_understanding),
         )
@@ -755,13 +788,15 @@ async def run(state):
             else:
                 state.verify_warnings.append("The presentation recovery program could not be saved; the HTML still contains it.")
         policy = _cell_sandbox(state)
-        if verifiers.browser_can_load(sandboxed=policy is not None):
+        page_checker = page_checker_of(session)
+        if page_checker.can_load(sandboxed=policy is not None):
             state.step_started("browser_check", attempt=attempt)
         live = await asyncio.to_thread(
             verifiers.verify_frontend_live, previous, cell_sandbox=policy,
             read_policy=read_policy_of(getattr(session, "_scratchpads", None)),
             screenshot=not render_screenshots_refused(session),
             previous_html=state.previous_page[1] if state.previous_page is not None else None,
+            policy=preview, page_checker=page_checker,
         )
         state.browser_status, state.browser_screenshot = live.status, live.screenshot
         state.browser_coverage, state.browser_page = live.coverage, primary

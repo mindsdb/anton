@@ -908,14 +908,20 @@ def test_every_contract_fixture_parses():
     names = sorted(p.name for p in FIXTURES.iterdir())
     assert names == [
         "README.md", "act-request.json", "act-response.json", "confirm-request.json", "confirm-response.json",
-        "healthz.json", "lines.expected.json", "lines.txt", "observe-elements-only.json", "observe-window.json",
-        "observe.json", "runtime-credential.json",
+        "healthz.json", "lines.expected.json", "lines.txt", "observe-elements-only.json", "observe-other-windows.json",
+        "observe-terminal.json", "observe-window.json", "observe.json", "runtime-credential.json", "windows.json",
     ]
     for name in names:
         if name.endswith(".json"):
             json.loads((FIXTURES / name).read_text())
-    for name in ("observe.json", "observe-elements-only.json", "observe-window.json"):
+    for name in ("observe.json", "observe-elements-only.json", "observe-window.json", "observe-terminal.json",
+                 "observe-other-windows.json"):
         Observation.model_validate(fixture(name))
+    # The helper's `windows` answer (desktop only, never read by anton): `running` lists every
+    # regular app, the frontmost first.
+    windows = fixture("windows.json")
+    assert windows["running"][0]["pid"] == windows["frontmost"]["pid"]
+    assert all({"app", "bundle", "pid", "hidden"} <= set(app) for app in windows["running"])
     readme = (FIXTURES / "README.md").read_text()
     assert "`skip_own` (contract v1.2" in readme and "`keep_stop` (contract v1.3" in readme
 

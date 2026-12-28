@@ -131,3 +131,75 @@ async def test_thinking_that_keeps_streaming_is_not_cut(stub, field):
     assert len(thinking) >= 8, "the thinking must outlast the deadline for this to mean anything"
     assert isinstance(events[-1], StreamComplete)
     assert events[-1].response.content == "done"
+
+
+async def test_a_request_with_no_response_headers_is_sent_again(stub):
+    """A request written into a dead connection gets no headers at all. Its
+    attempt is dropped at the headers deadline and the SDK sends it again on a
+    new connection, long before the model-call deadline (ENG-4884)."""
+    client = _client(stub)
+    try:
+        await _warm(client)
+        client.model_call_idle_timeout_s = 30
+        client.model_response_headers_timeout_s = 0.3
+        stub.script(streamed=["stall:5", "text:done"], keepalive_s=0)
+        before = stub.request_count
+        started = time.monotonic()
+        events = await asyncio.wait_for(_drain(client), timeout=10)
+        elapsed = time.monotonic() - started
+    finally:
+        await client.aclose()
+
+    assert isinstance(events[-1], StreamComplete)
+    assert events[-1].response.content == "done"
+    assert stub.request_count - before == 2, "the stalled attempt must be sent exactly once more"
+    assert elapsed < 4, f"took {elapsed:.2f}s; the retry should follow the 0.3s headers deadline"
+
+
+async def test_a_slow_first_token_after_headers_is_not_cut_by_the_headers_deadline(stub):
+    """The headers deadline bounds the headers only: a model that thinks in
+    silence after them is the model-call deadline's to judge."""
+    client = _client(stub)
+    try:
+        await _warm(client)
+        client.model_call_idle_timeout_s = 30
+        client.model_response_headers_timeout_s = 0.3
+        stub.script(streamed=["hold:1.0:done"], keepalive_s=0)
+        before = stub.request_count
+        events = await asyncio.wait_for(_drain(client), timeout=10)
+    finally:
+        await client.aclose()
+
+    assert isinstance(events[-1], StreamComplete)
+    assert events[-1].response.content == "done"
+    assert stub.request_count - before == 1
+
+
+async def test_a_stream_that_goes_quiet_after_it_started_is_a_retryable_drop(stub):
+    """Silence for a whole deadline after the stream sent events is a dead
+    connection, not a slow model: it is raised as a dropped stream, which the
+    session retries, and it does not latch the turn's deadline (ENG-4884)."""
+    from anton.core.llm.liveness import ModelCallTracker, arm_turn_tracker, disarm_turn_tracker
+    from anton.core.llm.provider import is_stream_drop
+
+    client = _client(stub)
+    tracker = ModelCallTracker()
+    token = arm_turn_tracker(tracker)
+    try:
+        await _warm(client)
+        stub.script(streamed=["silent_args:3"], keepalive_s=0.05)
+        got: list = []
+        with pytest.raises(Exception) as caught:
+            async for event in client.plan_stream(
+                system="s",
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[{"name": "scratchpad", "description": "d", "input_schema": {"type": "object"}}],
+            ):
+                got.append(event)
+    finally:
+        disarm_turn_tracker(token)
+        await client.aclose()
+
+    assert got, "the stream must have sent an event before it went quiet"
+    assert is_stream_drop(caught.value), repr(caught.value)
+    tracker.raise_if_expired()  # not latched: the session's retry gets a full deadline

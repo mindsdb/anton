@@ -3,10 +3,13 @@
 import pytest
 
 from anton.config.settings import AntonSettings
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import geography_guidance
+from anton.core.artifacts.preview_policy import DEFAULT
 from anton.core.llm import prompts
 from anton.core.llm.prompt_builder import LEAN_PUBLIC_DATA_LINE, ChatSystemPromptBuilder, SystemPromptContext
 from anton.core.tools.tool_defs import lean_scratchpad_description
+
+GEOGRAPHY_GUIDANCE = geography_guidance(DEFAULT)
 
 _ARTIFACT_TOOLS = ("create_artifact", "generate_artifact", "edit_artifact", "launch_backend",
                    "list_artifacts", "update_artifact", "publish_or_preview")

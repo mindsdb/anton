@@ -900,7 +900,7 @@ class TestKeepalive:
             provider = OpenAIProvider(
                 api_key="sk-test", base_url="http://localhost:11434/v1", ssl_verify=ssl_verify
             )
-        pool = provider._client._client._transport._pool
+        pool = provider._client._client._transport.inner._pool
         assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in pool._socket_options
         assert pool._max_connections == 1000
 
@@ -920,7 +920,7 @@ class TestKeepalive:
 
         with patch.dict("os.environ", env, clear=True):
             provider = OpenAIProvider(api_key="sk-test", base_url="https://api.example/v1")
-        pool = provider._client._client._transport._pool
+        pool = provider._client._client._transport.inner._pool
         assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in pool._socket_options
 
 
