@@ -73,7 +73,8 @@ class SiteLessonsDraft(BaseModel):
         description=(
             "The results address as a template, built only from the success address in the steps: "
             "each part that changes with the task as a placeholder named after its query key or meaning "
-            "(e.g. {checkin}), each name once, literal only the site's own fixed words. Null if none."
+            "(e.g. {checkin}), each name once, literal only the site's own fixed words. Keep only the query keys "
+            "that set the search, its filters or its sort; leave out tracking, session and analytics keys. Null if none."
         ),
     )
     paths: list[_PathDraft] = Field(default_factory=list, description="Short ways to a kind of goal that worked here.")
@@ -97,7 +98,8 @@ undone_choice (a choice made and then taken back), page_unchanged.
 Write:
 - pitfalls: for each flagged stretch, what went wrong on this site and what works instead, if the steps show it;
 - paths: the short way to the kind of goal this visit reached, when it ended without flags;
-- url_template: only when the steps show a success address the current template does not match.
+- url_template: only when the steps show a success address the current template does not match, with only the
+  query keys that set the search, its filters or its sort.
 Rules for every lesson:
 - About this site's controls and pages only: which control, which section, what to avoid. One line, at most
   200 characters, in English.
