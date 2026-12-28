@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
+from anton.memory.history_store import strip_user_stamp
+
 if TYPE_CHECKING:
     from anton.core.browser.config import SiteLessonsConfig
 
@@ -89,17 +91,24 @@ class LessonJob:
     run_inputs: list[tuple[str, str]] = field(default_factory=list, repr=False)
 
 
-def user_texts(history: list | None) -> list[str]:
-    """The text of every user message in ``history``, tool results left out."""
+def user_texts(history: list | None, notes: tuple[str, ...] = ()) -> list[str]:
+    """The text of every user message in ``history`` without its send-time
+    stamp. Tool results are left out, and so are the harness's own notes in
+    the user's turn (text starting with one of ``notes``): their words and
+    numbers are not the user's."""
     texts = []
     for message in history or []:
         if not isinstance(message, dict) or message.get("role") != "user":
             continue
         content = message.get("content")
-        if isinstance(content, list):
-            content = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-        if isinstance(content, str) and content.strip():
-            texts.append(content.strip())
+        blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        for block in blocks:
+            if not isinstance(block, dict) or block.get("type") != "text":
+                continue
+            text = block.get("text")
+            text = strip_user_stamp(text).strip() if isinstance(text, str) else ""
+            if text and not (notes and text.startswith(notes)):
+                texts.append(text)
     return texts
 
 

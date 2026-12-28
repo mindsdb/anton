@@ -130,6 +130,16 @@ def test_user_texts_leave_tool_results_out():
     assert user_texts(history) == ["Hotels in Rome", "9+ only"]
 
 
+def test_user_texts_leave_the_send_stamp_and_harness_notes_out():
+    note = "[Automatic completion check, not written by the user]"
+    history = [
+        {"role": "user", "content": "[2026-12-28 18:30] Flights to Rome"},
+        {"role": "user", "content": f"{note} The check judged the answer above unfinished."},
+        {"role": "user", "content": [{"type": "text", "text": "SYSTEM: Automatic retry"}, {"type": "text", "text": "Direct only"}]},
+    ]
+    assert user_texts(history, ("SYSTEM:", note)) == ["Flights to Rome", "Direct only"]
+
+
 # ── wasted stretches and visits ────────────────────────────────────────────
 
 KAYAK = "https://www.kayak.com/flights/BER-PAR/2027-03-12?sort=price_a"
