@@ -745,6 +745,13 @@ def without_display(tool: ToolDef) -> ToolDef:
     })
 
 
+def without_inline_pages_skill(tool: ToolDef) -> ToolDef:
+    """A create_artifact variant for a session with no `inline-pages` skill to recall."""
+    return replace(tool, description=cut_spans(
+        tool.description, ("`inline-pages` + ", "`build-html-dashboard`", "")
+    ))
+
+
 RECALL_TOOL = ToolDef(
     name="recall",
     description=(

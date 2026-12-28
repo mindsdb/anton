@@ -70,7 +70,12 @@ from anton.core.llm.liveness import (
     arm_turn_tracker,
     disarm_turn_tracker,
 )
-from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext, renders_chart_blocks
+from anton.core.llm.prompt_builder import (
+    INLINE_PAGES_SKILL,
+    ChatSystemPromptBuilder,
+    SystemPromptContext,
+    renders_chart_blocks,
+)
 from anton.core.memory.acc import AnteriorCingulate
 from anton.core.root_cause import RootCauseLedger
 from anton.core.root_cause import classify as classify_root_cause
@@ -172,6 +177,7 @@ from anton.core.tools.tool_defs import (
     scratchpad_tool as _scratchpad_tool_def,
     ToolDef,
     without_display,
+    without_inline_pages_skill,
 )
 from anton.core.interaction.elicit import Elicitor, asks_approvals
 from anton.core.interaction.emitter import TurnEmitter
@@ -876,6 +882,17 @@ _DENIED_VERDICT_ERRORS: tuple[type[BaseException], ...] = (
     WorkspaceReadOnlyError,
 )
 
+# Errors the person has to act on: a billing stop, a model or endpoint that doesn't
+# resolve, a view-only workspace. A retry re-sends the same doomed request, so the
+# session raises them for the host to show. A confirmed auth refusal is the other one;
+# `_is_provider_auth_error` tells it from an ordinary ConnectionError.
+_HOST_ACTION_ERRORS: tuple[type[BaseException], ...] = (
+    TokenLimitExceeded,
+    ModelUnavailableError,
+    EndpointConfigurationError,
+    WorkspaceReadOnlyError,
+)
+
 # Verdict-call outcomes that count toward the latch: a provider that rejects
 # the call itself (ENG-1095) and a ladder exhausted by a narrating model. Named
 # beside the two sets above so the comments that reason about it point at one
@@ -1216,6 +1233,16 @@ _MAX_USER_INPUT_BLOCK_CHARS = 16000
 _CHECK_NOTE = "[Automatic completion check, not written by the user]"
 # How anton's notes open. "SYSTEM:" stays for histories saved before the notes were labelled.
 _NOTE_PREFIXES = ("SYSTEM:", _CHECK_NOTE, ANTON_NOTE)
+
+# Stop reasons that mean the provider refused the reply, so its text is the provider's
+# refusal ("I'm sorry, but I cannot assist with that request."), not an answer.
+_REFUSED_STOP_REASONS = ("content_filter", "refusal")
+
+
+def _reply_answers(*, response: LLMResponse) -> bool:
+    """Whether a reply is an answer the turn can end on: it has text, and no refusal stopped it."""
+    return bool((response.content or "").strip()) and response.stop_reason not in _REFUSED_STOP_REASONS
+
 
 # Appended to the work-limit pauses: a turn stopped mid-search filled the gap with a guess.
 _NO_GUESS_AT_LIMIT = (
@@ -2650,6 +2677,8 @@ class ChatSession:
             extra_roots=getattr(s, "skills_extra_roots", None),
             artifact_roots=getattr(s, "skills_artifact_roots", None),
         )
+        # label -> whether it can be recalled (`_skill_available`).
+        self._skill_availability: dict[str, bool] = {}
         # Where `create_skill_draft` stages skills the agent builds. None means
         # the host stages none, and the tool is not registered at all.
         self._skill_drafts_root = getattr(s, "skill_drafts_root", None)
@@ -3648,7 +3677,9 @@ class ChatSession:
             # ENG-2423. Cache-stable like the identity lines above: the surface
             # is fixed for the life of the session.
             product_lines=product_lines(
-                getattr(self, "_surface", None), getattr(self, "_deployment_identity", None)
+                getattr(self, "_surface", None),
+                getattr(self, "_deployment_identity", None),
+                product_skill=self._skill_available("cowork-product"),
             ),
             deployment_identity=getattr(self, "_deployment_identity", None),
             fullstack_offered=getattr(self, "_fullstack_offered", True),
@@ -3676,6 +3707,7 @@ class ChatSession:
             ui_locale_context=ui_locale_line(getattr(self, "_ui_locale", None)),
             # ENG-4684. Declared by the host and fixed for the session.
             chart_blocks=renders_chart_blocks(self),
+            inline_pages_skill=self._skill_available(INLINE_PAGES_SKILL),
             volatile_marker=True,
         )
 
@@ -3747,6 +3779,18 @@ class ChatSession:
         scratchpads = getattr(self, "_scratchpads", None)
         installed = {p.lower() for p in (getattr(scratchpads, "available_packages", None) or [])}
         return self._READING_FILES_PACKAGES <= installed
+
+    def _skill_available(self, label: str) -> bool:
+        """Whether a skill the prompt or a tool names can be recalled. Checked once
+        per session, so the cached prompt never changes with it."""
+        if label not in self._skill_availability:
+            try:
+                self._skill_availability[label] = self._skill_store.load(label) is not None
+            except Exception:
+                # A damaged skill can't be recalled either, and must not fail the turn.
+                logger.warning("skill %r could not be read", label, exc_info=True)
+                self._skill_availability[label] = False
+        return self._skill_availability[label]
 
     def _build_tools(self) -> list[dict]:
         if not self.tool_registry:
@@ -4005,6 +4049,8 @@ class ChatSession:
             inline_pages = renders_chart_blocks(self)
             if not inline_pages:
                 create, update, listing = (without_display(t) for t in (create, update, listing))
+            elif not self._skill_available(INLINE_PAGES_SKILL):
+                create = without_inline_pages_skill(create)
             self.tool_registry.register_tool(create)
             self.tool_registry.register_tool(listing)
             if inline_pages:
@@ -4415,7 +4461,7 @@ class ChatSession:
             # client ceiling if truncated) before giving up on compaction.
             if (
                 not _SUMMARY_SECTION.search(summary_response.content or "")
-                and summary_response.stop_reason not in ("content_filter", "refusal")
+                and summary_response.stop_reason not in _REFUSED_STOP_REASONS
             ):
                 retry_budget = (
                     min(_SUMMARY_OUTPUT_BUDGET * 2, self._client_max_tokens())
@@ -5100,7 +5146,9 @@ class ChatSession:
             # and an anton bug alike — indistinguishable in any query.
             tc.error_type = _safe_error_type(exc)
         elif tc.content_filtered:
-            # Wins over a hand-back's reason, so a client can tell the filter fired and rerun.
+            # A filtered reply wins over a hand-back's reason, so a client can tell the
+            # filter stopped the reply and rerun. A filtered diagnosis after an answer
+            # never marks the turn (`_stream_handback_diagnosis`).
             tc.ended_by = "content_filter"
 
         # Stamped at books-open; the live lookup remains only for bare-session
@@ -6049,13 +6097,17 @@ class ChatSession:
         hand-back so no consumer mistakes this diagnosis for the replacement
         answer that boundary promised.
 
-        `answered` says the reply before the diagnosis has text; the tool-loop
-        stops have none. A diagnosis the provider's content filter stops is
-        dropped; with no answer to end on, it is tried once more. When that try
-        is filtered too, anton streams and saves the report `_handback_report`
-        builds instead of calling the model a third time, so the user still
-        reads where the turn stopped. The filtered calls already marked the
-        turn, so it still ends `content_filter`.
+        `answered` says the reply before the diagnosis is an answer
+        (`_reply_answers`); the tool-loop stops have none. A diagnosis the
+        provider's content filter stops is dropped; with no answer to end on, it
+        is tried once more. When that try is filtered too, anton streams and
+        saves the report `_handback_report` builds instead of calling the model
+        a third time, so the user still reads where the turn stopped. With no
+        answer, the diagnosis stands in for the reply, so its filtered calls
+        mark the turn and it still ends `content_filter`. After an answer, a
+        filtered diagnosis doesn't mark the turn, and a diagnosis call that
+        fails is dropped too: the turn ends on the answer with the caller's
+        reason.
 
         `limit` names the limit that stopped the turn, if one did; the report
         opens with `_limit_reached`'s sentence for it.
@@ -6075,7 +6127,10 @@ class ChatSession:
             # last event, after the text has streamed.
             held_text: list[StreamTextDelta] = []
             filtered = False
-            stream = self.plan_stream_with_recovery(system=system)
+            # After an answer, this call's filter result is about the diagnosis, not
+            # the turn's reply, so it doesn't mark the turn. With no answer, the
+            # diagnosis is the reply, and a filtered one marks the turn.
+            stream = self.plan_stream_with_recovery(system=system, book_filter=not answered)
             try:
                 async for event in stream:
                     if isinstance(event, StreamTextDelta):
@@ -6098,6 +6153,22 @@ class ChatSession:
                                 yield delta
                         held_text = []
                     yield event
+            except Exception as exc:
+                # The errors the turn handler re-raises for the host's cards still
+                # end the turn: the person has to act on each one.
+                if not answered or _is_provider_auth_error(exc) or isinstance(exc, _HOST_ACTION_ERRORS):
+                    raise
+                # Raised on, the turn handler would run the agent again on a history
+                # that ends on this note, and that call's text streams live after the
+                # answer. The held text never streamed, so dropping it ends the turn
+                # on the answer.
+                log.warning(
+                    "%s diagnosis call failed after an answer — dropped, the turn ends "
+                    "on the answer: error=%s",
+                    label, _safe_error_detail(exc),
+                )
+                self._drop_handback_note()
+                return
             finally:
                 await stream.aclose()
             if not filtered:
@@ -6156,6 +6227,7 @@ class ChatSession:
         wait_note: str | None = None,
         messages_factory: Callable[[], list[dict]] | None = None,
         allow_native_web_tools: bool = True,
+        book_filter: bool = True,
     ) -> AsyncIterator[StreamEvent]:
         """Streaming analogue of plan_with_recovery.
 
@@ -6173,6 +6245,11 @@ class ChatSession:
         search could carry file paths or user content from it to a search
         backend. That call needs this method for the COMPACTION, not for the
         capabilities that ride along with it.
+
+        ``book_filter=False`` keeps a content-filter stop on this call from
+        marking the turn (`_book_content_filter`). Only a hand-back diagnosis
+        after an answer passes it, since that call's filter result says nothing
+        about the answer.
         """
         factory = messages_factory if messages_factory is not None else (lambda: self._history)
         # Same defensive pre-flight as plan_with_recovery — see the
@@ -6194,7 +6271,8 @@ class ChatSession:
 
         try:
             async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
-                self._book_content_filter(event)
+                if book_filter:
+                    self._book_content_filter(event)
                 self._confirm_user_inputs_read(event)
                 yield event
             return
@@ -6211,7 +6289,8 @@ class ChatSession:
             )
         try:
             async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
-                self._book_content_filter(event)
+                if book_filter:
+                    self._book_content_filter(event)
                 self._confirm_user_inputs_read(event)
                 yield event
             return
@@ -6223,7 +6302,8 @@ class ChatSession:
             message="Context still exceeded limits — older history was hard-truncated."
         )
         async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
-            self._book_content_filter(event)
+            if book_filter:
+                self._book_content_filter(event)
             self._confirm_user_inputs_read(event)
             yield event
 
@@ -6234,6 +6314,9 @@ class ChatSession:
             and event.response.stop_reason == "content_filter"
             and self._turn_cost is not None
         ):
+            logger.warning(
+                "model call stopped by the provider's content filter; the turn ends content_filter"
+            )
             self._turn_cost.content_filtered = True
 
     def _acc_observe(
@@ -7052,15 +7135,7 @@ class ChatSession:
                     # would just re-send the same doomed request (and burn its
                     # budget) before failing anyway. Don't retry; let the chat
                     # loop / server map them to their cards.
-                    if isinstance(
-                        _agent_exc,
-                        (
-                            TokenLimitExceeded,
-                            ModelUnavailableError,
-                            EndpointConfigurationError,
-                            WorkspaceReadOnlyError,
-                        ),
-                    ):
+                    if isinstance(_agent_exc, _HOST_ACTION_ERRORS):
                         raise
 
                     # LLMClient propagates a typed provider-auth 401 after a
@@ -8856,7 +8931,7 @@ class ChatSession:
                         message="Reached this task's time limit — checking in with you...",
                     )
                     async for event in self._stream_handback_diagnosis(
-                        system=system, label="time-limit", answered=bool(reply.strip()),
+                        system=system, label="time-limit", answered=_reply_answers(response=llm_response),
                         cancels_continuation=self._continuation_pending, limit="time_limit",
                     ):
                         yield event
@@ -9001,7 +9076,7 @@ class ChatSession:
                 if self._turn_cost is not None:
                     self._turn_cost.ended_by = "handback_budget"
                 async for event in self._stream_handback_diagnosis(
-                    system=system, label="budget-exhausted", answered=bool(reply.strip()),
+                    system=system, label="budget-exhausted", answered=_reply_answers(response=llm_response),
                     cancels_continuation=self._continuation_pending,
                 ):
                     yield event
@@ -9025,9 +9100,10 @@ class ChatSession:
             # verdict attempt per window — which for a truncation is the whole
             # ladder, two calls, not one. See `_reprobe_turns_for` for why the
             # window depends on what failed last. A re-probe hitting a typed
-            # TransientProviderError still falls through to the honest
-            # diagnosis and leaves the latch set — those never latch by
-            # definition, so only a successful verdict clears it.
+            # TransientProviderError ends the turn on its answer, unverified, or
+            # falls through to the honest diagnosis when there is none, and
+            # leaves the latch set — those never latch by definition, so only a
+            # successful verdict clears it.
             if self._verifier_latch.latched:
                 self._verifier_latch.skips += 1
                 reprobe_turns = _reprobe_turns_for(self._verifier_latch.last_no_verdict)
@@ -9221,9 +9297,10 @@ class ChatSession:
                     # capability. A transient failure is the opposite claim:
                     # retryable, and typed ones are already retried upstream
                     # (ENG-673). Counting them would let two provider blips
-                    # disable verification for a whole re-probe window. The turn
-                    # still gets its honest diagnosis (ENG-1079); it just doesn't
-                    # latch. See `_TRANSIENT_VERDICT_ERRORS` for what qualifies.
+                    # disable verification for a whole re-probe window. After an
+                    # answer, the turn ends on it, unverified; with no answer, it
+                    # gets the honest diagnosis. Either way it doesn't latch. See
+                    # `_TRANSIENT_VERDICT_ERRORS` for what qualifies.
                     verdict_failure = "transient"
                     verdict_exc = exc
                     logger.warning(
@@ -9248,7 +9325,22 @@ class ChatSession:
                 llm_status = verdict.status if verdict is not None and not jev_decided else None
                 self._record_jev(jev_result, jev_decided, llm_status)
 
+            if verdict is None and self._turn_cost is not None:
+                # Every no-verdict exit below — short reply, denied latch, hard
+                # latch, failed re-probe, honest handback — books the SAME two
+                # facts, so stamp them once here rather than at each site
+                # (ENG-1858). Class + exception type only; the exception
+                # message can quote conversation content and never leaves
+                # the process.
+                self._turn_cost.verifier_failure = verdict_failure or "hard"
+                self._turn_cost.verifier_error_type = _verifier_error_type(
+                    verdict_exc
+                )
+
             if short_reply and (verdict is None or verdict.status not in ("WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL")):
+                # Unverified turn — see the latched-skip stamp above.
+                if verdict is None and self._turn_cost is not None:
+                    self._turn_cost.verification_skipped = True
                 break
 
             if verdict is not None:
@@ -9263,17 +9355,6 @@ class ChatSession:
                 status = verdict.status
                 reason = verdict.reason.strip()
             else:
-                # Every no-verdict exit below — denied latch, hard latch,
-                # failed re-probe, honest handback — books the SAME two
-                # facts, so stamp them once here rather than at each site
-                # (ENG-1858). Class + exception type only; the exception
-                # message can quote conversation content and never leaves
-                # the process.
-                if self._turn_cost is not None:
-                    self._turn_cost.verifier_failure = verdict_failure or "hard"
-                    self._turn_cost.verifier_error_type = _verifier_error_type(
-                        verdict_exc
-                    )
                 if verdict_failure == "timeout":
                     # A silent provider says nothing about whether this model
                     # can produce a verdict, so the verifier latch is left
@@ -9317,6 +9398,21 @@ class ChatSession:
                         "already-streamed reply"
                     )
                     # Unverified turn — see the latched-skip stamp above.
+                    if self._turn_cost is not None:
+                        self._turn_cost.verification_skipped = True
+                    break
+                if verdict_failure == "transient" and _reply_answers(response=llm_response):
+                    # The provider failed the verdict call, often a rate limit, after
+                    # the answer streamed. The turn ends quietly on that answer,
+                    # unverified, as for a deadline above. A diagnosis would be one
+                    # more call to the provider that just failed, and its content
+                    # filter or its error would then decide how an answered turn
+                    # ends. The latch is left alone: a provider error says nothing
+                    # about whether this model can produce a verdict.
+                    logger.warning(
+                        "completion-verifier got no verdict after a provider error; "
+                        "the turn ends on the streamed answer, unverified"
+                    )
                     if self._turn_cost is not None:
                         self._turn_cost.verification_skipped = True
                     break
@@ -9420,7 +9516,7 @@ class ChatSession:
                 if self._turn_cost is not None:
                     self._turn_cost.ended_by = "handback_verifier_failure"
                 async for event in self._stream_handback_diagnosis(
-                    system=system, label="verifier-failure", answered=bool(reply.strip()),
+                    system=system, label="verifier-failure", answered=_reply_answers(response=llm_response),
                     cancels_continuation=self._continuation_pending,
                 ):
                     yield event
@@ -9465,7 +9561,7 @@ class ChatSession:
                 if self._turn_cost is not None:
                     self._turn_cost.ended_by = "handback_stuck"
                 async for event in self._stream_handback_diagnosis(
-                    system=system, label="stuck", answered=bool(reply.strip()),
+                    system=system, label="stuck", answered=_reply_answers(response=llm_response),
                     cancels_continuation=self._continuation_pending,
                 ):
                     yield event
@@ -9524,7 +9620,7 @@ class ChatSession:
                         message="Reached this task's token budget — checking in with you...",
                     )
                     async for event in self._stream_handback_diagnosis(
-                        system=system, label="spend-ceiling", answered=bool(reply.strip()),
+                        system=system, label="spend-ceiling", answered=_reply_answers(response=llm_response),
                         cancels_continuation=self._continuation_pending, limit="spend_ceiling",
                     ):
                         yield event
@@ -9552,7 +9648,7 @@ class ChatSession:
                         message="Reached this task's time limit — checking in with you...",
                     )
                     async for event in self._stream_handback_diagnosis(
-                        system=system, label="time-limit", answered=bool(reply.strip()),
+                        system=system, label="time-limit", answered=_reply_answers(response=llm_response),
                         cancels_continuation=self._continuation_pending, limit="time_limit",
                     ):
                         yield event
