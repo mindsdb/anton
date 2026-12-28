@@ -288,12 +288,14 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
             skill = None
         if skill is None or skill.label in hidden or skill.label in skills_by_label:
             continue
-        preface = (
+        skill, surface_preface = _for_surface(session, skill)
+        product_preface = (
             DEPLOYMENT_PRODUCT_SKILL_PREFACE
             if skill.label == "cowork-product"
             and getattr(session, "_deployment_identity", None) is not None
             else ""
         )
+        preface = "\n\n".join(p for p in (product_preface, surface_preface) if p)
         rendered = scrub_output(_format_skill_response(skill, preface=preface)).strip()
         if not rendered:
             continue

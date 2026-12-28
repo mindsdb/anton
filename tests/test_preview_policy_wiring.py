@@ -371,6 +371,19 @@ async def test_the_fast_static_path_gets_the_skill_as_recalled(tmp_path):
     assert "https://static.example.test/npm/echarts@5.5.1" in section and "{library_base}" not in section
 
 
+async def test_a_skill_recalled_inside_a_cell_reaches_the_fast_static_path_with_the_policys_hosts(tmp_path):
+    import anton.core.memory
+    from anton.core.memory.skills import SkillStore
+
+    store = SkillStore(root=tmp_path / "skills", builtin_root=Path(anton.core.memory.__file__).parent / "builtin_skills")
+    session = SimpleNamespace(_skill_store=store, _app_backends_reachable=True, preview_policy=_SKILL_POLICY, history=[],
+                              _bridge_recalled_skills={"build-html-dashboard"})
+
+    section, _ = fast_static.recalled_static_skills(session)
+
+    assert "https://static.example.test/npm/echarts@5.5.1" in section and "{library_base}" not in section
+
+
 async def test_a_quick_edit_writes_and_checks_the_page_against_the_policy(tmp_path, monkeypatch):
     from anton.core.artifact_editor import checkers, quick
 
