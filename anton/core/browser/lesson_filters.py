@@ -92,24 +92,21 @@ def _coded_path_segments(url: str) -> set[str]:
 def task_values(
     records: Iterable[StepRecord], user_texts: Iterable[str], inputs: Iterable[str] = (), *, coded_paths: bool = True,
 ) -> set[str]:
-    """The values of a task: what the agent typed or picked, the coded
-    sections of the addresses it passed, and from every user message and
-    every automatic run's input the words that read as names or codes and
-    every run of digits. A run's input is the agent's wording ("sort":
-    "price"), so its plain words are not the user's. The model sees addresses
-    without the coded sections masked (``coded_paths=False``), so it can
-    learn their form."""
+    """The values of a task: what the agent typed or picked (whole), the coded
+    sections of the addresses it passed, and from every user message, typed
+    text and automatic run's input the words that read as names or codes and
+    every run of digits. Typed text and run inputs are often the agent's
+    wording ("used under $150", "sort": "price"), so their plain words are not
+    the user's. The model sees addresses without the coded sections masked
+    (``coded_paths=False``), so it can learn their form."""
     records = list(records)
     values: set[str] = set()
     for record in records:
         if coded_paths:
             values |= _coded_path_segments(record.url_before) | _coded_path_segments(record.url_after)
-    for value in (r.value.strip() for r in records if r.value):
-        if value:
-            values.add(value)
-            values.update(_WORD.findall(value))
-            values.update(_DIGITS.findall(value))
-    for value in (str(v).strip() for v in inputs if v):
+    typed = [r.value.strip() for r in records if r.value and r.value.strip()]
+    values.update(typed)
+    for value in typed + [str(v).strip() for v in inputs if v]:
         if any(c.isupper() or c.isdigit() for c in value):
             values.add(value)
         values.update(word for word in _WORD.findall(value) if word != word.lower())

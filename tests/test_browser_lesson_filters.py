@@ -66,6 +66,16 @@ def test_task_values_take_typed_values_run_inputs_and_names_from_user_messages()
     assert not values & {"Find", "hotels", "adults", "Use", "please"}
 
 
+def test_plain_words_of_typed_text_are_not_task_values():
+    records = [StepRecord(action="type", url_before="https://www.google.com/", url_after="https://www.google.com/",
+                          value='site:ebay.com/itm "Sony WH-1000XM4" used under $150')]
+    values = task_values(records, [])
+    assert {"Sony", "150", 'site:ebay.com/itm "Sony WH-1000XM4" used under $150'} <= values
+    assert not values & {"site", "ebay", "com", "itm", "used", "under"}
+    # A typed value is still one whole, in any case.
+    assert "ada" in task_values([StepRecord(action="type", url_before="", url_after="", value="ada")], [])
+
+
 def test_plain_words_of_a_run_input_are_not_task_values():
     values = task_values([], [], ["price", "nonstop", "1 adult", "2027-03-15"])
     assert {"1", "2027-03-15", "2027"} <= values and not values & {"price", "nonstop", "adult"}
