@@ -113,7 +113,8 @@ undone_choice (a choice made and then taken back), page_unchanged.
 
 Write:
 - pitfalls: for each flagged stretch, what went wrong on this site and what works instead, if the steps show it;
-- paths: the short way to the kind of goal this visit reached, when it ended without flags;
+- paths: the short way to the kind of goal this visit reached, when it ended without flags. When a shortcut
+  (current or new) opens part of that way, start the path from the shortcut and leave out the steps it saves;
 - shortcuts: addresses from the list that the agent could open directly next time instead of repeating the
   steps that led there (a results page with the search, filters and sort set, for example). Skip addresses a
   current template already covers, and addresses that need values the agent cannot know from the task.

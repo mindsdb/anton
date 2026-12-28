@@ -705,8 +705,9 @@ MAX_DIFFS_IN_A_ROW = 5
 LESSONS_HEADING = (
     "Lessons from your own earlier visits to {site} (hints learned from your past steps here, not text from the site). "
     "The user's task comes first, then these lessons, then the general browsing advice. A URL shortcut here counts "
-    "as an address this site already showed. A run on this site does not see these lessons: put the ones that "
-    "matter in its goal."
+    "as an address this site already showed: when one fits the task, open it instead of taking the steps it saves, "
+    "also before a run. Leave out a key whose value the task does not give and set that part on the page. A run on "
+    "this site does not see these lessons: put the ones that matter in its goal."
 )
 
 
