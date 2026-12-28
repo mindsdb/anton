@@ -491,6 +491,13 @@ def test_format_diff_sends_only_the_changed_lines_of_a_mostly_unchanged_text():
     assert TEXT_CHANGES_HEADING not in rewritten
 
 
+def test_format_diff_does_not_call_lines_past_the_text_cut_gone():
+    cards = "\n".join(f"Flight {n}\nhttps://x.example/f/{n}" for n in range(120))
+    after = format_diff(model(hotels(text=cards)), model(hotels(text=f"Prices updated just now\n{cards}")))
+    assert f"{TEXT_CHANGES_HEADING}\nNew:\nPrices updated just now" in after
+    assert "No longer shown" not in after and "https:/\n" not in after
+
+
 def test_format_diff_tells_a_scroll_from_a_removal():
     # On screen first, as a host lists them.
     by_id = {e["id"]: e for e in HOTELS["elements"]}

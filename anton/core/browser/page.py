@@ -886,22 +886,31 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
     lines = [*_head(page), *status, "", *_window_head(page), *body]
     text = page.text[:max_text]
     if text and text != before.text[:max_text]:
-        text_lines = _text_changes(before.text[:max_text], text)
+        text_lines = _text_changes(before.text, page.text, max_text)
         if text_lines:
             lines += ["", *text_lines]
     return "\n".join(lines)
 
 
-def _text_changes(old_text: str, text: str) -> list[str]:
+def _whole_lines(text: str, max_text: int) -> list[str]:
+    """The text's lines inside ``max_text``, without the one the cut split."""
+    lines = text[:max_text].splitlines()
+    return lines[:-1] if len(text) > max_text else lines
+
+
+def _text_changes(old_text: str, full_text: str, max_text: int) -> list[str]:
     """Only the new and gone lines of the page text when at least half of it
-    stayed, else the whole text: a small change on the page then costs a few lines."""
-    old, new = old_text.splitlines(), text.splitlines()
+    stayed, else the whole text: a small change on the page then costs a few lines.
+    A line pushed past the cut is not gone while the page still has it."""
+    text = full_text[:max_text]
+    old, new = _whole_lines(old_text, max_text), _whole_lines(full_text, max_text)
     blocks = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
     kept = sum(i2 - i1 for op, i1, i2, _, _ in blocks if op == "equal")
     if 2 * kept < len(new):
         return [PAGE_TEXT_HEADING, text]
     added = [line for op, _, _, j1, j2 in blocks if op != "equal" for line in new[j1:j2]]
-    gone = [line for op, i1, i2, _, _ in blocks if op != "equal" for line in old[i1:i2]]
+    still = set(full_text.splitlines())
+    gone = [line for op, i1, i2, _, _ in blocks if op != "equal" for line in old[i1:i2] if line not in still]
     if not added and not gone:
         return []
     lines = [TEXT_CHANGES_HEADING]
