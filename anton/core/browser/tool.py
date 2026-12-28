@@ -942,10 +942,11 @@ def _slider_line(body: dict, slid: Element | None, other: SliderStop | None) -> 
     try:
         wanted = float(asked)
     except ValueError:
-        time = re.fullmatch(_TIME, asked, re.IGNORECASE)
+        # A day word before the time, as a handle shows it ("Fri 9:00 AM"), is no part of the time.
+        time = re.fullmatch(_TIME, re.sub(r"^[a-z]+\.?,?\s+", "", asked, flags=re.IGNORECASE), re.IGNORECASE)
         wanted_minutes = _minutes(time) if time else None
         shown = {_minutes(m) for m in re.finditer(_TIME, slid.value or "", re.IGNORECASE)} - {None}
-        if wanted_minutes is None or wanted_minutes in shown:
+        if other is None and (wanted_minutes is None or wanted_minutes in shown):
             return line
         return f" It now shows {shows}, not {asked}.{_stop_across(asked, other)}"
     scale = slid.range

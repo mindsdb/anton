@@ -1714,6 +1714,9 @@ async def test_a_slider_note_formats_numbers_like_the_page_and_ignores_rounding(
 @pytest.mark.parametrize(("asked", "shows", "now", "other_stop", "first_line_end"), [
     ("9:00", "Fri 8:57 AM", 10, {"value": 12, "text": "Fri 10:21 AM"},
      '. It now shows "Fri 8:57 AM", not 9:00. The stop on the other side of 9:00 is "Fri 10:21 AM" (12): keep the one the request needs, and to move there select 12.'),
+    ("Fri 9:00 AM", "Fri 8:57 AM", 10, {"value": 12, "text": "Fri 10:21 AM"},
+     '. It now shows "Fri 8:57 AM", not Fri 9:00 AM. The stop on the other side of Fri 9:00 AM is "Fri 10:21 AM" (12):'
+     ' keep the one the request needs, and to move there select 12.'),
     ("180", "2h 40m", 160, {"value": 200},
      '. That is 160 on its scale, not 180. The stop on the other side of 180 is 200: keep the one the request needs, and to move there select 200.'),
 ])
