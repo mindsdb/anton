@@ -378,7 +378,7 @@ class _BrowserState:
     #: Sites whose lessons this turn already showed.
     lesson_sites_shown: set[str] = field(default_factory=set)
     #: Values this turn gave automatic runs: never in a lesson.
-    run_inputs: list[str] = field(default_factory=list, repr=False)
+    run_inputs: list[tuple[str, str]] = field(default_factory=list, repr=False)
     site_lessons: SiteLessonsConfig | None = None
     lesson_storage: LessonStorage | None = None
 
@@ -2058,7 +2058,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
     inputs: dict = raw_inputs if isinstance(raw_inputs, dict) else {}
     state = _state(session)
     if state.site_lessons is not None:
-        state.run_inputs += [str(v) for v in inputs.values() if v is not None]
+        state.run_inputs += [(str(k), str(v)) for k, v in inputs.items() if v is not None]
     url = tc_input.get("url") or None
     before = state.page.url if state.page is not None else ""
     await _ensure_open(session, url)

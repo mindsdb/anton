@@ -5,8 +5,8 @@ last success, and each URL shortcut the visit used counts a success or a
 failure. The router model is called only for a visit with flagged stretches
 or an address of a form it has not seen and no shortcut matches. It sees the
 file's lessons, the steps and the addresses they reached, with the task's
-values as placeholders, never page text. Every lesson it returns passes the
-filters before it is stored.
+values as placeholders named after their role where it is known, never page
+text. Every lesson it returns passes the filters before it is stored.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from anton.core.browser.lesson_filters import (
     Placeholders,
     drop_reason,
     strip_language,
+    task_roles,
     task_values,
     template_drop_reason,
 )
@@ -74,10 +75,11 @@ class _PathDraft(_LessonDraft):
 
 class _ShortcutDraft(BaseModel):
     template: str = Field(description=(
-        "The address as a template: each part that changes with the task as a placeholder named after its query "
-        "key or meaning (e.g. {checkin}), each name once, literal only the site's own fixed words. Keep only the "
-        "query keys that set the search, its filters or its sort, and that the agent can fill from the task; leave "
-        "out the site's internal ids (e.g. a destination id), tracking, session and analytics keys."
+        "The address as a template: each part that changes with the task as a placeholder, named as in the "
+        "address list ({from}, {date}) or after its query key or meaning (e.g. {checkin}), each name once, literal "
+        "only the site's own fixed words. Keep only the query keys that set the search, its filters or its sort, "
+        "and that the agent can fill from the task; leave out the site's internal ids (e.g. a destination id), "
+        "tracking, session and analytics keys."
     ))
     step: int = Field(description="The number of the step in the address list this template is built from.")
     opens: str = Field(description=(
@@ -106,10 +108,13 @@ _SYSTEM_PROMPT = """\
 You write short lessons about using one website, from a browser agent's own steps on it.
 The next time the agent visits the site it reads them as hints, so it does not waste steps the same way.
 
-You get the site's current lessons and the steps of one visit. Values from the task are placeholders
-({value1}, {email}, {ss}); page text is never shown. Flags mark wasted steps: value_not_applied (the site
-did not take a value), repeat (the same step with no effect), loop (the same steps or addresses again),
-undone_choice (a choice made and then taken back), page_unchanged.
+You get the site's current lessons and the steps of one visit. Values from the task are placeholders,
+named after what they are where that is known ({from}, {date}) and numbered otherwise ({value1}, {email});
+the rest of an address is shown as it is, and page text is never shown. A part of an address can still be a
+task value in another form (another date format, a city's code): it is a placeholder in a template too. A
+query key whose value changes between addresses of one search is a session key. Flags mark wasted steps:
+value_not_applied (the site did not take a value), repeat (the same step with no effect), loop (the same
+steps or addresses again), undone_choice (a choice made and then taken back), page_unchanged.
 
 Write:
 - pitfalls: for each flagged stretch, what went wrong on this site and what works instead, if the steps show it;
@@ -295,12 +300,12 @@ async def _draft(llm: LLMClient, prompt: str) -> SiteLessonsDraft:
 
 async def _write_site(
     job: LessonJob, storage: LessonStorage, llm: LLMClient, visit: SiteVisit, stretches: list[Stretch],
-    snapshot: str | None, values: set[str], today: date,
+    snapshot: str | None, values: set[str], ph: Placeholders, today: date,
 ) -> None:
     lessons = parse(visit.site, snapshot)
     changes = _Changes()
     if _needs_model(visit, stretches, lessons):
-        prompt = _visit_prompt(job.steps, visit, stretches, lessons, Placeholders(values))
+        prompt = _visit_prompt(job.steps, visit, stretches, lessons, ph)
         changes = _changes(await _draft(llm, prompt), job.steps, visit, stretches, values, today)
     # The model call is the only await: the re-read, merge and save below run
     # without yielding, and no lock is held across the call.
@@ -326,12 +331,18 @@ async def write_site_lessons(job: LessonJob, storage: LessonStorage, llm: LLMCli
         snapshots = {site: storage.load(site) for site in sites}
         templates = {site: [t.text for t in parse(site, snapshots[site]).templates] for site in sites}
         visits = host_visits(job.steps, stretches, templates)
-        values = task_values(job.steps, job.user_texts, job.run_inputs)
+        inputs = [value for _, value in job.run_inputs]
+        values = task_values(job.steps, job.user_texts, inputs)
+        # The model sees coded address sections as they are, so it learns their
+        # form; the filters still treat them as task values.
+        ph = Placeholders(
+            task_values(job.steps, job.user_texts, inputs, coded_paths=False), task_roles(job.steps, job.run_inputs),
+        )
     except Exception as exc:  # background work: never break the turn
         logger.warning("site lessons skipped: %s", type(exc).__name__)
         return
     for site, visit in visits.items():
         try:
-            await _write_site(job, storage, llm, visit, stretches, snapshots.get(site), values, today)
+            await _write_site(job, storage, llm, visit, stretches, snapshots.get(site), values, ph, today)
         except Exception as exc:  # one site's failure must not cost the others
             logger.warning("site lessons for one site failed: %s", type(exc).__name__)

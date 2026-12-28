@@ -95,7 +95,7 @@ async def test_a_flagged_booking_stretch_writes_a_pitfall_with_its_place():
     llm = FakeLLM(SiteLessonsDraft(pitfalls=[{"text": 'Set 9+ under "Review score", not the 8+ chip', "step": 2}]))
     await write_site_lessons(job(booking_8_then_9()), storage, llm, today=TODAY)
     prompt = llm.prompts[0]
-    assert "undone_choice" in prompt and "Rome" not in prompt and "ss={ss}" in prompt
+    assert "undone_choice" in prompt and "Rome" not in prompt and "ss={value1}" in prompt
     saved = parse(BOOKING, storage.texts[BOOKING])
     assert [p.text for p in saved.pitfalls] == ['Set 9+ under "Review score", not the 8+ chip']
     assert saved.pitfalls[0].place == "/searchresults.html checkbox Very good: 8+"
@@ -178,7 +178,8 @@ async def test_a_visit_that_ends_on_a_card_keeps_the_results_shortcut():
     storage = MemoryStorage()
     await write_site_lessons(job(steps), storage, llm, today=TODAY)
     prompt = llm.prompts[0]
-    assert "Addresses this visit reached" in prompt and f"2. {template}" in prompt and "Rome" not in prompt
+    shown = "2. https://www.booking.com/searchresults.html?ss={value1}&nflt={value2}"
+    assert "Addresses this visit reached" in prompt and shown in prompt and "Rome" not in prompt
     assert [t.text for t in parse(BOOKING, storage.texts[BOOKING]).templates] == [template]
 
 
@@ -273,3 +274,27 @@ async def test_the_turn_schedules_the_writer_only_when_it_may_write(monkeypatch,
     session._start_background_work("hi", trace=None)
     await session_module.asyncio.sleep(0)
     assert len(started) == (1 if write else 0) and session._site_lessons_job is None
+
+
+async def test_the_model_sees_the_form_of_an_address_with_values_named_by_role():
+    home = "https://www.kayak.com/flights"
+    first = "https://www.kayak.com/flights/LIS-BCN/2027-02-10?fs=stops%3D~0&ucs=13ad15f"
+    second = "https://www.kayak.com/flights/LIS-BCN/2027-02-10?fs=stops%3D~0&ucs=7mz1mf&sort=price_a"
+    steps = [
+        StepRecord(action="type", url_before=home, url_after=home, role="combobox", name="Origin location", value="Lisbon"),
+        StepRecord(action="click", url_before=home, url_after=first, role="button", name="Search"),
+        StepRecord(action="click", url_before=first, url_after=second, role="tab", name="Cheapest"),
+    ]
+    template = "https://www.kayak.com/flights/{from}-{to}/{date}?fs={fs}&sort={sort}"
+    llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(template, 3, opens="cheapest nonstop results for a route and date")]))
+    storage = MemoryStorage()
+    run_inputs = [("from", "Lisbon (LIS)"), ("to", "Barcelona (BCN)"), ("date", "2027-02-10")]
+    kayak_job = LessonJob(
+        steps=steps, user_texts=["Flights from Lisbon to Barcelona"], config=SiteLessonsConfig(dir=Path("/unused")),
+        run_inputs=run_inputs,
+    )
+    await write_site_lessons(kayak_job, storage, llm, today=TODAY)
+    prompt = llm.prompts[0]
+    assert "3. https://www.kayak.com/flights/{from}-{to}/{date}?fs=stops=~0&ucs=7mz1mf&sort=price_a" in prompt
+    assert "ucs=13ad15f" in prompt and "LIS" not in prompt and "2027" not in prompt
+    assert [t.text for t in parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).templates] == [template]

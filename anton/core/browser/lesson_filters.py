@@ -1,8 +1,9 @@
 """Filters for site lessons: what the writing model may see, and which
 lessons code keeps.
 
-The model that writes lessons sees steps with the task's values replaced by
-placeholders and no page text. Every lesson it returns, and every lesson
+The model that writes lessons sees steps and addresses with the task's values
+replaced by placeholders, named after their role where it is known, and no
+page text. Every lesson it returns, and every lesson
 read back from a file, passes ``drop_reason`` before it is stored or shown.
 Reasons are codes, safe to log; the lesson text never is.
 """
@@ -13,7 +14,7 @@ import re
 from collections.abc import Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from anton.core.browser.step_log import StepRecord, site_key
+from anton.core.browser.step_log import StepRecord, site_key, template_matches
 from anton.utils.datasources import redact_key_material
 
 #: The longest lesson line kept.
@@ -37,6 +38,10 @@ _FILE_ENDINGS = frozenset({"html", "htm", "php", "asp", "aspx", "jsp", "js", "cs
 _PLACEHOLDER = re.compile(r"\{[^{}]*\}")
 _WORD = re.compile(r"[^\W\d_]{3,}")
 _SENTENCE_START = re.compile(r"(?:^|[.!?\n]\s*)([^\W\d_]+)")
+_ROLE_CHARS = re.compile(r"[^a-z0-9]+")
+#: The longest query value the model sees whole: a longer one is a token or
+#: tracking, and its start is enough to see that it changes.
+_MAX_SHOWN_QUERY_VALUE = 40
 
 # Ported from the memory safety gate proposed with the prompt injection work:
 # text that tries to steer the agent beyond using the site.
@@ -82,15 +87,19 @@ def _coded_path_segments(url: str) -> set[str]:
     return {seg for seg in path.split("/") if any(c.isdigit() for c in seg) or sum(c.isupper() for c in seg) >= 2}
 
 
-def task_values(records: Iterable[StepRecord], user_texts: Iterable[str], inputs: Iterable[str] = ()) -> set[str]:
+def task_values(
+    records: Iterable[StepRecord], user_texts: Iterable[str], inputs: Iterable[str] = (), *, coded_paths: bool = True,
+) -> set[str]:
     """The values of a task: what the agent typed or picked, what it gave an
     automatic run, the coded sections of the addresses it passed, and from
     every user message the words that read as names or codes and every run
-    of digits."""
+    of digits. The model sees addresses without the coded sections masked
+    (``coded_paths=False``), so it can learn their form."""
     records = list(records)
     values: set[str] = set()
     for record in records:
-        values |= _coded_path_segments(record.url_before) | _coded_path_segments(record.url_after)
+        if coded_paths:
+            values |= _coded_path_segments(record.url_before) | _coded_path_segments(record.url_after)
     typed = [r.value for r in records if r.value] + [str(v) for v in inputs if v]
     for value in typed:
         value = value.strip()
@@ -104,6 +113,18 @@ def task_values(records: Iterable[StepRecord], user_texts: Iterable[str], inputs
     return values
 
 
+def _role_name(role: str) -> str:
+    return _ROLE_CHARS.sub("_", role.casefold()).strip("_")[:30]
+
+
+def task_roles(records: Iterable[StepRecord], run_inputs: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The task's values with what each one is: a run input's key, or the
+    label of the field the agent typed or picked it in."""
+    pairs = list(run_inputs)
+    pairs += [(r.name, r.value) for r in records if r.value and r.name and r.action in ("type", "select")]
+    return [(role, value.strip()) for role, value in pairs if _role_name(role) and value.strip()]
+
+
 def _value_pattern(value: str) -> re.Pattern[str]:
     """``value`` as a whole word, or as a whole number for digits."""
     escaped = re.escape(value)
@@ -113,12 +134,29 @@ def _value_pattern(value: str) -> re.Pattern[str]:
 
 
 class Placeholders:
-    """Replaces a task's values with ``{value1}``, ``{value2}``… the same way
-    everywhere, so the model can still see that two steps used one value."""
+    """Replaces a task's values the same way everywhere, so the model can
+    still see that two steps used one value: with the value's role when one
+    is known (``{from}`` for "Lisbon (LIS)", its words and long numbers),
+    numbered otherwise (``{value1}``)."""
 
-    def __init__(self, values: Iterable[str]) -> None:
-        ordered = sorted({v for v in values if v}, key=lambda v: (-len(v), v))
-        self._patterns = [(_value_pattern(v), f"{{value{i}}}") for i, v in enumerate(ordered, 1)]
+    def __init__(self, values: Iterable[str], roles: Iterable[tuple[str, str]] = ()) -> None:
+        named: dict[str, tuple[str, str]] = {}
+        taken: set[str] = set()
+        for role, value in roles:
+            parts = [value, *_WORD.findall(value), *(d for d in _DIGITS.findall(value) if len(d) >= 3)]
+            fresh = [part for part in dict.fromkeys(parts) if part.casefold() not in named]
+            if not fresh:
+                continue
+            base = _role_name(role)
+            name, n = base, 2
+            while name in taken:
+                name, n = f"{base}{n}", n + 1
+            taken.add(name)
+            named.update({part.casefold(): (part, name) for part in fresh})
+        rest = sorted({v for v in values if v and v.casefold() not in named}, key=lambda v: (-len(v), v))
+        pairs = list(named.values()) + [(v, f"value{i}") for i, v in enumerate(rest, 1)]
+        pairs.sort(key=lambda pair: (-len(pair[0]), pair[0]))
+        self._patterns = [(_value_pattern(v), f"{{{name}}}") for v, name in pairs]
 
     def text(self, text: str) -> str:
         text = redact_key_material(text)
@@ -128,16 +166,22 @@ class Placeholders:
         return text
 
     def url(self, url: str) -> str:
-        """``url`` with every query value as a placeholder named after its key,
-        task values in its path replaced, and no fragment."""
+        """``url`` with the task's values replaced in its path and query
+        values, long query values cut, and no fragment."""
         try:
             parts = urlsplit(url)
         except ValueError:
             return ""
         if not parts.scheme.startswith("http"):
             return self.text(url)
-        query = "&".join(f"{key}={{{key}}}" for key, _ in parse_qsl(parts.query, keep_blank_values=True))
+        query = "&".join(
+            f"{key}={self._query_value(value)}" for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        )
         return urlunsplit((parts.scheme, parts.netloc, self.text(parts.path), query, ""))
+
+    def _query_value(self, value: str) -> str:
+        value = self.text(value)
+        return value if len(value) <= _MAX_SHOWN_QUERY_VALUE else value[:16] + "…"
 
 
 def _bare_host(host: str) -> str:
@@ -209,8 +253,9 @@ def strip_language(url: str) -> str:
 
 def _literal_ok(literal: str, values: Iterable[str]) -> bool:
     """A literal part of a template: a word of the site's own ("flights",
-    "price_a"), never a code, a number or a task value."""
-    if not literal:
+    "price_a") or a separator ("-" in "{from}-{to}"), never a code, a number
+    or a task value."""
+    if not any(c.isalnum() for c in literal):
         return True
     return any(c.islower() for c in literal) and not any(c.isdigit() for c in literal) and not _has_task_value(literal, values)
 
@@ -249,7 +294,11 @@ def template_drop_reason(template: str, source_url: str, site: str, values: Iter
     query = parse_qsl(t.query, keep_blank_values=True)
     if any(k not in source_keys for k, _ in query):
         return "template_query"
-    if _repeated_placeholder(template):
+    # A placeholder fills one part of the address the site produced: "{from}-{to}"
+    # is the form of "LIS-BCN", not of "LIS".
+    if not template_matches(template, source_url):
+        return "template_mismatch"
+    if _repeated_placeholder(template) or any(_has_task_value(name, values) for name in _PLACEHOLDER.findall(template)):
         return "template_placeholder"
     literals = [lit for segment in t_path for lit in _literals(segment)] + [lit for _, v in query for lit in _literals(v)]
     if not all(_literal_ok(lit, values) for lit in literals):

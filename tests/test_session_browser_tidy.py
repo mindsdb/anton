@@ -104,7 +104,7 @@ def _learning_session(workspace, mock_llm, tmp_path) -> ChatSession:
     session._browser_state = SimpleNamespace(
         used=True, aclose=AsyncMock(), site_lessons=SiteLessonsConfig(dir=tmp_path),
         step_log=[StepRecord(action="click", url_before="https://a.example/", url_after="https://a.example/b")],
-        lesson_sites_shown={"a.example"}, run_inputs=["Rome"],
+        lesson_sites_shown={"a.example"}, run_inputs=[("city", "Rome")],
     )
     return session
 
@@ -124,7 +124,7 @@ async def test_a_turn_that_used_the_browser_leaves_its_steps_for_the_lessons(wor
     [job] = jobs
     assert [s.url_after for s in job.steps] == ["https://a.example/b"]
     assert [text.endswith("find the cheapest flight") for text in job.user_texts] == [True]
-    assert job.config.dir == tmp_path and job.run_inputs == ["Rome"]
+    assert job.config.dir == tmp_path and job.run_inputs == [("city", "Rome")]
     # The next turn starts with a clean log and shows every site's lessons again.
     assert session._browser_state.step_log == [] and session._browser_state.lesson_sites_shown == set()
     assert session._browser_state.run_inputs == []

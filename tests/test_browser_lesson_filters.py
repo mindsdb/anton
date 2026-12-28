@@ -6,6 +6,7 @@ import pytest
 
 from anton.core.browser.lesson_filters import (
     Placeholders,
+    task_roles,
     drop_reason,
     shown_template_drop_reason,
     strip_language,
@@ -73,11 +74,39 @@ def test_short_numbers_from_the_task_do_not_drop_a_lesson():
     assert drop_reason("Set 9+ under Review score", BOOKING, task_values([], ["rating 9+ only"])) is None
 
 
-def test_query_values_and_emails_never_reach_the_model():
+def test_query_values_reach_the_model_with_task_values_and_emails_replaced():
     ph = Placeholders({"Rome"})
     url = ph.url("https://www.booking.com/searchresults.html?ss=Rome&sid=abc123&Email=ada%40example.test#map")
-    assert url == "https://www.booking.com/searchresults.html?ss={ss}&sid={sid}&Email={Email}"
+    assert url == "https://www.booking.com/searchresults.html?ss={value1}&sid=abc123&Email={email}"
     assert ph.text("Typed Rome for ada@example.test") == "Typed {value1} for {email}"
+
+
+def test_a_long_query_value_is_cut_for_the_model():
+    url = Placeholders(set()).url("https://www.booking.com/searchresults.html?label=" + "x" * 60 + "&order=price")
+    assert url == "https://www.booking.com/searchresults.html?label=" + "x" * 16 + "…&order=price"
+
+
+def test_values_with_a_role_are_named_after_it_in_the_address():
+    roles = [("from", "Lisbon (LIS)"), ("to", "Barcelona (BCN)"), ("date", "2027-02-10"), ("from", "Porto")]
+    ph = Placeholders({"Barcelona", "Kayak"}, roles)
+    url = ph.url("https://www.kayak.com/flights/LIS-BCN/2027-02-10?fs=stops%3D~0&ucs=13ad15f&sort=price_a#dialog")
+    assert url == "https://www.kayak.com/flights/{from}-{to}/{date}?fs=stops=~0&ucs=13ad15f&sort=price_a"
+    assert ph.text("Typed Lisbon, then Porto, on Kayak") == "Typed {from}, then {from2}, on {value1}"
+
+
+def test_task_roles_come_from_run_inputs_and_typed_fields():
+    records = [
+        StepRecord(action="type", url_before="https://a.example/", url_after="https://a.example/", name="Origin location", value=" Lisbon "),
+        StepRecord(action="click", url_before="https://a.example/", url_after="https://a.example/", name="Search"),
+    ]
+    roles = task_roles(records, [("date", "2027-02-10"), ("  ", "x")])
+    assert roles == [("date", "2027-02-10"), ("Origin location", "Lisbon")]
+    assert Placeholders(set(), roles).text("Lisbon on 2027-02-10") == "{origin_location} on {date}"
+
+
+def test_coded_path_sections_can_be_left_to_the_model():
+    records = [StepRecord(action="navigate", url_before="", url_after="https://www.kayak.com/flights/BER-PAR/2027-03-12")]
+    assert not task_values(records, [], coded_paths=False) & {"BER-PAR", "2027-03-12"}
 
 
 def test_placeholders_replace_task_values_in_paths_and_keep_them_consistent():
@@ -104,6 +133,9 @@ SOURCE = "https://www.kayak.com/flights/BER-PAR/2027-03-12?sort=price_a&fs=stops
     ("https://www.kayak.com/flights/{route}/{date}?currency={c}", "template_query"),
     ("https://www.kayak.com/flights/{route}/{date}?sort={city}x&fs={f}", None),
     ("https://www.kayak.com/flights/{name}/{name}?sort=price_a&fs={name}", "template_placeholder"),
+    ("https://www.kayak.com/flights/{a}-{b}-{c}/{date}?sort=price_a", "template_mismatch"),
+    ("https://www.kayak.com/flights/{from}-{to}/{date}?sort=price_a", None),
+    ("https://www.kayak.com/flights/{route}/{date}?sort=price_b", "template_mismatch"),
 ])
 def test_template_drop_reasons(template, reason):
     assert template_drop_reason(template, SOURCE, KAYAK) == reason
@@ -118,7 +150,11 @@ def test_the_sites_own_name_in_the_task_is_not_a_task_value():
 
 def test_a_template_literal_with_a_task_value_is_dropped():
     source = "https://www.booking.com/searchresults.html?ss=Rome"
-    assert template_drop_reason("https://www.booking.com/searchresults.html?ss=rome", source, BOOKING, {"Rome"}) == "template_literal"
+    assert template_drop_reason("https://www.booking.com/searchresults.html?ss=Rome", source, BOOKING, {"Rome"}) == "template_literal"
+
+
+def test_a_placeholder_named_after_a_task_value_is_dropped():
+    assert template_drop_reason("https://www.kayak.com/flights/{route}/{date}?sort={rome}", SOURCE, KAYAK, {"Rome"}) == "template_placeholder"
 
 
 def test_shown_template_checks():
