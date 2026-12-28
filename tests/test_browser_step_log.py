@@ -252,6 +252,17 @@ def test_a_filter_set_and_taken_back_by_address_is_a_loop():
     assert signals(records) == [(LOOP, 0, 1)]
 
 
+def test_a_loop_starts_at_the_step_that_left_the_good_address():
+    sorted_ = "https://github.com/search?q=language:Rust&type=repositories&s=stars&o=desc"
+    plain = "https://github.com/search?q=language:Rust&type=repositories"
+    records = [
+        step("navigate", "", after=sorted_),
+        step(url=sorted_, after=plain, role="link", name="Repositories"),
+        step(url=plain, after=sorted_, role="menuitemradio", name="Most stars"),
+    ]
+    assert signals(records) == [(LOOP, 1, 2)]
+
+
 def test_a_detail_page_and_back_is_reading():
     records = [step(after="https://www.booking.com/hotel/it/sol.html", name="Hotel Sol"), step("back", "https://www.booking.com/hotel/it/sol.html", after=BOOKING)]
     assert signals(records) == []

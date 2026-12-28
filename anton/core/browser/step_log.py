@@ -201,7 +201,8 @@ def _repeats(records: list[StepRecord], visit: list[int]) -> list[tuple[int, int
 
 def _url_loops(records: list[StepRecord], visit: list[int]) -> list[tuple[int, int]]:
     """A → B → A where A and B are the same page with other parameters: a
-    filter set and taken back. A detail page and back is reading."""
+    filter set and taken back, from the step that left A, so A itself stays
+    a good address. A detail page and back is reading."""
     found = []
     trail: list[tuple[str, int]] = []
     for i in visit:
@@ -214,7 +215,7 @@ def _url_loops(records: list[StepRecord], visit: list[int]) -> list[tuple[int, i
         if trail and trail[-1][0] == url:
             continue
         if len(trail) >= 2 and trail[-2][0] == url and _path(trail[-1][0]) == _path(url):
-            found.append((trail[-2][1], i))
+            found.append((trail[-1][1], i))
         trail.append((url, i))
     return found
 
