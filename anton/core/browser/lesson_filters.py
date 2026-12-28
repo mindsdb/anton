@@ -39,6 +39,8 @@ _DOMAIN = re.compile(r"(?<![\w@.-])(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,24})(
 _FILE_ENDINGS = frozenset({"html", "htm", "php", "asp", "aspx", "jsp", "js", "css", "json", "xml", "pdf", "png", "jpg", "jpeg", "gif", "svg"})
 _PLACEHOLDER = re.compile(r"\{[^{}]*\}")
 _WORD = re.compile(r"[^\W\d_]{3,}")
+#: A name can be two letters ("Go", "UK", "NY") when it has a capital.
+_NAME_WORD = re.compile(r"[^\W\d_]{2,}")
 _SENTENCE_START = re.compile(r"(?:^|[.!?\n]\s*)([^\W\d_]+)")
 _ROLE_CHARS = re.compile(r"[^a-z0-9]+")
 #: One placeholder again with only separators between: the parts of one value
@@ -66,12 +68,12 @@ _CONTROL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def _name_like_words(text: str) -> set[str]:
-    """Words of a user's message that read as values: three or more letters
+    """Words of a user's message that read as values: two or more letters
     with a capital letter, other than a sentence's first word ("Find"), which
     counts only when it is all capitals ("BER")."""
     starts = {m.start(1) for m in _SENTENCE_START.finditer(text)}
     words = set()
-    for match in _WORD.finditer(text):
+    for match in _NAME_WORD.finditer(text):
         word = match.group()
         if word == word.lower():
             continue
@@ -112,7 +114,7 @@ def task_values(
     for value in typed + [str(v).strip() for v in inputs if v]:
         if any(c.isupper() or c.isdigit() for c in value):
             values.add(value)
-        values.update(word for word in _WORD.findall(value) if word != word.lower())
+        values.update(word for word in _NAME_WORD.findall(value) if word != word.lower())
         values.update(_DIGITS.findall(value))
     for text in user_texts:
         values.update(_name_like_words(text))
@@ -133,10 +135,13 @@ def task_roles(records: Iterable[StepRecord], run_inputs: Iterable[tuple[str, st
 
 
 def _value_pattern(value: str) -> re.Pattern[str]:
-    """``value`` as a whole word, or as a whole number for digits."""
+    """``value`` as a whole word, or as a whole number for digits. A two-letter
+    name keeps its case: "Go" is not "go"."""
     escaped = re.escape(value)
     if value.isdigit():
         return re.compile(rf"(?<!\d){escaped}(?!\d)")
+    if len(value) < 3:
+        return re.compile(rf"(?<!\w){escaped}(?!\w)")
     return re.compile(rf"(?<!\w){escaped}(?!\w)", re.IGNORECASE)
 
 
@@ -210,9 +215,15 @@ def _other_site_link(text: str, site: str) -> bool:
     return False
 
 
-def _has_task_value(text: str, values: Iterable[str]) -> bool:
-    # One and two digit numbers say little about the user ("9+ rating").
-    return any(_value_pattern(v).search(text) for v in values if v and not (v.isdigit() and len(v) < 3))
+def _has_task_value(text: str, values: Iterable[str], *, short_names: bool = False) -> bool:
+    """Whether ``text`` holds one of the task's values. One and two digit
+    numbers say little about the user ("9+ rating"), and a two-letter name
+    ("Go") would drop every lesson that says "Go to": both count only in a
+    template's literals (``short_names``), where "language:Go" is the task."""
+    return any(
+        _value_pattern(v).search(text) for v in values
+        if v and (len(v) >= 3 or (short_names and not v.isdigit()))
+    )
 
 
 def _not_site_words(values: Iterable[str], site: str) -> list[str]:
@@ -264,7 +275,10 @@ def _literal_ok(literal: str, values: Iterable[str]) -> bool:
     or a task value."""
     if not any(c.isalnum() for c in literal):
         return True
-    return any(c.islower() for c in literal) and not any(c.isdigit() for c in literal) and not _has_task_value(literal, values)
+    return (
+        any(c.islower() for c in literal) and not any(c.isdigit() for c in literal)
+        and not _has_task_value(literal, values, short_names=True)
+    )
 
 
 def _query_literal_ok(literal: str, values: Iterable[str]) -> bool:
@@ -278,7 +292,7 @@ def _query_literal_ok(literal: str, values: Iterable[str]) -> bool:
     if _ID_DIGITS.search(literal):
         return False
     letters_ok = any(c.islower() for c in literal) or not any(c.isalpha() for c in literal)
-    return letters_ok and not _has_task_value(literal, values)
+    return letters_ok and not _has_task_value(literal, values, short_names=True)
 
 
 def without_bad_query_keys(template: str, site: str, values: Iterable[str] = ()) -> str | None:

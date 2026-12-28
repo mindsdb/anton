@@ -66,6 +66,18 @@ def test_task_values_take_typed_values_run_inputs_and_names_from_user_messages()
     assert not values & {"Find", "hotels", "adults", "Use", "please"}
 
 
+def test_a_two_letter_name_is_a_value_for_templates_only():
+    values = task_values([], ["Найди репозитории на Go с более чем 10000 звёзд"])
+    assert "Go" in values
+    assert drop_reason("Go to the repository page and open its license tab", "github.com", values) is None
+    source = "https://github.com/search?q=stars%3A%3E10000+language%3AGo&type=repositories&s=stars"
+    fixed = "https://github.com/search?q=stars:>{stars}+language:Go&type=repositories&s=stars"
+    assert template_drop_reason(fixed, source, "github.com", values) == "template_literal"
+    filled = "https://github.com/search?q=stars:>{stars}+language:{language}&type=repositories&s=stars"
+    assert template_drop_reason(filled, source, "github.com", values) is None
+    assert Placeholders(values).url(source) == "https://github.com/search?q=stars:>{value1} language:{value2}&type=repositories&s=stars"
+
+
 def test_plain_words_of_typed_text_are_not_task_values():
     records = [StepRecord(action="type", url_before="https://www.google.com/", url_after="https://www.google.com/",
                           value='site:ebay.com/itm "Sony WH-1000XM4" used under $150')]
