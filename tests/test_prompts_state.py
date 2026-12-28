@@ -77,4 +77,10 @@ def test_store_api_sends_pk_to_the_methods_not_the_constructor(T):
 
 def test_store_api_shows_seeding_once(T):
     assert "RAISES `ConditionalCheckFailed` when the item exists" in T
-    assert 'settings.put("main", {"title": "Lunch"}, if_not_exists=True)' in T
+    assert 'slots.put(t, {"time": t, "team": None}, if_not_exists=True)' in T
+
+
+def test_store_api_answers_409_when_a_claimed_item_exists(T):
+    assert "when a game already exists: catch it and answer 409" in T
+    assert "`pass` is right ONLY for seeding" in T
+    assert 'detail="already taken"' in T

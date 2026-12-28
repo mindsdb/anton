@@ -81,7 +81,7 @@ class Store:
                 raise
             raise ConditionalCheckFailed(
                 f"{e}; if_not_exists=True raises when the item exists, "
-                "catch ConditionalCheckFailed to keep it"
+                "catch ConditionalCheckFailed to handle that"
             ) from e
 
     async def delete(self, pk: str, sk: str | None = None, *, if_version: int | None = None) -> None:
