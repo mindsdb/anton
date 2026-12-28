@@ -59,10 +59,16 @@ def test_benign_lessons_pass(text):
 
 def test_task_values_take_typed_values_run_inputs_and_names_from_user_messages():
     records = [StepRecord(action="type", url_before="https://a.example/", url_after="https://a.example/", value="Hotel Sol")]
-    values = task_values(records, ["Find hotels in Rome for 2 adults, BER-PAR on 12 March", "Use GoMail please"], ["ada"])
-    assert {"Hotel Sol", "Hotel", "Sol", "Rome", "BER", "PAR", "March", "GoMail", "2", "12", "ada"} <= values
+    values = task_values(records, ["Find hotels in Rome for 2 adults, BER-PAR on 12 March", "Use GoMail please"], ["Madrid (MAD)"])
+    assert {"Hotel Sol", "Hotel", "Sol", "Rome", "BER", "PAR", "March", "GoMail", "2", "12", "Madrid (MAD)", "Madrid", "MAD"} <= values
     # A sentence's first word and plain words are not values.
     assert not values & {"Find", "hotels", "adults", "Use", "please"}
+
+
+def test_plain_words_of_a_run_input_are_not_task_values():
+    values = task_values([], [], ["price", "nonstop", "1 adult", "2027-03-15"])
+    assert {"1", "2027-03-15", "2027"} <= values and not values & {"price", "nonstop", "adult"}
+    assert drop_reason("Flight results sorted by price", KAYAK, values) is None
 
 
 def test_a_code_from_an_earlier_user_message_is_dropped():
