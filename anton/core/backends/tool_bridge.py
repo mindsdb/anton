@@ -45,6 +45,7 @@ CODE_MODE_ENV = "ANTON_CODE_MODE"
 # blocks top-level, and keeps user-eliciting / sub-pipeline tools top-level).
 BRIDGE_FORBIDDEN_TOOLS: frozenset[str] = frozenset({
     "scratchpad",
+    "run_command",  # runs as a cell, so it would wait on the pad that called it
     "generate_artifact",
     "edit_artifact",
     "ask_user",
