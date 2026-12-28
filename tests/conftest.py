@@ -244,6 +244,17 @@ async def run_turn(session, user_input) -> str:
     return "".join(parts)
 
 
+def write_host_skill(root, label: str, body: str = "HOST SKILL BODY"):
+    """Write a small skill `label` under `root`, as a host's own skills folder holds it."""
+    folder = root / label
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        f"---\nname: {label}\ndescription: The host's {label} skill.\nmetadata:\n  provenance: host\n---\n{body}\n",
+        encoding="utf-8",
+    )
+    return folder
+
+
 def make_mock_llm() -> AsyncMock:
     """Return an AsyncMock LLM client with coding_provider configured for sync use.
 
