@@ -185,6 +185,19 @@ def test_a_select_changed_on_the_same_page_is_an_undone_choice():
     assert signals(records) == [(UNDONE_CHOICE, 0, 1)]
 
 
+def test_a_visit_ending_on_a_page_that_does_not_answer_did_not_end_well():
+    results = "https://www.airbnb.com/s/Porto/homes?adults=2"
+    records = [
+        step(url="https://www.airbnb.com/", after=results, role="button", name="Search"),
+        step("page", results, result="browser_page_blocked"),
+    ]
+    assert not host_visits(records, flag_wasted(records))["www.airbnb.com"].ended_well
+    opened = [step(url="https://www.airbnb.com/", after=results, role="button", name="Search"),
+              step("navigate", results, result="browser_bad_input")]
+    assert not host_visits(opened, flag_wasted(opened))["www.airbnb.com"].ended_well
+    assert host_visits(records[:1], [])["www.airbnb.com"].ended_well
+
+
 def test_kayak_search_redone_after_a_kept_airport_is_flagged():
     form = "https://www.kayak.com/flights"
     wrong = "https://www.kayak.com/flights/PAR,LIS-ROM,BCN/2027-02-10?ucs=a1"

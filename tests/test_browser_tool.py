@@ -4250,3 +4250,22 @@ def test_the_browser_state_takes_the_sessions_lessons_config(tmp_path):
     assert state.site_lessons.dir == tmp_path and isinstance(state.lesson_storage, FileLessonStorage)
     bare = browser_tool._state(SimpleNamespace(_browser_config=BrowserConfig(base_url=BASE, profile=SID), _browser_state=None))
     assert bare.site_lessons is None and bare.lesson_storage is None
+
+
+async def test_a_read_on_a_page_that_does_not_answer_is_kept_for_the_lessons(tmp_path):
+    from anton.core.browser.config import SiteLessonsConfig
+
+    host = FakeHost(pages=[PAGE])
+    session = make_session(host)
+    original = host.handler
+
+    def busy(request):
+        if request.url.path.endswith("/page"):
+            return httpx.Response(409, json={"error": "page_busy", "message": "the page did not answer"})
+        return original(request)
+
+    answer_with(session, busy)
+    session._browser_state.site_lessons = SiteLessonsConfig(dir=tmp_path)
+    result = await browser_tool.handle_browser(session, {"action": "page"})
+    assert result.reason == "browser_page_blocked"
+    assert [(s.action, s.result) for s in session._browser_state.step_log][-1] == ("page", "browser_page_blocked")

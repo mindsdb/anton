@@ -2483,8 +2483,13 @@ async def handle_browser(session: "ChatSession", tc_input: dict):
     except ValueError as exc:
         return ToolOutcome(content=f"Error: {exc}", ok=False, reason="browser_bad_input")
     except BrowserError as exc:
-        return _refused(session, exc)
+        result = _refused(session, exc)
     if isinstance(result, ToolOutcome):
+        # A read that found the page not answering tells the lessons the visit
+        # did not end well; a step on the page records itself.
+        if result.reason == "browser_page_blocked" and action != "act":
+            url = state.page.url if state.page is not None else ""
+            _record(state, action, url_before=url, url_after=url, result=result.reason)
         return result
     return ToolOutcome(content=result, ok=True)
 

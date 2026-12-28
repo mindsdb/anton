@@ -420,6 +420,12 @@ def _query_size(url: str) -> int:
     return len(parse_qs(urlsplit(url).query, keep_blank_values=True))
 
 
+def _page_down(record: StepRecord) -> bool:
+    """A step that found the page not answering, or an address that would not
+    open: a visit ending on it did not end well, whatever it reached before."""
+    return record.result == "browser_page_blocked" or (record.action == "navigate" and record.result == "browser_bad_input")
+
+
 def host_visits(
     records: list[StepRecord], stretches: list[Stretch], templates: dict[str, list[str]] | None = None,
 ) -> dict[str, SiteVisit]:
@@ -467,7 +473,10 @@ def host_visits(
         for template, at in used_at.items():
             if any(i in flagged for i in indices if i > at):
                 visit.templates_failed.add(template)
-        visit.ended_well = success_at is not None and not any(i in flagged for i in indices if i >= success_at)
+        visit.ended_well = (
+            success_at is not None and not _page_down(records[indices[-1]])
+            and not any(i in flagged for i in indices if i >= success_at)
+        )
     for visit in visits.values():
         visit.passed_places -= visit.failed_places
     return visits
