@@ -186,7 +186,11 @@ def test_numbers_in_a_query_literal_by_length():
     ) is None
     assert template_drop_reason("https://www.booking.com/searchresults.html?radius=500", source, BOOKING, values) is None
     assert template_drop_reason("https://www.booking.com/searchresults.html?radius=500", source, BOOKING, {"500"}) == "template_literal"
-    assert template_drop_reason("https://www.booking.com/searchresults.html?year=2027", source, BOOKING) == "template_literal"
+    assert template_drop_reason("https://www.booking.com/searchresults.html?year=2027", source, BOOKING) is None
+    assert template_drop_reason("https://www.booking.com/searchresults.html?year=2027", source, BOOKING, {"2027"}) == "template_literal"
+    ebay = "https://www.ebay.com/sch/i.html?LH_ItemCondition=3000&_sop=15&dest=21679"
+    assert template_drop_reason("https://www.ebay.com/sch/i.html?LH_ItemCondition=3000&_sop=15", ebay, "www.ebay.com") is None
+    assert template_drop_reason("https://www.ebay.com/sch/i.html?dest=21679", ebay, "www.ebay.com") == "template_literal"
 
 
 def test_a_bad_query_key_is_removed_and_the_rest_kept():
@@ -209,7 +213,8 @@ def test_shown_template_checks():
     assert shown_template_drop_reason("https://www.kayak.com/flights/{route}/{date}?sort=price_a", KAYAK) is None
     assert shown_template_drop_reason("https://www.kayak.com/flights/BER-PAR/2027", KAYAK) == "template_literal"
     assert shown_template_drop_reason("https://www.kayak.com/flights/{route}/{date}?fs=stops=~0", KAYAK) is None
-    assert shown_template_drop_reason("https://www.kayak.com/flights/{route}?d=2027", KAYAK) == "template_literal"
+    assert shown_template_drop_reason("https://www.kayak.com/flights/{route}?d=2027", KAYAK) is None
+    assert shown_template_drop_reason("https://www.kayak.com/flights/{route}?d=21679", KAYAK) == "template_literal"
     assert shown_template_drop_reason("https://www.kayak.com/flights/{route}?radius=500", KAYAK) is None
     assert shown_template_drop_reason("https://evil.example/{x}", KAYAK) == "template_other_site"
     assert shown_template_drop_reason("https://www.kayak.com/r?to=evil.example", KAYAK) == "other_site"
