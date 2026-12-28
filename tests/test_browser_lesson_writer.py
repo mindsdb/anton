@@ -11,7 +11,7 @@ import pytest
 from anton.core.browser.config import SiteLessonsConfig
 from anton.core.browser.lesson_store import Lesson, SiteLessons, parse, render
 from anton.core.browser.lesson_writer import SiteLessonsDraft, write_site_lessons
-from anton.core.browser.step_log import PAGE_UNCHANGED, VALUE_NOT_APPLIED, LessonJob, StepRecord
+from anton.core.browser.step_log import PAGE_UNCHANGED, LessonJob, StepRecord
 from anton.core.session import ChatSession, ChatSessionConfig
 from tests.conftest import make_mock_llm
 
@@ -76,7 +76,7 @@ def booking_8_then_9() -> list[StepRecord]:
 
 
 async def test_no_flags_and_the_stored_template_means_no_model_call():
-    stored = SiteLessons(site=KAYAK_SITE, template=lesson(KAYAK_TEMPLATE), pitfalls=[lesson("Use Apply", place="/flights button Apply")])
+    stored = SiteLessons(site=KAYAK_SITE, templates=[lesson(KAYAK_TEMPLATE)], pitfalls=[lesson("Use Apply", place="/flights button Apply")])
     storage = MemoryStorage({KAYAK_SITE: render(stored)})
     llm = FakeLLM()
     steps = [
@@ -87,7 +87,7 @@ async def test_no_flags_and_the_stored_template_means_no_model_call():
     assert llm.prompts == []
     saved = parse(KAYAK_SITE, storage.texts[KAYAK_SITE])
     # The template worked and the lesson's place was passed in a good visit.
-    assert saved.template.last_success == TODAY and saved.pitfalls[0].last_success == TODAY
+    assert saved.templates[0].last_success == TODAY and saved.pitfalls[0].last_success == TODAY
 
 
 async def test_a_flagged_booking_stretch_writes_a_pitfall_with_its_place():
@@ -144,39 +144,65 @@ async def test_a_lesson_with_an_email_or_a_task_value_is_dropped():
     assert [p.text for p in parse(BOOKING, storage.texts[BOOKING]).pitfalls] == ["Pick the city by clicking its option"]
 
 
+def shortcut(template, step, opens="results sorted by price"):
+    return {"template": template, "step": step, "opens": opens}
+
+
 async def test_a_template_is_kept_only_in_the_sites_own_words():
     steps = [StepRecord(action="click", url_before="https://www.kayak.com/", url_after=KAYAK + "&hl=en", role="button", name="Search")]
-    llm = FakeLLM(SiteLessonsDraft(url_template=KAYAK_TEMPLATE + "&hl={hl}"))
+    llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(KAYAK_TEMPLATE + "&hl={hl}", 1)]))
     storage = MemoryStorage()
     await write_site_lessons(job(steps), storage, llm, today=TODAY)
-    assert parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).template.text == KAYAK_TEMPLATE
+    saved = parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).templates
+    assert [(t.text, t.goal) for t in saved] == [(KAYAK_TEMPLATE, "results sorted by price")]
 
     bad = MemoryStorage()
-    await write_site_lessons(job(steps), bad, FakeLLM(SiteLessonsDraft(url_template="https://www.kayak.com/flights/BER-PAR/{date}?sort={sort}")), today=TODAY)
-    assert parse(KAYAK_SITE, bad.texts[KAYAK_SITE]).template is None
+    draft = SiteLessonsDraft(shortcuts=[
+        shortcut("https://www.kayak.com/flights/BER-PAR/{date}?sort={sort}", 1),
+        shortcut(KAYAK_TEMPLATE, 1, opens="results for Rome"),
+    ])
+    await write_site_lessons(job(steps), bad, FakeLLM(draft), today=TODAY)
+    assert parse(KAYAK_SITE, bad.texts[KAYAK_SITE]).templates == []
 
 
-async def test_a_visit_that_did_not_end_cleanly_stores_no_template():
+async def test_a_visit_that_ends_on_a_card_keeps_the_results_shortcut():
+    home, card = "https://www.booking.com/", "https://www.booking.com/hotel/it/roma.html?checkin=a"
     steps = [
-        StepRecord(action="click", url_before="https://www.kayak.com/", url_after=KAYAK, role="button", name="Search"),
-        StepRecord(action="select", url_before=KAYAK, url_after=KAYAK, role="slider", name="Price", value="300", signals=(VALUE_NOT_APPLIED,)),
+        StepRecord(action="click", url_before=home, url_after=RESULTS, role="button", name="Search"),
+        StepRecord(action="click", url_before=RESULTS, url_after=RESULTS + "&nflt=9", role="checkbox", name="9+", checked_before=False),
+        StepRecord(action="click", url_before=RESULTS + "&nflt=9", url_after=card, role="link", name="Hotel Roma"),
+        StepRecord(action="click", url_before=card, url_after=card, role="button", name="Rooms"),
     ]
+    template = "https://www.booking.com/searchresults.html?ss={ss}&nflt={nflt}"
+    llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(template, 2, opens="results with filters set")]))
     storage = MemoryStorage()
-    await write_site_lessons(job(steps), storage, FakeLLM(SiteLessonsDraft(url_template=KAYAK_TEMPLATE)), today=TODAY)
-    saved = parse(KAYAK_SITE, storage.texts.get(KAYAK_SITE))
-    assert saved.template is None
+    await write_site_lessons(job(steps), storage, llm, today=TODAY)
+    prompt = llm.prompts[0]
+    assert "Addresses this visit reached" in prompt and f"2. {template}" in prompt and "Rome" not in prompt
+    assert [t.text for t in parse(BOOKING, storage.texts[BOOKING]).templates] == [template]
+
+
+async def test_a_shortcut_from_a_flagged_step_or_no_address_is_dropped():
+    flagged = "https://www.booking.com/searchresults.html?ss={ss}&nflt={nflt}"
+    draft = SiteLessonsDraft(shortcuts=[shortcut(flagged, 2), shortcut(flagged, 9), shortcut(flagged, 4, opens="results with the rating filter")])
+    storage = MemoryStorage()
+    await write_site_lessons(job(booking_8_then_9()), storage, FakeLLM(draft), today=TODAY)
+    saved = parse(BOOKING, storage.texts[BOOKING]).templates
+    assert [(t.text, t.goal) for t in saved] == [(flagged, "results with the rating filter")]
 
 
 async def test_the_same_template_again_keeps_its_failure_count():
-    stored = SiteLessons(site=KAYAK_SITE, template=lesson(KAYAK_TEMPLATE, fails=1))
+    stored = SiteLessons(site=KAYAK_SITE, templates=[lesson(KAYAK_TEMPLATE, fails=1)])
     storage = MemoryStorage({KAYAK_SITE: render(stored)})
     steps = [
         StepRecord(action="navigate", url_before="", url_after=KAYAK),
         StepRecord(action="navigate", url_before=KAYAK, url_after="https://www.kayak.com/flights"),
         StepRecord(action="click", url_before="https://www.kayak.com/flights", url_after=KAYAK, role="button", name="Search"),
     ]
-    await write_site_lessons(job(steps), storage, FakeLLM(SiteLessonsDraft(url_template=KAYAK_TEMPLATE)), today=TODAY)
-    template = parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).template
+    llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(KAYAK_TEMPLATE, 1)]))
+    await write_site_lessons(job(steps), storage, llm, today=TODAY)
+    assert len(llm.prompts) == 1
+    [template] = parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).templates
     assert template.fails == 2 and template.until == TODAY + timedelta(days=30)
 
 
@@ -207,14 +233,16 @@ async def test_a_success_address_seen_before_calls_the_model_once():
 
 
 async def test_a_template_that_failed_twice_is_paused():
-    stored = SiteLessons(site=KAYAK_SITE, template=lesson(KAYAK_TEMPLATE, fails=1))
+    other = lesson("https://www.kayak.com/hotels/{city}", goal="hotel results")
+    stored = SiteLessons(site=KAYAK_SITE, templates=[lesson(KAYAK_TEMPLATE, fails=1), other])
     storage = MemoryStorage({KAYAK_SITE: render(stored)})
     steps = [
         StepRecord(action="navigate", url_before="", url_after=KAYAK),
         StepRecord(action="navigate", url_before=KAYAK, url_after="https://www.kayak.com/flights"),
     ]
     await write_site_lessons(job(steps), storage, FakeLLM(), today=TODAY)
-    assert parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).template.until == TODAY + timedelta(days=30)
+    paused, untouched = parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).templates
+    assert paused.until == TODAY + timedelta(days=30) and untouched == other
 
 
 async def test_a_model_failure_is_logged_and_never_raises(caplog):

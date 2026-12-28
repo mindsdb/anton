@@ -1,11 +1,12 @@
 """Write per-site lessons after a turn that used the browser, in the background.
 
 Code first, per site visit: lessons whose place a good visit passed get a new
-last success, and the URL template counts a success or a failure. The router
-model is called only for a visit with flagged stretches or a success address
-the stored template does not match. It sees the file's lessons and the steps
-with the task's values as placeholders, never page text. Every lesson it
-returns passes the filters before it is stored.
+last success, and each URL shortcut the visit used counts a success or a
+failure. The router model is called only for a visit with flagged stretches
+or an address of a form it has not seen and no shortcut matches. It sees the
+file's lessons, the steps and the addresses they reached, with the task's
+values as placeholders, never page text. Every lesson it returns passes the
+filters before it is stored.
 """
 
 from __future__ import annotations
@@ -25,11 +26,14 @@ from anton.core.browser.lesson_filters import (
     template_drop_reason,
 )
 from anton.core.browser.lesson_store import (
+    MAX_TEMPLATES,
     Lesson,
     LessonStorage,
     SiteLessons,
     add_path,
     add_pitfall,
+    add_template,
+    add_url_shapes,
     parse,
     render,
     template_failed,
@@ -53,6 +57,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: The newest addresses of a visit the model sees.
+MAX_ADDRESSES = 15
+
 
 class _LessonDraft(BaseModel):
     text: str = Field(description="One line, at most 200 characters, about using this site.")
@@ -65,17 +72,26 @@ class _PathDraft(_LessonDraft):
     goal: str = Field(description='The kind of goal this path serves, in a few words, e.g. "hotel search with filters".')
 
 
+class _ShortcutDraft(BaseModel):
+    template: str = Field(description=(
+        "The address as a template: each part that changes with the task as a placeholder named after its query "
+        "key or meaning (e.g. {checkin}), each name once, literal only the site's own fixed words. Keep only the "
+        "query keys that set the search, its filters or its sort, and that the agent can fill from the task; leave "
+        "out the site's internal ids (e.g. a destination id), tracking, session and analytics keys."
+    ))
+    step: int = Field(description="The number of the step in the address list this template is built from.")
+    opens: str = Field(description=(
+        'What the address opens and which steps it saves, in a few words, e.g. "results with dates, guests, '
+        'filters and sort". Same rules as a lesson.'
+    ))
+
+
 class SiteLessonsDraft(BaseModel):
     """New lessons for one site from one visit."""
 
-    url_template: str | None = Field(
-        default=None,
-        description=(
-            "The results address as a template, built only from the success address in the steps: "
-            "each part that changes with the task as a placeholder named after its query key or meaning "
-            "(e.g. {checkin}), each name once, literal only the site's own fixed words. Keep only the query keys "
-            "that set the search, its filters or its sort; leave out tracking, session and analytics keys. Null if none."
-        ),
+    shortcuts: list[_ShortcutDraft] = Field(
+        default_factory=list,
+        description="Addresses from this visit that let the agent skip part of the way next time, at most three.",
     )
     paths: list[_PathDraft] = Field(default_factory=list, description="Short ways to a kind of goal that worked here.")
     pitfalls: list[_LessonDraft] = Field(
@@ -98,8 +114,9 @@ undone_choice (a choice made and then taken back), page_unchanged.
 Write:
 - pitfalls: for each flagged stretch, what went wrong on this site and what works instead, if the steps show it;
 - paths: the short way to the kind of goal this visit reached, when it ended without flags;
-- url_template: only when the steps show a success address the current template does not match, with only the
-  query keys that set the search, its filters or its sort.
+- shortcuts: addresses from the list that the agent could open directly next time instead of repeating the
+  steps that led there (a results page with the search, filters and sort set, for example). Skip addresses a
+  current template already covers, and addresses that need values the agent cannot know from the task.
 Rules for every lesson:
 - About this site's controls and pages only: which control, which section, what to avoid. One line, at most
   200 characters, in English.
@@ -118,7 +135,7 @@ class _Changes:
 
     paths: list[Lesson] = field(default_factory=list)
     pitfalls: list[Lesson] = field(default_factory=list)
-    template: Lesson | None = None
+    templates: list[Lesson] = field(default_factory=list)
     replace: list[str] = field(default_factory=list)
 
 
@@ -129,7 +146,7 @@ def _lesson_ids(lessons: SiteLessons) -> dict[str, Lesson]:
 
 
 def _current_lessons(lessons: SiteLessons) -> str:
-    lines = [f"template: {lessons.template.text}"] if lessons.template is not None else ["template: none"]
+    lines = [f"template: {t.goal + ': ' if t.goal else ''}{t.text}" for t in lessons.templates] or ["template: none"]
     lines += [f"{key}: {lesson.goal + ': ' if lesson.goal else ''}{lesson.text}" for key, lesson in _lesson_ids(lessons).items()]
     return "\n".join(lines)
 
@@ -159,28 +176,29 @@ def _visit_prompt(
     for n, i in enumerate(visit.steps, 1):
         flags = list(records[i].signals) + sorted({s.signal for s in stretches if s.start <= i <= s.end})
         lines.append(_step_line(n, records[i], list(dict.fromkeys(flags)), ph))
-    success = ph.url(visit.success_url) if visit.success_url else "none"
+    number = {i: n for n, i in enumerate(visit.steps, 1)}
+    addresses = [f"{number[i]}. {ph.url(url)}" for i, url in visit.addresses[-MAX_ADDRESSES:]] or ["none"]
     return (
         f"Site: {visit.site}\n\nCurrent lessons:\n{_current_lessons(lessons)}\n\n"
-        f"Steps of this visit:\n" + "\n".join(lines) + f"\n\nSuccess address: {success}\n"
-        f"The visit {'ended without flags' if visit.ended_well else 'did not end cleanly'}."
+        f"Steps of this visit:\n" + "\n".join(lines) + "\n\nAddresses this visit reached (step: address):\n"
+        + "\n".join(addresses) + f"\n\nThe visit {'ended without flags' if visit.ended_well else 'did not end cleanly'}."
     )
 
 
 def _needs_model(visit: SiteVisit, stretches: list[Stretch], lessons: SiteLessons) -> bool:
     if any(s.site == visit.site for s in stretches):
         return True
-    if visit.success_url is None:
-        return False
-    if lessons.template is not None and template_matches(lessons.template.text, visit.success_url):
-        return False
-    # Without a template that matches, only a new kind of success address is
-    # worth a call: the model saw this one before and kept no template.
-    return url_shape(visit.success_url) != lessons.url_shape
+    # Only an address of a new form, that no shortcut covers, is worth a call:
+    # the model saw the others before and kept what it wanted of them.
+    return any(
+        url_shape(url) not in lessons.url_shapes and not any(template_matches(t.text, url) for t in lessons.templates)
+        for _, url in visit.addresses
+    )
 
 
 def _changes(
-    draft: SiteLessonsDraft, records: list[StepRecord], visit: SiteVisit, values: set[str], today: date,
+    draft: SiteLessonsDraft, records: list[StepRecord], visit: SiteVisit, stretches: list[Stretch],
+    values: set[str], today: date,
 ) -> _Changes:
     """The draft's lessons that pass the filters, with places taken from the steps."""
     changes = _Changes(replace=list(draft.replace))
@@ -211,14 +229,21 @@ def _changes(
             changes.pitfalls.append(Lesson(
                 text=draft_pitfall.text.strip(), place=place_of(draft_pitfall.step), created=today, last_success=today,
             ))
-    # A template comes only from an address a clean visit reached.
-    if draft.url_template and visit.success_url and visit.ended_well:
-        template = strip_language(draft.url_template.strip())
-        reason = template_drop_reason(template, visit.success_url, site, values)
-        if reason is None:
-            changes.template = Lesson(text=template, created=today, last_success=today)
-        else:
+    # A shortcut comes only from an address the visit reached by a step outside
+    # any flagged stretch, and must fit that very address.
+    flagged = {i for s in stretches if s.site == site for i in range(s.start, s.end + 1)}
+    reached = dict(visit.addresses)
+    for shortcut in draft.shortcuts[:MAX_TEMPLATES]:
+        index = visit.steps[shortcut.step - 1] if 1 <= shortcut.step <= len(visit.steps) else None
+        if index is None or index not in reached or index in flagged:
+            logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": "template", "reason": "template_step"})
+            continue
+        template = strip_language(shortcut.template.strip())
+        reason = template_drop_reason(template, reached[index], site, values)
+        if reason is not None:
             logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": "template", "reason": reason})
+        elif kept(shortcut.opens, "opens"):
+            changes.templates.append(Lesson(text=template, goal=shortcut.opens.strip(), created=today, last_success=today))
     return changes
 
 
@@ -229,11 +254,11 @@ def _apply(lessons: SiteLessons, visit: SiteVisit, changes: _Changes, today: dat
         for lesson in lessons.paths + lessons.pitfalls:
             if lesson.place and lesson.place in visit.passed_places:
                 lesson.last_success = today
-    if visit.template_used:
-        if visit.template_failed:
-            template_failed(lessons, today)
-        elif visit.ended_well:
-            template_worked(lessons, today)
+    for template in lessons.templates:
+        if template.text in visit.templates_failed:
+            template_failed(template, today)
+        elif template.text in visit.templates_used and visit.ended_well:
+            template_worked(template, today)
     if visit.ended_well:
         # A lesson that failed is replaced as soon as another way works.
         gone = {id(lesson) for key, lesson in _lesson_ids(lessons).items() if key in changes.replace}
@@ -246,11 +271,9 @@ def _apply(lessons: SiteLessons, visit: SiteVisit, changes: _Changes, today: dat
         add_path(lessons, path)
     for pitfall in changes.pitfalls:
         add_pitfall(lessons, pitfall)
-    same = lessons.template is not None and changes.template is not None and changes.template.text == lessons.template.text
-    if changes.template is not None and not same:
-        lessons.template = changes.template
-    if visit.success_url:
-        lessons.url_shape = url_shape(visit.success_url)
+    for template in changes.templates:
+        add_template(lessons, template)
+    add_url_shapes(lessons, [url_shape(url) for _, url in visit.addresses])
 
 
 async def _draft(llm: LLMClient, prompt: str) -> SiteLessonsDraft:
@@ -277,14 +300,14 @@ async def _write_site(
     changes = _Changes()
     if _needs_model(visit, stretches, lessons):
         prompt = _visit_prompt(job.steps, visit, stretches, lessons, Placeholders(values))
-        changes = _changes(await _draft(llm, prompt), job.steps, visit, values, today)
+        changes = _changes(await _draft(llm, prompt), job.steps, visit, stretches, values, today)
     # The model call is the only await: the re-read, merge and save below run
     # without yielding, and no lock is held across the call.
     for _ in range(2):
         lessons = parse(visit.site, snapshot)
         _apply(lessons, visit, changes, today)
         text = render(lessons)
-        if lessons.is_empty() and not lessons.url_shape and snapshot is None:
+        if lessons.is_empty() and not lessons.url_shapes and snapshot is None:
             return
         if text == snapshot or storage.save(visit.site, text, expected=snapshot):
             return
@@ -300,11 +323,7 @@ async def write_site_lessons(job: LessonJob, storage: LessonStorage, llm: LLMCli
         stretches = flag_wasted(job.steps)
         sites = sorted({r.site for r in job.steps if r.site is not None})
         snapshots = {site: storage.load(site) for site in sites}
-        templates = {
-            site: lessons.template.text
-            for site in sites
-            if (lessons := parse(site, snapshots[site])).template is not None
-        }
+        templates = {site: [t.text for t in parse(site, snapshots[site]).templates] for site in sites}
         visits = host_visits(job.steps, stretches, templates)
         values = task_values(job.steps, job.user_texts, job.run_inputs)
     except Exception as exc:  # background work: never break the turn

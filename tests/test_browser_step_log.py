@@ -218,8 +218,8 @@ def test_tool_failures_never_count():
 def test_a_template_that_worked():
     template = "https://www.kayak.com/flights/{route}/{date}?sort=price_a"
     records = [step("navigate", "", after=KAYAK), step(url=KAYAK, after=KAYAK + "&fs=stops=0", role="checkbox", name="Nonstop", checked_before=False)]
-    visit = host_visits(records, flag_wasted(records), {"www.kayak.com": template})["www.kayak.com"]
-    assert visit.template_used and not visit.template_failed and visit.ended_well
+    visit = host_visits(records, flag_wasted(records), {"www.kayak.com": [template]})["www.kayak.com"]
+    assert visit.templates_used == {template} and not visit.templates_failed and visit.ended_well
     assert visit.success_url == KAYAK + "&fs=stops=0"
     assert visit.passed_places == {"/flights checkbox Nonstop"}
 
@@ -227,16 +227,39 @@ def test_a_template_that_worked():
 def test_a_template_used_then_reset_to_the_form_failed():
     template = "https://www.kayak.com/flights/{route}/{date}?sort=price_a"
     records = [step("navigate", "", after=KAYAK), step("navigate", KAYAK, after="https://www.kayak.com/flights")]
-    visit = host_visits(records, flag_wasted(records), {"www.kayak.com": template})["www.kayak.com"]
-    assert visit.template_used and visit.template_failed
+    visit = host_visits(records, flag_wasted(records), {"www.kayak.com": [template]})["www.kayak.com"]
+    assert visit.templates_used == visit.templates_failed == {template}
 
 
 def test_opening_a_result_after_a_template_is_not_a_failure():
     template = "https://www.booking.com/searchresults.html?ss={ss}&checkin={checkin}&checkout={checkout}"
     results = "https://www.booking.com/searchresults.html?ss=Rome&checkin=a&checkout=b"
     records = [step("navigate", "", after=results), step(url=results, after="https://www.booking.com/hotel/it/roma.html?checkin=a", name="Hotel Roma")]
-    visit = host_visits(records, flag_wasted(records), {"www.booking.com": template})["www.booking.com"]
-    assert visit.template_used and not visit.template_failed
+    visit = host_visits(records, flag_wasted(records), {"www.booking.com": [template]})["www.booking.com"]
+    assert visit.templates_used == {template} and not visit.templates_failed
+
+
+def test_only_the_shortcut_the_agent_opened_counts():
+    used = "https://www.kayak.com/flights/{route}/{date}?sort=price_a"
+    other = "https://www.kayak.com/hotels/{city}"
+    records = [step("navigate", "", after=KAYAK), step("navigate", KAYAK, after="https://www.kayak.com/flights")]
+    visit = host_visits(records, flag_wasted(records), {"www.kayak.com": [other, used]})["www.kayak.com"]
+    assert visit.templates_used == visit.templates_failed == {used}
+
+
+def test_a_visit_keeps_every_address_it_reached_once():
+    card = "https://www.booking.com/hotel/pt/x.html?checkin=a"
+    records = [
+        step("navigate", "", after=BOOKING),
+        step(url=BOOKING, after=BOOKING + "&nflt=9", role="checkbox", name="9+", checked_before=False),
+        step("scroll", BOOKING + "&nflt=9", after=BOOKING + "&nflt=9#top"),
+        step(url=BOOKING + "&nflt=9", after=card, role="link", name="Hotel"),
+        step(url=card, after=card + "#rooms", role="button", name="Rooms"),
+        step(url=card, after="https://www.example.com/", role="link", name="Out", result="browser_bad_input"),
+    ]
+    visit = host_visits(records, flag_wasted(records))["www.booking.com"]
+    assert visit.addresses == [(0, BOOKING), (1, BOOKING + "&nflt=9"), (3, card)]
+    assert visit.success_url == card + "#rooms"
 
 
 def test_failed_places_and_a_visit_that_did_not_end_well():

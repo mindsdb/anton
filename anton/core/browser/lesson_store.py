@@ -1,8 +1,8 @@
 """Per-site lessons: one Markdown file per site, behind a small storage
 interface so another host can keep them elsewhere.
 
-A file holds one URL template, up to three paths (one per kind of goal) and
-up to ten pitfalls. Each line carries its metadata in a trailing comment,
+A file holds up to three URL shortcuts and three paths (one per kind of
+goal each) and up to ten pitfalls. Each line carries its metadata in a trailing comment,
 which the agent never sees. A line the parser cannot read is skipped, so a
 broken manual edit costs that line only.
 """
@@ -22,8 +22,11 @@ from anton.core.memory.hippocampus import _entry_text, rewrite_if_unchanged
 
 logger = logging.getLogger(__name__)
 
+MAX_TEMPLATES = 3
 MAX_PATHS = 3
 MAX_PITFALLS = 10
+#: Address forms the writer remembers having seen, newest kept.
+MAX_URL_SHAPES = 20
 #: Failed this many times in a row, a template is not shown for TEMPLATE_PAUSE.
 TEMPLATE_MAX_FAILS = 2
 TEMPLATE_PAUSE = timedelta(days=30)
@@ -53,7 +56,7 @@ class Lesson:
     last_success: date
     #: Where on the site: the first path section, element role and name.
     place: str = ""
-    #: The kind of goal a path serves.
+    #: The kind of goal a path serves, or what a URL shortcut opens.
     goal: str = ""
     #: Failures in a row (templates).
     fails: int = 0
@@ -64,14 +67,15 @@ class Lesson:
 @dataclass
 class SiteLessons:
     site: str
-    template: Lesson | None = None
+    #: URL shortcuts: templates of addresses that cut part of the way.
+    templates: list[Lesson] = field(default_factory=list)
     paths: list[Lesson] = field(default_factory=list)
     pitfalls: list[Lesson] = field(default_factory=list)
-    #: The shape of the last success address the writer looked at (url_shape).
-    url_shape: str = ""
+    #: The forms (url_shape) of the addresses the writer already looked at.
+    url_shapes: list[str] = field(default_factory=list)
 
     def is_empty(self) -> bool:
-        return self.template is None and not self.paths and not self.pitfalls
+        return not self.templates and not self.paths and not self.pitfalls
 
 
 class LessonStorage(Protocol):
@@ -161,7 +165,7 @@ def _parse_line(line: str) -> Lesson | None:
 def url_shape(url: str) -> str:
     """A short digest of an address's form: host, path with coded sections
     as wildcards, and query keys. The same form means the same kind of
-    success address, and the digest keeps the address itself off disk."""
+    address, and the digest keeps the address itself off disk."""
     parts = urlsplit(url)
     path = "/".join("*" if any(c.isupper() or c.isdigit() for c in seg) else seg for seg in parts.path.split("/"))
     keys = ",".join(sorted({k for k, _ in parse_qsl(parts.query, keep_blank_values=True)}))
@@ -177,7 +181,8 @@ def parse(site: str, text: str | None) -> SiteLessons:
     for line in (text or "").splitlines():
         stripped = line.strip()
         if section is None and stripped.startswith("<!--") and stripped.endswith("-->"):
-            lessons.url_shape = _parse_meta(stripped[4:-3]).get("url_shape", lessons.url_shape)
+            shapes = _parse_meta(stripped[4:-3]).get("url_shapes", "")
+            add_url_shapes(lessons, [s for s in shapes.split(",") if re.fullmatch(r"[0-9a-f]+", s)])
             continue
         if stripped.startswith("## "):
             section = stripped if stripped in _SECTIONS else None
@@ -186,7 +191,7 @@ def parse(site: str, text: str | None) -> SiteLessons:
         if lesson is None:
             continue
         if section == _TEMPLATE:
-            lessons.template = lessons.template or lesson
+            add_template(lessons, lesson)
         elif section == _PATHS:
             add_path(lessons, lesson)
         else:
@@ -215,11 +220,10 @@ def _line(lesson: Lesson, *, with_goal: bool = False) -> str:
 def render(lessons: SiteLessons) -> str:
     """The file's text."""
     out = [f"{_HEADER}{lessons.site}"]
-    if re.fullmatch(r"[0-9a-f]+", lessons.url_shape):
-        out.append(f"<!-- url_shape:{lessons.url_shape} -->")
-    out += ["", _TEMPLATE]
-    if lessons.template is not None:
-        out.append(_line(lessons.template))
+    shapes = [s for s in lessons.url_shapes if re.fullmatch(r"[0-9a-f]+", s)]
+    if shapes:
+        out.append(f"<!-- url_shapes:{','.join(shapes)} -->")
+    out += ["", _TEMPLATE] + [_line(t, with_goal=True) for t in lessons.templates]
     out += ["", _PATHS] + [_line(p, with_goal=True) for p in lessons.paths]
     out += ["", _PITFALLS] + [_line(p) for p in lessons.pitfalls]
     return "\n".join(out) + "\n"
@@ -230,12 +234,34 @@ def _evict_oldest(items: list[Lesson], cap: int) -> None:
         items.remove(min(items, key=lambda lesson: lesson.last_success))
 
 
+def _same_goal(a: Lesson, b: Lesson) -> bool:
+    goal = a.goal.strip().casefold()
+    return bool(goal) and goal == b.goal.strip().casefold()
+
+
 def add_path(lessons: SiteLessons, lesson: Lesson) -> None:
     """Add a path; one with the same kind of goal is replaced."""
-    goal = lesson.goal.strip().casefold()
-    lessons.paths = [p for p in lessons.paths if not goal or p.goal.strip().casefold() != goal]
+    lessons.paths = [p for p in lessons.paths if not _same_goal(lesson, p)]
     lessons.paths.append(lesson)
     _evict_oldest(lessons.paths, MAX_PATHS)
+
+
+def add_template(lessons: SiteLessons, lesson: Lesson) -> None:
+    """Add a URL shortcut. The same template keeps its record; another one
+    for the same goal replaces the old."""
+    if any(t.text == lesson.text for t in lessons.templates):
+        return
+    lessons.templates = [t for t in lessons.templates if not _same_goal(lesson, t)]
+    lessons.templates.append(lesson)
+    _evict_oldest(lessons.templates, MAX_TEMPLATES)
+
+
+def add_url_shapes(lessons: SiteLessons, shapes: list[str]) -> None:
+    for shape in shapes:
+        if shape in lessons.url_shapes:
+            lessons.url_shapes.remove(shape)
+        lessons.url_shapes.append(shape)
+    del lessons.url_shapes[:-MAX_URL_SHAPES]
 
 
 def add_pitfall(lessons: SiteLessons, lesson: Lesson) -> None:
@@ -244,11 +270,8 @@ def add_pitfall(lessons: SiteLessons, lesson: Lesson) -> None:
     _evict_oldest(lessons.pitfalls, MAX_PITFALLS)
 
 
-def template_failed(lessons: SiteLessons, today: date) -> None:
-    """Count a failure; the second in a row pauses the template."""
-    template = lessons.template
-    if template is None:
-        return
+def template_failed(template: Lesson, today: date) -> None:
+    """Count a failure; the second in a row pauses the shortcut."""
     if template.until is not None and template.until <= today:
         # The pause is over: counting starts again.
         template.fails, template.until = 0, None
@@ -257,19 +280,19 @@ def template_failed(lessons: SiteLessons, today: date) -> None:
         template.until = today + TEMPLATE_PAUSE
 
 
-def template_worked(lessons: SiteLessons, today: date) -> None:
-    template = lessons.template
-    if template is None:
-        return
+def template_worked(template: Lesson, today: date) -> None:
     template.fails, template.until, template.last_success = 0, None, today
 
 
 def render_hints(lessons: SiteLessons, today: date) -> str:
     """The lessons as the agent reads them, without metadata. A paused
-    template is left out. Empty when there is nothing to show."""
+    shortcut is left out. Empty when there is nothing to show."""
     parts = []
-    if lessons.template is not None and (lessons.template.until is None or lessons.template.until <= today):
-        parts.append(f"URL template: {lessons.template.text}")
+    shortcuts = [t for t in lessons.templates if t.until is None or t.until <= today]
+    if shortcuts:
+        parts.append("URL shortcuts (fill the {placeholders} from the task):\n" + "\n".join(
+            f"- {t.goal}: {t.text}" if t.goal else f"- {t.text}" for t in shortcuts
+        ))
     if lessons.paths:
         parts.append("Paths that worked:\n" + "\n".join(
             f"- {p.goal}: {p.text}" if p.goal else f"- {p.text}" for p in lessons.paths

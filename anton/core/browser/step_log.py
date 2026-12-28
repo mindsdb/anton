@@ -322,8 +322,13 @@ class SiteVisit:
     success_url: str | None = None
     #: No flagged step after the step that produced the success address.
     ended_well: bool = False
-    template_used: bool = False
-    template_failed: bool = False
+    #: (step index, address) for each distinct address on the site the visit
+    #: reached by a step that ran, in order: where a shortcut can come from.
+    addresses: list[tuple[int, str]] = field(default_factory=list)
+    #: The stored URL shortcuts a navigate of this visit matched, and those of
+    #: them that failed.
+    templates_used: set[str] = field(default_factory=set)
+    templates_failed: set[str] = field(default_factory=set)
     failed_places: set[str] = field(default_factory=set)
     passed_places: set[str] = field(default_factory=set)
 
@@ -333,6 +338,8 @@ class SiteVisit:
 _NO_SUCCESS_STEPS = frozenset({"navigate", "scroll", "wait"})
 #: Steps that change the address by the agent's hand, not by the page.
 _ADDRESS_STEPS = frozenset({"navigate", "back"})
+#: Steps that only look at the page: their address is one an earlier step reached.
+_LOOK_STEPS = frozenset({"scroll", "wait"})
 
 
 def _query_size(url: str) -> int:
@@ -340,12 +347,13 @@ def _query_size(url: str) -> int:
 
 
 def host_visits(
-    records: list[StepRecord], stretches: list[Stretch], templates: dict[str, str] | None = None,
+    records: list[StepRecord], stretches: list[Stretch], templates: dict[str, list[str]] | None = None,
 ) -> dict[str, SiteVisit]:
     """Per site key, what the turn's steps on it showed: the success address,
-    whether the visit ended well, whether the stored URL template was used
-    and failed, and the places that failed or worked. A site visited twice in
-    a turn gets one entry; its later visit decides how it ended."""
+    the addresses reached, whether the visit ended well, which stored URL
+    shortcuts were used and failed, and the places that failed or worked. A
+    site visited twice in a turn gets one entry; its later visit decides how
+    it ended."""
     flagged = {i for s in stretches for i in range(s.start, s.end + 1)}
     visits: dict[str, SiteVisit] = {}
     for indices in _visits(records):
@@ -355,8 +363,9 @@ def host_visits(
         visit = visits.setdefault(site, SiteVisit(site=site))
         visit.steps += indices
         success_at = None
-        template = (templates or {}).get(site)
-        template_at = None
+        site_templates = (templates or {}).get(site, [])
+        used_at: dict[str, int] = {}
+        seen = {url for _, url in visit.addresses}
         for i in indices:
             record = records[i]
             if not _counts(record):
@@ -366,18 +375,24 @@ def host_visits(
                 (visit.failed_places if i in flagged else visit.passed_places).add(where)
             if record.action not in _NO_SUCCESS_STEPS and record.url_after:
                 visit.success_url, success_at = record.url_after, i
-            if template and record.action == "navigate" and template_matches(template, record.url_after):
-                visit.template_used, template_at = True, i
-            elif (
-                template_at is not None and record.action in _ADDRESS_STEPS
-                and _query_size(record.url_after) < _query_size(records[template_at].url_after)
-            ):
+            url = _bare_url(record.url_after)
+            if record.action not in _LOOK_STEPS and url and url not in seen and site_key(url) == site:
+                seen.add(url)
+                visit.addresses.append((i, url))
+            matched = [t for t in site_templates if record.action == "navigate" and template_matches(t, record.url_after)]
+            for template in matched:
+                used_at[template] = i
+            if not matched and record.action in _ADDRESS_STEPS:
                 # The agent went back to a plainer address by hand: the
-                # template's results were not the ones it wanted. A click into
+                # shortcut's results were not the ones it wanted. A click into
                 # a result is not this.
-                visit.template_failed = True
-        if template_at is not None and any(i in flagged for i in indices if i > template_at):
-            visit.template_failed = True
+                for template, at in used_at.items():
+                    if _query_size(record.url_after) < _query_size(records[at].url_after):
+                        visit.templates_failed.add(template)
+        visit.templates_used |= set(used_at)
+        for template, at in used_at.items():
+            if any(i in flagged for i in indices if i > at):
+                visit.templates_failed.add(template)
         visit.ended_well = success_at is not None and not any(i in flagged for i in indices if i >= success_at)
     for visit in visits.values():
         visit.passed_places -= visit.failed_places

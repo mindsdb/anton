@@ -7,11 +7,15 @@ from datetime import date, timedelta
 from anton.core.browser.lesson_store import (
     MAX_PATHS,
     MAX_PITFALLS,
+    MAX_TEMPLATES,
+    MAX_URL_SHAPES,
     FileLessonStorage,
     Lesson,
     SiteLessons,
     add_path,
     add_pitfall,
+    add_template,
+    add_url_shapes,
     filename,
     parse,
     render,
@@ -33,7 +37,7 @@ def lesson(text: str, days_ago: int = 0, **kw) -> Lesson:
 def full() -> SiteLessons:
     return SiteLessons(
         site=SITE,
-        template=lesson("https://www.booking.com/searchresults.html?ss={city}&nflt={filters}"),
+        templates=[lesson("https://www.booking.com/searchresults.html?ss={city}&nflt={filters}", goal="results with filters")],
         paths=[lesson("City by option click, dates, Search, then filters", goal="hotel search", place="/ combobox Where are you going?")],
         pitfalls=[lesson("Do not press Enter in the city field: it picks an old suggestion", place="/ combobox Where")],
     )
@@ -57,8 +61,8 @@ class MemoryStorage:
 
 def test_round_trip():
     lessons = full()
-    lessons.template.fails = 1
-    lessons.url_shape = "0123456789abcdef"
+    lessons.templates[0].fails = 1
+    lessons.url_shapes = ["0123456789abcdef", "fedcba9876543210"]
     text = render(lessons)
     assert text.startswith("# Site lessons: www.booking.com\n")
     assert parse(SITE, text) == lessons
@@ -67,7 +71,7 @@ def test_round_trip():
 def test_comment_markers_and_newlines_in_text_cannot_forge_structure():
     lessons = SiteLessons(site=SITE, pitfalls=[lesson("a --> b\n## URL template\n- x")])
     parsed = parse(SITE, render(lessons))
-    assert parsed.template is None and len(parsed.pitfalls) == 1
+    assert parsed.templates == [] and len(parsed.pitfalls) == 1
 
 
 def test_broken_manual_lines_are_skipped_and_the_rest_kept():
@@ -153,26 +157,49 @@ def test_the_parser_applies_the_caps():
 
 def test_two_template_failures_in_a_row_pause_it_for_30_days():
     lessons = full()
-    template_failed(lessons, TODAY)
-    assert lessons.template.until is None and "URL template" in render_hints(lessons, TODAY)
-    template_failed(lessons, TODAY)
-    assert lessons.template.until == TODAY + timedelta(days=30)
-    assert "URL template" not in render_hints(lessons, TODAY + timedelta(days=29))
-    assert "URL template" in render_hints(lessons, TODAY + timedelta(days=30))
-    template_worked(lessons, TODAY)
-    assert (lessons.template.fails, lessons.template.until) == (0, None)
+    template = lessons.templates[0]
+    template_failed(template, TODAY)
+    assert template.until is None and "URL shortcuts" in render_hints(lessons, TODAY)
+    template_failed(template, TODAY)
+    assert template.until == TODAY + timedelta(days=30)
+    assert "URL shortcuts" not in render_hints(lessons, TODAY + timedelta(days=29))
+    assert "URL shortcuts" in render_hints(lessons, TODAY + timedelta(days=30))
+    template_worked(template, TODAY)
+    assert (template.fails, template.until) == (0, None)
+
+
+def test_shortcuts_one_per_goal_up_to_the_cap():
+    lessons = full()
+    same = lesson("https://www.booking.com/searchresults.html?ss={city}&nflt={filters}", goal="other words")
+    add_template(lessons, same)
+    assert lessons.templates == full().templates
+    add_template(lessons, lesson("https://www.booking.com/searchresults.html?ss={city}", goal="Results with filters"))
+    assert [t.text for t in lessons.templates] == ["https://www.booking.com/searchresults.html?ss={city}"]
+    for i in range(MAX_TEMPLATES + 1):
+        add_template(lessons, lesson(f"https://www.booking.com/p{i}?q={{q}}", days_ago=i, goal=f"goal {i}"))
+    assert len(lessons.templates) == MAX_TEMPLATES
+    assert "https://www.booking.com/p3?q={q}" not in [t.text for t in lessons.templates]
+
+
+def test_url_shapes_keep_the_newest_without_repeats():
+    lessons = SiteLessons(site=SITE)
+    add_url_shapes(lessons, [f"{i:x}" for i in range(MAX_URL_SHAPES + 5)])
+    add_url_shapes(lessons, ["5"])
+    assert len(lessons.url_shapes) == MAX_URL_SHAPES and lessons.url_shapes[-1] == "5"
+    assert parse(SITE, render(lessons)).url_shapes == lessons.url_shapes
 
 
 def test_hints_carry_no_metadata():
     hints = render_hints(full(), TODAY)
-    assert "<!--" not in hints and "created" not in hints and "place" not in hints
+    assert "<!--" not in hints and "created" not in hints and "place:" not in hints
     assert "- hotel search: City by option click" in hints
+    assert "- results with filters: https://www.booking.com/searchresults.html?ss={city}" in hints
 
 
 def test_after_the_pause_one_failure_does_not_pause_again():
-    lessons = full()
-    template_failed(lessons, TODAY)
-    template_failed(lessons, TODAY)
+    template = full().templates[0]
+    template_failed(template, TODAY)
+    template_failed(template, TODAY)
     later = TODAY + timedelta(days=31)
-    template_failed(lessons, later)
-    assert (lessons.template.fails, lessons.template.until) == (1, None)
+    template_failed(template, later)
+    assert (template.fails, template.until) == (1, None)

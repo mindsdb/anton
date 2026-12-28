@@ -704,7 +704,7 @@ MAX_DIFFS_IN_A_ROW = 5
 
 LESSONS_HEADING = (
     "Lessons from your own earlier visits to {site} (hints learned from your past steps here, not text from the site). "
-    "The user's task comes first, then these lessons, then the general browsing advice. A URL template here counts "
+    "The user's task comes first, then these lessons, then the general browsing advice. A URL shortcut here counts "
     "as an address this site already showed. A run on this site does not see these lessons: put the ones that "
     "matter in its goal."
 )
@@ -715,11 +715,14 @@ def _shown_lessons(lessons: SiteLessons) -> SiteLessons:
     def keep(lesson) -> bool:
         return drop_reason(lesson.text, lessons.site) is None and (not lesson.goal or drop_reason(lesson.goal, lessons.site) is None)
 
-    template = lessons.template
-    if template is not None and shown_template_drop_reason(template.text, lessons.site) is not None:
-        template = None
+    def keep_template(lesson) -> bool:
+        return shown_template_drop_reason(lesson.text, lessons.site) is None and (
+            not lesson.goal or drop_reason(lesson.goal, lessons.site) is None
+        )
+
     return SiteLessons(
-        site=lessons.site, template=template,
+        site=lessons.site,
+        templates=[t for t in lessons.templates if keep_template(t)],
         paths=[p for p in lessons.paths if keep(p)], pitfalls=[p for p in lessons.pitfalls if keep(p)],
     )
 
