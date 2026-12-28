@@ -915,6 +915,13 @@ if _scratchpad_model:
                     )
                 )
             )
+            if "web_search" in response.dropped_web_tools:
+                # The model never searched: its text is memory, not a result.
+                raise RuntimeError(
+                    "web_search() is unavailable: no search ran for the current model. If the "
+                    "answer needs current web information, tell the user web search is "
+                    "unavailable; never present remembered facts as search results."
+                )
             return response.content
 
         def _web_search_off(query, *, max_tokens=4096):
