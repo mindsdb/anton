@@ -11,6 +11,7 @@ from anton.core.browser.step_log import (
     LOOP,
     PAGE_UNCHANGED,
     REPEAT,
+    SEARCH_REDONE,
     UNDONE_CHOICE,
     VALUE_NOT_APPLIED,
     StepRecord,
@@ -170,6 +171,32 @@ def test_booking_8_then_9_is_an_undone_choice():
 def test_a_select_changed_on_the_same_page_is_an_undone_choice():
     records = [step("select", role="combobox", name="Sort by", value="Price"), step("select", role="combobox", name="Sort by", value="Rating")]
     assert signals(records) == [(UNDONE_CHOICE, 0, 1)]
+
+
+def test_kayak_search_redone_after_a_kept_airport_is_flagged():
+    form = "https://www.kayak.com/flights"
+    wrong = "https://www.kayak.com/flights/PAR,LIS-ROM,BCN/2027-02-10?ucs=a1"
+    right = "https://www.kayak.com/flights/LIS-BCN/2027-02-10?ucs=b2"
+    records = [
+        step("type", form, role="combobox", name="Origin location", value="Lisbon"),
+        step(url=form, after=wrong, role="button", name="Search"),
+        step(url=wrong, role="button", name="Remove value"),
+        step("type", wrong, role="combobox", name="Origin location", value="Lisbon"),
+        step(url=wrong, after=right, role="button", name="Search"),
+        step(url=right, role="tab", name="Cheapest"),
+    ]
+    assert signals(records) == [(SEARCH_REDONE, 1, 3)]
+
+
+def test_filters_and_sort_on_the_results_page_are_not_a_redone_search():
+    results = "https://www.booking.com/searchresults.html?ss=Rome"
+    records = [
+        step("type", role="combobox", name="Where are you going?", value="Rome"),
+        step(after=results, role="button", name="Search"),
+        step(url=results, after=results + "&nflt=9", role="checkbox", name="9+", checked_before=False),
+        step(url=results + "&nflt=9", after=results + "&nflt=9&order=price", role="button", name="Price"),
+    ]
+    assert signals(records) == []
 
 
 def test_gomail_form_filled_twice_is_a_loop():

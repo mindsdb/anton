@@ -109,6 +109,7 @@ def user_texts(history: list | None) -> list[str]:
 REPEAT = "repeat"
 LOOP = "loop"
 UNDONE_CHOICE = "undone_choice"
+SEARCH_REDONE = "search_redone"
 
 #: Moving a calendar by a month changes its label, and repeating it is how a
 #: date further out is reached.
@@ -255,11 +256,46 @@ def _undone_choices(records: list[StepRecord], visit: list[int]) -> list[tuple[i
     return found
 
 
+def _path_form(url: str) -> str:
+    """Host and path with coded sections as wildcards: one form for every
+    route and date of a results page."""
+    parts = urlsplit(url)
+    path = "/".join("*" if any(c.isupper() or c.isdigit() for c in seg) else seg for seg in parts.path.split("/"))
+    return f"{(parts.hostname or '').lower()}{path}"
+
+
+def _redone_searches(records: list[StepRecord], visit: list[int]) -> list[tuple[int, int]]:
+    """A search made again after typing in its form: the same form of
+    address reached twice with other values and a typed value in between,
+    from the first search up to the step before the second. A filter or a
+    sort set on the results page types nothing."""
+    found = []
+    last: dict[str, tuple[int, str]] = {}
+    typed_since: set[str] = set()
+    for i in visit:
+        record = records[i]
+        if not _counts(record):
+            continue
+        if record.action == "type":
+            typed_since |= set(last)
+        url = _bare_url(record.url_after)
+        if not url or url == _bare_url(record.url_before):
+            continue
+        form = _path_form(url)
+        earlier = last.get(form)
+        if earlier is not None and earlier[1] != url and form in typed_since:
+            found.append((earlier[0], i - 1))
+        last[form] = (i, url)
+        typed_since.discard(form)
+    return found
+
+
 def flag_wasted(records: list[StepRecord]) -> list[Stretch]:
-    """The stretches of a turn's steps that were wasted on a site, by four
+    """The stretches of a turn's steps that were wasted on a site, by five
     signals: a value the site did not take, a repeat without effect, a loop,
-    and a choice made and then undone. Tool failures never count, and a
-    visit's scrolls count only when something else in it is flagged."""
+    a choice made and then undone, and a search redone. Tool failures never
+    count, and a visit's scrolls count only when something else in it is
+    flagged."""
     stretches: list[Stretch] = []
     for visit in _visits(records):
         site = records[visit[0]].site
@@ -270,6 +306,7 @@ def flag_wasted(records: list[StepRecord]) -> list[Stretch]:
         found += [Stretch(REPEAT, a, b, site) for a, b in _repeats(records, visit)]
         found += [Stretch(LOOP, a, b, site) for a, b in _url_loops(records, visit) + _chain_loops(records, visit)]
         found += [Stretch(UNDONE_CHOICE, a, b, site) for a, b in _undone_choices(records, visit)]
+        found += [Stretch(SEARCH_REDONE, a, b, site) for a, b in _redone_searches(records, visit)]
         if all(records[s.start].action == "scroll" and records[s.end].action == "scroll" for s in found):
             found = []
         stretches += found

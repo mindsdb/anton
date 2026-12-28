@@ -114,7 +114,8 @@ the rest of an address is shown as it is, and page text is never shown. A part o
 task value in another form (another date format, a city's code): it is a placeholder in a template too. A
 query key whose value changes between addresses of one search is a session key. Flags mark wasted steps:
 value_not_applied (the site did not take a value), repeat (the same step with no effect), loop (the same
-steps or addresses again), undone_choice (a choice made and then taken back), page_unchanged.
+steps or addresses again), undone_choice (a choice made and then taken back), search_redone (a search made
+again with other values after typing in its form: what in the form led to the first search), page_unchanged.
 
 Write:
 - pitfalls: for each flagged stretch, what went wrong on this site and what works instead, if the steps show it;
