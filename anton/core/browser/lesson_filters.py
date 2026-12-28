@@ -260,6 +260,20 @@ def _literal_ok(literal: str, values: Iterable[str]) -> bool:
     return any(c.islower() for c in literal) and not any(c.isdigit() for c in literal) and not _has_task_value(literal, values)
 
 
+def _query_literal_ok(literal: str, values: Iterable[str]) -> bool:
+    """A literal query value of a template: like a path literal, but it may
+    hold a site's short code ("stops=~0", "review_score=90"), never a number
+    of three or more digits or one the task gave ("group_adults=2")."""
+    values = list(values)
+    digits = set(_DIGITS.findall(literal))
+    if not digits:
+        return _literal_ok(literal, values)
+    if any(len(d) >= 3 for d in digits) or digits & set(values):
+        return False
+    letters_ok = any(c.islower() for c in literal) or not any(c.isalpha() for c in literal)
+    return letters_ok and not _has_task_value(literal, values)
+
+
 def _literals(part: str) -> list[str]:
     return [p for p in _PLACEHOLDER.split(part) if p]
 
@@ -300,22 +314,23 @@ def template_drop_reason(template: str, source_url: str, site: str, values: Iter
         return "template_mismatch"
     if _repeated_placeholder(template) or any(_has_task_value(name, values) for name in _PLACEHOLDER.findall(template)):
         return "template_placeholder"
-    literals = [lit for segment in t_path for lit in _literals(segment)] + [lit for _, v in query for lit in _literals(v)]
-    if not all(_literal_ok(lit, values) for lit in literals):
+    path_ok = all(_literal_ok(lit, values) for segment in t_path for lit in _literals(segment))
+    if not path_ok or not all(_query_literal_ok(lit, values) for _, v in query for lit in _literals(v)):
         return "template_literal"
     return None
 
 
 def shown_template_drop_reason(template: str, site: str) -> str | None:
     """The checks a stored template passes again when it is shown, with no
-    source address: on the site, no digits, no link to another site."""
+    source address: on the site, no digits in its path and no long number in
+    its query, no link to another site."""
     if site_key(template) != site:
         return "template_other_site"
     if _repeated_placeholder(template):
         return "template_placeholder"
     rest = urlsplit(_PLACEHOLDER.sub("", template))
-    # The host may hold digits ("9gag.com"); its path and query may not.
-    if any(c.isdigit() for c in rest.path + rest.query):
+    # The host may hold digits ("9gag.com"); its path may not, its query only a short code.
+    if any(c.isdigit() for c in rest.path) or _LONG_DIGITS.search(rest.query):
         return "template_literal"
     if _other_site_link(rest.query, site) or _EMAIL.search(rest.path + rest.query):
         return "other_site"

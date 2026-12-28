@@ -126,7 +126,7 @@ SOURCE = "https://www.kayak.com/flights/BER-PAR/2027-03-12?sort=price_a&fs=stops
 @pytest.mark.parametrize(("template", "reason"), [
     ("https://www.kayak.com/flights/{route}/{date}?sort=price_a&fs={filters}", None),
     ("https://www.kayak.com/flights/BER-PAR/{date}?sort=price_a", "template_literal"),
-    ("https://www.kayak.com/flights/{route}/{date}?fs=stops=0", "template_literal"),
+    ("https://www.kayak.com/flights/{route}/{date}?fs=stops=0", None),
     ("https://www.kayak.nl/flights/{route}/{date}", "template_other_site"),
     ("https://www.kayak.com/hotels/{route}/{date}", "template_path"),
     ("https://www.kayak.com/flights/{route}", "template_path"),
@@ -153,6 +153,16 @@ def test_a_template_literal_with_a_task_value_is_dropped():
     assert template_drop_reason("https://www.booking.com/searchresults.html?ss=Rome", source, BOOKING, {"Rome"}) == "template_literal"
 
 
+def test_a_short_number_in_a_query_literal_is_kept_unless_the_task_gave_it():
+    source = "https://www.booking.com/searchresults.html?group_adults=2&nflt=review_score%3D90&order=price"
+    ok = "https://www.booking.com/searchresults.html?nflt=review_score=90&order=price"
+    assert template_drop_reason(ok, source, BOOKING, {"2", "Rome"}) is None
+    adults = "https://www.booking.com/searchresults.html?group_adults=2&order=price"
+    assert template_drop_reason(adults, source, BOOKING, {"2", "Rome"}) == "template_literal"
+    long_source = "https://www.booking.com/searchresults.html?dest=900&order=price"
+    assert template_drop_reason("https://www.booking.com/searchresults.html?dest=900", long_source, BOOKING) == "template_literal"
+
+
 def test_a_placeholder_named_after_a_task_value_is_dropped():
     assert template_drop_reason("https://www.kayak.com/flights/{route}/{date}?sort={rome}", SOURCE, KAYAK, {"Rome"}) == "template_placeholder"
 
@@ -160,6 +170,8 @@ def test_a_placeholder_named_after_a_task_value_is_dropped():
 def test_shown_template_checks():
     assert shown_template_drop_reason("https://www.kayak.com/flights/{route}/{date}?sort=price_a", KAYAK) is None
     assert shown_template_drop_reason("https://www.kayak.com/flights/BER-PAR/2027", KAYAK) == "template_literal"
+    assert shown_template_drop_reason("https://www.kayak.com/flights/{route}/{date}?fs=stops=~0", KAYAK) is None
+    assert shown_template_drop_reason("https://www.kayak.com/flights/{route}?d=2027", KAYAK) == "template_literal"
     assert shown_template_drop_reason("https://evil.example/{x}", KAYAK) == "template_other_site"
     assert shown_template_drop_reason("https://www.kayak.com/r?to=evil.example", KAYAK) == "other_site"
     assert shown_template_drop_reason("https://9gag.com/search?q={q}", "9gag.com") is None
