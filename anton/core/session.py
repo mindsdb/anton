@@ -29,6 +29,7 @@ from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts.page_checker import PageChecker, page_checker_of
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy, preview_policy_of
 from anton.core.artifacts.styles.brand import parse_brand
+from anton.core.artifacts.turn_overlap import ArtifactTurn, begin_turn, end_turn
 from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
@@ -2685,11 +2686,12 @@ class ChatSession:
         # Slugs of artifacts this turn created, generated, updated or edited
         # through the scratchpad, recorded by the artifact tool handlers as
         # they run. A host builds the turn's artifact cards from this rather
-        # than diffing the artifacts directory: the set names what THIS turn
-        # actually touched, so a concurrent turn writing into the same (shared,
-        # project-wide) directory can never be mistaken for this turn's work.
+        # than diffing the artifacts directory, which other chats' turns write
+        # into as well (`tool_handlers.changed_by_others`).
         # Reset at the top of every turn.
         self._artifacts_touched: set[str] = set()
+        # The running turn, among the other chats' on the same artifacts folder.
+        self._artifact_turn: ArtifactTurn | None = None
         # False once a snapshot around one of this turn's cells could not
         # read the artifacts folder or an entry in it, so an edit there may
         # be missing from `_artifacts_touched`
@@ -6900,6 +6902,10 @@ class ChatSession:
             trace_tags=trace_tags,
             trace_metadata=trace_metadata,
         )
+        artifact_turn = None
+        if self._workspace is not None and self._session_id:
+            artifact_turn = begin_turn(self._workspace.artifacts_dir, str(self._session_id))
+        self._artifact_turn = artifact_turn
         try:
             async for event in inner:
                 yield event
@@ -6914,6 +6920,9 @@ class ChatSession:
             try:
                 await inner.aclose()
             finally:
+                # After the cleanup above, which can still write artifacts.
+                if artifact_turn is not None:
+                    end_turn(artifact_turn)
                 self._close_turn_segments()
                 self.emitter = None
 
