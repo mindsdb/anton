@@ -56,6 +56,7 @@ from anton.core.browser.client import (
 from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, SliderStop, StepKey, Tab, WaitFor
 from anton.core.browser.page import (
     CAPTCHA_NAME,
+    calendar_grids,
     day_cell,
     format_diff,
     format_gone,
@@ -1525,7 +1526,19 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     focus = _focus_moved(body, current, page)
     focus_line = f" The focus is now in [{focus.id}] {_named(focus)}." if focus else ""
     slider_line = _slider_line(body, _element(page, body.get("element")), result.other_stop) if body.get("action") == "select" else ""
-    return f"Done: {_describe(body)}.{went}{focus_line}{slider_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
+    calendar_line = " The calendar is still open." if _calendar_stayed(body, current, page) else ""
+    return f"Done: {_describe(body)}.{went}{focus_line}{slider_line}{calendar_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
+
+
+def _calendar_stayed(body: dict, seen: Page, page: Page) -> bool:
+    """Whether a click on a calendar's day left a calendar on the page: a site that
+    picks a range in one calendar keeps it open for the second day."""
+    if body.get("action") != "click":
+        return False
+    el = _element(seen, body.get("element"))
+    if el is None or el.cell is None or el.cell.grid not in calendar_grids(seen):
+        return False
+    return bool(calendar_grids(page))
 
 
 def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:
@@ -2506,7 +2519,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A slider whose value shows a time of day also takes that time, "value":"9:00". A slider in steps can lack the value asked; the answer then names the stop on its other side when the browser read it: keep the one the request needs, don't look for the exact value with a drag, and give what the slider shows when you report the filter. A range filter has two sliders, its minimum and its maximum: set each one.
 - After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
 - A field with chosen=[…] already holds those picks, and what you type is added beside them: [20] combobox "From" chosen=["Amsterdam (AMS)"]. When the user wants another value there, remove the old pick first with its button ("Remove value: Amsterdam (AMS)").
-- A calendar comes as a grid per month, its name above it. A date range is usually picked with two clicks in a row, first day then last; if the site works otherwise, try another way. Until the second click the field may show the first day at both ends: click the last day next, not the field. After picking, read the date field and check the days and months; if wrong, pick again.
+- A calendar comes as a grid per month, its name above it. A date range is usually picked with two clicks in a row, first day then last; if the site works otherwise, try another way. After picking, read the date field and check the days and months; if wrong, pick again.
 - The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.
 - After a step, a page of the same document may come as its changes since the page before it; element numbers you have read stay valid until a full page replaces them. Then use only the numbers on that full page; it names what went. Use action=page to read the page in full.
 - An open window (a compose box, a dialog, a date popover) comes first, as Open window "…" with all its elements, on every page while it is open. Behind a modal window the page shows as one line: close the window to use it.

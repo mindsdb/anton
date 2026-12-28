@@ -1017,7 +1017,6 @@ def test_the_prompt_says_to_pick_a_suggestion_by_clicking_it_and_check_the_place
 def test_the_prompt_says_to_check_the_date_field_after_picking_a_date():
     assert "After picking, read the date field and check the days and months; if wrong, pick again" in browser_tool.BROWSER_TOOL_PROMPT
     assert "A date range is usually picked with two clicks in a row, first day then last; if the site works otherwise, try another way." in browser_tool.BROWSER_TOOL_PROMPT
-    assert "Until the second click the field may show the first day at both ends: click the last day next, not the field." in browser_tool.BROWSER_TOOL_PROMPT
 
 
 def test_the_prompt_checks_results_opened_by_address_and_changes_them_by_clicks():
@@ -4072,6 +4071,33 @@ async def test_each_diff_lists_only_what_changed_since_the_page_before_it():
     assert _diffed(second) and '[300] checkbox "1 February"' in second.content
     assert 'Removed:\n[200] checkbox "1 January"' in second.content
     assert "December" not in second.content
+
+
+def _range_picker(*, days: bool = True) -> dict:
+    """A one-month date picker beside a date field, or the field alone."""
+    cells = [
+        {"id": 100 + d, "role": "button", "name": f"{d + 1} March", "text": str(d + 1), "cell": {"grid": 1, "row": 0, "col": d}}
+        for d in range(6)
+    ]
+    field = {"id": 1, "role": "button", "name": "Departure - Return"}
+    return {
+        "url": "https://flights.example/", "title": "Flights", "text": "Dates",
+        "grids": [{"id": 1, "label": "March 2027"}] if days else [],
+        "elements": [field, *cells] if days else [field],
+    }
+
+
+@pytest.mark.parametrize(("after", "element", "said"), [
+    (_range_picker(), 103, True),
+    (_range_picker(days=False), 103, False),
+    (_range_picker(), 1, False),
+])
+async def test_a_click_on_a_day_says_when_the_calendar_stayed_open(after, element, said):
+    picker = _range_picker()
+    session = make_session(FakeHost(pages=[picker, picker, after]))
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": element}})
+    assert ("The calendar is still open." in result.content) is said
 
 
 async def test_a_full_page_of_the_same_document_names_what_went_since_the_page_before():

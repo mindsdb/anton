@@ -257,6 +257,17 @@ def _runs_as_days(cells: list[Element]) -> bool:
     return longest >= DAY_RUN and 2 * longest >= len(days)
 
 
+def calendar_grids(page: Page) -> set[int]:
+    """The ids of the page's grids whose cells read as a calendar."""
+    cells: dict[int, list[Element]] = {}
+    for el in page.elements:
+        if el.cell is not None:
+            cells.setdefault(el.cell.grid, []).append(el)
+    return {
+        grid for grid, els in cells.items()
+        if _runs_as_days(sorted(els, key=lambda el: (el.cell.row, el.cell.col)))
+    }
+
 def _cell_mark(el: Element, days: bool) -> str:
     """What a grid cell shows: in a calendar, a day and its price as the site
     writes it, "12·€408"."""
