@@ -281,20 +281,25 @@ def _query_literal_ok(literal: str, values: Iterable[str]) -> bool:
     return letters_ok and not _has_task_value(literal, values)
 
 
-def without_bad_query_keys(template: str, site: str, values: Iterable[str] = ()) -> str:
+def without_bad_query_keys(template: str, site: str, values: Iterable[str] = ()) -> str | None:
     """``template`` without the query keys whose literal value fails the
-    checks (an internal id, a year, a task value): the rest can still be a
-    shortcut. A bad path part is left for ``template_drop_reason``."""
+    checks (an internal id, a task value): the rest can still be a shortcut.
+    None when such a key also holds a placeholder: it carried the task, and
+    the rest opens something else. A bad path part is left for
+    ``template_drop_reason``."""
     values = _not_site_words(values, site)
     try:
         parts = urlsplit(template)
     except ValueError:
         return template
     pieces = [piece for piece in parts.query.split("&") if piece]
-    kept = [
-        piece for piece in pieces
-        if all(_query_literal_ok(lit, values) for lit in _literals(unquote_plus(piece.partition("=")[2])))
-    ]
+    kept = []
+    for piece in pieces:
+        value = unquote_plus(piece.partition("=")[2])
+        if all(_query_literal_ok(lit, values) for lit in _literals(value)):
+            kept.append(piece)
+        elif _PLACEHOLDER.search(value):
+            return None
     if len(kept) == len(pieces):
         return template
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "&".join(kept), parts.fragment))

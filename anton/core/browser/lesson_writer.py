@@ -249,6 +249,9 @@ def _changes(
             continue
         template = strip_language(shortcut.template.strip())
         trimmed = without_bad_query_keys(template, site, values)
+        if trimmed is None:
+            logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": "template", "reason": "template_literal"})
+            continue
         if trimmed != template:
             logger.info("site lesson key dropped", extra={"event": "site_lesson_dropped", "kind": "template_key", "reason": "template_literal"})
             template = trimmed

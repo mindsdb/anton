@@ -194,6 +194,9 @@ def test_a_bad_query_key_is_removed_and_the_rest_kept():
     assert without_bad_query_keys(template, BOOKING, {"Rome"}) == "https://www.booking.com/searchresults.html?ss={ss}&order=price"
     good = "https://www.kayak.com/flights/{route}/{date}?fs=stops%3D~0&sort=price_a"
     assert without_bad_query_keys(good, KAYAK, {"Rome"}) == good
+    # A key that held the search and a bad literal carried the task: no shortcut is left.
+    ebay = "https://www.ebay.com/sch/i.html?_nkw={search} WH-{search2}XM&_sacat=0&_sop=15"
+    assert without_bad_query_keys(ebay, "www.ebay.com") is None
     # A bad path part is not this function's to fix.
     assert without_bad_query_keys("https://www.kayak.com/flights/BER-PAR/{date}", KAYAK) == "https://www.kayak.com/flights/BER-PAR/{date}"
 
