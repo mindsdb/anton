@@ -7655,7 +7655,7 @@ class ChatSession:
         config = getattr(browser, "site_lessons", None)
         if browser.used and steps and config is not None and not raised:
             job = LessonJob(
-                steps=list(steps), user_texts=user_texts(self._history, _NOTE_PREFIXES), config=config,
+                steps=list(steps), user_texts=user_texts(self._history, _NOTE_PREFIXES, _COMPACTED_MARKER), config=config,
                 run_inputs=list(browser.run_inputs),
             )
         steps.clear()

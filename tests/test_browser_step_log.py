@@ -142,6 +142,12 @@ def test_user_texts_leave_the_send_stamp_and_harness_notes_out():
     assert user_texts(appended, ("SYSTEM:", note)) == ["Hotels in Porto"]
 
 
+def test_user_texts_keep_only_the_goal_of_a_compacted_record():
+    marker = "[COMPACTED CONTEXT — REFERENCE ONLY]"
+    record = f"{marker}\nCompacted record, for REFERENCE ONLY.\n\n## Goal\nHotels in Porto for 2 adults.\n\n## Blocked\n- URL gave ERR_FAILED."
+    assert user_texts([{"role": "user", "content": record}], (), marker) == ["Hotels in Porto for 2 adults."]
+
+
 # ── wasted stretches and visits ────────────────────────────────────────────
 
 KAYAK = "https://www.kayak.com/flights/BER-PAR/2027-03-12?sort=price_a"

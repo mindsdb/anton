@@ -91,12 +91,27 @@ class LessonJob:
     run_inputs: list[tuple[str, str]] = field(default_factory=list, repr=False)
 
 
-def user_texts(history: list | None, notes: tuple[str, ...] = ()) -> list[str]:
+def _compacted_goal(text: str) -> str:
+    """The goal section of a compacted record of earlier turns: the user's
+    task in other words. The rest is the agent's own account of its work."""
+    lines, goal = text.splitlines(), []
+    for i, line in enumerate(lines):
+        if line.startswith("## Goal"):
+            for rest in lines[i + 1:]:
+                if rest.startswith("## "):
+                    break
+                goal.append(rest)
+            break
+    return "\n".join(goal).strip()
+
+
+def user_texts(history: list | None, notes: tuple[str, ...] = (), compacted: str = "") -> list[str]:
     """The text of every user message in ``history`` without its send-time
     stamp. Tool results are left out, and so are the harness's own notes in
     the user's turn (text starting with one of ``notes``, or a bracketed note
     appended to the user's text with all that follows it): their words and
-    numbers are not the user's."""
+    numbers are not the user's. Of a compacted record of earlier turns (text
+    starting with ``compacted``) only its goal section is kept."""
     texts = []
     for message in history or []:
         if not isinstance(message, dict) or message.get("role") != "user":
@@ -108,6 +123,8 @@ def user_texts(history: list | None, notes: tuple[str, ...] = ()) -> list[str]:
                 continue
             text = block.get("text")
             text = strip_user_stamp(text).strip() if isinstance(text, str) else ""
+            if compacted and text.startswith(compacted):
+                text = _compacted_goal(text)
             if notes and text.startswith(notes):
                 continue
             for note in notes:
