@@ -31,6 +31,8 @@ _CURRENCY = re.compile(
     re.IGNORECASE,
 )
 _LONG_DIGITS = re.compile(r"\d{3,}")
+#: A year, a price or an internal id: never literal in a template's query.
+_YEAR_LONG_DIGITS = re.compile(r"\d{4,}")
 _DIGITS = re.compile(r"\d+")
 _DOMAIN = re.compile(r"(?<![\w@.-])(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,24})(?![\w-])", re.IGNORECASE)
 #: Endings of a file name, never a domain: "searchresults.html".
@@ -267,13 +269,13 @@ def _literal_ok(literal: str, values: Iterable[str]) -> bool:
 
 def _query_literal_ok(literal: str, values: Iterable[str]) -> bool:
     """A literal query value of a template: like a path literal, but it may
-    hold a site's short code ("stops=~0", "review_score=90"), never a number
-    of three or more digits or one the task gave ("group_adults=2")."""
+    hold a site's code ("stops=~0", "page=1", "radius=500"). One or two
+    digits are the model's call, three only when the task did not give them,
+    four or more never."""
     values = list(values)
-    digits = set(_DIGITS.findall(literal))
-    if not digits:
+    if not _DIGITS.search(literal):
         return _literal_ok(literal, values)
-    if any(len(d) >= 3 for d in digits) or digits & set(values):
+    if _YEAR_LONG_DIGITS.search(literal):
         return False
     letters_ok = any(c.islower() for c in literal) or not any(c.isalpha() for c in literal)
     return letters_ok and not _has_task_value(literal, values)
@@ -327,15 +329,15 @@ def template_drop_reason(template: str, source_url: str, site: str, values: Iter
 
 def shown_template_drop_reason(template: str, site: str) -> str | None:
     """The checks a stored template passes again when it is shown, with no
-    source address: on the site, no digits in its path and no long number in
-    its query, no link to another site."""
+    source address: on the site, no digits in its path and no number of four
+    or more digits in its query, no link to another site."""
     if site_key(template) != site:
         return "template_other_site"
     if _repeated_placeholder(template):
         return "template_placeholder"
     rest = urlsplit(_PLACEHOLDER.sub("", template))
     # The host may hold digits ("9gag.com"); its path may not, its query only a short code.
-    if any(c.isdigit() for c in rest.path) or _LONG_DIGITS.search(rest.query):
+    if any(c.isdigit() for c in rest.path) or _YEAR_LONG_DIGITS.search(rest.query):
         return "template_literal"
     if _other_site_link(rest.query, site) or _EMAIL.search(rest.path + rest.query):
         return "other_site"
