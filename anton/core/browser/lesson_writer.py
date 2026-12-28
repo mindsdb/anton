@@ -72,7 +72,8 @@ class SiteLessonsDraft(BaseModel):
         default=None,
         description=(
             "The results address as a template, built only from the success address in the steps: "
-            "{name} for every part that changes with the task, literal only the site's own fixed words. Null if none."
+            "each part that changes with the task as a placeholder named after its query key or meaning "
+            "(e.g. {checkin}), each name once, literal only the site's own fixed words. Null if none."
         ),
     )
     paths: list[_PathDraft] = Field(default_factory=list, description="Short ways to a kind of goal that worked here.")

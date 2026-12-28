@@ -211,6 +211,12 @@ def _literals(part: str) -> list[str]:
     return [p for p in _PLACEHOLDER.split(part) if p]
 
 
+def _repeated_placeholder(template: str) -> bool:
+    """One placeholder name for two parts: the agent cannot tell which value goes where."""
+    names = _PLACEHOLDER.findall(template)
+    return len(names) != len(set(names))
+
+
 def template_drop_reason(template: str, source_url: str, site: str, values: Iterable[str] = ()) -> str | None:
     """Why a URL template from the model must not be stored, or None. Run it
     on ``strip_language(template)``: the template must be on the site, follow
@@ -235,6 +241,8 @@ def template_drop_reason(template: str, source_url: str, site: str, values: Iter
     query = parse_qsl(t.query, keep_blank_values=True)
     if any(k not in source_keys for k, _ in query):
         return "template_query"
+    if _repeated_placeholder(template):
+        return "template_placeholder"
     literals = [lit for segment in t_path for lit in _literals(segment)] + [lit for _, v in query for lit in _literals(v)]
     if not all(_literal_ok(lit, values) for lit in literals):
         return "template_literal"
@@ -246,6 +254,8 @@ def shown_template_drop_reason(template: str, site: str) -> str | None:
     source address: on the site, no digits, no link to another site."""
     if site_key(template) != site:
         return "template_other_site"
+    if _repeated_placeholder(template):
+        return "template_placeholder"
     rest = urlsplit(_PLACEHOLDER.sub("", template))
     # The host may hold digits ("9gag.com"); its path and query may not.
     if any(c.isdigit() for c in rest.path + rest.query):

@@ -103,6 +103,7 @@ SOURCE = "https://www.kayak.com/flights/BER-PAR/2027-03-12?sort=price_a&fs=stops
     ("https://www.kayak.com/flights/{route}", "template_path"),
     ("https://www.kayak.com/flights/{route}/{date}?currency={c}", "template_query"),
     ("https://www.kayak.com/flights/{route}/{date}?sort={city}x&fs={f}", None),
+    ("https://www.kayak.com/flights/{name}/{name}?sort=price_a&fs={name}", "template_placeholder"),
 ])
 def test_template_drop_reasons(template, reason):
     assert template_drop_reason(template, SOURCE, KAYAK) == reason
@@ -119,6 +120,7 @@ def test_shown_template_checks():
     assert shown_template_drop_reason("https://evil.example/{x}", KAYAK) == "template_other_site"
     assert shown_template_drop_reason("https://www.kayak.com/r?to=evil.example", KAYAK) == "other_site"
     assert shown_template_drop_reason("https://9gag.com/search?q={q}", "9gag.com") is None
+    assert shown_template_drop_reason("https://www.kayak.com/flights/{name}/{name}", KAYAK) == "template_placeholder"
 
 
 def test_coded_path_sections_are_task_values():
