@@ -138,6 +138,8 @@ def test_user_texts_leave_the_send_stamp_and_harness_notes_out():
         {"role": "user", "content": [{"type": "text", "text": "SYSTEM: Automatic retry"}, {"type": "text", "text": "Direct only"}]},
     ]
     assert user_texts(history, ("SYSTEM:", note)) == ["Flights to Rome", "Direct only"]
+    appended = [{"role": "user", "content": f"Hotels in Porto\n\n{note} This task ran long. When ready, go on."}]
+    assert user_texts(appended, ("SYSTEM:", note)) == ["Hotels in Porto"]
 
 
 # ── wasted stretches and visits ────────────────────────────────────────────

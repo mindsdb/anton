@@ -94,7 +94,8 @@ class LessonJob:
 def user_texts(history: list | None, notes: tuple[str, ...] = ()) -> list[str]:
     """The text of every user message in ``history`` without its send-time
     stamp. Tool results are left out, and so are the harness's own notes in
-    the user's turn (text starting with one of ``notes``): their words and
+    the user's turn (text starting with one of ``notes``, or a bracketed note
+    appended to the user's text with all that follows it): their words and
     numbers are not the user's."""
     texts = []
     for message in history or []:
@@ -107,7 +108,12 @@ def user_texts(history: list | None, notes: tuple[str, ...] = ()) -> list[str]:
                 continue
             text = block.get("text")
             text = strip_user_stamp(text).strip() if isinstance(text, str) else ""
-            if text and not (notes and text.startswith(notes)):
+            if notes and text.startswith(notes):
+                continue
+            for note in notes:
+                if note.startswith("[") and note in text:
+                    text = text[:text.index(note)].strip()
+            if text:
                 texts.append(text)
     return texts
 
