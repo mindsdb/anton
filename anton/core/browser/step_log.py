@@ -264,29 +264,49 @@ def _path_form(url: str) -> str:
     return f"{(parts.hostname or '').lower()}{path}"
 
 
+#: Roles of the fields a search form is filled in with.
+_FORM_ROLES = frozenset({"combobox", "option", "textbox", "searchbox", "spinbutton"})
+
+
+def _form_step(record: StepRecord) -> bool:
+    return record.action in ("type", "select") or record.role in _FORM_ROLES
+
+
 def _redone_searches(records: list[StepRecord], visit: list[int]) -> list[tuple[int, int]]:
-    """A search made again after typing in its form: the same form of
-    address reached twice with other values and a typed value in between,
-    from the first search up to the step before the second. A filter or a
-    sort set on the results page types nothing."""
+    """A search made again after changing its form: the same form of address
+    reached twice with other values, with a form field used in between and
+    either a typed value or other coded path sections (another route), from
+    the first search up to the step before the second. A filter or a sort
+    set on the results page changes only the query and types nothing."""
     found = []
     last: dict[str, tuple[int, str]] = {}
-    typed_since: set[str] = set()
+    used_form: set[str] = set()
+    typed: set[str] = set()
+    previous = ""
     for i in visit:
         record = records[i]
         if not _counts(record):
             continue
+        if _form_step(record):
+            used_form |= set(last)
         if record.action == "type":
-            typed_since |= set(last)
+            typed |= set(last)
+        # A step that opens a new tab has no address after it: the next step
+        # is where its address shows up.
         url = _bare_url(record.url_after)
-        if not url or url == _bare_url(record.url_before):
+        arrived, previous = bool(url) and url != previous, url
+        if not arrived:
             continue
         form = _path_form(url)
         earlier = last.get(form)
-        if earlier is not None and earlier[1] != url and form in typed_since:
+        if (
+            earlier is not None and earlier[1] != url and form in used_form
+            and (form in typed or _path(earlier[1]) != _path(url))
+        ):
             found.append((earlier[0], i - 1))
         last[form] = (i, url)
-        typed_since.discard(form)
+        used_form.discard(form)
+        typed.discard(form)
     return found
 
 

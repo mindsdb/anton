@@ -188,6 +188,34 @@ def test_kayak_search_redone_after_a_kept_airport_is_flagged():
     assert signals(records) == [(SEARCH_REDONE, 1, 3)]
 
 
+def test_a_search_redone_by_picking_options_in_a_new_tab_is_flagged():
+    form = "https://www.kayak.com/flights"
+    kept = "https://www.kayak.com/flights/LIS-BCN/2027-02-10?ucs=a1"
+    wrong = "https://www.kayak.com/flights/LIS,OPO-BCN,MAD/2027-03-12?ucs=b2"
+    right = "https://www.kayak.com/flights/OPO-MAD/2027-03-12?ucs=c3"
+    records = [
+        step(url=form, after="", role="button", name="Search"),
+        step(url=kept, role="button", name="Flight origin input Lisbon"),
+        step(url=kept, role="option", name="Porto, Portugal"),
+        step(url=kept, after="", role="button", name="Search"),
+        step(url=wrong, role="button", name="Start a new search."),
+        step(url=wrong, after=form, role="option", name="Porto, Portugal"),
+        step(url=form, role="button", name="Remove value"),
+        step(url=form, after="", role="button", name="Search"),
+        step(url=right, role="combobox", name="Sort by:"),
+    ]
+    assert signals(records) == [(SEARCH_REDONE, 1, 3), (SEARCH_REDONE, 4, 7)]
+
+
+def test_opening_two_items_of_one_kind_is_not_a_redone_search():
+    records = [
+        step(url="https://shop.example/s?k=lamp", after="https://shop.example/item/123", role="link", name="Lamp A"),
+        step(url="https://shop.example/item/123", after="https://shop.example/s?k=lamp", role="link", name="Back to results"),
+        step(url="https://shop.example/s?k=lamp", after="https://shop.example/item/456", role="link", name="Lamp B"),
+    ]
+    assert signals(records) == []
+
+
 def test_filters_and_sort_on_the_results_page_are_not_a_redone_search():
     results = "https://www.booking.com/searchresults.html?ss=Rome"
     records = [
