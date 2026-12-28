@@ -918,8 +918,9 @@ def _text_changes(old_text: str, full_text: str, max_text: int) -> list[str]:
         return [PAGE_TEXT_HEADING, text]
     added_lines = [line for _, _, _, j1, j2 in changed for line in _placed(new, j1, j2)]
     gone_lines = [line for _, i1, i2, _, _ in changed for line in _placed(old, i1, i2, skip=past_cut)]
+    # The change is all in the line the cut splits, as in a text with no line breaks.
     if not added_lines and not gone_lines:
-        return []
+        return [PAGE_TEXT_HEADING, text]
     lines = [TEXT_CHANGES_HEADING]
     if added_lines:
         lines += ["New:", *added_lines]

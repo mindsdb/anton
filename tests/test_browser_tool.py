@@ -502,6 +502,12 @@ def test_format_diff_does_not_call_lines_past_the_text_cut_gone():
     assert "No longer shown" not in after and "https:/\n" not in after
 
 
+def test_format_diff_sends_a_text_without_line_breaks_whole_when_it_changed():
+    before, after = "Results: 10 flights " * 200, "Results: 12 flights " * 200
+    text = format_diff(model(hotels(text=before)), model(hotels(text=after)))
+    assert f"{PAGE_TEXT_HEADING}\n{after[:3000]}" in text
+
+
 def test_format_diff_names_whose_text_changed_and_sends_a_resorted_text_whole():
     fares = "KLM\n€120\nNonstop\nLufthansa\n€120\n1 stop\nIberia\n€150\nNonstop\nAir France\n€160\n1 stop"
     priced = format_diff(model(hotels(text=fares)), model(hotels(text=fares.replace("KLM\n€120", "KLM\n€130"))))
