@@ -268,6 +268,7 @@ def calendar_grids(page: Page) -> set[int]:
         if _runs_as_days(sorted(els, key=lambda el: (el.cell.row, el.cell.col)))
     }
 
+
 def _cell_mark(el: Element, days: bool) -> str:
     """What a grid cell shows: in a calendar, a day and its price as the site
     writes it, "12·€408"."""

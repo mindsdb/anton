@@ -4112,6 +4112,9 @@ def _range_picker(*, days: bool = True) -> dict:
     (_range_picker(), 103, True),
     (_range_picker(days=False), 103, False),
     (_range_picker(), 1, False),
+    # Results with a fare calendar of another month, or on another page, are no open picker.
+    ({**_range_picker(), "grids": [{"id": 1, "label": "April 2027"}]}, 103, False),
+    ({**_range_picker(), "url": "https://flights.example/results"}, 103, False),
 ])
 async def test_a_click_on_a_day_says_when_the_calendar_stayed_open(after, element, said):
     picker = _range_picker()

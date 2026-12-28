@@ -1531,14 +1531,16 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
 
 
 def _calendar_stayed(body: dict, seen: Page, page: Page) -> bool:
-    """Whether a click on a calendar's day left a calendar on the page: a site that
-    picks a range in one calendar keeps it open for the second day."""
-    if body.get("action") != "click":
+    """Whether a click on a calendar's day left that calendar's month on the same
+    page: a site that picks a range in one calendar keeps it open for the second day."""
+    if body.get("action") != "click" or page.url != seen.url:
         return False
     el = _element(seen, body.get("element"))
     if el is None or el.cell is None or el.cell.grid not in calendar_grids(seen):
         return False
-    return bool(calendar_grids(page))
+    month = next((grid.label for grid in seen.grids if grid.id == el.cell.grid), "")
+    now = calendar_grids(page)
+    return bool(now) and (not month or any(grid.label == month for grid in page.grids if grid.id in now))
 
 
 def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:
