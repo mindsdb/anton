@@ -111,6 +111,13 @@ def test_values_with_a_role_are_named_after_it_in_the_address():
     assert ph.text("Typed Lisbon, then Porto, on Kayak") == "Typed {from}, then {from2}, on {value1}"
 
 
+def test_parts_of_one_value_in_an_address_are_one_placeholder():
+    ph = Placeholders(set(), [("destination", "Porto, Portugal")])
+    assert ph.url("https://www.airbnb.com/s/Porto--Portugal/homes?adults=2") == "https://www.airbnb.com/s/{destination}/homes?adults=2"
+    source = "https://www.airbnb.com/s/Porto--Portugal/homes?adults=2"
+    assert template_drop_reason("https://www.airbnb.com/s/{destination}/homes?adults={adults}", source, "www.airbnb.com") is None
+
+
 def test_task_roles_come_from_run_inputs_and_typed_fields():
     records = [
         StepRecord(action="type", url_before="https://a.example/", url_after="https://a.example/", name="Origin location", value=" Lisbon "),

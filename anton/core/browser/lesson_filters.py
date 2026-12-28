@@ -41,6 +41,9 @@ _PLACEHOLDER = re.compile(r"\{[^{}]*\}")
 _WORD = re.compile(r"[^\W\d_]{3,}")
 _SENTENCE_START = re.compile(r"(?:^|[.!?\n]\s*)([^\W\d_]+)")
 _ROLE_CHARS = re.compile(r"[^a-z0-9]+")
+#: One placeholder again with only separators between: the parts of one value
+#: ("Porto--Portugal"), which a template fills as one.
+_REPEATED_NAME = re.compile(r"\{(\w+)\}(?:[^\w{}/?&=#]+\{\1\})+")
 #: The longest query value the model sees whole: a longer one is a token or
 #: tracking, and its start is enough to see that it changes.
 _MAX_SHOWN_QUERY_VALUE = 40
@@ -167,7 +170,7 @@ class Placeholders:
         text = _EMAIL.sub("{email}", text)
         for pattern, name in self._patterns:
             text = pattern.sub(name, text)
-        return text
+        return _REPEATED_NAME.sub(r"{\1}", text)
 
     def url(self, url: str) -> str:
         """``url`` with the task's values replaced in its path and query
