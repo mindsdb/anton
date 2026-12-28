@@ -164,8 +164,16 @@ def _has_task_value(text: str, values: Iterable[str]) -> bool:
     return any(_value_pattern(v).search(text) for v in values if v and not (v.isdigit() and len(v) < 3))
 
 
+def _not_site_words(values: Iterable[str], site: str) -> list[str]:
+    """``values`` without the site's own name: "on Booking" in the task is
+    the site, not the user's data."""
+    own = {part for part in re.split(r"[./]", site.casefold()) if part}
+    return [v for v in values if v.casefold() not in own]
+
+
 def drop_reason(text: str, site: str, values: Iterable[str] = ()) -> str | None:
     """Why a lesson line must not be kept, or None when it may."""
+    values = _not_site_words(values, site)
     if not text.strip():
         return "empty"
     if "\n" in text or "\r" in text:
@@ -222,7 +230,7 @@ def template_drop_reason(template: str, source_url: str, site: str, values: Iter
     on ``strip_language(template)``: the template must be on the site, follow
     the address the site produced (``source_url``) in its path and query
     keys, and keep only the site's own words as literals."""
-    values = list(values)
+    values = _not_site_words(values, site)
     try:
         t, source = urlsplit(template), urlsplit(source_url)
     except ValueError:

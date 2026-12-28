@@ -109,6 +109,13 @@ def test_template_drop_reasons(template, reason):
     assert template_drop_reason(template, SOURCE, KAYAK) == reason
 
 
+def test_the_sites_own_name_in_the_task_is_not_a_task_value():
+    values = {"Booking", "Rome"}
+    assert drop_reason("Use the details control to review booking terms", BOOKING, values) is None
+    assert drop_reason("Type Rome and pick the option", BOOKING, values) == "task_value"
+    assert drop_reason("Booking terms are under details", KAYAK, values) == "task_value"
+
+
 def test_a_template_literal_with_a_task_value_is_dropped():
     source = "https://www.booking.com/searchresults.html?ss=Rome"
     assert template_drop_reason("https://www.booking.com/searchresults.html?ss=rome", source, BOOKING, {"Rome"}) == "template_literal"
