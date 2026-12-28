@@ -170,6 +170,21 @@ def _compact_head_tail(body: str, limit: int, note: str) -> str:
     return f"{body[:head]}\n... [{omitted} chars omitted; {note}] ...\n{body[-tail:]}"
 
 
+def _render_recalled(session, skill) -> str:
+    """The text recall_skill sends for `skill`: the session's hosts and the surface's cut."""
+    from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE
+    from anton.core.tools.recall_skill import _for_surface, _format_skill_response
+
+    skill, surface_preface = _for_surface(session, skill)
+    product_preface = (
+        DEPLOYMENT_PRODUCT_SKILL_PREFACE
+        if skill.label == "cowork-product" and getattr(session, "_deployment_identity", None) is not None
+        else ""
+    )
+    preface = "\n\n".join(p for p in (product_preface, surface_preface) if p)
+    return scrub_output(_format_skill_response(skill, preface=preface)).strip()
+
+
 def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
     """Extract verified full skills already recalled from `session._skill_store`.
 
@@ -188,13 +203,7 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
     if (not isinstance(history, list) or not history) and not bridge_recalled:
         return "", frozenset()
 
-    from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE
-    from anton.core.tools.recall_skill import (
-        _PROCEDURE_HEADER,
-        _for_surface,
-        _format_skill_response,
-        _hidden_labels,
-    )
+    from anton.core.tools.recall_skill import _PROCEDURE_HEADER, _hidden_labels
 
     hidden = _hidden_labels(session)
     names: dict[str, str] = {}
@@ -242,18 +251,7 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
                         if skill is None or skill.label in hidden:
                             all_static = False
                             break
-                        # The same text recall_skill sent: the session's hosts and the surface's cut.
-                        skill, surface_preface = _for_surface(session, skill)
-                        product_preface = (
-                            DEPLOYMENT_PRODUCT_SKILL_PREFACE
-                            if skill.label == "cowork-product"
-                            and getattr(session, "_deployment_identity", None) is not None
-                            else ""
-                        )
-                        preface = "\n\n".join(p for p in (product_preface, surface_preface) if p)
-                        rendered = scrub_output(
-                            _format_skill_response(skill, preface=preface)
-                        ).strip()
+                        rendered = _render_recalled(session, skill)
                         if not rendered:
                             all_static = False
                             break
@@ -288,15 +286,7 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
             skill = None
         if skill is None or skill.label in hidden or skill.label in skills_by_label:
             continue
-        skill, surface_preface = _for_surface(session, skill)
-        product_preface = (
-            DEPLOYMENT_PRODUCT_SKILL_PREFACE
-            if skill.label == "cowork-product"
-            and getattr(session, "_deployment_identity", None) is not None
-            else ""
-        )
-        preface = "\n\n".join(p for p in (product_preface, surface_preface) if p)
-        rendered = scrub_output(_format_skill_response(skill, preface=preface)).strip()
+        rendered = _render_recalled(session, skill)
         if not rendered:
             continue
         if total_chars + len(rendered) > MAX_CACHED_SKILL_CHARS:
