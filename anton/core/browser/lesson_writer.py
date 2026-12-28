@@ -249,8 +249,10 @@ def _changes(
         reason = template_drop_reason(template, reached[index], site, values)
         if reason is not None:
             logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": "template", "reason": reason})
-        elif kept(shortcut.opens, "opens"):
-            changes.templates.append(Lesson(text=template, goal=shortcut.opens.strip(), created=today, last_success=today))
+            continue
+        # A description that fails the checks costs only itself: the address says what it opens.
+        goal = shortcut.opens.strip() if kept(shortcut.opens, "opens") else ""
+        changes.templates.append(Lesson(text=template, goal=goal, created=today, last_success=today))
     return changes
 
 

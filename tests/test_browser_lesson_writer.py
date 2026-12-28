@@ -159,7 +159,6 @@ async def test_a_template_is_kept_only_in_the_sites_own_words():
     bad = MemoryStorage()
     draft = SiteLessonsDraft(shortcuts=[
         shortcut("https://www.kayak.com/flights/BER-PAR/{date}?sort={sort}", 1),
-        shortcut(KAYAK_TEMPLATE, 1, opens="results for Rome"),
     ])
     await write_site_lessons(job(steps), bad, FakeLLM(draft), today=TODAY)
     assert parse(KAYAK_SITE, bad.texts[KAYAK_SITE]).templates == []
@@ -298,3 +297,13 @@ async def test_the_model_sees_the_form_of_an_address_with_values_named_by_role()
     assert "3. https://www.kayak.com/flights/{from}-{to}/{date}?fs=stops=~0&ucs=7mz1mf&sort=price_a" in prompt
     assert "ucs=13ad15f" in prompt and "LIS" not in prompt and "2027" not in prompt
     assert [t.text for t in parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).templates] == [template]
+
+
+async def test_a_shortcut_whose_description_fails_is_kept_without_it():
+    template = "https://www.booking.com/searchresults.html?ss={ss}"
+    llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(template, 1, opens="results for Rome")]))
+    storage = MemoryStorage()
+    steps = [StepRecord(action="click", url_before="https://www.booking.com/", url_after=RESULTS, role="button", name="Search")]
+    await write_site_lessons(job(steps), storage, llm, today=TODAY)
+    [saved] = parse(BOOKING, storage.texts[BOOKING]).templates
+    assert (saved.text, saved.goal) == (template, "")
