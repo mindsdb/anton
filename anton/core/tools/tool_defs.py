@@ -199,12 +199,13 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]
+        dashboard = ["build-html-dashboard"] if "build-html-dashboard" in tool["description"] else []
+        skills = " or ".join(dashboard + (["build-fullstack-backend"] if fullstack else []))
         return ("Register an artifact folder before writing its files by hand: a document, dataset, image or "
                 "mixed output" + (", or a report the user fully specified" if direct else "") + "."
                 + (" For a new web page or app call generate_artifact directly instead." if single
                    else " For a web page or app, register it here, then build it with generate_artifact.")
-                + " Before hand-editing generator-made code, recall build-html-dashboard"
-                + (" or build-fullstack-backend" if fullstack else "") + ".")
+                + (f" Before hand-editing generator-made code, recall {skills}." if skills else ""))
     if name == "update_artifact":
         if "port" in props:
             return ("Change an artifact's metadata: its name (to rename it), primary file, backend port, or the "
@@ -750,6 +751,24 @@ def without_inline_pages_skill(tool: ToolDef) -> ToolDef:
     return replace(tool, description=cut_spans(
         tool.description, ("`inline-pages` + ", "`build-html-dashboard`", "")
     ))
+
+
+def without_dashboard_skill(tool: ToolDef) -> ToolDef:
+    """A create_artifact variant for a session with no `build-html-dashboard` skill to recall.
+
+    Applied last: it fits any variant, with or without `display`, fullstack types and `inline-pages`."""
+    text = tool.description
+    by_hand = " If building a generator-made artifact BY HAND, call `recall_skill("
+    if "`recall_skill(\"build-fullstack-backend\")`" in text:
+        text = cut_spans(text, (by_hand, "`recall_skill(\"build-fullstack-backend\")`",
+                                " If building a generator-made fullstack app BY HAND, call "))
+    else:
+        text = cut_spans(text, (by_hand, "\n", ""))
+    if "`inline-pages` + `build-html-dashboard`" in text:
+        text = cut_spans(text, (" + `build-html-dashboard`", " and write", ""))
+    elif "recall `build-html-dashboard` and " in text:
+        text = cut_spans(text, ("recall `build-html-dashboard` and ", "write", ""))
+    return replace(tool, description=text)
 
 
 RECALL_TOOL = ToolDef(

@@ -39,6 +39,7 @@ from .prompts import (
     VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
     MARKDOWN_OUTPUT_DISPLAY,
     in_reply_visuals,
+    without_dashboard_skill,
 )
 
 if TYPE_CHECKING:
@@ -189,6 +190,8 @@ DIRECT_REPORTS_SKILL_NOTE = re.compile(
 # The built-in skill for inline charts and widgets (ENG-4684). Listed and
 # recallable only where the host declared `inline_visuals`.
 INLINE_PAGES_SKILL = "inline-pages"
+# The rules for a page the agent writes by hand.
+DASHBOARD_SKILL = "build-html-dashboard"
 
 
 # The lean prompt (`lean_prompt` setting): this header replaces the general sections;
@@ -412,13 +415,16 @@ class ChatSystemPromptBuilder:
         direct_reports: bool = True,
         chart_blocks: bool = False,
         inline_pages_skill: bool = True,
+        dashboard_skill: bool = True,
     ) -> str:
         """``chart_blocks`` (`renders_chart_blocks`) adds the IN-REPLY VISUALS
         block: chart fences and inline artifacts, only where the chat draws
         them."""
         in_reply = ""
         if chart_blocks:
-            block = in_reply_visuals(proactive=proactive_dashboards, inline_pages_skill=inline_pages_skill)
+            block = in_reply_visuals(
+                proactive=proactive_dashboards, inline_pages_skill=inline_pages_skill, dashboard_skill=dashboard_skill,
+            )
             in_reply = f"\n\n{block}"
         if direct_generation:
             from .static_artifact_prompt import visualizations
@@ -430,6 +436,8 @@ class ChatSystemPromptBuilder:
         else:
             template = (VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT if direct_reports
                         else NO_DIRECT_REPORTS_VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT)
+        if not dashboard_skill:
+            template = without_dashboard_skill(template)
         output_format = template.format(output_dir=output_dir, **MARKDOWN_OUTPUT_DISPLAY[bool(chart_blocks)])
         return BASE_VISUALIZATIONS_PROMPT.format(output_format=output_format) + in_reply
 
@@ -463,6 +471,7 @@ class ChatSystemPromptBuilder:
         ui_locale_context: str = "",
         chart_blocks: bool = False,
         inline_pages_skill: bool = True,
+        dashboard_skill: bool = True,
         app_backends_reachable: bool = True,
         lean: bool = False,
         volatile_marker: bool = False,
@@ -496,6 +505,7 @@ class ChatSystemPromptBuilder:
             direct_reports=direct_reports,
             chart_blocks=chart_blocks,
             inline_pages_skill=inline_pages_skill,
+            dashboard_skill=dashboard_skill,
         )
         if fullstack_offered and app_backends_reachable:
             artifacts_section = ARTIFACTS_PROMPT if direct_reports else NO_DIRECT_REPORTS_ARTIFACTS_PROMPT
