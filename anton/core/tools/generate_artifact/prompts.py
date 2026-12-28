@@ -606,11 +606,9 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   n = await Collection(get_store(), "counters").increment("visits", field="n")
   ```
   `Collection` stores its items under ITS OWN keys: `pk="_"` and
-  `sk="<name>#<key>"`. To use another partition, pass `pk=` to EVERY method
-  call (`get`/`put`/`list`/`delete`/`increment`/`update`), NEVER to the
-  constructor, which raises `TypeError`:
-  `votes = Collection(get_store(), "votes")`, then
-  `await votes.put("ann", {"option": "pizza"}, pk="poll1")` and
+  `sk="<name>#<key>"`. For another partition pass `pk=` to EVERY method
+  call, NEVER to the constructor (`TypeError`):
+  `await votes.put("ann", {"option": "pizza"}, pk="poll1")`,
   `await votes.list(pk="poll1")`. Data written through a `Collection`
   is read back ONLY through the same `Collection` (`get`/`list`) — never
   with raw `store.get(...)`/`store.query(...)` on your own pk/sk, which
@@ -636,19 +634,22 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   except ConditionalCheckFailed:
       raise HTTPException(status_code=409, detail="state changed, reload")
   ```
-- CREATE A DOCUMENT ONLY ONCE (seed data, defaults) with `if_not_exists=True`.
-  It does NOT skip silently: `put` RAISES `ConditionalCheckFailed` when the
-  item exists, so uncaught seeding code answers 500 on every request after
-  the first. Catch it:
+- CREATE A DOCUMENT ONLY ONCE (seed data, defaults): read it, and `put` it
+  with `if_not_exists=True` only when it is missing. That `put` RAISES
+  `ConditionalCheckFailed` when the item exists (it does NOT skip), so catch
+  it too:
   ```python
   settings = Collection(get_store(), "settings")
-  try:
-      await settings.put("main", {"title": "Lunch"}, if_not_exists=True)
-  except ConditionalCheckFailed:
-      pass  # already created: keep the stored one
+  doc = await settings.get("main")
+  if doc is None:
+      try:
+          await settings.put("main", {"title": "Lunch"}, if_not_exists=True)
+      except ConditionalCheckFailed:
+          pass  # another request created it first
+      doc = await settings.get("main")
   ```
-  To seed several items, `list()` the collection first and `put` only the
-  missing ones, each with the same `except`.
+  To seed several items, call `list()` once and `put` only the missing ones
+  the same way.
 - Low-level `store` methods (all async; there is NO `scan()` and NO secondary
   indexes — `query` has no `index=` argument):
   * `await store.get(pk, sk=None)` → one item or `None`

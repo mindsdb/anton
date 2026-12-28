@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Protocol
 
-from .errors import StateValidationError
+from .errors import ConditionalCheckFailed, StateValidationError
 from .schema import StateSchema
 
 Item = dict[str, Any]
@@ -72,9 +72,17 @@ class Store:
         exclusive."""
         if if_not_exists and if_version is not None:
             raise StateValidationError("if_not_exists and if_version are mutually exclusive")
-        await asyncio.to_thread(
-            self._driver.put, item, if_not_exists=if_not_exists, if_version=if_version
-        )
+        try:
+            await asyncio.to_thread(
+                self._driver.put, item, if_not_exists=if_not_exists, if_version=if_version
+            )
+        except ConditionalCheckFailed as e:
+            if not if_not_exists:
+                raise
+            raise ConditionalCheckFailed(
+                f"{e}; if_not_exists=True raises when the item exists, "
+                "catch ConditionalCheckFailed to keep it"
+            ) from e
 
     async def delete(self, pk: str, sk: str | None = None, *, if_version: int | None = None) -> None:
         await asyncio.to_thread(self._driver.delete, pk, sk, if_version=if_version)

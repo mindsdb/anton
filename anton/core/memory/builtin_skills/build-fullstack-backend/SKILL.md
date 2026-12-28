@@ -178,7 +178,7 @@ These are the same checks `generate_artifact` runs on its own output (see the `#
     items = await todos.list()                          # all items in the collection
     n = await Collection(get_store(), "counters").increment("visits", field="n")
     ```
-    To use another partition, pass `pk=` to EVERY method call (`get`/`put`/`list`/`delete`/`increment`/`update`), NEVER to the constructor, which raises `TypeError`: `votes = Collection(get_store(), "votes")`, then `await votes.put("ann", {"option": "pizza"}, pk="poll1")` and `await votes.list(pk="poll1")`.
+    For another partition pass `pk=` to EVERY method call, NEVER to the constructor (`TypeError`): `await votes.put("ann", {"option": "pizza"}, pk="poll1")`, `await votes.list(pk="poll1")`.
     CHANGE A STORED DOCUMENT by reading it, modifying it and putting it back with the `_v` it was read with. If another request wrote in between, the put raises `ConditionalCheckFailed` and writes nothing, instead of silently overwriting that write; answer 409. Handle a missing document first, and make sure some endpoint creates it, e.g. a "new game" route calling `await games.put("current", new_game(), if_not_exists=True)`; until then this route answers 404:
     ```python
     from fastapi import HTTPException
@@ -194,15 +194,18 @@ These are the same checks `generate_artifact` runs on its own output (see the `#
     except ConditionalCheckFailed:
         raise HTTPException(status_code=409, detail="state changed, reload")
     ```
-    CREATE A DOCUMENT ONLY ONCE (seed data, defaults) with `if_not_exists=True`. It does NOT skip silently: `put` RAISES `ConditionalCheckFailed` when the item exists, so uncaught seeding code answers 500 on every request after the first. Catch it:
+    CREATE A DOCUMENT ONLY ONCE (seed data, defaults): read it, and `put` it with `if_not_exists=True` only when it is missing. That `put` RAISES `ConditionalCheckFailed` when the item exists (it does NOT skip), so catch it too:
     ```python
     settings = Collection(get_store(), "settings")
-    try:
-        await settings.put("main", {"title": "Lunch"}, if_not_exists=True)
-    except ConditionalCheckFailed:
-        pass  # already created: keep the stored one
+    doc = await settings.get("main")
+    if doc is None:
+        try:
+            await settings.put("main", {"title": "Lunch"}, if_not_exists=True)
+        except ConditionalCheckFailed:
+            pass  # another request created it first
+        doc = await settings.get("main")
     ```
-    To seed several items, `list()` the collection first and `put` only the missing ones, each with the same `except`.
+    To seed several items, call `list()` once and `put` only the missing ones the same way.
     Low-level `store` methods (all async; NO `scan()` / "list everything"):
     * `await store.get(pk, sk=None)` → one item or `None`
     * `await store.put(item)` → write (dict MUST include `pk` and, if the schema has a sort key, `sk`); `_v` is set by the store — never set it yourself

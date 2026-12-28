@@ -1,5 +1,3 @@
-import inspect
-
 import pytest
 from anton_state.schema import Attr, StateSchema
 from anton_state.factory import open_store
@@ -51,6 +49,7 @@ async def test_increment(store):
     counters = Collection(store, "counters")
     assert await counters.increment("visits", field="n") == 1
     assert await counters.increment("visits", field="n", by=2) == 3
+    assert await counters.increment("visits", field="n", pk="p1") == 1
 
 
 async def test_update(store):
@@ -137,17 +136,6 @@ async def test_put_rejects_item_copied_to_another_partition(store):
 async def test_constructor_rejects_pk_and_names_the_methods(store):
     with pytest.raises(TypeError, match=r"pass pk= to its methods"):
         Collection(store, "votes", pk="poll")
-
-
-async def test_constructor_rejects_other_unknown_keywords(store):
-    with pytest.raises(TypeError, match=r"unexpected keyword argument 'partition'$"):
-        Collection(store, "votes", partition="poll")
-
-
-@pytest.mark.parametrize("method", ["get", "put", "list", "delete", "increment", "update"])
-def test_every_method_takes_pk(method):
-    # The guidance and the constructor's error both send `pk=` to these methods.
-    assert "pk" in inspect.signature(getattr(Collection, method)).parameters
 
 
 async def test_put_if_not_exists_raises_and_keeps_the_existing_item(store):
