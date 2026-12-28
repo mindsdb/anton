@@ -22,6 +22,7 @@ from .provider import (
     ProviderAuthError,
     StreamComplete,
     StreamEvent,
+    StreamWebToolsDropped,
     TransientProviderError,
 )
 from .tracing import call_role
@@ -511,9 +512,11 @@ class LLMClient:
                 finally:
                     if call is not None:
                         call.awaiting = False
-                produced = True
-                if call is not None:
-                    tracker.output(call=call)
+                # Read off the headers, so it says nothing about the model answering.
+                if not isinstance(event, StreamWebToolsDropped):
+                    produced = True
+                    if call is not None:
+                        tracker.output(call=call)
                 yield event
         finally:
             if call is not None:
