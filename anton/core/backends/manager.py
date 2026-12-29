@@ -144,6 +144,8 @@ class ScratchpadManager:
         self._factory_takes_preview_policy = self._probe_factory_kwarg(runtime_factory, "preview_policy")
         # Only a runtime that names `image_model` (the local one) speaks the pad's image protocol.
         self.pads_offer_images = self._factory_names_kwarg(runtime_factory, "image_model")
+        # The same runtime is the one whose `execute_streaming` takes `user_text`.
+        self.pads_show_user_text = self.pads_offer_images
         global _warned_no_internet_research_kwarg
         if (not internet_research_enabled and not self._factory_takes_internet_research
                 and not _warned_no_internet_research_kwarg):

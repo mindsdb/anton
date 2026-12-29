@@ -49,6 +49,16 @@ CELL_IMAGES_MARKER = "__ANTON_CELL_IMAGES__"
 # Pad to host, one line per image call: {"event": "sent"} as its request goes
 # out, then {"event": "usage", "model", ...counts} once it is billed.
 IMAGE_MARKER = "__ANTON_IMAGE__"
+# Optional cell line, host to pad: {"allowed": true} when the text a cell passes
+# to print_to_user() reaches the user. Absent, the helper prints it instead.
+CELL_USER_TEXT_MARKER = "__ANTON_CELL_USER_TEXT__"
+# Pad to host, one line per print_to_user() call: the cell's token, then
+# {"text", "format", "total"}, `total` being the length before the pad's cut.
+USER_TEXT_MARKER = "__ANTON_USER_TEXT__"
+USER_TEXT_FORMATS = ("text", "md")
+# The characters one cell can show. Below the 65,536 where the cloud pod and
+# cowork-server cut a message.
+USER_TEXT_MAX = 50_000
 # The project's artifacts folder when it is not <workspace>/.anton/artifacts
 # (a cloud pod's mount), where generate_image() saves an image by default.
 ARTIFACTS_ROOT_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_ROOT"
@@ -148,7 +158,7 @@ INJECTED_HELPER_NAMES = frozenset(
     {
         "get_llm", "agentic_loop", "classify", "classify_yes_no", "web_search",
         "generate_image", "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
-        "sample",
+        "sample", "print_to_user",
     }
 )
 # The list the boot binds in the cell namespace for the data helpers to
