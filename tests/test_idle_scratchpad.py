@@ -19,6 +19,7 @@ from anton.core.tools.registry import ToolOutcome
 @pytest.mark.parametrize("code", [
     "# fetch with the Notion tool next", "print('')", "print('Ready to query HubSpot.')",
     "pass", "print('a')\nprint('b', end='')", "'just a note'", "progress('Querying HubSpot')",
+    "print_to_user('Ready to query HubSpot.')",
 ])
 def test_code_that_does_no_work_is_idle(code):
     assert is_idle_scratchpad_call("scratchpad", {"action": "exec", "code": code}) is True
@@ -26,6 +27,7 @@ def test_code_that_does_no_work_is_idle(code):
 
 @pytest.mark.parametrize("code", [
     "import os\nprint(os.environ.get('X'))", "x = 1", "print(f'{len(rows)} rows')", "print(rows)",
+    "print_to_user(rows)",
     "this is not python (",
     # An oversized cell can arrive empty; the size nudge asks for the scratchpad again.
     "", "   ", None,
