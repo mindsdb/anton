@@ -357,8 +357,11 @@ async def write_site_lessons(job: LessonJob, storage: LessonStorage, llm: LLMCli
         inputs = [value for _, value in job.run_inputs]
         opened = opened_values(job.steps, [t for site_templates in templates.values() for t in site_templates])
         opened_texts = [value for _, value in opened]
-        values = task_values(job.steps, job.user_texts, inputs, opened=opened_texts)
-        words = user_words(job.user_texts)
+        values = task_values(job.steps, job.user_texts, inputs)
+        # Every word the user wrote and each value the agent put in an address
+        # it opened count only in a shortcut's query: in lesson text most are
+        # the site's own words ("price").
+        words = user_words(job.user_texts) | set(opened_texts)
         # The model sees coded address sections as they are, so it learns their
         # form; the filters still treat them as task values.
         ph = Placeholders(

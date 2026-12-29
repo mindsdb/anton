@@ -326,7 +326,7 @@ def without_bad_query_keys(
     template: str, site: str, values: Iterable[str] = (), words: Iterable[str] = (),
 ) -> str | None:
     """``template`` without the query keys whose literal value fails the
-    checks (an internal id, a task value, one of the user's ``words``): the
+    checks (an internal id, a task value, one of ``words``): the
     rest can still be a shortcut. None when such a key also holds a
     placeholder: it carried the task, and the rest opens something else. A
     bad path part is left for ``template_drop_reason``."""
@@ -365,7 +365,7 @@ def template_drop_reason(
     on ``strip_language(template)``: the template must be on the site, follow
     the address the site produced (``source_url``) in its path and query
     keys, and keep only the site's own words as literals: no task value, and
-    in the query none of the user's ``words``."""
+    in the query none of ``words``."""
     query_values = _not_site_words([*values, *words], site)
     values = _not_site_words(values, site)
     try:

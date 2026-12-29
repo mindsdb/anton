@@ -265,6 +265,18 @@ async def test_a_value_the_agent_put_in_an_address_itself_stays_out_of_a_shortcu
     assert [t.text for t in parse(BOOKING, storage.texts[BOOKING]).templates] == ["https://www.booking.com/searchresults.html?nflt={nflt}"]
 
 
+async def test_a_site_word_in_an_address_the_agent_opened_does_not_drop_a_pitfall():
+    opened = "https://www.booking.com/searchresults.html?ss=Rome&order=price"
+    steps = [StepRecord(action="navigate", url_before="", url_after=opened)] + [
+        StepRecord(action="click", url_before=opened, url_after=opened, role="button", name="Sort", signals=(PAGE_UNCHANGED,))
+        for _ in range(2)
+    ]
+    llm = FakeLLM(SiteLessonsDraft(pitfalls=[{"text": "The sort by price menu resets the rating filter", "step": 2}]))
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps), storage, llm, today=TODAY)
+    assert [p.text for p in parse(BOOKING, storage.texts[BOOKING]).pitfalls] == ["The sort by price menu resets the rating filter"]
+
+
 async def test_the_users_city_picked_from_a_suggestion_stays_out_of_a_shortcut():
     home, results = "https://www.booking.com/", "https://www.booking.com/searchresults.html?ss=lisbon"
     steps = [
