@@ -36,6 +36,7 @@ from .provider import (
     StreamToolUseDelta,
     StreamToolUseEnd,
     StreamToolUseStart,
+    StreamWebToolsDropped,
     TokenLimitExceeded,
     ToolCall,
     TransientProviderError,
@@ -1372,6 +1373,22 @@ def _native_web_entries_for_flavor(
     return []
 
 
+# The gateway's names for a web tool it dropped, and ours.
+_DROPPED_WEB_TOOL_LABELS = {
+    "tools.web_search.unavailable": "web_search",
+    "tools.fetch.unavailable": "web_fetch",
+}
+
+
+def _dropped_web_tools(headers) -> frozenset[str]:
+    """The web tools the gateway's ``X-MindsHub-Dropped-Params`` header says did not run."""
+    value = headers.get("x-mindshub-dropped-params") if headers is not None else None
+    if not isinstance(value, str):
+        return frozenset()
+    labels = (label.strip() for label in value.split(","))
+    return frozenset(_DROPPED_WEB_TOOL_LABELS[label] for label in labels if label in _DROPPED_WEB_TOOL_LABELS)
+
+
 def build_chat_completion_kwargs(
     *,
     model: str,
@@ -1839,17 +1856,24 @@ class OpenAIProvider(LLMProvider):
             return {**kwargs, "messages": unmarked_messages}
         return None
 
-    async def _create_chat(self, kwargs: dict, model: str, unmarked_messages: list[dict]):
-        """chat.completions.create, sent again without each field the endpoint refuses."""
+    async def _create_chat(
+        self, kwargs: dict, model: str, unmarked_messages: list[dict], *, raw: bool = False
+    ):
+        """chat.completions.create, sent again without each field the endpoint refuses.
+
+        ``raw`` returns the SDK's raw response, for a caller that reads the headers.
+        """
+        completions = self._client.chat.completions
+        create = completions.with_raw_response.create if raw else completions.create
         for _ in range(2):  # `user` and `cache_control`, in either order
             try:
-                return await self._client.chat.completions.create(**kwargs)
+                return await create(**kwargs)
             except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
                 retry_kwargs = self._chat_retry_kwargs(kwargs, exc, model, unmarked_messages)
                 if retry_kwargs is None:
                     raise
                 kwargs = retry_kwargs
-        return await self._client.chat.completions.create(**kwargs)
+        return await create(**kwargs)
 
     async def complete(
         self,
@@ -1905,7 +1929,11 @@ class OpenAIProvider(LLMProvider):
             merged_tools.extend(_translate_tools(tools))
         # Native server-tool entries (mdb.ai passthrough) are appended *raw* so
         # they aren't routed through the function-shape translation.
-        merged_tools.extend(_native_web_entries_for_flavor(self._flavor, native_web_tools))
+        web_entries = _native_web_entries_for_flavor(self._flavor, native_web_tools)
+        merged_tools.extend(web_entries)
+        # Only the gateway takes these entries here, and only its headers say it dropped one.
+        reads_drops = bool(web_entries)
+        dropped_web_tools: frozenset[str] = frozenset()
         if merged_tools:
             kwargs["tools"] = merged_tools
         if tool_choice:
@@ -1923,7 +1951,10 @@ class OpenAIProvider(LLMProvider):
             kwargs["extra_headers"] = trace_headers
 
         try:
-            response = await self._create_chat(kwargs, model, unmarked_messages)
+            response = await self._create_chat(kwargs, model, unmarked_messages, raw=reads_drops)
+            if reads_drops:
+                dropped_web_tools = _dropped_web_tools(response.headers)
+                response = response.parse()
         except openai.BadRequestError as exc:
             _raise_for_bad_request(exc)
             raise
@@ -1991,6 +2022,7 @@ class OpenAIProvider(LLMProvider):
             usage=usage,
             stop_reason=choice.finish_reason,
             model=getattr(response, "model", None),
+            dropped_web_tools=dropped_web_tools,
         )
 
     async def stream(
@@ -2054,7 +2086,8 @@ class OpenAIProvider(LLMProvider):
         merged_tools: list[dict] = []
         if tools:
             merged_tools.extend(_translate_tools(tools))
-        merged_tools.extend(_native_web_entries_for_flavor(self._flavor, native_web_tools))
+        web_entries = _native_web_entries_for_flavor(self._flavor, native_web_tools)
+        merged_tools.extend(web_entries)
         if merged_tools:
             kwargs["tools"] = merged_tools
         trace_headers = self._build_trace_headers()
@@ -2093,6 +2126,10 @@ class OpenAIProvider(LLMProvider):
         try:
             stream = await self._create_chat(kwargs, model, unmarked_messages)
             stream_started = True
+            if web_entries:
+                dropped = _dropped_web_tools(getattr(getattr(stream, "response", None), "headers", None))
+                if dropped:
+                    yield StreamWebToolsDropped(tools=dropped)
             async for chunk in stream:
                 served_model = getattr(chunk, "model", None) or served_model
                 if chunk.usage:
