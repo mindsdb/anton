@@ -484,7 +484,7 @@ _cell_images = {"made": 0, "allowed": None, "spend_limit": False}
 _cell_images_lock = threading.Lock()
 # The turn's video allowance for the running cell (CELL_VIDEOS_MARKER): clips
 # and seconds generate_video() may still use. "clips" None: not offered this cell.
-_cell_videos = {"clips": None, "seconds": 0, "spend_limit": False}
+_cell_videos = {"clips": None, "seconds": 0, "spend_limit": False, "cell_seconds": None}
 _cell_videos_lock = threading.Lock()
 
 # --- Inject get_llm() for LLM access from scratchpad code ---
@@ -1113,7 +1113,7 @@ if _scratchpad_model:
 
         def generate_video(prompt, *, seconds=None, ratio=None, mode="new", reference_images=None,
                            reference_videos=None, reference_audios=None, previous_video=None,
-                           moderation=None, resolution=None, path=None, timeout=900):
+                           moderation=None, resolution=None, path=None, timeout=None):
             """Generate one video clip with the configured video model, save it, return its path.
 
             ``seconds`` 4-30; ``ratio`` 16:9, 9:16, 4:3, 3:4, 1:1 or 21:9 (720p,
@@ -1124,7 +1124,9 @@ if _scratchpad_model:
             are files (project-relative, absolute or in an artifact folder) or
             https URLs, sent as given; the prompt tags them @Image1, @Video1,
             @Audio1 in order. Saved to ``path`` (.mp4) or as an artifact of its
-            own. Polls for up to ``timeout`` seconds (a clip takes 1-4 minutes).
+            own. Polls for up to ``timeout`` seconds (a clip takes 1-4 minutes); by
+            default until 60 s before the cell's own time limit, so a slow job is
+            reported (it may still finish and be billed) rather than the cell killed.
             Raises with a message to relay (a rejection carries the provider's
             own words); refused before any request when the turn's clips or
             seconds are used up.
@@ -1216,6 +1218,9 @@ if _scratchpad_model:
                     )
                 _cell_videos["clips"] = clips_left - 1
                 _cell_videos["seconds"] = seconds_left - seconds
+            if timeout is None:
+                cell = _cell_videos.get("cell_seconds") or 900
+                timeout = max(30, cell - 60)
             accepted = {"done": False}
 
             def _on_accepted(job):
@@ -2538,7 +2543,9 @@ while True:
             _videos_line = json.loads(lines.pop(0)[len(CELL_VIDEOS_MARKER):])
             _v_clips, _v_seconds = _videos_line.get("clips"), _videos_line.get("seconds")
             if all(isinstance(v, int) and not isinstance(v, bool) for v in (_v_clips, _v_seconds)):
-                _cell_video_allowance = (max(0, _v_clips), max(0, _v_seconds), _videos_line.get("spend_limit") is True)
+                _v_cell = _videos_line.get("cell_seconds")
+                _cell_video_allowance = (max(0, _v_clips), max(0, _v_seconds), _videos_line.get("spend_limit") is True,
+                                         _v_cell if isinstance(_v_cell, int) and _v_cell > 0 else None)
         except (ValueError, AttributeError):
             _cell_video_allowance = None
 
@@ -2599,10 +2606,10 @@ while True:
             _cell_user_text["left"] = USER_TEXT_MAX
         with _cell_videos_lock:
             if _cell_video_allowance is None:
-                _cell_videos.update(clips=None, seconds=0, spend_limit=False)
+                _cell_videos.update(clips=None, seconds=0, spend_limit=False, cell_seconds=None)
             else:
                 _cell_videos.update(clips=_cell_video_allowance[0], seconds=_cell_video_allowance[1],
-                                    spend_limit=_cell_video_allowance[2])
+                                    spend_limit=_cell_video_allowance[2], cell_seconds=_cell_video_allowance[3])
         _video_helper = _INJECTED_HELPERS.get("generate_video")
         if _video_helper is not None:
             if _cell_video_allowance is None:

@@ -2068,7 +2068,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         video_left = videos.allowance() if videos is not None else None
         if video_left is not None:
             clips, seconds = video_left
-            vline = {"clips": clips, "seconds": seconds}
+            # With the cell's time limit, so a clip's wait ends before the cell's does.
+            vline = {"clips": clips, "seconds": seconds, "cell_seconds": int(compute_timeouts(estimated_seconds)[0])}
             if (clips == 0 or seconds == 0) and videos.spend_limited():
                 vline["spend_limit"] = True
             payload = f"{CELL_VIDEOS_MARKER} {json.dumps(vline)}\n" + payload

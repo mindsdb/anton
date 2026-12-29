@@ -16,6 +16,8 @@ Someone gives you a URL and asks for a promotional video. Get what you need from
 - Privacy: the brief, assets, screenshots and footage stay in this project. Send nothing anywhere except to the image or video model the person configured, and only what a shot needs. Never type real personal data into a form: use made-up values (Ada Example, ada@example.com). Never submit anything that sends mail, pays or posts.
 - Audio: you cannot hear. Report the measured loudness and ask the person to listen. Never call the music or mix good, catchy or balanced. If they want a voice-over or licensed music and nothing here can make it, say so and leave a clean bed they can replace.
 - Models: `generate_image()` and `generate_video()` use the person's configured models. Never name or pick a model yourself.
+- Cells: a cell is killed at its time limit (900 s at most). Film one shot per cell, with `estimated_execution_time_seconds` at most 450, sized for 3 to 5 frames a second in the cloud (Chromium runs about 3× slower there). Never put several shots plus an encode in one cell. Run each generated clip in its own cell (estimate about 300).
+- If a site blocks headless Chromium, use the shared browser's screenshots as stills, or tell the person.
 
 ## The flow
 
@@ -23,7 +25,7 @@ Someone gives you a URL and asks for a promotional video. Get what you need from
 2. **Research the site into brief.json** ("Recipe: research"). Read it, look at the screenshots with `read_image`, then fill in what only you can judge: `message` (the one thing the video says), `features` (3 to 5, in the site's words), `flows` (the actions worth filming) and `tone`.
 3. **Style.** Follow what they asked for: a look, length, platform, music mood. Whatever they leave open, take from the brief: brand colours, the brand font when Fontsource has it, 30 s, and the aspect from the platform (YouTube 16:9 1920×1080; TikTok, Reels and Shorts 9:16 1080×1920; LinkedIn 1:1 1080×1080; Instagram feed 4:5 1080×1350). Start from a preset ("Style presets"). Ask at most one or two short questions, and only when the answer changes the whole video. Otherwise pick, and say what you picked.
 4. **Storyboard first, in one message.** Show a table with scene, what is on screen, on-screen text, duration and source (filmed, generated image, generated clip, site asset). Add the style, length, aspects, music, and how many images or clips you will generate. Open with the hook and end on the name and the site's own call to action. Then produce, unless they asked to approve the plan first. Later feedback edits the plan; it never restarts it.
-5. **Produce.** Film each scene as its own clip, turn stills into clips, cut them into a silent base with timeline.json, render caption frames, write the soundtrack, then compose. Make a half-size draft first when the video is long.
+5. **Produce.** Film each scene as its own clip, turn stills into clips, cut them into a silent base with timeline.json, render caption frames, write the soundtrack, then compose.
 6. **Check.** Look at a contact sheet of the result with `read_image`. Captions must be inside the frame and readable, with nothing cut off, no blank or frozen scene, and cards where the storyboard put them. Measure loudness. Fix and re-render what is wrong.
 7. **Deliver.** Register an artifact with `create_artifact(type="mixed")`, primary the main MP4. In its folder put each variant's MP4 and its `-web.mp4`, a poster JPEG and a `.video.json` sidecar beside every MP4 ("Recipe: sidecar"), and the contact sheet. Keep `work/` (brief, edit list as JSON, captions, style, timeline) so later changes don't start over. In the reply: what you made (length, aspects, languages, style), where it is, the loudness numbers and that they should listen, and what you assumed.
 
@@ -85,7 +87,7 @@ def font(family="Inter", weight=400, subset="latin"):
     return path
 ```
 
-Fonts by language (family/subset): ja Noto Sans JP/japanese, ko Noto Sans KR/korean, zh Noto Sans SC/chinese-simplified, zh-TW Noto Sans TC/chinese-traditional, ar Noto Sans Arabic/arabic, he Noto Sans Hebrew/hebrew, hi Noto Sans Devanagari/devanagari, th Noto Sans Thai/thai, ru Noto Sans/cyrillic; Latin languages use the style font (latin-ext for Polish, Czech, Turkish). If a site's text films as boxes, copy the font into `~/.local/share/fonts`, run `fc-cache -f` and film again. If Chromium won't launch, say so, take stills with the shared browser's `screenshot` and animate them ("Recipe: stills"). Pass `estimated_execution_time_seconds` on long cells and call `progress()` in long loops.
+Fonts by language (family/subset): ja Noto Sans JP/japanese, ko Noto Sans KR/korean, zh Noto Sans SC/chinese-simplified, zh-TW Noto Sans TC/chinese-traditional, ar Noto Sans Arabic/arabic, he Noto Sans Hebrew/hebrew, hi Noto Sans Devanagari/devanagari, th Noto Sans Thai/thai, ru Noto Sans/cyrillic; Latin languages use the style font (latin-ext for Polish, Czech, Turkish). If a site's text films as boxes, copy the font into `~/.local/share/fonts`, run `fc-cache -f` and film again. Call `progress()` in long loops.
 
 ## Recipe: research
 
@@ -139,7 +141,7 @@ def research(url, work):
     return brief
 ```
 
-Visit one or two of the site's nav pages the same way when they hold the features, and download the logo, favicon and og:image into `work/assets`. Brand colours: background is `page_background` (else the heaviest colour), text the heaviest neutral that contrasts with it, accent the heaviest saturated colour that is not the background.
+Visit a nav page or two the same way when they hold the features, and download the logo, favicon and og:image into `work/assets`. Brand colours: background is `page_background` (else the heaviest colour), text the heaviest neutral that contrasts with it, accent the heaviest saturated colour that is not the background.
 
 ## Recipe: film
 
@@ -182,7 +184,7 @@ def scroll(y0, y1, start, length):              # an act: eased scroll between t
 film("https://example.com", work / "hero.mp4", 4, act=scroll(0, 900, 0.3, 3.5))
 ```
 
-One-off actions: `if t >= 0.8 and "hover" not in done: done.add("hover"); page.hover("text=Start free")`. Film a viewport near the output aspect (a 9:16 ad: the mobile layout, 390×844, `mobile=True`). `record_video_dir=` on a context records in real time instead: simpler, less smooth.
+One-off actions: `if t >= 0.8 and "hover" not in done: done.add("hover"); page.hover("text=Start free")`. Film a viewport near the output aspect (a 9:16 ad: the mobile layout, 390×844, `mobile=True`).
 
 ## Recipe: stills
 
@@ -442,5 +444,5 @@ Read the video's `.video.json`, timeline.json and the saved edit list, captions 
 
 - Plan the count in the storyboard: which shots need an image (title and end cards, backgrounds, things the site can't show, stickers, the thumbnail, fill behind a 9:16 crop), and which, if any, need a clip. Generate those once and reuse them across variants and languages. Put text in captions, not in generated pixels.
 - Use one style line for everything: the preset's image style line plus the brand colours and tone, word for word in every prompt, so the shots match. Ask for the target shape (`size="1536x1024"` for 16:9, `"1024x1536"` for 9:16) and save into the work folder (`path=str(work / "img" / "title-bg.png")`).
-- Clips: `generate_video(prompt, seconds=6, ratio="16:9", reference_images=[...], path=str(work / "gen" / "hero.mp4"))`. Length, ratio and moderation left out take the person's video settings. They are for shots no filming or still can make. Each takes 1 to 4 minutes and costs by the second, so plan few and short, and tell the person before making them. Tag references in the prompt as @Image1, @Video1, @Audio1. Continue a clip with `mode="continue", previous_video=...`, then join the parts with ffmpeg's concat. References go as given. If the provider rejects one for its frame rate, size or length, conform it (24 fps at the clip's size, 4 s or more) and call again.
+- Clips: `generate_video(prompt, seconds=6, ratio="16:9", reference_images=[...], path=str(work / "gen" / "hero.mp4"))`. Length, ratio and moderation left out take the person's video settings. They are for shots no filming or still can make. They cost by the second: plan few and short, and tell the person first. Tag references in the prompt as @Image1, @Video1, @Audio1. Continue a clip with `mode="continue", previous_video=...`, then join the parts with ffmpeg's concat. References go as given. If the provider rejects one for its frame rate, size or length, conform it (24 fps at the clip's size, 4 s or more) and call again.
 - If either helper is missing, says no model is set, or the allowance runs out, say so in one line and fall back to drawn cards, gradients, filmed footage and site assets. Don't retry past a refusal.
