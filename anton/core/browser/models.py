@@ -117,6 +117,9 @@ class Element(_Answer):
     #: The host withheld this field's value because it is secret (a password,
     #: a one-time code, a card number). The agent must never type into it.
     value_hidden: bool = False
+    #: A text field's picks shown beside it, in a field that takes several
+    #: values: what is typed there is added to them.
+    chosen: list[str] = []
     type: str = ""
     checked: bool | None = None
     disabled: bool = False
@@ -197,13 +200,24 @@ class Page(_Answer):
     dialog: Dialog | None = None
 
 
+class SliderStop(_Answer):
+    """A stop on a slider's scale, with what the slider shows there when the
+    host read it."""
+
+    value: float
+    text: str = ""
+
+
 class ActionResult(_Answer):
     """``POST /sessions/{id}/action``; ``page`` is the page after the step,
-    when the request asked for it."""
+    when the request asked for it. ``other_stop``, after a select that left a
+    slider beside the value asked: the stop on the value's other side next to
+    the handle's, when the host read it."""
 
     ok: bool
     url: str
     page: Page | None = None
+    other_stop: SliderStop | None = None
 
 
 class Control(_Answer):
