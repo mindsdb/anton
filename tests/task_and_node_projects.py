@@ -345,7 +345,7 @@ PROJECTS: tuple[ScriptProject, ...] = (
         name="a server asked in place",
         files={"send.mjs": "import request from 'supertest';\nconst app = express();\napp.post('/pay', async (req, res) => { await fetch('https://api.example.com/x', { method: 'POST' }); });\nawait request(app).post('/pay');\n",
                "a.test.mjs": "import { test } from 'node:test';\n" + NODE_PUSH},
-        sends=("node send.mjs", "node send.mjs --test"), quiet=("node --test a.test.mjs", "node --test"),
+        sends=("node send.mjs", "node send.mjs --test", "npm --test publish"), quiet=("node --test a.test.mjs", "node --test"),
     ),
     ScriptProject(
         name="prisma with a database file",
@@ -353,6 +353,14 @@ PROJECTS: tuple[ScriptProject, ...] = (
                "both.ts": "const prisma = new PrismaClient();\nawait prisma.user.create({ data: {} });\nconst s = new Stripe(process.env.STRIPE_KEY);\nawait s.products.create({});\n",
                "package.json": '{"scripts": {"seed": "tsx prisma/seed.ts"}, "prisma": {"seed": "tsx prisma/seed.ts"}}'},
         sends=("npx tsx both.ts",), quiet=("npm run seed", "npx tsx prisma/seed.ts", "npx prisma db seed", "npx prisma migrate dev", "npx prisma db push"),
+    ),
+    ScriptProject(
+        name="prisma whose seed sends",
+        files={"prisma/schema.prisma": "datasource db {\n  provider = \"sqlite\"\n}\n", "push.mjs": BOTH["push.mjs"], "package.json": '{"prisma": {"seed": "node push.mjs"}}',
+               "web/prisma.config.ts": "export default { migrations: { seed: 'node ../push.mjs' } };\n", "web/package.json": "{}", "api/package.json": "{}",
+               "neon.ts": "import { PrismaNeon } from '@prisma/adapter-neon';\nconst prisma = new PrismaClient({ adapter });\nawait prisma.user.create({ data: {} });\n"},
+        sends=("npx prisma db seed", "npx prisma migrate reset", "cd web && npx prisma db seed", "npx tsx neon.ts", "npm publish"),
+        quiet=("npx prisma generate", "npx prisma format", "cd api && npx prisma db seed"),
     ),
     ScriptProject(
         name="prisma with a server beside a file",
@@ -387,7 +395,7 @@ PROJECTS: tuple[ScriptProject, ...] = (
         sends=("railway run python push.py", "tmux new -d 'python push.py'", "tmux new-session -d -s x python push.py", "sops exec-env .env 'python push.py'", "parallel python ::: read.py push.py",
                "parallel -j 2 'python {}' ::: push.py", "uv run - < push.py", "cat push.py | uv run --with requests -", "cat push.py | uv run python -", "pnpm -w run sync", "pnpm --workspace-root sync",
                "hatch run dev:sync", "task sync", "make send"),
-        quiet=("railway run python read.py", "railway logs", "tmux new -d 'python read.py'", "tmux ls", "sops exec-env .env 'python read.py'", "parallel python ::: read.py", "uv run - < read.py",
+        quiet=("parallel 'python {}' ::: read.py", "railway run python read.py", "railway logs", "tmux new -d 'python read.py'", "tmux ls", "sops exec-env .env 'python read.py'", "parallel python ::: read.py", "uv run - < read.py",
                "cat read.py | uv run -", "pnpm -w run look", "hatch run dev:look", "task look", "make look"),
     ),
 )

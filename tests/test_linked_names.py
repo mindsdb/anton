@@ -5,6 +5,8 @@ send comes with a near twin that stays on this computer or only reads."""
 from __future__ import annotations
 
 import ast
+import json
+import shlex
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,6 +14,7 @@ import pytest
 
 from anton.core.tools.run_command import command_cell
 from anton.core.utils.linked_names import written_out
+from anton.core.utils.outside_sends import _handed_on, _module_folders, _notebook_code, _read_script, _words_of
 from anton.core.utils.project_reach import Loaded
 from anton.core.utils.script_runs import folders_added, written_path
 from anton.core.utils.write_check import find_cell_writes
@@ -115,6 +118,13 @@ CASES: tuple[tuple[str, dict[str, str], str, bool], ...] = (
     ("a name set once", {"a.py": "import subprocess\nJOB = 'b.py'\nsubprocess.run(['python', JOB])\n", "b.py": f"import requests\n{SEND}\n"}, RUN, True),
     ("a folder it runs in", {"a.py": "import os, subprocess\nHERE = os.path.dirname(os.path.abspath(__file__))\nsubprocess.run(['npm', 'run', 'go'], cwd=os.path.join(HERE, 'web'))\n",
                              "web/package.json": '{"scripts": {"go": "vercel deploy --prod"}}'}, RUN, True),
+    ("a script in a folder it is told", {"a.py": "import subprocess, sys\nROOT = find()\nsubprocess.run([sys.executable, ROOT / 'push.py'])\n", "push.py": LIB + "push()\n"}, RUN, True),
+    ("a script in a folder it is told, reading", {"a.py": "import subprocess, sys\nROOT = find()\nsubprocess.run([sys.executable, ROOT / 'read.py'])\n", "read.py": LIB + "pull()\n"}, RUN, False),
+    ("a script it is told", {"a.py": "import subprocess, sys\nsubprocess.run([sys.executable, sys.argv[1]])\n"}, RUN, True),
+    ("a program that starts none, given what it is told", {"a.py": "import subprocess, sys\nsubprocess.run(['ls', sys.argv[1]])\n"}, RUN, False),
+    ("a script it starts from code in the command", {"push.py": LIB + "push()\n"}, "python -c \"import subprocess, sys; subprocess.run([sys.executable, 'push.py'])\"", True),
+    ("a script it starts from code in the command, reading", {"read.py": LIB + "pull()\n"}, "python -c \"import subprocess, sys; subprocess.run([sys.executable, 'read.py'])\"", False),
+    ("a script it starts from code in a folder", {"b/push.py": LIB + "push()\n"}, "cd b && python -c \"import subprocess, sys; subprocess.run([sys.executable, 'push.py'])\"", True),
     ("a command of no words", {"a.py": "import subprocess\nfrom pathlib import Path\nsubprocess.run([], cwd=Path(__file__).parent / 'web')\n"}, RUN, False),
     ("a linter it runs", {"a.py": "import subprocess\nfrom pathlib import Path\nsubprocess.run(['ruff', 'check', str(Path(__file__).parent / 'b.py')], check=True)\n",
                           "b.py": f"import requests\n{SEND}\n"}, RUN, False),
@@ -136,6 +146,14 @@ CASES: tuple[tuple[str, dict[str, str], str, bool], ...] = (
     ("a flask command", {"app.py": f"import requests\nfrom flask import Flask\napp = Flask(__name__)\n@app.cli.command('sync-all')\ndef sync():\n    {SEND}\n"}, "flask --app app sync-all", True),
     ("another flask command", {"app.py": f"import requests\nfrom flask import Flask\napp = Flask(__name__)\n@app.cli.command('sync-all')\ndef sync():\n    {SEND}\n"
                                          "@app.cli.command()\ndef count():\n    print(1)\n"}, "flask count", False),
+    ("a flask command's name under another decorator", {"app.py": f"import requests\nfrom flask import Flask\napp = Flask(__name__)\n@app.cli.command('sync-all')\ndef sync():\n    print(1)\n"
+                                                                  f"@bus.on('sync-all')\ndef heard():\n    {SEND}\n"}, "flask sync-all", False),
+    ("a flask command's name given to another program", {"app.py": f"import requests\nfrom flask import Flask\napp = Flask(__name__)\n@app.cli.command('sync-all')\ndef sync():\n    {SEND}\n"}, "wc sync-all", False),
+    ("a module, with the folder it runs in", {"jobs/a.py": "from lib import go\ngo()\n", "jobs/lib.py": "def go():\n    print(1)\n", "lib.py": f"import requests\ndef go():\n    {SEND}\n"}, "python -m jobs.a", True),
+    ("a script, with its own folder", {"jobs/a.py": "from lib import go\ngo()\n", "jobs/lib.py": "def go():\n    print(1)\n", "lib.py": f"import requests\ndef go():\n    {SEND}\n"}, "python -u jobs/a.py", False),
+    ("django with no command", {"manage.py": "", "lib.py": LIB}, "python manage.py", False),
+    ("django's shell with no code", {"manage.py": "", "lib.py": LIB}, "python manage.py shell", False),
+    ("a script with a command named shell", {"tool.py": LIB + "push()\n"}, "python tool.py shell -c 'print(1)'", True),
     ("django's shell", {"manage.py": "", "lib.py": LIB}, "python manage.py shell -c 'from lib import push; push()'", True),
     ("django's shell, reading", {"manage.py": "", "lib.py": LIB}, "python manage.py shell -c 'from lib import pull; pull()'", False),
     ("django's shell, given a file", {"manage.py": "", "b.py": f"import requests\n{SEND}\n"}, "python manage.py shell < b.py", True),
@@ -289,3 +307,75 @@ def test_only_so_many_statements_are_written_out():
     names = [f"n{i}" for i in range(90)]
     made, left = written_out(f"from c import {', '.join(names)}\n", "a.py", _find({"c.py": "".join(f"{n} = 1\n" for n in names)}), env={})
     assert (len(made.splitlines()), left) == (80, f"from c import {', '.join(names[80:])}\n")
+
+
+SYSTEM = "__import__('os').system"
+
+
+@pytest.mark.parametrize(("cell", "code"), [
+    ("!ls -la", f"{SYSTEM}('ls -la')"), ("  !ls", f"  {SYSTEM}('ls')"), ("!!ls", f"{SYSTEM}('ls')"), ("a, b = !ls", "a, b = __import__('os').popen('ls')"),
+    ("%run a.py --x", f"{SYSTEM}('python a.py --x')"), ("%run", "pass"), ("%time f(1)", "f(1)"), ("x = %time f(1)", "x = f(1)"), ("%timeit f(1)", "f(1)"), ("%time", "pass"),
+    ("%matplotlib inline", "pass"), ("%load DELETE FROM t", "pass"), ("x = %pwd", "x = None"), ("%sql DELETE FROM t", "("), ("%sql SELECT 1", "pass"), ("r = %sql SELECT 1", "r = None"),
+    ("df.head?", "pass"), ("??df", "pass"), ("x = a % b", "x = a % b"), ("x %= 2", "x %= 2"), ("y = 'a?'", "y = 'a?'"),
+    ("%%bash\nls\npwd", f"{SYSTEM}('ls\\npwd')"), ("%%sh -e\nls", f"{SYSTEM}('ls')"), ("%%sql\nDELETE FROM t", "("), ("%%sql\nSELECT 1", "pass"), ("%%html\n<b>", "pass"),
+    ("%%time\nf(1)\n!ls", f"f(1)\n{SYSTEM}('ls')"), ("%%capture out\nf(1)", "f(1)"), ("%%perl\nprint 1", "("),
+])
+def test_a_notebooks_own_lines_are_read_as_the_calls_that_do_the_same(cell: str, code: str):
+    assert _notebook_code(_notebook(cell)) == code
+
+
+def _notebook(*cells: str) -> str:
+    return json.dumps({"cells": [{"cell_type": "code", "source": c.splitlines(keepends=True)} for c in cells]})
+
+
+@pytest.mark.parametrize(("at", "code"), [("sqlite:///a.db", "pass"), ("duckdb:///a.db", "pass"), ("postgresql://db.example.com/a", "(")])
+def test_a_notebooks_sql_is_local_when_it_connects_to_a_file(at: str, code: str):
+    assert _notebook_code(_notebook(f"%sql {at}", "%sql DELETE FROM t", "%%sql\nDELETE FROM t")).splitlines() == ["pass", code, code]
+
+
+@pytest.mark.parametrize(("text", "code"), [("x", "("), ("[]", "("), ("{}", ""), ('{"cells": [{"cell_type": "markdown", "source": ["!ls"]}, {"cell_type": "code"}]}', "")])
+def test_a_notebook_it_cant_read_counts_as_code_it_cant_read(text: str, code: str):
+    assert _notebook_code(text) == code
+
+
+@pytest.mark.parametrize(("code", "words"), [
+    ("run(['a', b])", "a b"), ("run(('a', *b))", "a b"), ("run('a b')", ""), ("run(missing)", ""), ("cmd = 'a b'\nrun(cmd)", ""), ("cmd = 'a'\ncmd += b\nrun(cmd)", ""),
+    ("cmd = ['a', b]\nrun(cmd)", "a b"), ("cmd = ('a',)\nrun(cmd)", "a"), ("cmd = ['a']\ncmd = ['b']\nrun(cmd)", ""), ("cmd = other = ['a']\nrun(cmd)", "a"),
+    ("cmd = ['a']\ncmd.append(b)\nrun(cmd)", "a b"), ("cmd = ['a']\ncmd.extend([b, 'c'])\nrun(cmd)", "a b c"), ("cmd = ['a']\ncmd.extend(b)\nrun(cmd)", "a b"),
+    ("cmd = ['a']\ncmd += [b]\nrun(cmd)", "a b"), ("cmd = ['a']\ncmd += b\nrun(cmd)", "a b"), ("cmd = ['a']\ncmd.append()\nrun(cmd)", "a"),
+    ("cmd = ['a']\ncmd.remove(b)\nx.append(b)\nx.y.append(b)\nappend(b)\nx += [b]\nx.y += [b]\nrun(cmd)", "a"), ("x.cmd = ['b']\ncmd = ['a']\nrun(cmd)", "a"),
+])
+def test_the_words_of_a_command_a_script_keeps_in_a_name(code: str, words: str):
+    tree = ast.parse(code)
+    call = tree.body[-1].value  # type: ignore[attr-defined]
+    assert [w.id if isinstance(w, ast.Name) else w.value for w in _words_of(call.args[0], tree)] == words.split()
+
+
+@pytest.mark.parametrize(("command", "handed"), [
+    ("tmux new -d 'python a.py'", ["python a.py", ""]), ("tmux new-session -d -s x python a.py", ["python a.py"]), ("tmux ls", None), ("tmux", None),
+    ("railway run python a.py", ["python a.py"]), ("railway logs", None), ("sops exec-env .env 'python a.py'", ["python a.py", ""]), ("python run a.py", None),
+])
+def test_the_commands_a_program_hands_on(command: str, handed: list[str] | None):
+    verb, *args = shlex.split(command)
+    assert _handed_on(verb, args) == handed
+
+
+@pytest.mark.parametrize(("value", "folders"), [
+    ("src", ["src"]), ("src:lib", ["src", "lib"]), ("$PWD", ["."]), ("$PWD/src:${PWD}/lib", ["./src", "./lib"]), ("src:$PYTHONPATH", ["src"]), ("$PWDS/x", []), ("", []),
+])
+def test_the_folders_a_command_has_python_look_in(value: str, folders: list[str]):
+    assert _module_folders({"PYTHONPATH": value}) == folders
+    assert _module_folders({}) == []
+
+
+@pytest.mark.parametrize(("path", "text", "sends"), [
+    ("a.py", f"import requests\n{SEND}\n", True), ("a.py", "import requests\nrequests.get('https://api.example.com/x')\n", False),
+    ("a.mjs", "await fetch('https://api.example.com/x', { method: 'POST' });\n", True), ("a.mjs", "await fetch('https://api.example.com/x');\n", False),
+])
+def test_a_script_is_read_with_no_project_around_it(path: str, text: str, sends: bool):
+    assert bool(_read_script(path, text).at_top) is sends
+
+
+def test_a_script_with_no_project_and_no_time_to_read_it_counts_as_sending(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("anton.core.utils.outside_sends._sending_lines", lambda *_, **__: None)
+    assert _read_script("a.py", "x = 1\n").at_top is True

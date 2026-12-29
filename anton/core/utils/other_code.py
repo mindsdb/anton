@@ -75,6 +75,9 @@ _ASKS_GRAPHQL = re.compile(r"\bGraphQLClient\b|['\"]graphql-request['\"]|\.(?:mu
 #: A client made with a key or an address: `const slack = new WebClient(process.env.SLACK_TOKEN)`.
 _MADE = re.compile(r"\b(?:const|let|var)\s+([\w$]+)\s*(?::[^=\n]{1,200})?=\s*(?:await\s+)?(?:new\s+)?([\w$]+)(?:\.[\w$]+)*\s*\(")
 _GIVEN_A_KEY = re.compile(r"\b(?:(?:process|Bun)\.env\.|Deno\.env\.)|\b\w*(?:token|key|secret|auth|password|dsn)\w*\b", re.I)
+#: Where a client connects, as its first argument or by a name that says so, `baseURL: "http://localhost:3000"`. Not where a sign-in returns to.
+_CONNECTS_TO = re.compile(
+    rf"(?:^\s*|(?<![\w$])(?!\w*(?:redirect|callback))\w*(?:url|uri|host|endpoint|server|address)\w*['\"]?\s*:\s*)(?:({_STRING})|([\w$]+))\s*(?=[,}}\n]|$)", re.I)
 _AWS_COMMAND = re.compile(r"\bnew\s+([A-Z]\w+)Command\s*\(")
 _BUILT_IN = re.compile(
     r"\bimport\s+(?:\*\s+as\s+)?(\w+)\s+from\s+['\"](?:node:|fs|path|os|util|crypto|readline)"
@@ -220,9 +223,11 @@ def sends(
     if not any(_ASKS_IN_PLACE.search(text) for text in texts):
         texts = [_without_handlers(text) for text in texts]
     signed_in = credential or any(_signs_in(text) for text in texts)
-    made = {name for text in texts for name in _clients_made(text)}
+    clients = [client for text in texts for client in _clients_made(text)]
+    made = {name for name, here in clients if not here}
+    local = {name for name, here in clients if here} - made
     mutates = any(_MUTATION.search(text) for text in texts)
-    return any(_one_sends(text, made=made, signed_in=signed_in, name_says=name_says, writes_sql=writes_sql,
+    return any(_one_sends(text, made=made, local=local, signed_in=signed_in, name_says=name_says, writes_sql=writes_sql,
                           saved=credential or "DS_" in text, mutates=mutates) for text in texts)
 
 
@@ -231,16 +236,14 @@ def _signs_in(text: str) -> bool:
                 or _WHOLE_ENV.search(text) and _NAMES_A_KEY.search(text))
 
 
-def _clients_made(text: str) -> Iterator[str]:
-    """The clients a script makes with a key, less those it gives an address on this computer."""
+def _clients_made(text: str) -> Iterator[tuple[str, bool]]:
+    """The clients a script makes with a key, and whether each connects to this computer."""
     read = _Text(text)
     for found in _MADE.finditer(text):
         given = read.arguments(found.end())
-        if _GIVEN_A_KEY.search(given) is None or re.fullmatch(_LAUNCHERS, found.group(2)):
-            continue
-        held = [given, *(read.constant(name) or "" for name in re.findall(r"(?<![\w$.'\"])[\w$]+", given))]
-        if found.group(2) not in _SERVES and not any(_HERE.search(h) and not re.search(r"\|\||\?\?", h) for h in held):
-            yield found.group(1)
+        if _GIVEN_A_KEY.search(given) and found.group(2) not in _SERVES and not re.fullmatch(_LAUNCHERS, found.group(2)):
+            places = [m.group(1)[1:-1] if m.group(1) else read.constant(m.group(2)) or "" for m in _CONNECTS_TO.finditer(given)]
+            yield found.group(1), bool(places) and all(map(names_this_computer, places))
 
 
 def _without_handlers(text: str) -> str:
@@ -259,10 +262,10 @@ def _without_handlers(text: str) -> str:
 
 
 def _one_sends(
-    text: str, *, made: set[str], signed_in: bool, saved: bool, mutates: bool, name_says: NameSays, writes_sql: Callable[[str], bool],
+    text: str, *, made: set[str], local: set[str], signed_in: bool, saved: bool, mutates: bool, name_says: NameSays, writes_sql: Callable[[str], bool],
 ) -> bool:
     here = not saved and _only_asks_this_computer(text)
-    if signed_in and _client_writes(text, made=made, saved=saved, only_made=here, name_says=name_says, writes_sql=writes_sql):
+    if signed_in and _client_writes(text, made=made, local=local, saved=saved, only_made=here, name_says=name_says, writes_sql=writes_sql):
         return True
     if here:
         return False
@@ -282,12 +285,13 @@ def _one_sends(
 
 
 def _client_writes(
-    text: str, *, made: set[str], saved: bool, only_made: bool, name_says: NameSays, writes_sql: Callable[[str], bool],
+    text: str, *, made: set[str], local: set[str], saved: bool, only_made: bool, name_says: NameSays, writes_sql: Callable[[str], bool],
 ) -> bool:
-    """Whether a script that signs in calls a client's method that writes. One
-    whose name doesn't say counts when it has a saved connection's credential.
-    With `only_made`, only the clients it made with a key count."""
-    built_in = {name for m in _BUILT_IN.finditer(text) for name in m.groups() if name} | _LOCAL
+    """Whether a script that signs in calls a client's method that writes, one
+    of its `local` clients aside. One whose name doesn't say counts when it has
+    a saved connection's credential. With `only_made`, only the clients it made
+    with a key count."""
+    built_in = {name for m in _BUILT_IN.finditer(text) for name in m.groups() if name} | _LOCAL | local
     aws = [name_says(name[:1].lower() + name[1:]) for name in _AWS_COMMAND.findall(text)] if "@aws-sdk/" in text else []
     if "write" in aws or saved and "unknown" in aws or "@aws-sdk/lib-storage" in text and re.search(r"\bnew\s+Upload\s*\(", text):
         return True

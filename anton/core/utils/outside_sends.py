@@ -1301,7 +1301,7 @@ class _Files:
         """Whether the database the project's Prisma schema names is a file of its own."""
         held = [t for p in self.matching("**/*.prisma") for t in self.texts(p)]
         named = [m for text in held for m in re.findall(r"^\s*datasource\s+\w+\s*\{[^}]*?\bprovider\s*=\s*\"(\w+)\"", text, re.M)]
-        return bool(named) and set(named) == {"sqlite"}
+        return set(named) == {"sqlite"}
 
     @functools.cached_property
     def packages(self) -> list[str]:
@@ -1942,7 +1942,7 @@ class _Shell:
         path = posixpath.normpath(posixpath.join(folder, script))
         if posixpath.basename(path) == "manage.py" and run.args and run.args[0] == "shell":
             code = next((b for a, b in itertools.pairwise(run.args) if a in ("-c", "--command")), "")
-            sends = bool(code) and self.files.sends(posixpath.join(folder, "its code.py"), code, replace(run, args=None)).at_top
+            sends = self.files.sends(posixpath.join(folder, "its code.py"), code, replace(run, args=None)).at_top
             return [_ProgramSend(line=line, note=_RUNS_SENDING_CODE)] if sends else []
         if posixpath.basename(path) == "manage.py" and run.args:
             for end in (f"{'*/' * deep}management/commands/{run.args[0]}.py" for deep in range(1, 4)):
@@ -2217,7 +2217,7 @@ def _handed_on(verb: str, args: Sequence[str]) -> list[str] | None:
     """The commands a program hands on: `tmux new -d "python x.py"`. None for any other."""
     if not set(args[:1]) & set(_HANDS_ON.get(verb, ())):
         return None
-    at = next((i for i, a in enumerate(args) if i and _starts_code(wc._program_name(a))), len(args))
+    at = next((i for i, a in enumerate(args) if _starts_code(wc._program_name(a))), len(args))
     return [*(a for a in args[1:at] if " " in a), shlex.join(args[at:])]
 
 
