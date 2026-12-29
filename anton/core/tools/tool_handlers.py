@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts import geography_pages
+from anton.core.artifacts.internal_files import INLINE_SNAPSHOT_FILENAME, INLINE_STATE_FILENAME
 from anton.core.artifacts.page_checker import PageChecker, PageCheckRequest, environment_checker, page_checker_of
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, preview_policy_of
 from anton.core.artifacts.store import normalize_artifact_name
@@ -1300,14 +1301,11 @@ async def _check_cell_artifacts(
     from anton.core.artifacts.page_copies import turn_pages_of
 
     after = await snapshot_cell_artifacts(session=session, store=store)
-    # A changed folder this turn cannot write was changed by someone else: a
-    # finding about its pages would ask the agent to repair what it may not.
-    read_only = frozenset(
-        slug for slug, files in before.items()
-        if after.get(slug) not in (None, files) and store.is_read_only(slug)
-    )
-    track_edits_since(session, store, before, after=after, read_only=read_only)
-    checked_before = {slug: files for slug, files in before.items() if slug not in read_only}
+    # A finding about a page someone else changed would ask the agent to
+    # repair work that is not its own.
+    others = changed_by_others(session, store, before, after=after)
+    track_edits_since(session, store, before, after=after, others=others)
+    checked_before = {slug: files for slug, files in before.items() if slug not in others}
     turn_pages = turn_pages_of(session)
     spent = getattr(session, "_out_of_repairs", None)
     held_back: frozenset[PageKey] = frozenset()
@@ -1430,13 +1428,70 @@ async def _relaunch_after_metadata(session: "ChatSession", store, slug: str) -> 
         return []
 
 
+def changed_by_others(
+    session: "ChatSession", store, before: dict[str, ArtifactFiles], *, after: dict[str, ArtifactFiles]
+) -> frozenset[str]:
+    """The artifacts that changed between two snapshots around a cell but not, as far as can be told, by the cell.
+
+    * A folder this turn cannot write.
+    * Only the page's saved state changed: the app writes it when the user works in the page.
+    * Another chat's turn overlapped this one, and this chat neither worked on the artifact nor names it in a cell.
+    """
+    already_touched = getattr(session, "_artifacts_touched", None) or ()
+    overlapped = bool(getattr(getattr(session, "_artifact_turn", None), "others", None))
+    code: str | None = None
+    others: set[str] = set()
+    for slug, files_before in before.items():
+        files = after.get(slug)
+        if files is None or files == files_before:
+            continue
+        if store.is_read_only(slug):
+            others.add(slug)
+            continue
+        state_only = all(
+            rel in (INLINE_STATE_FILENAME, INLINE_SNAPSHOT_FILENAME)
+            for rel in files.stamps.keys() | files_before.stamps.keys()
+            if files.edited_since(before=files_before, rel=rel)
+        )
+        if slug in already_touched or not (state_only or overlapped):
+            continue
+        if code is None:
+            code = _cells_code(session)
+        if state_only:
+            if slug not in code or not (INLINE_STATE_FILENAME in code or INLINE_SNAPSHOT_FILENAME in code):
+                others.add(slug)
+        elif slug not in code and not _worked_on(session, store, slug):
+            others.add(slug)
+    return frozenset(others)
+
+
+def _cells_code(session: "ChatSession") -> str:
+    """The code of every cell this chat's scratchpads ran, compacted ones included: their variables live on."""
+    pads = getattr(getattr(session, "_scratchpads", None), "pads", None)
+    if not isinstance(pads, dict):
+        return ""
+    return "\n".join(
+        cell.code for pad in list(pads.values()) for cell in (*getattr(pad, "compacted_cells", ()), *pad.cells)
+    )
+
+
+def _worked_on(session: "ChatSession", store, slug: str) -> bool:
+    """Whether the artifact's provenance names this chat."""
+    conversation = str(getattr(session, "_session_id", "") or "")
+    try:
+        artifact = store.read_metadata(slug)
+    except (OSError, ValueError):
+        return False
+    return artifact is not None and any(entry.conversation == conversation for entry in artifact.provenance)
+
+
 def track_edits_since(
     session: "ChatSession",
     store,
     before: dict[str, ArtifactFiles],
     *,
     after: dict[str, ArtifactFiles],
-    read_only: frozenset[str] | None = None,
+    others: frozenset[str] | None = None,
 ) -> None:
     """Attribute the artifact edits one scratchpad cell made, from the
     snapshots taken right before it ran (`before`) and right after (`after`).
@@ -1446,23 +1501,16 @@ def track_edits_since(
     artifact's provenance. Without it the host could never card the edit, even
     though the file genuinely changed this turn.
 
-    Scoped to THIS cell's own execution window — the snapshot taken right
-    before `pad.execute` vs. right after — rather than the whole turn, to
-    keep the diff-based race (a concurrent sibling conversation happening to
-    bump some other artifact's mtime) as narrow as possible: seconds, not
-    minutes. Not zero — the same trade-off `index_turn_artifacts` already
-    accepts for Hermes's edits.
-
-    `read_only`, when given, names the changed folders this turn cannot
-    write; otherwise each changed folder is asked.
+    Another chat, or the user, can change an artifact while the cell runs.
+    `others` names those (`changed_by_others`, asked when not given), and
+    they are left out.
     """
+    if others is None:
+        others = changed_by_others(session, store, before, after=after)
     already_touched = getattr(session, "_artifacts_touched", None) or ()
     for slug, files_before in before.items():
         files = after.get(slug)
-        if files is not None and files != files_before and slug not in already_touched:
-            if (slug in read_only) if read_only is not None else store.is_read_only(slug):
-                # The cell cannot write this folder: someone else changed it.
-                continue
+        if files is not None and files != files_before and slug not in already_touched and slug not in others:
             _track_artifact(session, store, slug, summary="Edited via scratchpad")
     # Artifacts the cell CREATED, such as the image artifact the pad's
     # `generate_image()` registers. A sibling conversation can create one in
@@ -1553,10 +1601,8 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             f"Created artifact `{artifact.slug}` ({artifact.type}). "
             f"Write output files under: {folder}"
             + (f" (primary: {artifact.primary})" if artifact.primary else "")
-            + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}: "
-               "follow "
-               + ("`recall_skill(\"inline-pages\")` and " if _inline_pages_skill(session) else "")
-               + "`recall_skill(\"build-html-dashboard\")`."
+            + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}"
+               + _page_skills(session)
                if artifact.display else "")
         ),
         resource_id=artifact.slug,
@@ -1573,11 +1619,16 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
     ).to_outcome()
 
 
-def _inline_pages_skill(session: "ChatSession") -> bool:
-    from anton.core.llm.prompt_builder import INLINE_PAGES_SKILL
+def _page_skills(session: "ChatSession") -> str:
+    """Ends the result of registering a page shown in the reply: the skills to follow, of those it can recall."""
+    from anton.core.llm.prompt_builder import DASHBOARD_SKILL, INLINE_PAGES_SKILL
 
     available = getattr(session, "_skill_available", None)
-    return available(INLINE_PAGES_SKILL) if callable(available) else True
+    calls = [
+        f"`recall_skill(\"{label}\")`" for label in (INLINE_PAGES_SKILL, DASHBOARD_SKILL)
+        if not callable(available) or available(label)
+    ]
+    return f": follow {' and '.join(calls)}." if calls else "."
 
 
 def _artifact_display(
