@@ -24,6 +24,34 @@ class Episode:
     meta: dict = field(default_factory=dict)
 
 
+def _split_lines(text: str, keepends: bool = False) -> list[str]:
+    """Split a session file on the "\\n" that log() writes.
+
+    str.splitlines() also breaks on U+0085, U+2028 and U+2029, which
+    json.dumps(ensure_ascii=False) leaves raw inside content.  CRLF files are
+    already normalised by read_text()'s universal newlines.
+    """
+    parts = text.split("\n")
+    if not keepends:
+        return parts
+    lines = [p + "\n" for p in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def _parse_utc(value: object) -> datetime | None:
+    """Parse an ISO 8601 timestamp as an aware UTC datetime; None if unusable."""
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
 
 class EpisodicMemory:
     """Append-only conversation archive stored as per-session JSONL files."""
@@ -137,19 +165,19 @@ class EpisodicMemory:
 
         # Iterate files newest-first (filenames sort chronologically)
         for path in sorted(self._dir.glob("*.jsonl"), reverse=True):
+            # Resumed sessions keep appending to the file named after the
+            # session's start, so the cutoff is applied per message below.
+            file_dt: datetime | None = None
             if cutoff is not None:
-                stem = path.stem
                 try:
-                    file_dt = datetime.strptime(stem, "%Y%m%d_%H%M%S").replace(
+                    file_dt = datetime.strptime(path.stem, "%Y%m%d_%H%M%S").replace(
                         tzinfo=timezone.utc,
                     )
-                    if file_dt < cutoff:
-                        continue
                 except ValueError:
                     pass
 
             try:
-                lines = path.read_text(encoding="utf-8").strip().splitlines()
+                lines = _split_lines(path.read_text(encoding="utf-8").strip())
             except Exception:
                 continue
 
@@ -161,8 +189,16 @@ class EpisodicMemory:
                     continue
                 try:
                     ep = Episode(**json.loads(line))
-                    if ep.role not in ("memory_read", "memory_write"):
-                        all_episodes.append(ep)
+                    if ep.role in ("memory_read", "memory_write"):
+                        continue
+                    if cutoff is not None:
+                        # A message cannot predate its session, so the file
+                        # name's time is a floor; it also stands in for a
+                        # missing or malformed ts.
+                        times = [t for t in (_parse_utc(ep.ts), file_dt) if t is not None]
+                        if times and max(times) < cutoff:
+                            continue
+                    all_episodes.append(ep)
                 except Exception:
                     continue
 
@@ -216,7 +252,7 @@ class EpisodicMemory:
             return False
         kept = []
         removed = 0
-        for line in self._file.read_text(encoding="utf-8").splitlines(keepends=True):
+        for line in _split_lines(self._file.read_text(encoding="utf-8"), keepends=True):
             if not line.strip():
                 kept.append(line)
                 continue
@@ -264,7 +300,7 @@ class EpisodicMemory:
             return []
         result: list[Episode] = []
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in _split_lines(path.read_text(encoding="utf-8")):
                 if not line.strip():
                     continue
                 try:
