@@ -291,6 +291,21 @@ async def test_the_users_city_picked_from_a_suggestion_stays_out_of_a_shortcut()
     assert "lisbon" not in storage.texts[BOOKING]
 
 
+async def test_a_visit_that_ended_badly_does_not_stop_a_later_one_from_learning_its_shortcut():
+    template = "https://www.booking.com/searchresults.html?ss={ss}"
+    storage, llm = MemoryStorage(), FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(template, 1)]))
+    def search(last_result: str) -> list[StepRecord]:
+        return [
+            StepRecord(action="click", url_before="https://www.booking.com/", url_after=RESULTS, role="button", name="Search"),
+            StepRecord(action="click", url_before=RESULTS, url_after=RESULTS, role="link", name="Next", result=last_result),
+        ]
+
+    await write_site_lessons(job(search("browser_page_blocked")), storage, llm, today=TODAY)
+    await write_site_lessons(job(search("ok")), storage, llm, today=TODAY)
+    assert len(llm.prompts) == 1
+    assert [t.text for t in parse(BOOKING, storage.texts[BOOKING]).templates] == [template]
+
+
 async def test_the_same_template_again_keeps_its_failure_count():
     stored = SiteLessons(site=KAYAK_SITE, templates=[lesson(KAYAK_TEMPLATE, fails=1)])
     storage = MemoryStorage({KAYAK_SITE: render(stored)})

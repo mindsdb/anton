@@ -296,7 +296,10 @@ def _apply(lessons: SiteLessons, visit: SiteVisit, changes: _Changes, today: dat
         add_pitfall(lessons, pitfall)
     for template in changes.templates:
         add_template(lessons, template)
-    add_url_shapes(lessons, [url_shape(url) for _, url in visit.addresses])
+    if visit.ended_well:
+        # A stored form means the model saw it in a visit it could learn a
+        # shortcut from: a visit that ended badly must not block a later one.
+        add_url_shapes(lessons, [url_shape(url) for _, url in visit.addresses])
 
 
 async def _draft(llm: LLMClient, prompt: str) -> SiteLessonsDraft:
