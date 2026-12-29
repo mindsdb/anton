@@ -1447,18 +1447,6 @@ class SweBashState:
                     elapsed_s=round(elapsed, 1),
                     budget_s=round(budget_s, 1),
                 )
-        else:
-            elapsed = max(0.0, cur_now - self.turn_started_monotonic)
-            if elapsed >= self.next_elapsed_note_s:
-                while self.next_elapsed_note_s <= elapsed:
-                    self.next_elapsed_note_s *= 2
-                notes.append(
-                    f"[Time: {_format_duration(elapsed)} elapsed, limit unknown. If a complete result is not at the "
-                    "required output path(s) yet, get one there next. Let a long run that is needed "
-                    "finish; do not repeat one unless its inputs changed. If everything required is "
-                    "done and verified, finish now.]"
-                )
-                _log_pacing_event("elapsed_no_limit", round=turn_rounds, elapsed_s=round(elapsed, 1))
 
         if not skip_streak_nudge and not self.wall_clock_90_emitted:
             if (
@@ -1554,6 +1542,20 @@ class SweBashState:
                         round=turn_rounds,
                         spin_rounds=self.rounds_since_progress,
                     )
+
+        # Not beside FINALIZE, which closes the tools this note asks the model to use.
+        if budget_s <= 0.0 and not self.force_text_exit:
+            elapsed = max(0.0, cur_now - self.turn_started_monotonic)
+            if elapsed >= self.next_elapsed_note_s:
+                while self.next_elapsed_note_s <= elapsed:
+                    self.next_elapsed_note_s *= 2
+                notes.append(
+                    f"[Time: {_format_duration(elapsed)} elapsed, limit unknown. If a complete result is "
+                    "not at the required output path(s) yet, get one there next. Let a long run that is "
+                    "needed finish; do not repeat a run that completed unless its code or inputs changed. "
+                    "If everything required is done and verified, finish now.]"
+                )
+                _log_pacing_event("elapsed_no_limit", round=turn_rounds, elapsed_s=round(elapsed, 1))
 
         # R35 / R65 working-memory checkpoints strictly under 75% wall-clock budget
         cur_frac = (
@@ -4199,8 +4201,9 @@ def build_swe_system_prompt(working_dir: Path | str) -> str:
         "Plan implementation and verification to finish cleanly within this budget.\n"
         if budget_s > 0.0
         else "Time limit: unknown. The work can be stopped without warning, so plan the long steps: test "
-        "on a small case first, start the full run once, and get a complete result to its final path "
-        "early. Do not cut required work short to save time.\n"
+        "on a small case first, then start the full run early, in the background with a log if it can "
+        "outlast one bash call, and get a complete result to its final path early. Do not cut required "
+        "work short to save time.\n"
     )
     return (
         "You are an autonomous software engineering agent working directly in a Linux container.\n"
