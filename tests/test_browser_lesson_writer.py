@@ -198,7 +198,9 @@ async def test_no_shortcut_from_an_address_the_agent_opened_itself():
         StepRecord(action="click", url_before=RESULTS + "&nflt=9", url_after=RESULTS + "&nflt=9", role="button", name="Map"),
     ]
     storage = MemoryStorage()
-    await write_site_lessons(job(steps), storage, FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(template, 1)])), today=TODAY)
+    # Step 2 only stays on the address step 1 opened.
+    draft = SiteLessonsDraft(shortcuts=[shortcut(template, 1), shortcut(template, 2)])
+    await write_site_lessons(job(steps), storage, FakeLLM(draft), today=TODAY)
     assert BOOKING not in storage.texts or parse(BOOKING, storage.texts[BOOKING]).templates == []
 
 

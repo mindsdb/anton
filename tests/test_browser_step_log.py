@@ -368,6 +368,18 @@ def test_a_visit_keeps_every_address_the_site_produced_once():
     assert visit.addresses == [(1, BOOKING + "&nflt=9"), (3, card)]
 
 
+def test_an_address_the_agent_opened_or_went_back_to_is_never_one_the_site_produced():
+    card = "https://www.booking.com/hotel/it/roma.html"
+    records = [
+        step("navigate", "", after=BOOKING),
+        step(url=BOOKING, role="button", name="Accept"),
+        step(url=BOOKING, after=card, role="link", name="Hotel Roma"),
+        step("back", card, after=BOOKING),
+        step(url=BOOKING, role="button", name="Map"),
+    ]
+    assert host_visits(records, flag_wasted(records))["www.booking.com"].addresses == [(2, card)]
+
+
 def test_failed_places_and_a_visit_that_did_not_end_well():
     records = [
         step(role="checkbox", name="Very good: 8+", checked_before=False),

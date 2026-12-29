@@ -450,6 +450,7 @@ def host_visits(
     ended."""
     flagged = {i for s in stretches for i in range(s.start, s.end + 1)}
     visits: dict[str, SiteVisit] = {}
+    seen_by_site: dict[str, set[str]] = {}
     for indices in _visits(records):
         site = records[indices[0]].site
         if site is None:
@@ -459,7 +460,7 @@ def host_visits(
         success_at = None
         site_templates = (templates or {}).get(site, [])
         used_at: dict[str, int] = {}
-        seen = {url for _, url in visit.addresses}
+        seen = seen_by_site.setdefault(site, set())
         for i in indices:
             record = records[i]
             if not _counts(record):
@@ -470,7 +471,11 @@ def host_visits(
             if record.action not in _NO_SUCCESS_STEPS and record.url_after:
                 success_at = i
             url = _bare_url(record.url_after)
-            if record.action not in _NO_SUCCESS_STEPS and url and url not in seen and site_key(url) == site:
+            # The agent built a navigate's address, and back returns to one
+            # seen before: a later step that only stays there did not produce it.
+            if record.action in _ADDRESS_STEPS:
+                seen.add(url)
+            elif record.action not in _NO_SUCCESS_STEPS and url and url not in seen and site_key(url) == site:
                 seen.add(url)
                 visit.addresses.append((i, url))
             matched = [t for t in site_templates if record.action == "navigate" and template_matches(t, record.url_after)]
