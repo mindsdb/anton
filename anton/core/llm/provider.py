@@ -270,6 +270,8 @@ class LLMResponse:
     #: resolved id here; local servers echo their own name. None when the
     #: provider omitted it. Feeds the RUNTIME IDENTITY prompt block (ENG-1638).
     model: str | None = None
+    #: Native web tools the MindsHub gateway dropped from this request (`web_search`, `web_fetch`).
+    dropped_web_tools: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -426,6 +428,16 @@ class StreamServedModels:
 
 
 @dataclass
+class StreamWebToolsDropped:
+    """The gateway dropped these native web tools (``web_search``, ``web_fetch``).
+
+    Sent before any output. The session consumes it; a host that streams a provider itself must handle it.
+    """
+
+    tools: frozenset[str]
+
+
+@dataclass
 class StreamTurnEnded:
     """Last event of a turn that handed back before finishing.
 
@@ -450,6 +462,7 @@ StreamEvent = (
     | StreamReasoningDelta
     | StreamBrowserSession
     | StreamServedModels
+    | StreamWebToolsDropped
     | StreamTurnEnded
 )
 
