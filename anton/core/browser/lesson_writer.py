@@ -238,13 +238,13 @@ def _changes(
             changes.pitfalls.append(Lesson(
                 text=draft_pitfall.text.strip(), place=place_of(draft_pitfall.step), created=today, last_success=today,
             ))
-    # A shortcut comes only from an address the visit reached by a step outside
-    # any flagged stretch, and must fit that very address.
+    # A shortcut comes only from a visit that ended well, from an address the
+    # site produced by a step outside any flagged stretch, and must fit that very address.
     flagged = {i for s in stretches if s.site == site for i in range(s.start, s.end + 1)}
     reached = dict(visit.addresses)
     for shortcut in draft.shortcuts[:MAX_TEMPLATES]:
         index = visit.steps[shortcut.step - 1] if 1 <= shortcut.step <= len(visit.steps) else None
-        if index is None or index not in reached or index in flagged:
+        if not visit.ended_well or index is None or index not in reached or index in flagged:
             logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": "template", "reason": "template_step"})
             continue
         template = strip_language(shortcut.template.strip())

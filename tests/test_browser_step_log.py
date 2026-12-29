@@ -354,7 +354,8 @@ def test_only_the_shortcut_the_agent_opened_counts():
     assert visit.templates_used == visit.templates_failed == {used}
 
 
-def test_a_visit_keeps_every_address_it_reached_once():
+def test_a_visit_keeps_every_address_the_site_produced_once():
+    """The agent's own navigate is not one: the agent built that address."""
     card = "https://www.booking.com/hotel/pt/x.html?checkin=a"
     records = [
         step("navigate", "", after=BOOKING),
@@ -365,7 +366,7 @@ def test_a_visit_keeps_every_address_it_reached_once():
         step(url=card, after="https://www.example.com/", role="link", name="Out", result="browser_bad_input"),
     ]
     visit = host_visits(records, flag_wasted(records))["www.booking.com"]
-    assert visit.addresses == [(0, BOOKING), (1, BOOKING + "&nflt=9"), (3, card)]
+    assert visit.addresses == [(1, BOOKING + "&nflt=9"), (3, card)]
     assert visit.success_url == card + "#rooms"
 
 

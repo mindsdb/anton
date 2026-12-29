@@ -191,15 +191,39 @@ async def test_a_shortcut_from_a_flagged_step_or_no_address_is_dropped():
     assert [(t.text, t.goal) for t in saved] == [(flagged, "results with the rating filter")]
 
 
+async def test_no_shortcut_from_an_address_the_agent_opened_itself():
+    template = "https://www.booking.com/searchresults.html?ss={ss}&nflt={nflt}"
+    steps = [
+        StepRecord(action="navigate", url_before="", url_after=RESULTS + "&nflt=9"),
+        StepRecord(action="click", url_before=RESULTS + "&nflt=9", url_after=RESULTS + "&nflt=9", role="button", name="Map"),
+    ]
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps), storage, FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(template, 1)])), today=TODAY)
+    assert BOOKING not in storage.texts or parse(BOOKING, storage.texts[BOOKING]).templates == []
+
+
+async def test_no_shortcut_from_a_visit_that_did_not_end_well():
+    home = "https://www.booking.com/"
+    template = "https://www.booking.com/searchresults.html?ss={ss}&nflt={nflt}"
+    steps = [
+        StepRecord(action="click", url_before=home, url_after=RESULTS + "&nflt=9", role="button", name="Search"),
+        StepRecord(action="click", url_before=RESULTS + "&nflt=9", url_after=RESULTS + "&nflt=9", role="link", name="Next", result="browser_page_blocked"),
+    ]
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps), storage, FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(template, 1)])), today=TODAY)
+    assert BOOKING not in storage.texts or parse(BOOKING, storage.texts[BOOKING]).templates == []
+
+
 async def test_the_same_template_again_keeps_its_failure_count():
     stored = SiteLessons(site=KAYAK_SITE, templates=[lesson(KAYAK_TEMPLATE, fails=1)])
     storage = MemoryStorage({KAYAK_SITE: render(stored)})
     steps = [
         StepRecord(action="navigate", url_before="", url_after=KAYAK),
         StepRecord(action="navigate", url_before=KAYAK, url_after="https://www.kayak.com/flights"),
+        *[StepRecord(action="click", url_before="https://www.kayak.com/flights", url_after="https://www.kayak.com/flights", role="button", name="Swap", signals=(PAGE_UNCHANGED,)) for _ in range(2)],
         StepRecord(action="click", url_before="https://www.kayak.com/flights", url_after=KAYAK, role="button", name="Search"),
     ]
-    llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(KAYAK_TEMPLATE, 1)]))
+    llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(KAYAK_TEMPLATE, 5)]))
     await write_site_lessons(job(steps), storage, llm, today=TODAY)
     assert len(llm.prompts) == 1
     [template] = parse(KAYAK_SITE, storage.texts[KAYAK_SITE]).templates

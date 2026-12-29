@@ -413,8 +413,8 @@ class SiteVisit:
     success_url: str | None = None
     #: No flagged step after the step that produced the success address.
     ended_well: bool = False
-    #: (step index, address) for each distinct address on the site the visit
-    #: reached by a step that ran, in order: where a shortcut can come from.
+    #: (step index, address) for each distinct address the site produced in
+    #: the visit, by a step that ran, in order: where a shortcut can come from.
     addresses: list[tuple[int, str]] = field(default_factory=list)
     #: The stored URL shortcuts a navigate of this visit matched, and those of
     #: them that failed.
@@ -429,8 +429,6 @@ class SiteVisit:
 _NO_SUCCESS_STEPS = frozenset({"navigate", "scroll", "wait"})
 #: Steps that change the address by the agent's hand, not by the page.
 _ADDRESS_STEPS = frozenset({"navigate", "back"})
-#: Steps that only look at the page: their address is one an earlier step reached.
-_LOOK_STEPS = frozenset({"scroll", "wait"})
 
 
 def _query_size(url: str) -> int:
@@ -473,7 +471,7 @@ def host_visits(
             if record.action not in _NO_SUCCESS_STEPS and record.url_after:
                 visit.success_url, success_at = record.url_after, i
             url = _bare_url(record.url_after)
-            if record.action not in _LOOK_STEPS and url and url not in seen and site_key(url) == site:
+            if record.action not in _NO_SUCCESS_STEPS and url and url not in seen and site_key(url) == site:
                 seen.add(url)
                 visit.addresses.append((i, url))
             matched = [t for t in site_templates if record.action == "navigate" and template_matches(t, record.url_after)]
