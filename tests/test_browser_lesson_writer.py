@@ -289,6 +289,7 @@ async def test_the_users_city_picked_from_a_suggestion_stays_out_of_a_shortcut()
     storage = MemoryStorage()
     await write_site_lessons(job(steps, ["find me a hotel in lisbon for two"]), storage, llm, today=TODAY)
     assert "lisbon" not in storage.texts[BOOKING]
+    assert "lisbon" not in llm.prompts[0] and "ss={ss}" in llm.prompts[0]
 
 
 async def test_a_visit_that_ended_badly_does_not_stop_a_later_one_from_learning_its_shortcut():

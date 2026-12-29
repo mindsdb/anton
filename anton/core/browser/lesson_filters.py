@@ -181,9 +181,12 @@ class Placeholders:
     """Replaces a task's values the same way everywhere, so the model can
     still see that two steps used one value: with the value's role when one
     is known (``{from}`` for "Lisbon (LIS)", its words and long numbers),
-    numbered otherwise (``{value1}``)."""
+    numbered otherwise (``{value1}``). In a query value each of
+    ``query_words`` is replaced too, named after its key (``ss={ss}``)."""
 
-    def __init__(self, values: Iterable[str], roles: Iterable[tuple[str, str]] = ()) -> None:
+    def __init__(
+        self, values: Iterable[str], roles: Iterable[tuple[str, str]] = (), query_words: Iterable[str] = (),
+    ) -> None:
         named: dict[str, tuple[str, str]] = {}
         taken: set[str] = set()
         for role, value in roles:
@@ -201,6 +204,8 @@ class Placeholders:
         pairs = list(named.values()) + [(v, f"value{i}") for i, v in enumerate(rest, 1)]
         pairs.sort(key=lambda pair: (-len(pair[0]), pair[0]))
         self._patterns = [(_value_pattern(v), f"{{{name}}}") for v, name in pairs]
+        words = sorted({w for w in query_words if w}, key=lambda w: (-len(w), w))
+        self._query_patterns = [_value_pattern(w) for w in words]
 
     def text(self, text: str) -> str:
         text = redact_key_material(text)
@@ -219,12 +224,18 @@ class Placeholders:
         if not parts.scheme.startswith("http"):
             return self.text(url)
         query = "&".join(
-            f"{key}={self._query_value(value)}" for key, value in parse_qsl(parts.query, keep_blank_values=True)
+            f"{key}={self._query_value(key, value)}" for key, value in parse_qsl(parts.query, keep_blank_values=True)
         )
         return urlunsplit((parts.scheme, parts.netloc, self.text(parts.path), query, ""))
 
-    def _query_value(self, value: str) -> str:
+    def _query_value(self, key: str, value: str) -> str:
         value = self.text(value)
+        name = f"{{{_role_name(key) or 'value'}}}"
+        # Placeholders in the value stay whole: a word may be a placeholder's name.
+        for pattern in self._query_patterns:
+            pieces = re.split(f"({_PLACEHOLDER.pattern})", value)
+            value = "".join(p if _PLACEHOLDER.fullmatch(p) else pattern.sub(name, p) for p in pieces)
+        value = _REPEATED_NAME.sub(r"{\1}", value)
         return value if len(value) <= _MAX_SHOWN_QUERY_VALUE else value[:16] + "…"
 
 

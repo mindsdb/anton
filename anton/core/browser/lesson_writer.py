@@ -370,6 +370,7 @@ async def write_site_lessons(job: LessonJob, storage: LessonStorage, llm: LLMCli
         ph = Placeholders(
             task_values(job.steps, job.user_texts, inputs, coded_paths=False, opened=opened_texts),
             task_roles(job.steps, [*job.run_inputs, *opened]),
+            query_words=user_words(job.user_texts),
         )
     except Exception as exc:  # background work: never break the turn
         logger.warning("site lessons skipped: %s\n%s", type(exc).__name__, _frames(exc))

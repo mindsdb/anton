@@ -115,6 +115,13 @@ def test_a_users_plain_word_never_stays_a_template_query_value():
     assert template_drop_reason(card, "https://www.booking.com/hotel/pt/x.html", BOOKING, [], words) is None
 
 
+def test_the_users_plain_words_reach_the_model_as_placeholders_only_in_query_values():
+    ph = Placeholders([], query_words=user_words(["find me a hotel in lisbon, city centre"]))
+    url = "https://www.booking.com/hotel/searchresults.html?ss=Lisbon+Portugal&city=lisbon&dest=city"
+    assert ph.url(url) == "https://www.booking.com/hotel/searchresults.html?ss={ss} Portugal&city={city}&dest={dest}"
+    assert ph.text("Hotels in lisbon") == "Hotels in lisbon"
+
+
 def test_plain_words_of_a_run_input_are_not_task_values():
     values = task_values([], [], ["price", "nonstop", "1 adult", "2027-03-15"])
     assert {"1", "2027-03-15", "2027"} <= values and not values & {"price", "nonstop", "adult"}
