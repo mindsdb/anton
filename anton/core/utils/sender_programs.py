@@ -536,19 +536,26 @@ def _uses_a_local_server(env: Mapping[str, str]) -> bool:
         names_this_computer(value) for value in addresses.values())
 
 
-#: What psql does for itself, a line at a time: it describes, sets how it prints, or copies a table to a file here.
+#: What psql does for itself, a line at a time: it describes, or sets how it prints.
 _PSQL_LOOKS = re.compile(
-    r"^[ \t]*\\(d\w*\+?|l\+?|z|conninfo|timing|x|pset|echo|q|a|t|H|c|connect|set|encoding|sf\+?|sv\+?|o|copy\b[^\n]*\bto\b"
-    r"(?![^\n]*\bprogram\b))(?!\w)[^\n]*$", re.M | re.I)
-_COPIES_OUT = re.compile(r"\bcopy\s+(\(.*?\)|[\w.\"]+(\s*\([^)]*\))?)\s+to\s+stdout\b[^;]*", re.I | re.S)
+    r"^[ \t]*\\(d\w*\+?|l\+?|z|conninfo|timing|x|pset|echo|q|a|t|H|c|connect|set|encoding|sf\+?|sv\+?|o(?![ \t]*\|))(?!\w)[^\n]*$",
+    re.M | re.I)
+#: What psql hands to a program, and the statements it makes of a query's rows.
+_PSQL_RUNS = re.compile(r"\\(gexec\b|[og]\w*[ \t]*\|)", re.I)
+#: A table or a query copied to a file here, or to the program's output.
+_COPIES_OUT = re.compile(
+    r"\\?\bcopy\s+(\(.*?\)|[\w.\"]+(\s*\([^)]*\))?)\s+to\s+stdout\b[^;\n]*"
+    r"|^[ \t]*\\copy\s+(\([^\n]*\)|[\w.\"]+(\s*\([^)\n]*\))?)\s+to\b(?![^\n]*\bprogram\b)[^\n]*$", re.I | re.S | re.M)
 
 
 def _statements_read(text: str, *, sql_reads: SqlReads) -> bool:
     """Whether what a SQL program is given only reads, psql's own commands and `COPY ... TO STDOUT` included."""
-    rest = _PSQL_LOOKS.sub("", text)
-    copied = [m.group(1) for m in _COPIES_OUT.finditer(rest)]
-    rest = _COPIES_OUT.sub("select 1", rest)
-    return (not rest.strip(" \t\n;") or sql_reads(rest)) and all(not c.startswith("(") or sql_reads(c) for c in copied)
+    text = re.sub(r"(?<=\s)\\\\(?=\s)", "\n", text)  # psql reads what follows `\\\\` as another line.
+    if _PSQL_RUNS.search(text):
+        return False
+    copied = [m.group(1) or m.group(3) for m in _COPIES_OUT.finditer(text)]
+    rest = _PSQL_LOOKS.sub("", _COPIES_OUT.sub("select 1", text))
+    return (not rest.strip(" \t\n;") or sql_reads(rest)) and all(not c.startswith("(") or sql_reads(c[1:-1]) for c in copied)
 
 
 def _sql(

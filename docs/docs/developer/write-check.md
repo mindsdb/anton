@@ -55,7 +55,11 @@ A step is held when the check reads that it:
 - runs a program that does one of these: `curl -X POST`, `gh pr comment`, `kubectl apply`, `npm publish`, a script or a `make` target that sends;
 - runs code the check can't read.
 
-`anton/core/utils/known_reads.py` lists the POST requests that only read, such as a Notion search or a GraphQL query, and `sender_programs.py` the programs that send. A request to an address the lists don't name asks. A project script or module is read where the step runs it, so a script that only computes doesn't ask, and one whose send waits for `--send` asks only when the step gives it. A helper is read with what each call passes it: `ask("query { me { id } }")` doesn't ask, whatever `ask` posts, and one call of it with a mutation does.
+`anton/core/utils/known_reads.py` lists the POST requests that only read, such as a Notion search or a GraphQL query, and `sender_programs.py` the programs that send. A request to an address the lists don't name asks.
+
+A project script or module is read where the step runs it, with what it runs, sources and imports in turn, three files deep (`script_runs.py`). It is read as that one command runs it: the words and settings the command gives fill in `sys.argv`, `argparse`, `click`, `$1`, `case "$1"` and `process.argv`, and a branch they rule out is left out. So a script that only computes doesn't ask, and one whose send waits for `--send` asks only when the step gives it. A word the check can't tell, such as `"$MODE"`, rules nothing out. A script it can't name, such as `python "$file"`, asks.
+
+A helper is read with what each call passes it: `ask("query { me { id } }")` doesn't ask, whatever `ask` posts, and one call of it with a mutation does.
 
 What a step runs on another computer, through `ssh`, `paramiko`, `fabric` or `kubectl exec`, asks unless every command of it only looks, such as `tail` or `psql -c "select ..."`. Opening a way to another computer's server, with `kubectl port-forward`, `ssh -L` or a database proxy, asks too, because what goes through it later is addressed to `localhost`.
 
@@ -77,8 +81,8 @@ An app's backend started with `launch_backend`, or by the page builder, asks fir
 
 - A program the check doesn't know, sending with a login of its own, where its words don't say so. `acmecli issue create` asks and `acme-sync --all` doesn't.
 - A library that opens its connection in C, such as `pycurl`, gRPC or `libpq`, where the check can't read the call.
-- An address that changes something on a `GET`, where its name doesn't say so. `/sendMessage` asks.
+- An address that changes something on a `GET`, where its name doesn't say so. `/sendMessage` asks, and so do the known ones, such as a Jenkins `/build` or a deploy hook.
 - `git push`, which never asks.
 - Code written to get around the check.
 
-`tests/outside_send_cells.py` holds the cells both ways by the shape of a step, `tests/outside_send_pairs.py` by client and program, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).
+`tests/outside_send_cells.py` holds the cells both ways by the shape of a step, `tests/outside_send_pairs.py` by client and program, `tests/script_run_projects.py` by how a command runs a script, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).

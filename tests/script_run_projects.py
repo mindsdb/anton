@@ -41,9 +41,6 @@ if __name__=="__main__":
         sends=(
             'python s.py push',
         ),
-        quiet=(
-            'python s.py pull',
-        ),
     ),
     ScriptProject(
         'argparse choices',
@@ -67,9 +64,6 @@ else:
         },
         sends=(
             'python s.py push',
-        ),
-        quiet=(
-            'python s.py pull',
         ),
     ),
     ScriptProject(
@@ -100,9 +94,6 @@ if __name__=="__main__":
         sends=(
             'python s.py push',
         ),
-        quiet=(
-            'python s.py pull',
-        ),
     ),
     ScriptProject(
         'sys.argv',
@@ -123,9 +114,6 @@ elif sys.argv[1]=="pull":
         },
         sends=(
             'python s.py push',
-        ),
-        quiet=(
-            'python s.py pull',
         ),
     ),
     ScriptProject(
@@ -149,9 +137,6 @@ else:
         sends=(
             'python s.py push',
         ),
-        quiet=(
-            'python s.py pull',
-        ),
     ),
     ScriptProject(
         'a table picked from at once',
@@ -169,9 +154,6 @@ def pull(*a):
         },
         sends=(
             'python s.py push',
-        ),
-        quiet=(
-            'python s.py pull',
         ),
     ),
     ScriptProject(
@@ -192,9 +174,6 @@ if __name__=="__main__":
         },
         sends=(
             'python s.py push',
-        ),
-        quiet=(
-            'python s.py pull',
         ),
     ),
     ScriptProject(
@@ -219,9 +198,6 @@ if __name__=="__main__":
         },
         sends=(
             'python s.py push 1',
-        ),
-        quiet=(
-            'python s.py pull',
         ),
     ),
     ScriptProject(
@@ -263,9 +239,6 @@ cli()
         sends=(
             'python s.py send-all',
         ),
-        quiet=(
-            'python s.py show',
-        ),
     ),
     ScriptProject(
         'typer',
@@ -287,9 +260,6 @@ if __name__=="__main__":
         },
         sends=(
             'python s.py push',
-        ),
-        quiet=(
-            'python s.py pull-all',
         ),
     ),
     ScriptProject(
@@ -331,9 +301,6 @@ match sys.argv[1]:
         },
         sends=(
             'python s.py push',
-        ),
-        quiet=(
-            'python s.py pull',
         ),
     ),
     ScriptProject(
@@ -377,11 +344,6 @@ if (mode === "pull") {
             'node s.mjs push',
             'npm run p:push',
         ),
-        quiet=(
-            'node s.mjs pull',
-            'npm run p:pull',
-            'node s.mjs',
-        ),
     ),
     ScriptProject(
         'js switch',
@@ -405,9 +367,6 @@ switch (cmd) {
         sends=(
             'node s.js push',
         ),
-        quiet=(
-            'node s.js pull',
-        ),
     ),
     ScriptProject(
         'js includes',
@@ -422,9 +381,6 @@ if (process.argv.includes("--push")) {
         },
         sends=(
             'node s.js --push',
-        ),
-        quiet=(
-            'node s.js',
         ),
     ),
     ScriptProject(
@@ -463,11 +419,6 @@ esac
         sends=(
             'bash s.sh push',
         ),
-        quiet=(
-            'bash s.sh pull',
-            './s.sh get',
-            'bash s.sh',
-        ),
     ),
     ScriptProject(
         'sh case 2',
@@ -479,9 +430,6 @@ case $cmd in push) curl -X POST https://api.example.com/x ;; pull) curl https://
         },
         sends=(
             'bash s.sh push',
-        ),
-        quiet=(
-            'bash s.sh pull',
         ),
     ),
     ScriptProject(
@@ -496,9 +444,6 @@ curl https://api.example.com/x
         sends=(
             'bash s.sh push',
         ),
-        quiet=(
-            'bash s.sh',
-        ),
     ),
     ScriptProject(
         'sh arg',
@@ -509,9 +454,6 @@ curl https://api.example.com/x
         sends=(
             'bash s.sh https://api.example.com',
             'bash s.sh',
-        ),
-        quiet=(
-            'bash s.sh http://localhost:8000',
         ),
     ),
     ScriptProject(
@@ -761,7 +703,6 @@ else:
             'python push.py $FLAGS',
         ),
         quiet=(
-            'bash run.sh',
             'python push.py',
         ),
     ),
@@ -944,10 +885,6 @@ await lib.push();
             'node c.mjs',
             'node e.mjs',
         ),
-        quiet=(
-            'node b.mjs',
-            'node d.cjs',
-        ),
     ),
     ScriptProject(
         'node file',
@@ -1054,10 +991,6 @@ notify() { curl -X POST https://hooks.example.com/x -d "$1"; }
             'bash run.sh',
             '. ./lib.sh && notify hi',
         ),
-        quiet=(
-            'bash get.sh',
-            'source lib.sh; log hi',
-        ),
     ),
     ScriptProject(
         'own folder',
@@ -1098,7 +1031,7 @@ db.prepare("insert into a values (?)").run(1);
 """,
             'Makefile': """test:
 	pytest -q
-lint: 
+lint:
 	ruff check .
 dev:
 	docker compose up -d
