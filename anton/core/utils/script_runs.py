@@ -59,7 +59,7 @@ def written_path(node: ast.AST | None, path: str, tree: ast.Module, *, depth: in
     def of(inner: ast.AST | None) -> str | None:
         return written_path(inner, path, tree, depth=depth + 1)
 
-    if depth > 12 or node is None:
+    if depth > 12:
         return None
     if isinstance(node, ast.Constant):
         return str(node.value) if isinstance(node.value, (str, int)) else None
@@ -94,8 +94,9 @@ def written_path(node: ast.AST | None, path: str, tree: ast.Module, *, depth: in
         given = [of(a) for a in node.args]
         if ast.unparse(node.func) in ("os.getcwd", "Path.cwd"):
             return "."
-        if last == "join" and ast.unparse(node.func).endswith("path.join") or last == "joinpath" and isinstance(node.func, ast.Attribute):
-            parts = [of(node.func.value), *given] if last == "joinpath" and isinstance(node.func, ast.Attribute) else given
+        on_a_path = last == "joinpath" and isinstance(node.func, ast.Attribute)
+        if on_a_path or ast.unparse(node.func).endswith("path.join"):
+            parts = [of(node.func.value), *given] if on_a_path else given
             return None if None in parts else posixpath.normpath(posixpath.join(*(p for p in parts if p is not None)))
         if last == "dirname" and len(given) == 1:
             return None if given[0] is None else _above(given[0], 1)

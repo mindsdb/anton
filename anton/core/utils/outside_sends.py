@@ -1299,7 +1299,7 @@ class _Files:
     @functools.cached_property
     def prisma_here(self) -> bool:
         """Whether the database the project's Prisma schema names is a file of its own."""
-        held = [t for p in self.matching("{,*/,*/*/}{schema,schema/*,prisma/schema/*}.prisma") for t in self.texts(p)]
+        held = [t for p in self.matching("**/*.prisma") for t in self.texts(p)]
         named = [m for text in held for m in re.findall(r"^\s*datasource\s+\w+\s*\{[^}]*?\bprovider\s*=\s*\"(\w+)\"", text, re.M)]
         return bool(named) and set(named) == {"sqlite"}
 
@@ -1369,6 +1369,8 @@ class _Files:
         if text is not None and re.search(r"\s", text):
             return bool(shell.script(text, folder=folder))
         words = _words_of(given, tree) or list(whole)
+        if not words:
+            return False
         said = [written_path(w, path, tree) for w in words]
         runs_python = said[0] is not None and _PYTHON.match(posixpath.basename(said[0])) is not None
         unnamed = said.index(None) if runs_python and None in said else 0
@@ -1727,12 +1729,12 @@ class _Shell:
                 made.replace("{}", one) if "{}" in made else f"{made} {one}", depth=depth + 1, folder=folder, env=handed)]
         verb, args = wc._program_name(words[0]), words[1:]
         line = _command_line(words)
-        if verb in _QUIET_PROGRAMS or verb in ("node", "tsx") and "--test" in args:
+        first_flags = list(itertools.takewhile(lambda a: a.startswith("-"), args))
+        if verb in _QUIET_PROGRAMS or verb in ("node", "tsx") and "--test" in first_flags:
             return []
-        first_flags = itertools.takewhile(lambda a: a.startswith("-"), args)
         if verb in wc._SHELLS and any(re.fullmatch(r"-[a-z]*n[a-z]*", a) for a in first_flags):
             return []  # `bash -n` reads a script and runs none of it.
-        if _ONLY_CHECKS.get(verb, frozenset()) & set(itertools.takewhile(lambda a: a.startswith("-"), args)):
+        if _ONLY_CHECKS.get(verb, frozenset()) & set(first_flags):
             return []
         raw = words
         words = [words[0], *(_with_values(w, env) for w in words[1:])] if verb not in SQL_PROGRAMS else words

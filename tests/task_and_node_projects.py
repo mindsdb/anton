@@ -345,7 +345,7 @@ PROJECTS: tuple[ScriptProject, ...] = (
         name="a server asked in place",
         files={"send.mjs": "import request from 'supertest';\nconst app = express();\napp.post('/pay', async (req, res) => { await fetch('https://api.example.com/x', { method: 'POST' }); });\nawait request(app).post('/pay');\n",
                "a.test.mjs": "import { test } from 'node:test';\n" + NODE_PUSH},
-        sends=("node send.mjs",), quiet=("node --test a.test.mjs", "node --test"),
+        sends=("node send.mjs", "node send.mjs --test"), quiet=("node --test a.test.mjs", "node --test"),
     ),
     ScriptProject(
         name="prisma with a database file",
@@ -353,6 +353,12 @@ PROJECTS: tuple[ScriptProject, ...] = (
                "both.ts": "const prisma = new PrismaClient();\nawait prisma.user.create({ data: {} });\nconst s = new Stripe(process.env.STRIPE_KEY);\nawait s.products.create({});\n",
                "package.json": '{"scripts": {"seed": "tsx prisma/seed.ts"}, "prisma": {"seed": "tsx prisma/seed.ts"}}'},
         sends=("npx tsx both.ts",), quiet=("npm run seed", "npx tsx prisma/seed.ts", "npx prisma db seed", "npx prisma migrate dev", "npx prisma db push"),
+    ),
+    ScriptProject(
+        name="prisma with a server beside a file",
+        files={"packages/db/prisma/schema.prisma": "datasource db {\n  provider = \"mysql\"\n}\n", "a/schema.prisma": "datasource db {\n  provider = \"sqlite\"\n}\n",
+               "seed.ts": "const prisma = new PrismaClient();\nawait prisma.user.create({ data: {} });\n"},
+        sends=("npx tsx seed.ts",), quiet=("npx prisma generate",),
     ),
     ScriptProject(
         name="prisma with a server",

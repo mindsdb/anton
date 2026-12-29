@@ -176,7 +176,7 @@ class Reach:
         self.functions: defaultdict[str, list[tuple[_File, Definition]]] = defaultdict(list)
         self.methods: defaultdict[str, list[tuple[_File, Definition]]] = defaultdict(list)
         self.by_app: list[tuple[_File, Definition]] = []
-        # The functions a file's own code hands on without calling them, `main.add_command(sync)`, by file and name.
+        # What each file's own code mentions, which an app that starts may have been handed: `main.add_command(sync)`.
         self.handed: list[tuple[_File, str]] = []
         # The functions a web server runs for an address, and whether something here asks it for one.
         self.routes: list[tuple[_File, Definition]] = []
@@ -249,7 +249,7 @@ class Reach:
             # Of the file's own code, only what this run or import has: not a module's `if __name__ == "__main__":`.
             owners = _owners(tree)
             own = {line for n in tree.body for line in range(n.lineno, (n.end_lineno or n.lineno) + 1)}
-            file.sending = {owners.get(line, 0) for line in found.lines if line in owners or line in own}
+            file.sending = {owners.get(line, 0) for line in found.lines if line in own}
             for line, calls in found.shared.items():
                 if line in owners:
                     file.shared.setdefault(owners[line], set()).update(owners.get(at, 0) for at in calls)
@@ -388,7 +388,7 @@ class Reach:
         """Reaches what code mentions, and says whether it starts another file that sends."""
         nodes = list(_own_nodes(code))
         reads = {id(n.func) for n in nodes if isinstance(n, ast.Call) and asks_to_read(n)}
-        if not self.asked_in_place and any(last_name(n) in _ASKS_IN_PLACE for n in nodes):
+        if any(last_name(n) in _ASKS_IN_PLACE for n in nodes):
             self.asked_in_place = True
             for held, route in list(self.routes):
                 self._reach(held, route)
@@ -396,9 +396,7 @@ class Reach:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 self._import(file, node)
         if not owner:
-            called = {id(n.func) for n in nodes if isinstance(n, ast.Call)}
-            self.handed += [(file, n.id) for n in nodes if isinstance(n, ast.Name) and id(n) not in called
-                            and (n.id in file.named or n.id in file.imported)]
+            self.handed += [(file, name) for name in {n.id for n in nodes if isinstance(n, ast.Name)}]
         for node in nodes:
             if isinstance(node, _DEFINITIONS):
                 self._decorated(file, node)
@@ -473,7 +471,7 @@ class Reach:
 def asks_to_read(call: ast.Call) -> bool:
     """Whether a call names a request's method that only reads: `self._request("GET", path)`."""
     given = {a.value.upper() for a in (*call.args, *(k.value for k in call.keywords))
-             if isinstance(a, ast.Constant) and isinstance(a.value, str) and len(a.value) < 8}
+             if isinstance(a, ast.Constant) and isinstance(a.value, str)}
     return bool(given & {"GET", "HEAD", "OPTIONS"}) and not given & {"POST", "PUT", "PATCH", "DELETE"}
 
 

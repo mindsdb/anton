@@ -4,11 +4,15 @@ reaches none."""
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 import pytest
 
 from anton.core.tools.run_command import command_cell
+from anton.core.utils.project_reach import (
+    Loaded, Reach, Sending, _is_a_route, _plain_names, asks_to_read, is_a_display,
+)
 from anton.core.utils.write_check import find_cell_writes
 
 SEND = "requests.post('https://api.example.com/x', json={})"
@@ -42,6 +46,7 @@ SCRIPTS: tuple[tuple[str, dict[str, str], bool], ...] = (
     ("a star, the reader", {"a.py": "from lib import *\npull()\n", "lib.py": LIB}, False),
     ("an installed module's function of that name", {"a.py": "import lib, shutil\nshutil.push()\n", "lib.py": LIB}, False),
     ("an installed function of that name", {"a.py": "import lib\nfrom git import push\npush()\n", "lib.py": LIB}, False),
+    ("an installed module's function named like a method", {"a.py": "import shutil\nfrom kit import Kit\nKit()\nshutil.push()\n", "kit.py": KIT}, False),
     ("in a table", {"a.py": "import lib\nJOBS = {'x': lib.push}\nJOBS['x']()\n", "lib.py": LIB}, True),
     ("by its text", {"a.py": "import lib\ndef push():\n    lib.push()\nglobals()['push']()\n", "lib.py": LIB}, True),
     ("a long text that says its name", {"a.py": f"import lib\nprint('{'word ' * 60}lib:push')\n", "lib.py": LIB}, False),
@@ -154,3 +159,85 @@ def test_a_method_of_a_project_object_is_followed_however_the_step_gets_it(code:
 def test_a_method_named_like_a_dicts_is_the_projects_only_on_its_own_class(code: str, held: bool, tmp_path: Path):
     kit = OBJECTS.replace("def pull(self)", f"def update(self, **k):\n        {SEND}\n    def pull(self)")
     assert _held({"kit.py": kit}, tmp_path, code=code) is held
+
+
+def _value(code: str) -> ast.expr:
+    return ast.parse(code, mode="eval").body
+
+
+@pytest.mark.parametrize(("code", "display"), [
+    ("{}", True), ("[x for x in y]", True), ("f'{x}'", True), ("1", True), ("dict(a=1)", True), ("str(x)", True),
+    ("load()", False), ("json.dict()", False), ("x", False), ("x or {}", False),
+])
+def test_a_display_is_a_value_the_code_writes_out(code: str, display: bool):
+    assert is_a_display(_value(code)) is display
+
+
+@pytest.mark.parametrize(("code", "plain"), [
+    ("d = {}", True), ("d: dict = {}", True), ("d = {}\nd = []", True), ("d = c = {}", True), ("d = {}\nprint(d)", True),
+    ("d = {}\nd = load()", False), ("d: dict = load()", False), ("d = {}\ndef f(d): pass", False), ("d = {}\nimport d", False), ("d = {}\nimport d.x", False),
+    ("d = {}\nimport x as d", False), ("d = {}\nfrom x import d", False), ("d = {}\nfor d in x: pass", False), ("d: dict", False), ("d.x = {}", False),
+])
+def test_a_name_is_plain_when_it_only_holds_what_the_code_writes_out(code: str, plain: bool):
+    assert ("d" in _plain_names(ast.parse(code))) is plain
+
+
+@pytest.mark.parametrize(("code", "route"), [
+    ("app.post('/pay')", True), ("app.get('')", True), ("app.route('/', methods=['POST'])", True), ("app.post", False), ("app.post()", False),
+    ("app.post(PATH)", False), ("app.post(1)", False), ("app.post('pay')", False), ("app.command('/pay')", False), ("bus.on('/pay')", False),
+])
+def test_a_route_names_a_method_and_an_address(code: str, route: bool):
+    assert _is_a_route(_value(code)) is route
+
+
+@pytest.mark.parametrize(("code", "reads"), [
+    ("f('GET', '/x')", True), ("f('get', '/x')", True), ("f(path='/x', method='HEAD')", True), ("f('OPTIONS')", True),
+    ("f('GET', 'POST')", False), ("f('GET', then='DELETE')", False), ("f('POST', '/x')", False), ("f(method, '/x')", False), ("f(1)", False), ("f()", False),
+])
+def test_a_call_asks_to_read_when_the_only_method_it_names_reads(code: str, reads: bool):
+    call = _value(code)
+    assert isinstance(call, ast.Call) and asks_to_read(call) is reads
+
+
+#: A request function whose send is on line 2, called on lines 4 and 6. Only the second call sends.
+SHARED = "def request(method, path):\n    http(method, path)\ndef read():\n    request('GET', '/x')\ndef add():\n    request('POST', '/x')\n"
+
+
+def _reach(*, sending: Sending | None) -> Reach:
+    return Reach(find=lambda _node, _path: (), sends=lambda _text, _path: sending)
+
+
+@pytest.mark.parametrize(("name", "to_read", "sends"), [
+    ("add", False, True), ("read", False, False), ("request", False, True), ("request", True, False), ("missing", False, False),
+])
+def test_a_shared_request_function_sends_where_a_call_of_it_does(name: str, to_read: bool, sends: bool):
+    reach = _reach(sending=Sending(frozenset({6}), {2: frozenset({4, 6})}))
+    assert reach.imports([Loaded("api.py", SHARED)]) is False
+    assert reach.calls(name, to_read=to_read) is sends
+
+
+@pytest.mark.parametrize(("code", "sends"), [
+    ("import api\napi.request('POST', '/x')\n", True), ("import api\napi.request('GET', '/x')\n", False), ("import api\napi.request(method, '/x')\n", True),
+    ("import api\nf = api.request\n", True), ("import api\nJOBS = 'api:request'\n", True), ("import api\napi.pick()\n", True), ("import api\napi.read()\n", False),
+])
+def test_a_call_of_a_shared_request_function_the_check_does_not_know_sends(code: str, sends: bool):
+    # `request` is called by the module's own code too, on line 7, and handed on by `pick`.
+    api = Loaded("api.py", f"{SHARED}request('GET', '/y')\ndef pick():\n    return request\n")
+    reach = Reach(find=lambda _node, _path: (api,), sends=lambda _text, path: Sending(frozenset({6}), {2: frozenset({4, 6, 7})}) if path == "api.py" else Sending())
+    assert reach.runs("a.py", code, ast.parse(code)) is sends
+
+
+def test_a_shared_request_function_no_call_of_its_file_sends_with_may_still_send():
+    api = Loaded("api.py", SHARED)
+    reach = Reach(find=lambda _node, _path: (api,), sends=lambda _text, path: Sending(frozenset(), {2: frozenset({4})}) if path == "api.py" else Sending())
+    code = "import api\napi.request('POST', '/x')\n"
+    assert reach.runs("a.py", code, ast.parse(code)) is True
+
+
+def test_a_shared_send_outside_a_function_is_left_out():
+    assert _reach(sending=Sending(frozenset(), {1: frozenset({4})})).imports([Loaded("api.py", SHARED)]) is False
+
+
+def test_a_script_the_check_had_no_time_to_read_counts_as_sending():
+    assert _reach(sending=None).runs("a.py", "x = 1\n", ast.parse("x = 1\n")) is True
+    assert _reach(sending=Sending()).runs("a.py", "x = 1\n", ast.parse("x = 1\n")) is False

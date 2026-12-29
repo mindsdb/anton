@@ -45,10 +45,7 @@ def written_out(text: str, path: str, find: Find, *, env: Mapping[str, str]) -> 
     lines = text.splitlines(keepends=True)
     modules: dict[str, Loaded] = {}
     for node in [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]:
-        found = find(node, path)
-        if not found:
-            continue
-        kept = []
+        found, kept = find(node, path), []
         for alias in node.names:
             if isinstance(node, ast.ImportFrom) and writer.define(found, alias.name, alias.asname or alias.name, given=True):
                 continue
@@ -197,7 +194,7 @@ class _Writer:
         made = renamed.visit(copy.deepcopy(node))
         if isinstance(made, FUNCTIONS):
             made.name = called
-            made.decorator_list = [d for d in made.decorator_list if last_name(d.func if isinstance(d, ast.Call) else d) == "contextmanager"]
+            made.decorator_list = [d for d in made.decorator_list if last_name(d) == "contextmanager"]
         text = ast.unparse(made)
         return text if len(text) <= _LONGEST else None
 

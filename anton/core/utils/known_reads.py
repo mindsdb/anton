@@ -64,7 +64,7 @@ KNOWN_READS: tuple[KnownRead, ...] = (
     KnownRead(r"googleads\.googleapis\.com", rf"/{_VERSION}/customers/{_SEG}/googleAds:search(Stream)?"),
     KnownRead(r"(www|searchconsole)\.googleapis\.com", rf"/webmasters/v3/sites/{_SEG}/searchAnalytics/query"),
     KnownRead(r"sheets\.googleapis\.com", rf"/v4/spreadsheets/{_SEG}(/values)?:(batchGet|get)ByDataFilter"),
-    KnownRead(r"firestore\.googleapis\.com", rf"/v1\w*/.+:(runQuery|runAggregationQuery|batchGet|listCollectionIds)"),
+    KnownRead(r"firestore\.googleapis\.com", f"/v1\w*/.+:(runQuery|runAggregationQuery|batchGet|listCollectionIds)"),
     KnownRead(r"api\.datadoghq\.\w+|api\.(us\d|ap\d)\.datadoghq\.com",
               r"/api/v\d/(query/(timeseries|scalar)|\w+/analytics/aggregate|logs-queries/list|metrics/query)"),
     KnownRead(r"www\.googleapis\.com", r"/calendar/v3/freeBusy"),

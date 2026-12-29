@@ -166,6 +166,17 @@ def test_linears_home_review_and_sharing_writes_stay_writes(tool):
     assert allowed_for_mode("linear", tool, "read") is False
 
 
+@pytest.mark.parametrize(("read", "records", "write"), [
+    ("RetrieveEntities", True, "UpdateIssue"), ("SearchEntities", True, "CreateIssue"), ("ListIssues", True, "BulkUpdateIssue"),
+    ("QueryIssueActivity", True, "PostComment"), ("GetPullRequestDiff", True, "MergePullRequest"), ("ListTeams", False, "CreateTeam"),
+    ("SuggestIssueProperties", False, "UpsertProjectUpdateDraft"), ("GetCurrentUser", False, "GenerateReleaseNoteContent"),
+])
+def test_linears_second_set_of_names_reads_by_name_and_writes_by_default(read, records, write):
+    assert allowed_for_mode("linear", read, "read") is True
+    assert returns_records(engine="linear", tool=read) is records
+    assert allowed_for_mode("linear", write, "read") is False
+
+
 def test_a_read_tool_with_no_output_classification_does_not_return_records(monkeypatch):
     """A read tool added to TOOL_ACCESS before TOOL_OUTPUT says what it
     returns counts as no records, so an unclassified tool's numbers never

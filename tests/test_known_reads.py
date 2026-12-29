@@ -85,6 +85,15 @@ def test_sql_that_only_reads(text: str, reads: bool):
 @pytest.mark.parametrize("text, reads", [
     ("{ viewer { id } }", True), ("query A { a }", True), ("fragment F on T { a } query { ...F }", True),
     ("mutation { a }", False), ("query A { a } mutation B { b }", False), ("subscription { a }", False), ("", False),
+    # A quoted text may say anything; what comes after it is code again.
+    ('{ a(x: "mutation { b }") { id } }', True), ('{ a(x: """mutation { b }""") { id } }', True),
+    ('query A { a(x: """say \\""" and go""") { id } }', True),
+    ('query A { a(x: """say \\""" and go""") { id } } mutation B { b }', False),
+    ('query A { a(x: "say \\" and go") { id } } mutation B { b }', False),
+    ('{ a(x: """a\\""") } mutation B { b } #""") }', True), ('{ a(x: """a\\""") } mutation B { b }', False),
+    ("query A { a } # mutation B\n", True), ("query A { a } # note\nmutation B { b }", False), ("query A { a } # note\rmutation B { b }", False),
+    # A quote that never closes hides nothing.
+    ('query A { a(x: "b) { id } }\nmutation B { b }', False), ('query A { a(x: """b) { id } } mutation B { b }', False),
 ])
 def test_graphql_that_only_reads(text: str, reads: bool):
     assert graphql_only_reads(text) is reads

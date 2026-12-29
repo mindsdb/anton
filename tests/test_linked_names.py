@@ -4,6 +4,8 @@ send comes with a near twin that stays on this computer or only reads."""
 
 from __future__ import annotations
 
+import ast
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,7 @@ import pytest
 from anton.core.tools.run_command import command_cell
 from anton.core.utils.linked_names import written_out
 from anton.core.utils.project_reach import Loaded
+from anton.core.utils.script_runs import folders_added, written_path
 from anton.core.utils.write_check import find_cell_writes
 
 SEND = "requests.post('https://api.example.com/x', json={})"
@@ -112,6 +115,7 @@ CASES: tuple[tuple[str, dict[str, str], str, bool], ...] = (
     ("a name set once", {"a.py": "import subprocess\nJOB = 'b.py'\nsubprocess.run(['python', JOB])\n", "b.py": f"import requests\n{SEND}\n"}, RUN, True),
     ("a folder it runs in", {"a.py": "import os, subprocess\nHERE = os.path.dirname(os.path.abspath(__file__))\nsubprocess.run(['npm', 'run', 'go'], cwd=os.path.join(HERE, 'web'))\n",
                              "web/package.json": '{"scripts": {"go": "vercel deploy --prod"}}'}, RUN, True),
+    ("a command of no words", {"a.py": "import subprocess\nfrom pathlib import Path\nsubprocess.run([], cwd=Path(__file__).parent / 'web')\n"}, RUN, False),
     ("a linter it runs", {"a.py": "import subprocess\nfrom pathlib import Path\nsubprocess.run(['ruff', 'check', str(Path(__file__).parent / 'b.py')], check=True)\n",
                           "b.py": f"import requests\n{SEND}\n"}, RUN, False),
     # ── What a web server and a base class call ──
@@ -175,3 +179,113 @@ def test_a_class_stays_an_import():
 def test_a_file_with_a_letter_past_ascii_before_a_setting_keeps_it():
     _, left = written_out("é = 'é'; import os; x = os.environ['API']\n", "a.py", lambda _n, _p: (), env={"API": "http://localhost:1"})
     assert left == "é = 'é'; import os; x = 'http://localhost:1'\n"
+
+
+HERE = "import os, sys\nfrom pathlib import Path\nHERE = Path(__file__).resolve().parent\nJOB = 'b.py'\nTWICE = 'a'\nTWICE = 'b'\nLOOP = LOOP / 'x'\nGIVEN = 'a'\ndef f(GIVEN): pass\nos.x = 'a'\n"
+
+
+@pytest.mark.parametrize(("code", "path"), [
+    ("'x.py'", "x.py"), ("8080", "8080"), ("None", None), ("b'x'", None), ("__file__", "jobs/a.py"), ("JOB", "b.py"), ("TWICE", None), ("missing", None), ("LOOP", None), ("GIVEN", None),
+    ("HERE / JOB", "jobs/b.py"), ("HERE.parent / 'web'", "web"), ("HERE.parent.parent", ".."), ("HERE - JOB", None), ("HERE / missing", None), ("missing / JOB", None),
+    ("f'{HERE}/{JOB}'", "jobs/b.py"), ("f'{HERE}/{missing}'", None), ("str(HERE) + '/x'", "jobs/x"),
+    ("Path(__file__).parents[1]", "."), ("Path(__file__).parents[missing]", None), ("Path(missing).parents[1]", None), ("HERE.parts[0]", None), ("sys.argv[1]", None),
+    ("JOB[0]", None), ("Path(__file__).parents['x']", None), ("Path(__file__).parents[0:1]", None), ("dirname()", None), ("joinpath('x')", None), ("','.join('ab')", None),
+    ("Path(__file__).name", "a.py"), ("Path(__file__).stem", "a"), ("Path(missing).stem", None), ("HERE.suffix", None), ("sys.executable", "python3"),
+    ("os.getcwd()", "."), ("Path.cwd() / JOB", "b.py"), ("os.path.join(os.path.dirname(__file__), '..', 'web')", "web"), ("os.path.join(missing, 'a')", None),
+    ("HERE.joinpath('x', JOB)", "jobs/x/b.py"), ("missing.joinpath('x')", None), ("','.join(['a'])", None), ("os.path.dirname(missing)", None),
+    ("os.path.abspath(__file__)", "jobs/a.py"), ("HERE.resolve()", "jobs"), ("resolve()", None), ("find(JOB)", None),
+])
+def test_a_path_is_known_only_when_the_code_writes_it_all_out(code: str, path: str | None):
+    assert written_path(ast.parse(code, mode="eval").body, "jobs/a.py", ast.parse(HERE)) == path
+
+
+@pytest.mark.parametrize(("line", "folders"), [
+    ("sys.path.insert(0, str(HERE.parent / 'lib'))", ("lib",)), ("sys.path.append('x')", ("x",)), ("sys.path += ['x', str(HERE)]", ("x", "jobs")), ("sys.path.extend(['x'])", ("x",)),
+    ("sys.path = ['x'] ", ("x",)), ("sys.path[:0] = ['x']", ("x",)), ("sys.path.insert(0, missing)", ()), ("sys.path.extend(missing)", ()), ("sys.path += missing", ()),
+    ("other.path.append('x')", ()), ("other = ['x']", ()), ("sys.path.append()", ()), ("sys.path.extend()", ()), ("other.extend(['x'])", ()), ("sys.path.append('x')\nsys.path.append('x')", ("x",)),
+])
+def test_the_folders_a_script_adds(line: str, folders: tuple[str, ...]):
+    assert folders_added(ast.parse(HERE + line), "jobs/a.py") == folders
+
+
+def _find(files: dict[str, str]) -> Callable[[ast.Import | ast.ImportFrom, str], list[Loaded]]:
+    """The files an import loads from a project whose modules are all in its first folder."""
+    def find(node: ast.Import | ast.ImportFrom, _path: str) -> list[Loaded]:
+        names, module = [a.name for a in node.names], getattr(node, "module", None)
+        ways = [module, *(f"{module}.{n}" for n in names)] if module else names
+        return [Loaded(p, files[p]) for w in ways for p in (f"{w.replace('.', '/')}.py", f"{w.replace('.', '/')}/__init__.py") if p in files]
+    return find
+
+
+CONF = {"c.py": "API = 'x'\n"}
+ONE_NAMED_SO = {"s.py": "s = 1\nAPI = 'x'\n"}
+HERE_AT = {"API": "http://localhost:1"}
+#: A file, the project's others, and the settings the command hands it; then the code that makes what it imports, and the file without those imports.
+WRITTEN: tuple[tuple[str, str, dict[str, str], dict[str, str], str, str | None], ...] = (
+    ("one it can't parse", "print 'x'\n", CONF, {}, "", None),
+    ("one it can't parse, with a setting", "os.environ['API'] print\n", {}, HERE_AT, "", None),
+    # ── Which imports go ──
+    ("by its name", "from c import API\nf(API)\n", CONF, {}, "API = 'x'", "pass\nf(API)\n"),
+    ("a class, on several lines", "from c import (\n    Kit,\n)\n", {"c.py": "class Kit: pass\n"}, {}, "", None),
+    ("beside a class, on several lines", "from c import (\n    Kit, API,\n)  # two\nf(API)\n", {"c.py": "class Kit: pass\nAPI = 'x'\n"}, {},
+     "API = 'x'", "from c import Kit  # two\n\n\nf(API)\n"),
+    ("after another statement", "x = 1; from c import API\n", CONF, {}, "API = 'x'", None),
+    ("in a function", "def g():\n    from c import API; f(API)\n", CONF, {}, "API = 'x'", "def g():\n    pass; f(API)\n"),
+    # ── By the module ──
+    ("a module with a value of its name", "import s\nf(s.API)\n", ONE_NAMED_SO, {}, "s_API = 'x'", "import s\nf(s_API)\n"),
+    ("a module under another name", "import s as t\nf(t.API)\n", ONE_NAMED_SO, {}, "t_API = 'x'", "import s as t\nf(t_API)\n"),
+    ("a module in a package", "import p.s\nf(p.s.API)\n", {"p/s.py": "API = 'x'\n"}, {}, "p_s_API = 'x'", "import p.s\nf(p_s_API)\n"),
+    ("a package", "import p\nf(p.API)\n", {"p/__init__.py": "API = 'x'\n"}, {}, "p_API = 'x'", "import p\nf(p_API)\n"),
+    ("a package in a package", "from p import s\nf(s.API)\n", {"p/__init__.py": "", "p/s/__init__.py": "API = 'x'\n"}, {}, "s_API = 'x'", "from p import s\nf(s_API)\n"),
+    ("a name already taken", "import c\nc_API = 1\nf(c.API)\n", CONF, {}, "", None),
+    ("something else's attribute", "import c\nf(c.API, x.c.API, c.missing)\n", CONF, {}, "c_API = 'x'", "import c\nf(c_API, x.c.API, c.missing)\n"),
+    # ── The command's settings ──
+    ("a setting", "import os\nf(os.environ['API'], os.getenv('B'))\n", {}, HERE_AT, "", "import os\nf('http://localhost:1', os.getenv('B'))\n"),
+    ("a setting on two lines", "import os\nf(os.environ.get(\n    'API'))\n", {}, HERE_AT, "", None),
+    ("a setting the code changes", "import os\nos.environ['API'] = 'x'\nf(os.environ['API'])\n", {}, HERE_AT, "", None),
+    ("a setting another file reads", "from c import API\n", {"c.py": "import os\nAPI = os.environ['API']\n"}, HERE_AT, "API = 'http://localhost:1'", "pass\n"),
+    # ── What sets a name ──
+    ("in a try", "from c import API, B, C\n", {"c.py": "try:\n    API = 'x'\nexcept OSError:\n    API = 'y'\nelse:\n    B = 1\nfinally:\n    C = 2\n"}, {},
+     "API = 'x'\nAPI = 'y'\nB = 1\nC = 2", "pass\n"),
+    ("in an if, a with and a loop", "from c import API, B, C\n", {"c.py": "if x:\n    API = 'x'\nelse:\n    API = 'y'\nwith z:\n    B = 1\nfor i in z:\n    C = 1\n"}, {},
+     "API = 'x'\nAPI = 'y'\nB = 1", "from c import C\n"),
+    ("with its type", "from c import API, B, C\n", {"c.py": "API: str = 'x'\nB: str\nC += 1\n"}, {}, "API: str = 'x'", "from c import B, C\n"),
+    ("installed modules", "from c import stripe, os, ab\n", {"c.py": "import stripe, os.path\nimport a.b as ab\nstripe.api_key = 'k'\n"}, {},
+     "import stripe as stripe\nstripe.api_key = 'k'\nimport os.path\nimport a.b as ab", "pass\n"),
+    ("through another file", "from c import B, C, missing, d\n",
+     {"c.py": "from d import API as B\nfrom .e import C\nfrom d import missing\nimport d\n", "d.py": "API = 'x'\n"}, {}, "B = 'x'", "from c import C, missing, d\n"),
+    ("a module another file imports", "from c import d\nf(d)\n", {"c.py": "import d\n", "d.py": "d = 1\n"}, {}, "", None),
+    ("in turn", "from c import API, C\n", {"c.py": "API = B\nB = C\nC = 'x'\n"}, {}, "c__C = 'x'\nc__B = c__C\nAPI = c__B\nC = 'x'", "pass\n"),
+    ("a value too long to write out", "from c import API, B\n", {"c.py": f"API = '{'x' * 5_000}'\nB = 1\n"}, {}, "B = 1", "from c import API\n"),
+    # ── Functions ──
+    ("functions that give something back", "from c import get, put, gen, none\n",
+     {"c.py": "def get():\n    return 1\ndef put():\n    f(1)\ndef gen():\n    yield 1\ndef none():\n    return\n"}, {},
+     "def get():\n    return 1\ndef gen():\n    yield 1", "from c import put, none\n"),
+    ("a function a value needs", "from c import API\n", {"c.py": "def put():\n    f(1)\nAPI = make(put)\n"}, {}, "def c__put():\n    f(1)\nAPI = make(c__put)", "pass\n"),
+    ("functions with a decorator", "from c import route, kept, cm, cm2\n",
+     {"c.py": "@app.get('/')\ndef route():\n    return 1\n@lru_cache(maxsize=1)\ndef kept():\n    return 1\n@contextmanager\ndef cm():\n    yield 1\n@contextlib.contextmanager\ndef cm2():\n    yield 1\n"}, {},
+     "def kept():\n    return 1\n@contextmanager\ndef cm():\n    yield 1\n@contextlib.contextmanager\ndef cm2():\n    yield 1", "from c import route\n"),
+    ("a function's own names", "from c import get, url, own, inner, under, within\n",
+     {"c.py": "BASE = 'x'\ndef get(BASE):\n    return BASE\ndef url(p):\n    return BASE + p\ndef own():\n    BASE = 2\n    return BASE\ndef inner():\n    import BASE\n    return BASE\n"
+              "def under():\n    import x as BASE\n    return BASE\ndef within():\n    import BASE.x\n    return BASE\n"}, {},
+     "def get(BASE):\n    return BASE\nc__BASE = 'x'\ndef url(p):\n    return c__BASE + p\ndef own():\n    BASE = 2\n    return BASE\ndef inner():\n    import BASE\n    return BASE\n"
+     "def under():\n    import x as BASE\n    return BASE\ndef within():\n    import BASE.x\n    return BASE", "pass\n"),
+    ("a class, a builtin and itself", "from c import kit, n, loop\n", {"c.py": "BASE = 'x'\nkit = Kit()\nclass Kit: pass\nn = len(BASE)\nlen = 1\nloop = loop + 1\n"}, {},
+     "kit = Kit()\nc__BASE = 'x'\nn = len(c__BASE)\nloop = loop + 1", "pass\n"),
+    # ── Another module's attribute ──
+    ("another module's attributes", "from c import API, B, C, D, F, g, h\n",
+     {"c.py": "import d\nfrom p import e as x\nimport installed\nAPI = d.API\nB = x.API\nC = d.missing\nD = installed.API\nF = d.sub.API\ndef g(d):\n    return d.API\ndef h():\n    d.API = 'y'\n    return 1\n",
+      "d.py": "API = 'x'\n", "p/__init__.py": "", "p/e.py": "API = 'e'\n"}, {},
+     "d__API = 'x'\nAPI = d__API\np_e__API = 'e'\nB = p_e__API\nC = d.missing\nimport installed as c__installed\nD = c__installed.API\nF = d.sub.API\ndef g(d):\n    return d.API\ndef h():\n    d.API = 'y'\n    return 1", "pass\n"),
+)
+
+
+@pytest.mark.parametrize(("text", "files", "env", "made", "left"), [case[1:] for case in WRITTEN], ids=[case[0] for case in WRITTEN])
+def test_what_a_file_imports_is_written_out_and_every_line_stays(text: str, files: dict[str, str], env: dict[str, str], made: str, left: str | None):
+    assert written_out(text, "a.py", _find(files), env=env) == (made, text if left is None else left)
+
+
+def test_only_so_many_statements_are_written_out():
+    names = [f"n{i}" for i in range(90)]
+    made, left = written_out(f"from c import {', '.join(names)}\n", "a.py", _find({"c.py": "".join(f"{n} = 1\n" for n in names)}), env={})
+    assert (len(made.splitlines()), left) == (80, f"from c import {', '.join(names[80:])}\n")
