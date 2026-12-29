@@ -242,14 +242,25 @@ _SURFACE_LINES: dict[str, str] = {
     "cli": "- This conversation is running in the anton command-line interface.",
 }
 
-_PRODUCT_RULE_LINE = (
+_PRODUCT_QUESTIONS = (
     "- If asked what Cowork is, who makes it, how to install, update or remove it, "
     "which platforms or editions exist, where a setting or feature lives, which models "
     "it can use (including local models such as Ollama or LM Studio), what it costs "
     "or how much is free, what it can make, or which files and computers it can reach, "
+)
+_PRODUCT_RULE_LINE = (
+    f"{_PRODUCT_QUESTIONS}"
     "call `recall_skill(\"cowork-product\")` and answer from it. Do not answer "
     "those from general knowledge, and do not guess or web-search for them. If it "
     "does not cover the question, say so plainly and point the user at "
+    "https://docs.mindshub.ai — never fill the gap with a guess."
+)
+#: The same rule where no ``cowork-product`` skill is available to recall.
+_PRODUCT_RULE_LINE_NO_SKILL = (
+    f"{_PRODUCT_QUESTIONS}"
+    "answer only from the PRODUCT lines above. Do not answer "
+    "those from general knowledge, and do not guess or web-search for them. If they "
+    "do not cover the question, say so plainly and point the user at "
     "https://docs.mindshub.ai — never fill the gap with a guess."
 )
 
@@ -273,7 +284,7 @@ class DeploymentIdentity(BaseModel):
 
 
 def product_lines(
-    surface: object, deployment_identity: DeploymentIdentity | None = None
+    surface: object, deployment_identity: DeploymentIdentity | None = None, *, product_skill: bool = True
 ) -> list[str]:
     """The PRODUCT sub-block's lines for a given surface.
 
@@ -281,7 +292,8 @@ def product_lines(
     ``cli``), or None when the host reported none — in which case the
     surface-specific line is omitted and the rest still stands. A
     ``deployment_identity`` replaces all of these lines and ignores ``surface``:
-    a self-hosted deployment is always accessed in the browser.
+    a self-hosted deployment is always accessed in the browser. ``product_skill``
+    False names no ``cowork-product`` skill, for a session that has none.
     """
     if deployment_identity is not None:
         # Quote the name as data, including quotes and backslashes supplied by
@@ -306,14 +318,17 @@ def product_lines(
             "apply hosted-service restrictions or infer capabilities from the browser alone.",
             "- For other product questions call `recall_skill(\"cowork-product\")`. Keep the "
             "deployment facts above authoritative after recall. If neither source answers the "
-            "question, say what is unknown and ask the operator; never guess a feature or edition.",
+            "question, say what is unknown and ask the operator; never guess a feature or edition."
+            if product_skill else
+            "- Answer other product questions only from the deployment facts above. If they do not "
+            "answer the question, say what is unknown and ask the operator; never guess a feature or edition.",
         ]
     lines = [*_PRODUCT_LINES, _CANNOT_MAKE_LINE]
     if isinstance(surface, str):
         line = _SURFACE_LINES.get(surface)
         if line:
             lines.append(line)
-    lines.append(_PRODUCT_RULE_LINE)
+    lines.append(_PRODUCT_RULE_LINE if product_skill else _PRODUCT_RULE_LINE_NO_SKILL)
     return lines
 
 

@@ -54,9 +54,10 @@ from anton.core.browser.client import (
     BrowserError,
     cut_reason,
 )
-from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, StepKey, Tab, WaitFor
+from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, SliderStop, StepKey, Tab, WaitFor
 from anton.core.browser.page import (
     CAPTCHA_NAME,
+    calendar_grids,
     day_cell,
     format_diff,
     format_gone,
@@ -999,16 +1000,57 @@ def _slider_wanted(body: dict, slid: Element | None) -> float | None:
     return None
 
 
-def _slider_line(body: dict, slid: Element | None) -> str:
-    """What a slider shows after a select, and where it stopped when that is not
-    the number asked for."""
+_TIME = r"(\d{1,2}):([0-5]\d)(?:\s*([ap])\.?\s?m\.?(?![a-z]))?"
+
+
+def _minutes(match: re.Match[str]) -> int | None:
+    """Minutes into the day of a matched time, "18:00" or "6:00 PM", as the
+    desktop browser reads a slider's time; None for no such time."""
+    hour, minutes, half = int(match[1]), int(match[2]), match[3]
+    if not half:
+        return hour * 60 + minutes if hour < 24 else None
+    if not 1 <= hour <= 12:
+        return None
+    return (hour % 12 + (12 if half.lower() == "p" else 0)) * 60 + minutes
+
+
+def _slider_line(body: dict, slid: Element | None, other: SliderStop | None) -> str:
+    """What a slider shows after a select. When it stopped beside the number or
+    time asked ("9:00"), as a slider in steps can, the stop on the other side
+    is named too, when the host read it."""
     if slid is None or slid.range is None:
         return ""
-    line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}."
-    wanted = _slider_wanted(body, slid)
-    if wanted is not None:
-        line += f" That is {number_text(slid.range.now)} on its scale, not {number_text(wanted)}: check that it still fits the request."
+    shows = json.dumps(slid.value or "", ensure_ascii=False)
+    line = f" It now shows {shows}."
+    asked = str(body.get("value", "")).strip()
+    try:
+        wanted = float(asked)
+    except ValueError:
+        # A day word before the time, as a handle shows it ("Fri 9:00 AM"), is no part of the time.
+        time = re.fullmatch(_TIME, re.sub(r"^[a-z]+\.?,?\s+", "", asked, flags=re.IGNORECASE), re.IGNORECASE)
+        wanted_minutes = _minutes(time) if time else None
+        shown = {_minutes(m) for m in re.finditer(_TIME, slid.value or "", re.IGNORECASE)} - {None}
+        if other is None and (wanted_minutes is None or wanted_minutes in shown):
+            return line
+        return f" It now shows {shows}, not {asked}.{_stop_across(asked, other)}"
+    scale = slid.range
+    # A host can report a float with rounding error for a fractional step.
+    if math.isfinite(wanted) and abs(wanted - scale.now) > (scale.max - scale.min) * 1e-9:
+        line += f" That is {number_text(scale.now)} on its scale, not {number_text(wanted)}.{_stop_across(number_text(wanted), other)}"
     return line
+
+
+def _stop_across(asked: str, other: SliderStop | None) -> str:
+    """The slider's stop on the other side of ``asked`` from the handle's, for
+    the model to keep whichever the request needs."""
+    if other is None:
+        return (
+            " No stop on its other side was read: check that this fits the request."
+            " On a range a handle stops at the other one: move that one first when it is in the way."
+        )
+    value = number_text(other.value)
+    shows = f"{json.dumps(other.text, ensure_ascii=False)} ({value})" if other.text else value
+    return f" The stop on the other side of {asked} is {shows}: keep the one the request needs, and to move there select {value}."
 
 
 def _focus_moved(body: dict, before: Page, after: Page) -> Element | None:
@@ -1632,8 +1674,22 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     went = f" The text went into [{new_field.id}] {_named(new_field)}, a new field, not [{body['element']}]." if new_field else ""
     focus = _focus_moved(body, current, page)
     focus_line = f" The focus is now in [{focus.id}] {_named(focus)}." if focus else ""
-    slider_line = _slider_line(body, _element(page, body.get("element"))) if body.get("action") == "select" else ""
-    return f"Done: {_describe(body)}.{went}{focus_line}{slider_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
+    slider_line = _slider_line(body, _element(page, body.get("element")), result.other_stop) if body.get("action") == "select" else ""
+    calendar_line = " The calendar is still open." if _calendar_stayed(body, current, page) else ""
+    return f"Done: {_describe(body)}.{went}{focus_line}{slider_line}{calendar_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
+
+
+def _calendar_stayed(body: dict, seen: Page, page: Page) -> bool:
+    """Whether a click on a calendar's day left that calendar's month on the same
+    page: a site that picks a range in one calendar keeps it open for the second day."""
+    if body.get("action") != "click" or page.url != seen.url:
+        return False
+    el = _element(seen, body.get("element"))
+    if el is None or el.cell is None or el.cell.grid not in calendar_grids(seen):
+        return False
+    month = next((grid.label for grid in seen.grids if grid.id == el.cell.grid), "")
+    now = calendar_grids(page)
+    return bool(now) and (not month or any(grid.label == month for grid in page.grids if grid.id in now))
 
 
 def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:
@@ -1958,6 +2014,12 @@ async def _do_note_login(session: "ChatSession", tc_input: dict) -> str:
 
 
 async def _do_close(session: "ChatSession", tc_input: dict) -> str:
+    tab = str(tc_input.get("tab") or "").strip()
+    if tab:
+        raise ValueError(
+            f"close closes the whole browser and takes no tab; nothing was done. "
+            f'To close tab {tab} only, use action=close_tab with "tab":"{tab}". To close the browser, leave tab out.'
+        )
     state = _state(session)
     await state.client.close_session(session_id=state.session_id)
     state.opened = False
@@ -2623,11 +2685,13 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - Only open sites the user named or that the task plainly needs. Never invent URLs; the one exception is a site's own search address, below.
 - When a site takes its search in the address (most travel, shopping and search sites, e.g. kayak.com/flights/SFO-WAS/2026-11-27/2026-11-29), open the results address directly instead of filling the form. Building that address from the site's known pattern is allowed. Add filter parameters to an address only in the form this site already showed in this conversation: a site ignores parameters it doesn't know. After opening results by address, check the place, dates and filters against the results title and the filter chips; if they differ, go back to the form and fill it.
 - Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address: an edited address can drop the other filters too.
+- When the user wants links to the results, give each result its own link. Open the result (its details, its select button, its card), take the address from that step's answer, then go back to the results; if it opened a new tab, take that tab's address and close it (action=close_tab). The results address isn't a link to one result. If opening the result left the address the same, say the site has no link for that result and give the results address, marked as such.
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
-- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A range filter has two sliders, its minimum and its maximum: set each one.
+- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A slider whose value shows a time of day also takes that time, "value":"9:00". A slider in steps can lack the value asked; the answer then names the stop on its other side when the browser read it: keep the one the request needs, don't look for the exact value with a drag, and give what the slider shows when you report the filter. A range filter has two sliders, its minimum and its maximum: set each one.
 - After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
-- A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.
+- A field with chosen=[…] already holds those picks, and what you type is added beside them: [20] combobox "From" chosen=["Amsterdam (AMS)"]. When the user wants another value there, remove the old pick first with its button ("Remove value: Amsterdam (AMS)").
+- A calendar comes as a grid per month, its name above it. A date range is usually picked with two clicks in a row, first day then last; if the site works otherwise, try another way. After picking, read the date field and check the days and months; if wrong, pick again.
 - The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.
 - After a step, a page of the same document may come as its changes since the page before it; element numbers you have read stay valid until a full page replaces them. Then use only the numbers on that full page; it names what went. Use action=page to read the page in full.
 - An open window (a compose box, a dialog, a date popover) comes first, as Open window "…" with all its elements, on every page while it is open. Behind a modal window the page shows as one line: close the window to use it.

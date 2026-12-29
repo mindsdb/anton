@@ -536,10 +536,18 @@ MARKDOWN_OUTPUT_DISPLAY = {
 }
 
 
-def in_reply_visuals(*, proactive: bool) -> str:
+# Where the session has no `inline-pages` skill to recall.
+IN_REPLY_VISUALS_PROMPT_NO_SKILL = cut_spans(
+    IN_REPLY_VISUALS_PROMPT,
+    (" (`inline-pages` skill)", ". When the user", ""),
+    ("`inline-pages` + ", "`build-html-dashboard`", ""),
+)
+
+
+def in_reply_visuals(*, proactive: bool, inline_pages_skill: bool = True) -> str:
     """The IN-REPLY VISUALS block for the proactive-dashboards setting."""
     head = IN_REPLY_VISUALS_PROACTIVE_HEAD if proactive else IN_REPLY_VISUALS_ON_REQUEST_HEAD
-    return f"{head}\n{IN_REPLY_VISUALS_PROMPT}"
+    return f"{head}\n{IN_REPLY_VISUALS_PROMPT if inline_pages_skill else IN_REPLY_VISUALS_PROMPT_NO_SKILL}"
 
 
 NO_DIRECT_REPORTS_VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT = cut_spans(
