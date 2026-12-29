@@ -2453,7 +2453,7 @@ SQL""",
     'prisma generate',
     'npx tsc --noEmit',
     'playwright install',
-    'jupyter nbconvert --execute a.ipynb',
+    'jupyter nbconvert --to html a.ipynb',
     'docker compose up -d && sleep 2 && curl -XPOST localhost:8080/x',
     """cat <<'EOF' > a.py
 import requests

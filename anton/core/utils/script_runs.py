@@ -63,10 +63,11 @@ _SETS_CLICK_FLAGS = frozenset({
     "auto_envvar_prefix", "default_map", "envvar", "invoke", "forward", "callback", "make_context", "params",
     "token_normalize_func", "CliRunner", "context_settings", "result_callback", "argv", "rich_click", "cloup",
 })
-#: What may call a function by a name made as the script runs.
-_CALLS_UNNAMED = frozenset({
-    "globals", "locals", "vars", "eval", "exec", "Fire", "getmembers", "methodcaller", "attrgetter", "unittest", "modules",
-    "cmdloop", "onecmd", "__dict__", "__subclasses__", "__import__",
+
+#: `click`'s own decorators, none of which changes what a flag's parameter is given.
+_CLICK_DECORATORS = frozenset({
+    "command", "group", "option", "argument", "pass_context", "pass_obj", "version_option", "help_option", "password_option",
+    "confirmation_option",
 })
 
 
@@ -173,14 +174,17 @@ class _Flags:
         return all(self._stays_here(given) for given in parsers)
 
     def _stays_here(self, name: str) -> bool:
-        """Whether a variable is handed only to this file's own functions, or printed."""
-        own = {f.name for f in self.functions} | {"print", "ArgumentParser", "add_parser"}
+        """Whether a variable is only read, printed, or handed to this file's own functions."""
+        own = {f.name for f in self.functions} | {"print", "ArgumentParser"}
+        fine = {id(n.value) for n in self.nodes if isinstance(n, (ast.Attribute, ast.FormattedValue))}
         for call in self.calls:
-            handed = [*call.args, *(k.value for k in call.keywords)]
-            if any(isinstance(n, ast.Name) and n.id == name for a in handed for n in _values_in(a)) and _called(call) not in own:
-                if not (isinstance(call.func, ast.Attribute) and call.func.attr in self._handler_keys()):
-                    return False
-        return True
+            theirs = isinstance(call.func, ast.Attribute) and _last(call.func.value) != "self" and call.func.attr not in self._handler_keys()
+            if _called(call) == "add_parser" or not theirs and (_called(call) in own or isinstance(call.func, ast.Attribute)):
+                fine |= {id(a) for a in (*call.args, *(k.value for k in call.keywords), *(
+                    held for a in call.args if isinstance(a, ast.List) for held in a.elts))}
+                fine |= {id(held) for k in call.keywords if isinstance(k.value, ast.List) for held in k.value.elts}
+        return all(id(n) in fine for n in self.nodes
+                   if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load))
 
     def _handler_keys(self) -> set[str]:
         """The names `set_defaults(func=push)` keeps functions of this file under."""
@@ -310,8 +314,8 @@ def _click_flags(tree: ast.Module, words: tuple[str, ...]) -> dict[int, dict[str
     started = [_called(n) for n in ast.walk(tree) if isinstance(n, ast.Call) and not n.args and not n.keywords]
     out: dict[int, dict[str, bool]] = {}
     for function in (n for n in ast.walk(tree) if isinstance(n, _FUNCTIONS)):
-        makers = [_called(d) or _last(d) for d in function.decorator_list]
-        if not {"command", "group"} & set(makers) or named.count(function.name) != started.count(function.name):
+        makers = {_called(d) or _last(d) for d in function.decorator_list}
+        if not {"command", "group"} & makers or not makers <= _CLICK_DECORATORS or named.count(function.name) != started.count(function.name):
             continue
         for option in function.decorator_list:
             flags = _plain_flag(option, on="is_flag") if isinstance(option, ast.Call) and _called(option) == "option" else None
@@ -427,6 +431,7 @@ def _with_settings(tree: ast.Module, local: Mapping[str, str]) -> bool:
     for node in ast.walk(tree):
         at = ast.unparse(node.value) if isinstance(node, (ast.Subscript, ast.Attribute)) else ""
         changes = isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load) and at in _ENVIRONMENT
+        changes = changes or isinstance(node, ast.AugAssign) and ast.unparse(node.target) in _ENVIRONMENT
         if changes or at in _ENVIRONMENT and isinstance(node, ast.Attribute) and node.attr in ("update", "pop", "clear"):
             return False
         if isinstance(node, ast.keyword) and node.arg == "override" or _last(node) in ("putenv", "unsetenv", "setenv"):
@@ -470,76 +475,6 @@ def python_as_imported(tree: ast.Module) -> bool:
     changed = len(body) != len(tree.body) or any(a is not b for a, b in zip(body, tree.body, strict=True))
     tree.body = body
     return changed
-
-
-#: How a string names a function for a library to call: `"jobs:push"`, `"jobs.push"`, `"push()"`.
-_NAMES_A_FUNCTION = re.compile(r"[.:](\w+)$|\b(\w+)\s*\(")
-
-
-def _mentioned(roots: Iterable[ast.AST]) -> tuple[set[str], list[ast.AST]]:
-    """The names code mentions, with a dot before an attribute's, and the
-    functions and classes defined in it, unread."""
-    names: set[str] = set()
-    inner: list[ast.AST] = []
-    todo = list(roots)
-    while todo:
-        node = todo.pop()
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-            continue  # What a docstring says runs nothing.
-        if isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
-            inner.append(node)
-            todo += node.decorator_list
-            todo += [*node.args.defaults, *(d for d in node.args.kw_defaults if d)] if isinstance(node, _FUNCTIONS) else [
-                *node.bases, *node.keywords]
-            continue
-        if isinstance(node, ast.Attribute):
-            names.add(f".{node.attr}")
-        elif isinstance(node, ast.Name):
-            names.add(node.id)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) < 200:
-            named = {name for found in _NAMES_A_FUNCTION.findall(node.value) for name in found if name}
-            names |= named | {f".{name}" for name in named}
-        elif _called(node) == "getattr":
-            names |= {f".{a.value}" for a in node.args[1:2] if isinstance(a, ast.Constant)}  # type: ignore[attr-defined]
-        todo += ast.iter_child_nodes(node)
-    return names, inner
-
-
-def lines_never_run(tree: ast.Module) -> set[int]:
-    """The lines of the functions that running a script can't reach: ones that
-    no code it reaches mentions.
-
-    A function with a decorator, a method of a class with a base and a method
-    Python calls itself, such as `__enter__`, count as reached with what
-    defines them. A script that calls functions by a name it makes reaches all."""
-    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
-    by_name = any(_called(c) == "getattr" and len(c.args) > 1 and not isinstance(c.args[1], ast.Constant) for c in calls)
-    if by_name or _names(tree) & _CALLS_UNNAMED:
-        return set()
-    in_class = {id(f): c for c in ast.walk(tree) if isinstance(c, ast.ClassDef) for f in ast.walk(c) if isinstance(f, _FUNCTIONS)}
-
-    def runs(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, names: set[str]) -> bool:
-        of = in_class.get(id(node))
-        own = of or (node if isinstance(node, ast.ClassDef) else None)
-        if node.name in names or node.decorator_list or own is not None and (own.bases or own.keywords or own.decorator_list):
-            return True
-        return of is not None and (f".{node.name}" in names or node.name.startswith("__"))
-
-    names, waiting = _mentioned(tree.body)
-    reached: set[int] = set()
-    while found := [n for n in waiting if runs(n, names)]:  # type: ignore[arg-type]
-        waiting = [n for n in waiting if not any(n is f for f in found)]
-        for node in found:
-            reached.add(id(node))
-            more, inner = _mentioned(node.body)  # type: ignore[attr-defined]
-            names |= more
-            waiting += inner
-    owner: dict[int, ast.AST] = {}
-    for node in ast.walk(tree):  # Outer before inner, so each line ends with the innermost.
-        if isinstance(node, _FUNCTIONS):
-            # From its body on, since a parameter's default is made where the function is.
-            owner |= dict.fromkeys(range(node.body[0].lineno, (node.end_lineno or node.lineno) + 1), node)
-    return {line for line, node in owner.items() if id(node) not in reached}
 
 
 # ── Shell ─────────────────────────────────────────────────────────────────

@@ -10,10 +10,12 @@ from pathlib import Path
 import pytest
 
 from anton.core.tools.run_command import command_cell
-from anton.core.utils.script_runs import ScriptRun, lines_never_run, python_as_run
+from anton.core.utils.project_reach import Reach
+from anton.core.utils.script_runs import ScriptRun, python_as_run
 from anton.core.utils.write_check import CellWrites, find_cell_writes
 from tests.script_run_projects import PROJECTS, ScriptProject
 from tests.sending_scripts import SENDING_SCRIPTS, SendingScript, real_text
+from tests.task_and_node_projects import PROJECTS as TASK_AND_NODE_PROJECTS
 
 
 def _check(code: str, *, project: Path) -> CellWrites:
@@ -34,7 +36,7 @@ def _write(files: dict[str, str], folder: Path) -> Path:
 
 
 def _each(sends: bool) -> pytest.MarkDecorator:
-    cases = [(p, c) for p in PROJECTS for c in (p.sends if sends else p.quiet)]
+    cases = [(p, c) for p in (*PROJECTS, *TASK_AND_NODE_PROJECTS) for c in (p.sends if sends else p.quiet)]
     return pytest.mark.parametrize(("project", "command"), cases, ids=[f"{p.name}: {c.splitlines()[0][:60]}" for p, c in cases])
 
 
@@ -324,8 +326,9 @@ def test_every_way_a_flag_reaches_its_script_counts(command: str, held: bool, tm
     ("def push(f=go()):\n    pass\n", True),
 ])
 def test_a_function_counts_unless_nothing_that_runs_mentions_it(text: str, runs: bool):
-    line = next(i for i, held in enumerate(text.splitlines(), 1) if "go()" in held)
-    assert (line not in lines_never_run(ast.parse(text))) is runs
+    sends = frozenset(i for i, held in enumerate(text.splitlines(), 1) if "go()" in held)
+    reach = Reach(find=lambda _node, _path: (), sends=lambda _text: sends)
+    assert reach.runs("s.py", text, ast.parse(text)) is runs
 
 
 # ── Files that lead to each other ─────────────────────────────────────────

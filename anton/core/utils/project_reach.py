@@ -1,0 +1,389 @@
+"""Whether running or importing a project's Python can reach a send.
+
+The search starts at the code that runs: a script's own, or what a module
+runs as it is imported. It follows each name that code mentions to the
+functions and classes that have it, in any file loaded so far, and loads a
+file only when something it reached imports it. So each file is read once,
+whatever its imports look like, and files that import each other are no
+special case.
+
+A name is enough. `pool.map(push, rows)`, `Thread(target=push)`, a table
+`{"a": push}` and `push()` all reach `push`, because the search doesn't try
+to tell which of them calls it.
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import functools
+import re
+import time
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+
+from anton.core.utils.script_runs import python_as_imported
+
+Function = ast.FunctionDef | ast.AsyncFunctionDef
+Definition = Function | ast.ClassDef
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_DEFINITIONS = (*FUNCTIONS, ast.ClassDef)
+
+#: How a string names a function for a library to call: `"jobs:push"`, `"jobs.push"`, `"push()"`.
+_NAMES_A_FUNCTION = re.compile(r"[.:](\w+)$|\b(\w+)\s*\(")
+#: What may call a function by a name made as the script runs.
+_CALLS_UNNAMED = frozenset({
+    "globals", "locals", "vars", "eval", "exec", "Fire", "getmembers", "methodcaller", "attrgetter", "unittest", "modules",
+    "cmdloop", "onecmd", "__dict__", "__subclasses__", "__import__", "CLI", "auto_cli",
+})
+#: Methods that start an app whose functions were handed to it by a decorator, and programs that take one to start.
+_STARTS = frozenset({"run", "main", "start", "serve", "serve_forever", "run_forever", "run_polling", "invoke", "cli", "run_app"})
+#: Decorators that leave a function to be called by its name.
+_PLAIN_DECORATORS = frozenset({
+    "property", "staticmethod", "classmethod", "cached_property", "abstractmethod", "setter", "getter", "deleter", "overload",
+    "lru_cache", "cache", "wraps", "contextmanager", "asynccontextmanager", "dataclass", "override", "final", "total_ordering",
+})
+#: Base classes that never call the methods a class of the project's own adds.
+_PLAIN_BASES = frozenset({
+    "object", "ABC", "Protocol", "Generic", "BaseModel", "BaseSettings", "Enum", "StrEnum", "IntEnum", "Exception",
+    "RuntimeError", "ValueError", "NamedTuple", "TypedDict", "DeclarativeBase", "SQLModel", "Base", "dict", "list", "str",
+})
+
+
+def last_name(node: ast.AST | None) -> str:
+    return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
+
+
+def called_name(node: ast.AST | None) -> str:
+    return last_name(node.func) if isinstance(node, ast.Call) else ""
+
+
+def _root(node: ast.AST) -> str:
+    """The name an attribute, a call or an item starts from: `app` in `app.command()`."""
+    while isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+@dataclass(frozen=True)
+class Loaded:
+    """A project file as Python loads it. No text is one the check can't read whole."""
+
+    path: str
+    text: str | None
+
+
+@dataclass
+class _File:
+    path: str
+    tree: ast.Module
+    #: Whether it is the script that runs, not a module.
+    runs: bool = False
+    #: The names it gets from an installed package.
+    installed: set[str] = field(default_factory=set)
+    #: The names it gets from the project's files, with their own there.
+    imported: dict[str, str] = field(default_factory=dict)
+    #: Its functions and classes outside a class, by name, and the class each method is in.
+    named: defaultdict[str, list[Definition]] = field(default_factory=lambda: defaultdict(list))
+    of_class: dict[int, ast.ClassDef] = field(default_factory=dict)
+    #: The variables its own code sets.
+    variables: set[str] = field(default_factory=set)
+    #: The functions and classes whose own lines send, by id; 0 is the file's own code.
+    sending: set[int] = field(default_factory=set)
+
+
+def _owners(tree: ast.Module) -> dict[int, int]:
+    """The function or class whose code each line is, by id. A parameter's
+    default and a decorator are the code around the function's."""
+    out: dict[int, int] = {}
+    for node in ast.walk(tree):  # Outer before inner, so each line ends with the innermost.
+        if isinstance(node, _DEFINITIONS):
+            out |= dict.fromkeys(range(node.body[0].lineno, (node.end_lineno or node.lineno) + 1), id(node))
+    return out
+
+
+class Reach:
+    """One search. `find` gives the project files an import loads, none for an
+    installed package's; `sends` the lines of a file that send by
+    themselves, None when it couldn't be read; and `starts` whether a call
+    runs another of the project's files and that one sends, or the files whose
+    code it loads by a name it makes."""
+
+    def __init__(
+        self, *, find: Callable[[ast.Import | ast.ImportFrom, str], Sequence[Loaded]],
+        sends: Callable[[str], frozenset[int] | None],
+        starts: Callable[[ast.Call, str], bool | Sequence[Loaded]] = lambda _call, _path: False,
+        until: float = float("inf"),
+    ) -> None:
+        self.find, self.sends, self.starts, self.until = find, sends, starts, until
+        #: Whether a file it reached couldn't be read, or there was no time to.
+        self.unread = False
+        self.files: dict[str, _File] = {}
+        self.reached: set[int] = set()
+        self.functions: defaultdict[str, list[tuple[_File, Definition]]] = defaultdict(list)
+        self.methods: defaultdict[str, list[tuple[_File, Definition]]] = defaultdict(list)
+        self.by_app: list[tuple[_File, Definition]] = []
+        self.renamed: defaultdict[str, set[str]] = defaultdict(set)
+        # What was mentioned before the file or the class that has it was loaded or reached.
+        self.wanted: set[str] = set()
+        self.wanted_methods: set[str] = set()
+        self.started = False
+        # Whether an object of any class may be there already, as one an earlier step made is.
+        self.any_class = False
+        self.todo: list[tuple[_File, int, list[ast.AST]]] = []
+        # The files' own code goes first, so that what a file imports is there when a function of it is read.
+        self.loading: list[tuple[_File, int, list[ast.AST]]] = []
+
+    # ── what a caller asks ───────────────────────────────────────────────
+
+    def runs(self, path: str, text: str, tree: ast.Module) -> bool:
+        """Whether running a script reaches a send."""
+        self._add(path, text, tree, runs=True)
+        return self._search()
+
+    def imports(self, loaded: Iterable[Loaded]) -> bool:
+        """Whether importing files reaches a send."""
+        for file in loaded:
+            self._load(file)
+        return self._search()
+
+    def calls(self, name: str) -> bool:
+        """Whether calling something the files loaded so far name reaches a
+        send, apart from what importing them sends."""
+        while self._search():
+            (self.loading or self.todo).pop()
+        self.reached.clear()
+        self.wanted.clear()
+        self.wanted_methods.clear()
+        self.any_class = True
+        self._want(name)
+        self._want_method(name)
+        if name in _STARTS or not self.reached and any(name in f.variables for f in self.files.values()):
+            self._start()
+        return self._search()
+
+    # ── loading ──────────────────────────────────────────────────────────
+
+    def _load(self, loaded: Loaded) -> None:
+        if loaded.path in self.files:
+            return
+        tree = _module(loaded.text) if loaded.text is not None else None
+        if tree is None:
+            self.files[loaded.path] = _File(loaded.path, ast.Module([], []))
+            self.unread = True
+        else:
+            self._add(loaded.path, loaded.text or "", tree, runs=False)
+
+    def _add(self, path: str, text: str, tree: ast.Module, *, runs: bool) -> None:
+        file = self.files[path] = _File(path, tree, runs=runs)
+        found = self.sends(text) if time.monotonic() < self.until else None
+        self.unread |= found is None
+        if found:
+            # Of the file's own code, only what this run or import has: not a module's `if __name__ == "__main__":`.
+            owners = _owners(tree)
+            own = {line for n in tree.body for line in range(n.lineno, (n.end_lineno or n.lineno) + 1)}
+            file.sending = {owners.get(line, 0) for line in found if line in owners or line in own}
+        file.variables = {t.id for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign))
+                          for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)}
+        nodes = [n for n in ast.walk(tree) if isinstance(n, _DEFINITIONS)]
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                file.of_class |= {id(f): node for f in node.body if isinstance(f, FUNCTIONS)}
+        for node in nodes:
+            if id(node) in file.of_class:
+                self.methods[node.name].append((file, node))
+                continue
+            file.named[node.name].append(node)
+            self.functions[node.name].append((file, node))
+            if node.name in self.wanted:
+                self._reach(file, node)
+        self.loading.append((file, 0, tree.body))
+
+    # ── the search ───────────────────────────────────────────────────────
+
+    def _search(self) -> bool:
+        while waiting := self.loading or self.todo:
+            file, owner, code = waiting.pop()
+            if owner in file.sending or self._read(file, code):
+                waiting.append((file, owner, code))  # So that it answers the same when asked again.
+                return True
+        return False
+
+    def _reach(self, file: _File, node: Definition) -> None:
+        if id(node) in self.reached:
+            return
+        self.reached.add(id(node))
+        self.todo.append((file, id(node), list(node.body)))
+        if not isinstance(node, ast.ClassDef):
+            return
+        bases = [last_name(b.value if isinstance(b, ast.Subscript) else b) for b in node.bases]
+        own = {b for b in bases if self.functions.get(b)} | _PLAIN_BASES
+        called_by_base = any(b not in own for b in bases)
+        for method in node.body:
+            if isinstance(method, FUNCTIONS) and (
+                called_by_base or method.name.startswith("__") or method.name in self.wanted_methods
+                or any(last_name(d.func if isinstance(d, ast.Call) else d) not in _PLAIN_DECORATORS for d in method.decorator_list)
+            ):
+                self._reach(file, method)
+
+    def _want(self, name: str) -> None:
+        """Reaches what has a name, in every file loaded so far and each one loaded later."""
+        if name in self.wanted:
+            return
+        self.wanted.add(name)
+        for file, node in list(self.functions.get(name, ())):
+            self._reach(file, node)
+        for own in list(self.renamed.get(name, ())):
+            self._want(own)
+
+    def _want_method(self, name: str) -> None:
+        if name in self.wanted_methods:
+            return
+        self.wanted_methods.add(name)
+        for file, node in list(self.methods.get(name, ())):
+            if self.any_class or id(file.of_class[id(node)]) in self.reached:
+                self._reach(file, node)
+
+    def _start(self) -> None:
+        """An app starts, which may call each function a decorator handed it."""
+        self.started = True
+        for file, node in self.by_app:
+            self._reach(file, node)
+        self.by_app.clear()
+
+    def _all_of(self, file: _File) -> None:
+        for node in ast.walk(file.tree):
+            if isinstance(node, _DEFINITIONS):
+                self._reach(file, node)
+
+    def _import(self, file: _File, node: ast.Import | ast.ImportFrom) -> None:
+        found = self.find(node, file.path)
+        for alias in node.names:
+            name = alias.asname or alias.name.partition(".")[0]
+            if not found:
+                file.installed.add(name)
+            elif isinstance(node, ast.ImportFrom):
+                file.imported[name] = alias.name
+                if name != alias.name:
+                    self.renamed[name].add(alias.name)
+                    if name in self.wanted:
+                        self._want(alias.name)
+            else:
+                file.imported[name] = alias.name.rpartition(".")[2]
+        for loaded in found:
+            self._load(loaded)
+
+    def _decorated(self, file: _File, node: Definition) -> None:
+        """Reaches a function a decorator hands to something that calls it."""
+        for decorator in node.decorator_list:
+            last = last_name(decorator.func if isinstance(decorator, ast.Call) else decorator)
+            root = _root(decorator)
+            if last in _PLAIN_DECORATORS and not file.runs:
+                continue
+            if file.runs or self.started or root == "atexit" or file.named.get(root) or self.functions.get(file.imported.get(root, "")):
+                self._reach(file, node)
+            elif root not in file.installed:
+                self.by_app.append((file, node))
+
+    def _read(self, file: _File, code: list[ast.AST]) -> bool:
+        """Reaches what code mentions, and says whether it starts another file that sends."""
+        nodes = list(_own_nodes(code))
+        for node in nodes:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                self._import(file, node)
+        for node in nodes:
+            if isinstance(node, _DEFINITIONS):
+                self._decorated(file, node)
+                if isinstance(node, ast.ClassDef) and file.runs and (node.bases or node.keywords or node.decorator_list):
+                    self._reach(file, node)
+            elif isinstance(node, ast.Name):
+                self._name(file, node.id)
+            elif isinstance(node, ast.Attribute):
+                self._attribute(file, node)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) < 200:
+                for name in {n for found in _NAMES_A_FUNCTION.findall(node.value) for n in found if n}:
+                    self._want(name)
+                    self._want_method(name)
+            elif isinstance(node, ast.Call) and self._call(file, node):
+                return True
+        if file.runs and any(last_name(n) in _CALLS_UNNAMED for n in nodes) or file.runs and file.installed & _CALLS_UNNAMED:
+            self._all_of(file)
+        return False
+
+    def _name(self, file: _File, name: str) -> None:
+        if name in file.named:
+            for node in file.named[name]:
+                self._reach(file, node)
+        elif name in file.imported or "*" in file.imported and name not in file.installed:
+            self._want(file.imported.get(name, name))
+
+    def _attribute(self, file: _File, node: ast.Attribute) -> None:
+        root = _root(node)
+        if root in file.installed:
+            return
+        self._want_method(node.attr)
+        if root in file.imported:
+            self._want(node.attr)
+
+    def _is_app(self, file: _File, name: str) -> bool:
+        """Whether a name is an object the project's own code made, not a function or a class of it."""
+        if name in file.imported:
+            return not self.functions.get(file.imported[name])
+        return name in file.variables and name not in file.named and not hasattr(builtins, name)
+
+    def _call(self, file: _File, node: ast.Call) -> bool:
+        last = called_name(node)
+        if isinstance(node.func, ast.Name) and self._is_app(file, last) or last in _STARTS and isinstance(node.func, ast.Attribute) and (
+            self._is_app(file, _root(node.func)) or any(isinstance(a, ast.Name) and self._is_app(file, a.id) for a in node.args)
+        ):
+            self._start()
+        if last == "getattr" and len(node.args) > 1:
+            name = node.args[1]
+            if isinstance(name, ast.Constant):
+                self._want_method(str(name.value))
+                self._want(str(name.value))
+            elif file.runs or _root(node.args[0]) in ("self", "cls"):
+                self._all_of(file)
+        if last in ("getattr", "getmembers", "Fire", "vars"):
+            for given in node.args[:1]:
+                stem = file.imported.get(_root(given))
+                for other in [f for f in self.files.values() if stem and re.search(rf"(^|/){re.escape(stem)}(/__init__)?\.py$", f.path)]:
+                    self._all_of(other)
+        started = self.starts(node, file.path)
+        if isinstance(started, bool):
+            return started
+        for loaded in started:
+            self._load(loaded)
+            self._all_of(self.files[loaded.path])
+        return False
+
+
+@functools.lru_cache(maxsize=512)
+def _module(text: str) -> ast.Module | None:
+    """A module's code as an import runs it; None when it doesn't parse. Nothing changes the tree it gives."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    python_as_imported(tree)
+    return tree
+
+
+def _own_nodes(code: Iterable[ast.AST]) -> Iterator[ast.AST]:
+    """The nodes of code, with each function and class it defines but not
+    what is inside, which runs only when something reaches it."""
+    todo = list(code)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue  # What a docstring says runs nothing.
+        yield node
+        if isinstance(node, _DEFINITIONS):
+            todo += node.decorator_list
+            todo += [*node.args.defaults, *(d for d in node.args.kw_defaults if d)] if isinstance(node, FUNCTIONS) else [
+                *node.bases, *(k.value for k in node.keywords)]
+        elif isinstance(node, ast.If) and last_name(node.test) == "TYPE_CHECKING":
+            todo += node.orelse
+        else:
+            todo += ast.iter_child_nodes(node)

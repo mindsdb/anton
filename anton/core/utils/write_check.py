@@ -5311,9 +5311,15 @@ class _Reader:
         finally:
             self.param_args, self.returns_to, self.called_from_script = saved
 
+    @property
+    def reads_one_call(self) -> bool:
+        """Whether it reads a function as one call of it runs it, so what a
+        name holds may differ at the next (`calling`)."""
+        return bool(self.param_args) or self._fresh_key is not None
+
     def argument_of(self, node: ast.Name) -> _Arg | None:
         """What the call being read passes for the parameter `node` reads."""
-        if not self.param_args and self._fresh_key is None:
+        if not self.reads_one_call:
             return None
         for b in self.bindings_of(node.id, node=node):
             if b.how == "param" and self.given(b.value, node.id):
