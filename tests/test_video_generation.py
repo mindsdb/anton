@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 from collections.abc import Iterator
@@ -96,16 +97,6 @@ async def test_the_manager_hands_the_profile_to_the_pad(tmp_path):
     assert seen["video_model"] == "muse-video-2.0" and seen["video_profile"] == {"duration": 6, "ratio": "1:1"}
 
 
-def test_references_become_data_uris_of_their_kind(tmp_path):
-    png = tmp_path / "logo.png"
-    png.write_bytes(b"\x89PNG\r\n\x1a\nxx")
-    assert v.data_uri(png, kind="image").startswith("data:image/png;base64,")
-    with pytest.raises(ValueError):
-        v.data_uri(png, kind="video")
-    with pytest.raises(ValueError):
-        v.data_uri(tmp_path / "missing.mp4", kind="video")
-
-
 def test_a_job_is_polled_until_done_and_downloaded():
     transport, calls = _api([{"id": "vid_1", "status": "queued"}, {"id": "vid_1", "status": "in_progress", "progress": 40},
                              {"id": "vid_1", "status": "completed", "seconds": 6, "model": "muse-video-2.0"}])
@@ -125,6 +116,7 @@ def test_a_rejected_request_is_not_billed_and_a_failed_job_is():
     with pytest.raises(v.VideoGenerationError) as err:
         v.generate_video(_body(), base_url="https://api.example.com", api_key="k", transport=transport, sleep=lambda s: None)
     assert err.value.code == "invalid_ratio" and err.value.billed is False and "bad ratio" in str(err.value)
+    assert "conform it" in str(err.value)  # the model can fix a reference with the skill's recipe
     transport, _ = _api([{"id": "vid_2", "status": "queued"},
                          {"id": "vid_2", "status": "failed", "error": {"code": "moderation_blocked", "message": "no"}}])
     with pytest.raises(v.VideoGenerationError) as err:
@@ -293,15 +285,18 @@ def _pad(gateway: _Gateway, workspace: Path, *, video_model: str | None, zdr: bo
 
 
 @pytest.mark.slow
-async def test_the_pad_helper_saves_the_clip_with_its_sidecar_and_counts_it(tmp_path, host_env):
+async def test_the_pad_helper_saves_the_clip_counts_it_and_takes_the_profile(tmp_path, host_env):
+    (tmp_path / "ref.mp4").write_bytes(_MP4)
+    host_env.setenv("ANTON_VIDEO_MODERATION", "low")  # the host's, for a key the session's profile leaves out
     with _serving() as gateway, _turn() as turn:
-        pad = _pad(gateway, tmp_path, video_model="muse-video-2.0")
+        pad = _pad(gateway, tmp_path, video_model="muse-video-2.0",
+                   video_profile={"duration": 5, "ratio": "1:1", "resolution": "720p"})
         await pad.start()
         try:
             cell = await pad.execute(
                 "p = generate_video('a paper plane over a city', seconds=6, ratio='9:16', path='promo/plane.mp4')\n"
                 "print(p)\n"
-                "q = generate_video('the plane lands', seconds=5)\n"
+                "q = generate_video('@Video1 lands', mode='edit', reference_videos='ref.mp4')\n"
                 "print(q)\n"
             )
         finally:
@@ -309,9 +304,8 @@ async def test_the_pad_helper_saves_the_clip_with_its_sidecar_and_counts_it(tmp_
     assert cell.error is None, cell.error
     first, second = (Path(line) for line in cell.stdout.split())
     assert first == (tmp_path / "promo" / "plane.mp4").resolve() and first.read_bytes() == _MP4
-    side = json.loads(first.with_name("plane.video.json").read_text())
-    assert (side["fps"], side["size"], side["aspect"]) == (24, [720, 1280], "9:16")
-    assert side["scenes"][0]["source"] == "generated" and side["generation"]["model"] == "muse-video-2.0"
+    # The MP4 only: the skill's recipe writes the poster and the sidecar.
+    assert sorted(f.name for f in first.parent.iterdir()) == ["plane.mp4"]
     # No path: an artifact of its own, in the project's artifacts folder.
     assert second.parent.parent == (tmp_path / ".anton" / "artifacts").resolve()
     meta = json.loads((second.parent / "metadata.json").read_text())
@@ -319,7 +313,13 @@ async def test_the_pad_helper_saves_the_clip_with_its_sidecar_and_counts_it(tmp_
     posts = [r for r in gateway.requests if r[0] == "POST"]
     assert [p[2]["seconds"] for p in posts] == [6, 5] and posts[0][2]["model"] == "muse-video-2.0"
     assert posts[0][1] == "/v1/videos"
+    # A reference goes as given, not conformed.
+    assert posts[1][2]["reference_videos"] == ["data:video/mp4;base64," + base64.b64encode(_MP4).decode()]
     assert turn.taken == [6, 5]
+    # What the call leaves open comes from the profile.
+    assert {k: posts[1][2][k] for k in ("seconds", "duration", "ratio", "resolution", "moderation")} == {
+        "seconds": 5, "duration": 5, "ratio": "1:1", "resolution": "720p", "moderation": "low"}
+    assert posts[0][2]["ratio"] == "9:16"
 
 
 @pytest.mark.slow
@@ -368,27 +368,3 @@ async def test_the_helper_is_not_bound_outside_an_armed_turn(tmp_path, host_env)
         finally:
             await pad.close()
     assert cell.stdout.strip() == "False"
-
-
-@pytest.mark.slow
-async def test_a_call_that_leaves_the_clip_open_takes_the_profile(tmp_path, host_env):
-    # The session's profile, and the host's ANTON_VIDEO_* for a key it leaves out.
-    host_env.setenv("ANTON_VIDEO_MODERATION", "low")
-    with _serving() as gateway, _turn() as turn:
-        pad = _pad(gateway, tmp_path, video_model="muse-video-2.0",
-                   video_profile={"duration": 5, "ratio": "1:1", "resolution": "720p"})
-        await pad.start()
-        try:
-            cell = await pad.execute("print(generate_video('a paper plane', path='plane.mp4'))\n"
-                                     "print(generate_video('a paper boat', seconds=4, ratio='16:9', "
-                                     "path='boat.mp4'))\n")
-        finally:
-            await pad.close()
-    assert cell.error is None, cell.error
-    first, second = (r[2] for r in gateway.requests if r[0] == "POST")
-    assert {k: first[k] for k in ("seconds", "duration", "ratio", "resolution", "moderation")} == {
-        "seconds": 5, "duration": 5, "ratio": "1:1", "resolution": "720p", "moderation": "low"}
-    assert (second["seconds"], second["duration"], second["ratio"]) == (4, 4, "16:9")
-    assert turn.taken == [5, 4]
-    side = json.loads((tmp_path / "plane.video.json").read_text())
-    assert side["size"] == [720, 720]

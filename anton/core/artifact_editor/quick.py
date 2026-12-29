@@ -92,23 +92,12 @@ def _task(message: str, history: list[dict] | None) -> str:
 
 
 def _scoped(task: str, anchor: dict | None) -> str:
-    """The task with the part of a video a time anchor scopes it to (ENG-6072)."""
-    if not anchor:
+    """The task with the time anchor it is scoped to (ENG-6072); the host already
+    put the "At 0:12–0:15" line on the message."""
+    if not isinstance(anchor, dict) or anchor.get("kind") != "time":
         return task
-    from anton.core.video.sidecar import anchor_line
-
-    try:
-        line = anchor_line(anchor)
-    except (TypeError, ValueError):
-        return task
-    if not line:
-        return task
-    ids = [str(s.get("id")) for s in anchor.get("scenes") or [] if isinstance(s, dict) and s.get("id") is not None]
-    return (
-        task + f"\n\nScope: {line} of the video"
-        + (f" (scene ids in its .video.json: {', '.join(ids)})" if ids else "")
-        + ". Change only that part; keep every other scene and its timing as it is."
-    )
+    return (task + "\n\nTime anchor: " + json.dumps(anchor, ensure_ascii=False)[:2000]
+            + "\nChange only that part; keep every other scene and its timing as it is.")
 
 
 class _StageProgress:

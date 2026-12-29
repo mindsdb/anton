@@ -31,25 +31,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH=/opt/anton-venv/bin:/usr/local/bin:$PATH \
     UV_LINK_MODE=copy
 
-# What a pad needs to run a headless Chromium through Playwright (the promo-video
-# skill films websites with it; anton.core.video.site) and to draw text with real
-# fonts. The browser itself is NOT baked in: a pad that needs one downloads
-# Playwright's headless shell into its home on first use (~100 MB), so pods that
-# never film pay nothing for it. These are exactly the shared libraries
-# `ldd chrome-headless-shell` reports missing on python:3.12-slim, plus
-# libatomic1 for Playwright's Node driver, fontconfig and DejaVu (the slim image
-# has no fonts at all). libgbm1 is taken without its Mesa dependency: the
-# library is only linked, never used, by a headless shell that renders with its
-# bundled SwiftShader, and Mesa would pull in LLVM (~170 MB). About 28 MB in all.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-         libatomic1 libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 libdbus-1-3 libexpat1 \
-         libglib2.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 \
-         libxkbcommon0 libasound2 libdrm2 libwayland-server0 fontconfig fonts-dejavu-core \
-    && cd /tmp && apt-get download libgbm1 && dpkg -x libgbm1_*.deb /tmp/gbm \
-    && cp -a /tmp/gbm/usr/lib/*-linux-gnu/libgbm.so.1* "/usr/lib/$(uname -m)-linux-gnu/" && ldconfig \
-    && rm -rf /tmp/gbm /tmp/libgbm1_*.deb /var/lib/apt/lists/*
-
 WORKDIR /app
 COPY . /app
 

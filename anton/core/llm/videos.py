@@ -8,15 +8,11 @@ already sends its chat calls to:
   failed) and, on failure, ``error: {code, message}``;
 - ``GET /v1/videos/{id}/content`` returns the finished MP4.
 
-A clip takes one to four minutes, so the caller polls every
-`POLL_SECONDS`. The model is whatever the person configured
-(ANTON_VIDEO_MODEL, or the host's setting): never a default here, because a
-clip is billed by the second. Video is not covered by zero data retention, so
-callers withhold it from an organization that has it.
-
-Only the scratchpad's ``generate_video()`` calls this, from the pad
-(`scratchpad_boot`); the host arms a per-turn allowance (`TurnVideoBudget`)
-in clips and seconds, the way it arms the image allowance.
+A clip takes one to four minutes, so the caller polls. The model is the one
+the person configured, never a default (a clip is billed by the second).
+Video is not covered by zero data retention. Only the scratchpad's
+``generate_video()`` calls this; the host arms a per-turn allowance in clips
+and seconds (`TurnVideoBudget`), as it does for images.
 """
 
 from __future__ import annotations
@@ -39,27 +35,19 @@ DEFAULT_MAX_VIDEO_SECONDS = 30
 
 #: What the first model (and the API) accept.
 RATIOS = ("16:9", "9:16", "4:3", "3:4", "1:1", "21:9")
-#: Output size of each ratio at 720p.
-SIZES = {"16:9": (1280, 720), "9:16": (720, 1280), "4:3": (960, 720), "3:4": (720, 960),
-         "1:1": (720, 720), "21:9": (1680, 720)}
 MIN_SECONDS, MAX_SECONDS = 4, 30
 OUTPUT_FPS = 24
 MAX_REFERENCE_IMAGES = 20
 MAX_REFERENCE_VIDEOS = 5
 MAX_REFERENCE_AUDIOS = 5
-#: Reference videos together, and each one's floor, in seconds.
-MAX_REFERENCE_VIDEO_SECONDS = 30
-MIN_REFERENCE_VIDEO_SECONDS = 4
 MAX_REFERENCE_BYTES = 50 * 1024 * 1024
 MODES = ("new", "continue", "edit")
 MODERATION = ("auto", "low")
 RESOLUTIONS = ("720p",)
 #: A clip's length when neither the call nor the profile names one.
 DEFAULT_SECONDS = 8
-#: The person's video profile (the host's settings: duration, ratio,
-#: resolution, moderation) as the pad's environment carries it. The pad reads
-#: its own ANTON_SCRATCHPAD_VIDEO_* names first (a sandbox policy passes only
-#: ANTON_SCRATCHPAD_*), then the ANTON_VIDEO_* names a host lays in itself.
+#: The person's video profile. The pad reads ANTON_SCRATCHPAD_VIDEO_<KEY> (a sandbox
+#: passes only ANTON_SCRATCHPAD_*), then the ANTON_VIDEO_<KEY> a host lays in itself.
 PROFILE_KEYS = ("duration", "ratio", "resolution", "moderation")
 
 POLL_SECONDS = 15.0
@@ -214,15 +202,9 @@ def build_request(
     moderation: str | None = None,
     resolution: str | None = None,
 ) -> dict[str, Any]:
-    """The JSON body of ``POST /v1/videos``. References are data URIs (`data_uri`) or URLs.
-
-    The length goes as both ``seconds`` and ``duration``: the API takes either.
-
-    `mode` checks the inputs fit: "continue" needs `previous_video` (the
-    output is only the new clip), "edit" needs at least one reference video
-    (tag it in the prompt as @Video1). Prompts tag references in order:
-    @Image1.., @Video1.., @Audio1...
-    """
+    """The JSON body of ``POST /v1/videos``; references are data URIs or URLs. The length
+    goes as both ``seconds`` and ``duration`` (the API takes either). `mode` only checks
+    the inputs fit: "continue" needs `previous_video`, "edit" a reference video."""
     if not isinstance(model, str) or not model.strip():
         raise ValueError("no video model is configured")
     if not isinstance(prompt, str) or not prompt.strip():
@@ -230,12 +212,10 @@ def build_request(
     if mode not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}, not {mode!r}")
     images, videos, audios = list(reference_images or []), list(reference_videos or []), list(reference_audios or [])
-    if len(images) > MAX_REFERENCE_IMAGES:
-        raise ValueError(f"at most {MAX_REFERENCE_IMAGES} reference images, not {len(images)}")
-    if len(videos) > MAX_REFERENCE_VIDEOS:
-        raise ValueError(f"at most {MAX_REFERENCE_VIDEOS} reference videos, not {len(videos)}")
-    if len(audios) > MAX_REFERENCE_AUDIOS:
-        raise ValueError(f"at most {MAX_REFERENCE_AUDIOS} reference audios, not {len(audios)}")
+    for kind, refs, most in (("images", images, MAX_REFERENCE_IMAGES), ("videos", videos, MAX_REFERENCE_VIDEOS),
+                             ("audios", audios, MAX_REFERENCE_AUDIOS)):
+        if len(refs) > most:
+            raise ValueError(f"at most {most} reference {kind}, not {len(refs)}")
     if mode == "continue" and not previous_video:
         raise ValueError("mode='continue' needs previous_video (the clip to continue)")
     if mode == "edit" and not videos:
@@ -244,22 +224,15 @@ def build_request(
         raise ValueError("previous_video is for mode='continue'")
     body: dict[str, Any] = {"model": model.strip(), "prompt": prompt, "seconds": seconds, "duration": seconds,
                             "ratio": ratio}
-    if resolution is not None:
-        if resolution not in RESOLUTIONS:
-            raise ValueError(f"resolution must be one of {', '.join(RESOLUTIONS)}, not {resolution!r}")
-        body["resolution"] = resolution
-    if images:
-        body["reference_images"] = images
-    if videos:
-        body["reference_videos"] = videos
-    if audios:
-        body["reference_audios"] = audios
-    if previous_video:
-        body["previous_video"] = previous_video
-    if moderation is not None:
-        if moderation not in MODERATION:
-            raise ValueError(f"moderation must be one of {', '.join(MODERATION)}, not {moderation!r}")
-        body["moderation"] = moderation
+    for key, value, allowed in (("resolution", resolution, RESOLUTIONS), ("moderation", moderation, MODERATION)):
+        if value is not None:
+            if value not in allowed:
+                raise ValueError(f"{key} must be one of {', '.join(allowed)}, not {value!r}")
+            body[key] = value
+    for key, value in (("reference_images", images), ("reference_videos", videos), ("reference_audios", audios),
+                       ("previous_video", previous_video)):
+        if value:
+            body[key] = value
     return body
 
 
@@ -290,7 +263,9 @@ def _error_from_response(resp, *, billed: bool, model: str) -> VideoGenerationEr
         return VideoGenerationError(f"The video provider failed (HTTP {status}), so no clip was made.{said}",
                                     code="provider_error", status_code=status, billed=billed)
     return VideoGenerationError(f"The video request was rejected (HTTP {status}{', ' + code if code else ''}), "
-                                f"so no clip was made.{said}", code=code or "bad_request",
+                                f"so no clip was made.{said} If it is about a reference's frame rate, size or "
+                                f"length, conform it (24 fps at the clip's size, 4 s or more) and try again.",
+                                code=code or "bad_request",
                                 status_code=status, billed=billed)
 
 
@@ -386,11 +361,3 @@ def video_offer_note(model: str, clips: int, seconds: int) -> str:
             f"{model} ({OUTPUT_FPS} fps H.264 with audio, 720p, ratios {'/'.join(RATIOS)}; 1-4 min each; "
             f"{cost_note(model)}). This turn allows {clips} clip(s) and {seconds} s in total.")
 
-
-__all__ = [
-    "VIDEO_ROLE", "DEFAULT_MAX_VIDEO_CLIPS", "DEFAULT_MAX_VIDEO_SECONDS", "RATIOS", "SIZES", "MIN_SECONDS",
-    "MAX_SECONDS", "OUTPUT_FPS", "MODES", "MODERATION", "RESOLUTIONS", "DEFAULT_SECONDS", "PROFILE_KEYS",
-    "profile_env_name", "profile_from_env", "PRICES_PER_SECOND", "cost_note", "VideoGenerationError", "GeneratedVideo",
-    "TurnVideoBudget", "arm_turn_videos", "disarm_turn_videos", "current_turn_videos", "normalize_ratio",
-    "normalize_seconds", "data_uri", "build_request", "generate_video", "video_offer_note",
-]

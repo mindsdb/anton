@@ -266,7 +266,7 @@ async def test_a_time_anchor_scopes_the_request_to_its_scenes(app):
               "scenes": [{"id": "s3", "start": 12.0, "end": 16.0, "label": "Features"}]}
     await quick(app, llm, message="At 0:12–0:15 (scene: Features)\nbrighter", anchor=anchor)
     request = texts(llm.calls[0]["messages"])[-1]
-    assert "Scope: At 0:12–0:15 (scene: Features) of the video (scene ids in its .video.json: s3)" in request
+    assert '"id": "s3"' in request and '"start": 12.4' in request
     assert "keep every other scene and its timing as it is" in request
 
 

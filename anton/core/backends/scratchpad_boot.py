@@ -1118,16 +1118,16 @@ if _scratchpad_model:
 
             ``seconds`` 4-30; ``ratio`` 16:9, 9:16, 4:3, 3:4, 1:1 or 21:9 (720p,
             24 fps, H.264 with audio). Left out, ``seconds``, ``ratio``,
-            ``resolution`` and ``moderation`` take the person's video settings. ``mode``: "new"; "continue" with
-            ``previous_video`` (the clip returned is only the new part: join them
-            with anton.core.video.join_clips); "edit" with ``reference_videos``.
-            References are files (project-relative, absolute or in an artifact
-            folder) or https URLs; the prompt tags them @Image1, @Video1, @Audio1
-            in order. Video references are conformed to 24 fps at the output size
-            first. ``moderation`` "auto" or "low". Saved to ``path`` (.mp4) or as an
-            artifact of its own, with a .video.json beside it. Polls for up to
-            ``timeout`` seconds (a clip takes 1-4 minutes). Raises with a message to
-            relay; refused before any request when the turn's clips or seconds are used up.
+            ``resolution`` and ``moderation`` take the person's video settings.
+            ``mode``: "new"; "continue" with ``previous_video`` (the clip returned
+            is only the new part); "edit" with ``reference_videos``. References
+            are files (project-relative, absolute or in an artifact folder) or
+            https URLs, sent as given; the prompt tags them @Image1, @Video1,
+            @Audio1 in order. Saved to ``path`` (.mp4) or as an artifact of its
+            own. Polls for up to ``timeout`` seconds (a clip takes 1-4 minutes).
+            Raises with a message to relay (a rejection carries the provider's
+            own words); refused before any request when the turn's clips or
+            seconds are used up.
             """
             import logging as _logging
             from pathlib import Path
@@ -1161,45 +1161,17 @@ if _scratchpad_model:
             if resolution is None:
                 resolution = profile.get("resolution")
 
-            def _ref(value, kind, conform=False):
+            def _ref(value, kind):
                 text = os.fspath(value) if isinstance(value, os.PathLike) else str(value)
                 if text.startswith(("https://", "http://")):
                     return text
-                local = _pad_path(text)
-                if conform and kind == "video":
-                    from anton.core.video.ffmpeg import conform_clip, probe as _probe
-
-                    info = _probe(local)
-                    if info.duration < _videos.MIN_REFERENCE_VIDEO_SECONDS:
-                        raise ValueError(
-                            f"{local.name} is {info.duration:.1f} s; reference videos need at least "
-                            f"{_videos.MIN_REFERENCE_VIDEO_SECONDS} s"
-                        )
-                    w, h = _videos.SIZES[ratio]
-                    import tempfile as _tempfile
-
-                    tmp = Path(_tempfile.mkdtemp(prefix="anton-video-ref-")) / (local.stem + ".mp4")
-                    local = conform_clip(local, tmp, fps=_videos.OUTPUT_FPS, width=w, height=h)
-                return _videos.data_uri(local, kind=kind)
+                return _videos.data_uri(_pad_path(text), kind=kind)
 
             def _many(values):
                 if values is None:
                     return []
-                if isinstance(values, (str, os.PathLike)):
-                    return [values]
-                return list(values)
+                return [values] if isinstance(values, (str, os.PathLike)) else list(values)
 
-            ref_videos = _many(reference_videos)
-            if ref_videos:
-                from anton.core.video.ffmpeg import probe as _probe
-
-                total = sum(
-                    _probe(_pad_path(v)).duration for v in ref_videos if not str(v).startswith(("http://", "https://"))
-                )
-                if total > _videos.MAX_REFERENCE_VIDEO_SECONDS + 0.5:
-                    raise ValueError(
-                        f"reference videos total {total:.1f} s; the limit is {_videos.MAX_REFERENCE_VIDEO_SECONDS} s"
-                    )
             body = _videos.build_request(
                 model=model,
                 prompt=prompt,
@@ -1207,9 +1179,9 @@ if _scratchpad_model:
                 ratio=ratio,
                 mode=mode,
                 reference_images=[_ref(v, "image") for v in _many(reference_images)],
-                reference_videos=[_ref(v, "video", conform=True) for v in ref_videos],
+                reference_videos=[_ref(v, "video") for v in _many(reference_videos)],
                 reference_audios=[_ref(v, "audio") for v in _many(reference_audios)],
-                previous_video=_ref(previous_video, "video", conform=True) if previous_video else None,
+                previous_video=_ref(previous_video, "video") if previous_video else None,
                 moderation=moderation,
                 resolution=resolution,
             )
@@ -1251,16 +1223,14 @@ if _scratchpad_model:
                 _send_video_event({"event": "sent", "seconds": seconds})
 
             def _on_poll(status):
-                state = status.get("status", "?")
                 pct = status.get("progress")
-                progress(f"video {state}" + (f" {pct}%" if isinstance(pct, (int, float)) else ""))
+                progress(f"video {status.get('status', '?')}" + (f" {pct}%" if isinstance(pct, (int, float)) else ""))
 
-            api_key = _current_llm_api_key() or _llm_provider_kwargs.get("api_key")
             try:
                 result = _videos.generate_video(
                     body,
                     base_url=_llm_base_url,
-                    api_key=api_key,
+                    api_key=_current_llm_api_key() or _llm_provider_kwargs.get("api_key"),
                     verify=_llm_ssl_verify,
                     timeout=float(timeout),
                     on_accepted=_on_accepted,
@@ -1272,61 +1242,32 @@ if _scratchpad_model:
                         _cell_videos["clips"] = (_cell_videos["clips"] or 0) + 1
                         _cell_videos["seconds"] = (_cell_videos["seconds"] or 0) + seconds
                 raise
-            meta = {
-                "model": result.model, "id": result.id, "prompt": prompt, "mode": mode,
-                "seconds": result.seconds or seconds, "ratio": ratio,
-            }
             if target is None:
                 from anton.core.artifacts.staging import pad_artifact_store
 
                 store = pad_artifact_store(os.environ, workspace=_resolved_workspace() or os.getcwd())
-                stem = _images.file_stem(None, prompt)
-                title = _images.image_title(None, prompt)
+                stem, title = _images.file_stem(None, prompt), _images.image_title(None, prompt)
                 artifact = store.create(
                     name=title,
                     description=("Generated video: " + prompt)[:500],
                     type="mixed",
                     primary=f"{stem}.mp4",
                 )
-                directory = store.folder_for(artifact.slug)
                 conversation = getattr(_cell_trace, "session_id", None)
                 if conversation:
                     turn = getattr(_cell_trace, "turn_id", None)
                     store.record_turn(
-                        artifact.slug,
-                        conversation_id=str(conversation),
-                        conversation_title=None,
-                        turn_index=turn if isinstance(turn, int) else 0,
-                        summary=f"Generated video: {title}",
+                        artifact.slug, conversation_id=str(conversation), conversation_title=None,
+                        turn_index=turn if isinstance(turn, int) else 0, summary=f"Generated video: {title}",
                         files_touched=[],
                     )
-                target = Path(directory) / f"{stem}.mp4"
+                target = Path(store.folder_for(artifact.slug)) / f"{stem}.mp4"
             target.parent.mkdir(parents=True, exist_ok=True)
-            n = 2
-            final = target
+            n, final = 2, target
             while final.exists():
                 final = target.with_name(f"{target.stem}-{n}{target.suffix}")
                 n += 1
             final.write_bytes(result.data)
-            from anton.core.video.sidecar import write_video_json
-
-            poster = None
-            try:
-                from anton.core.video.ffmpeg import poster_frame
-
-                poster = poster_frame(final)
-            except Exception:  # noqa: BLE001 — the clip is saved; a poster is a nicety
-                poster = None
-            w, h = _videos.SIZES[ratio]
-            write_video_json(
-                final,
-                poster=poster,
-                scenes=[{"id": "s1", "start": 0, "end": meta["seconds"], "label": prompt[:60], "source": "generated"}],
-                fps=_videos.OUTPUT_FPS,
-                width=w,
-                height=h,
-                extra={"generation": meta},
-            )
             return str(final.resolve())
 
         _inject_helper("get_llm", get_llm)

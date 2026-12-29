@@ -75,8 +75,8 @@ jobs:
         env:
           ANTON_REQUIRE_SANDBOX_PACKAGES: "1"
         run: |
-          uv run --locked --group dev --group scratchpad --group app-backend --with numpy --with imageio-ffmpeg pytest -v -rs \
-            tests/test_video_tools.py tests/test_reading_files_skill.py tests/test_image_smoke.py tests/test_artifact_editor_ooxml.py \
+          uv run --locked --group dev --group scratchpad --group app-backend pytest -v -rs \
+            tests/test_reading_files_skill.py tests/test_image_smoke.py tests/test_artifact_editor_ooxml.py \
             tests/test_artifact_verify_backend.py tests/test_xlsx_office_check.py tests/test_office_open_check.py \
             "tests/test_cloud_turn_attachments.py::test_bmp_bytes_named_png_are_converted_not_shipped_as_raw" \
             "tests/test_tool_reads_under_sandbox.py::test_the_size_comes_from_the_bytes_read" \
