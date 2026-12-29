@@ -260,7 +260,8 @@ async def test_a_value_the_agent_put_in_an_address_itself_stays_out_of_a_shortcu
     llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(template, 2)]))
     storage = MemoryStorage()
     await write_site_lessons(job(steps, ["find me a hotel in lisbon for two"]), storage, llm, today=TODAY)
-    assert "lisbon" not in llm.prompts[0] and "ss={ss}" in llm.prompts[0]
+    # Addresses carry the city as a placeholder; element names ("Lisbon Portugal") stay as the page shows them.
+    assert "ss=lisbon" not in llm.prompts[0].casefold() and "ss={ss}" in llm.prompts[0]
     assert "lisbon" not in storage.texts[BOOKING]
     assert [t.text for t in parse(BOOKING, storage.texts[BOOKING]).templates] == ["https://www.booking.com/searchresults.html?nflt={nflt}"]
 
