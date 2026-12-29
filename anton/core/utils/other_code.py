@@ -50,15 +50,31 @@ _QUERY = re.compile(r"[`'\"]\s*(query\b|\{)")
 # ── Clients that sign in ──────────────────────────────────────────────────
 
 #: What shows that a script signs in somewhere: a setting that holds a key or a server's address, or Prisma's client.
+_KEY = r"(?:KEY|TOKEN|SECRET|PASSWORD|_URL|_URI|DSN)"
+_ENV = r"(?:(?:process|Bun|import\.meta)\.env(?:\.|\[['\"])|\bDeno\.env\.get\(\s*['\"])"
 _SIGNS_IN = re.compile(
-    r"process\.env(?:\.|\[['\"])\w*(?:KEY|TOKEN|SECRET|PASSWORD|_URL|_URI|DSN)\w*|\bnew PrismaClient\(|process\.env(?:\.|\[['\"])DS_")
-#: A method a script calls and waits for: `await resend.emails.send(`, `client.push(x).then(`.
-_WAITED_CALL = re.compile(
-    r"\bawait\s+([\w$]+(?:\??\.[\w$]+)+)\s*\(|(?<![\w$.])([\w$]+(?:\.[\w$]+)+)\([^;\n]*\)\s*\.then\(")
+    rf"{_ENV}(?:\w*{_KEY}|DS_)|\{{[^{{}}=]*{_KEY}[^{{}}=]*\}}\s*=\s*(?:process|Bun)\.env\b|\bnew PrismaClient\(")
+#: The settings handed on whole, to code that picks a key out of them: `schema.parse(process.env)`.
+_WHOLE_ENV = re.compile(r"\b(?:parse|safeParse|cleanEnv|envsafe|from|(?:load|read|get|make|create)\w*)\(\s*process\.env\s*[,)]|\bruntimeEnv\w*\s*:\s*process\.env\b")
+_NAMES_A_KEY = re.compile(r"\b[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD|URL|URI|DSN)\b")
+_PRISMA_CLIENT = re.compile(r"\b([\w$]+)\s*(?::[^=\n]{1,200})?=[^;\n]*\bnew PrismaClient\(")
+_PRISMA_ADAPTER = re.compile(r"['\"]@prisma/(?:adapter-(?!better-sqlite3)[\w-]+|extension-accelerate)['\"]")
+#: Packages that find their own login, and those that reach a database by the settings of its own program.
+_OWN_LOGIN = re.compile(r"['\"](?:npm:)?(?:@aws-sdk/|@google-cloud/|firebase-admin|googleapis|@vercel/(?:postgres|kv|blob|edge-config))")
+_DATABASE = re.compile(r"['\"](?:npm:)?(?:pg|pg-promise|postgres|mysql2?(?:/promise)?|mongodb|mongoose|ioredis|redis|mssql|@neondatabase/serverless)['\"]")
+_FILE_DATABASE = re.compile(r"['\"](?:better-sqlite3|node:sqlite|bun:sqlite|sqlite3?|sql\.js|@duckdb/[\w-]+|duckdb)['\"]")
+_HERE = re.compile(r"\blocalhost\b|\b127\.0\.0\.1\b")
+#: Where a script waits for a client: `await supabase.from("users").insert(row)`.
+_WAITED = re.compile(r"\bawait\s+([\w$]+)(?=\s*[!?.(])")
+#: A method a script calls and handles later: `client.push(x).then(`.
+_LATER_CALL = re.compile(r"(?<![\w$.])([\w$]+(?:\.[\w$]+)+)\([^;\n]*\)\s*\.then\(")
+#: A request whose verb is in its address, as GitHub's client takes it, and a GraphQL change with what sends one.
+_VERB_IN_ADDRESS = re.compile(r"\brequest\s*\(\s*['\"`](?:POST|PUT|PATCH|DELETE)\s+/")
+_MUTATION = re.compile(r"['\"`]\s*mutation\b(?:\s+[\w$]+)?\s*[({]")
+_ASKS_GRAPHQL = re.compile(r"\bGraphQLClient\b|['\"]graphql-request['\"]|\.(?:mutate|graphql)\s*\(")
 #: A client made with a key or an address: `const slack = new WebClient(process.env.SLACK_TOKEN)`.
-_MADE_SIGNED_IN = re.compile(
-    r"\b(?:const|let|var)\s+([\w$]+)\s*(?::[^=\n]{1,200})?=\s*(?:await\s+)?(?:new\s+)?([\w$]+)(?:\.[\w$]+)*\s*\("
-    r"(?=[^;]{0,300}?(?:process\.env|\b\w*(?:token|key|secret|auth|password|dsn)\w*\b))", re.I)
+_MADE = re.compile(r"\b(?:const|let|var)\s+([\w$]+)\s*(?::[^=\n]{1,200})?=\s*(?:await\s+)?(?:new\s+)?([\w$]+)(?:\.[\w$]+)*\s*\(")
+_GIVEN_A_KEY = re.compile(r"\b(?:(?:process|Bun)\.env\.|Deno\.env\.)|\b\w*(?:token|key|secret|auth|password|dsn)\w*\b", re.I)
 _AWS_COMMAND = re.compile(r"\bnew\s+([A-Z]\w+)Command\s*\(")
 _BUILT_IN = re.compile(
     r"\bimport\s+(?:\*\s+as\s+)?(\w+)\s+from\s+['\"](?:node:|fs|path|os|util|crypto|readline)"
@@ -71,6 +87,15 @@ _QUIET_METHODS = frozenset({
     "newPage", "goto", "launch", "screenshot", "waitForSelector", "connect", "disconnect", "$connect", "$disconnect",
 })
 _STRINGS = re.compile(_STRING, re.S)
+
+# ── Servers ───────────────────────────────────────────────────────────────
+
+_SERVER = re.compile(
+    r"\b([\w$]+)\s*(?::[^=\n]{1,200})?=\s*(?:await\s+)?(?:new\s+)?(?:express(?:\.Router)?|[fF]astify|Hono|OpenAPIHono|Koa|Router|Elysia)\s*[<(]")
+#: A function that is given a request, which runs only when one comes.
+_GIVEN_A_REQUEST = re.compile(r"\(\s*_?req(?:uest)?\b[^(){}]{0,300}\)\s*(?::[^{}=;]{0,200})?(?:=>\s*)?\{")
+#: What asks a server for one of its addresses with no server running.
+_ASKS_IN_PLACE = re.compile(r"['\"](?:supertest|light-my-request)['\"]|\.inject\(|\b\w*[aA]pp\.request\(")
 
 # ── What it starts and loads ──────────────────────────────────────────────
 
@@ -87,6 +112,9 @@ _CALLED = re.compile(r"(?<![\w$.])([\w$]+)((?:\??\.[\w$]+)+)\s*\(")
 _SET_TO = re.compile(r"(?<![\w$.])([\w$]+)\s*(?::\s*\w+\s*)?=(?![=>])\s*([^\n;]*)")
 #: How much of a call's arguments is read, and of one that never closes.
 _ARGUMENT_CHARS = 4000
+#: The next part of a chain of calls: a method's name, or the parenthesis that calls it. An item and a type between are passed over.
+_LINK = re.compile(r"\s*(?:!?\s*\??\.\s*([\w$]+)|(?:<[^<>()]{0,200}>)?(?:\?\.)?(\()|\[[^\[\]\n]{0,200}\])")
+_CHAIN = 40
 _UNCLOSED_CHARS = 400
 
 
@@ -126,19 +154,39 @@ class _Text:
         self.text = text
 
     @functools.cached_property
-    def _closes(self) -> dict[int, int]:
+    def closes(self) -> dict[int, int]:
+        """Where each parenthesis and brace closes, by the place just past where it opens."""
         out: dict[int, int] = {}
-        opened: list[int] = []
-        for found in re.finditer(rf"{_STRING}|[()]", self.text, re.S):
-            if found.group() == "(":
-                opened.append(found.end())
-            elif found.group() == ")" and opened:
-                out[opened.pop()] = found.start()
+        opened: dict[str, list[int]] = {"(": [], "{": []}
+        for found in re.finditer(rf"{_STRING}|[(){{}}]", self.text, re.S):
+            mark = found.group()
+            if mark in opened:
+                opened[mark].append(found.end())
+            elif mark in (")", "}") and (held := opened["(" if mark == ")" else "{"]):
+                out[held.pop()] = found.start()
         return out
+
+    def chain(self, at: int) -> Iterator[str]:
+        """The methods a chain of calls names from a place on: `from` and `insert` in `db.from("x").insert(y)`."""
+        name = ""
+        for _ in range(_CHAIN):
+            found = _LINK.match(self.text, at)
+            if found is None:
+                return
+            at = found.end()
+            if found.group(1):
+                name = found.group(1)
+            elif found.group(2):
+                if name:
+                    yield name
+                name = ""
+                if at not in self.closes:
+                    return
+                at = self.closes[at] + 1
 
     def arguments(self, at: int) -> str:
         """A call's arguments, from just past its parenthesis to the one that closes it."""
-        return self.text[at:min(self._closes.get(at, at + _UNCLOSED_CHARS), at + _ARGUMENT_CHARS)]
+        return self.text[at:min(self.closes.get(at, at + _UNCLOSED_CHARS), at + _ARGUMENT_CHARS)]
 
     @functools.cached_property
     def _set_to(self) -> dict[str, list[str]]:
@@ -159,25 +207,68 @@ class _Text:
 
 # ── Whether it sends ──────────────────────────────────────────────────────
 
-def sends(texts: Sequence[str], *, name_says: NameSays, writes_sql: Callable[[str], bool], credential: bool) -> bool:
+def sends(
+    texts: Sequence[str], *, name_says: NameSays, writes_sql: Callable[[str], bool], credential: bool, prisma_here: bool = False,
+) -> bool:
     """Whether a script, with the project files it loads, says it sends.
     `name_says` gives what a method's name says it does. With `credential`,
-    its command hands it a saved connection's."""
-    # Amazon's client finds its own key.
-    signed_in = credential or any(_SIGNS_IN.search(text) or "@aws-sdk/" in text for text in texts)
-    made = {m.group(1) for text in texts for m in _MADE_SIGNED_IN.finditer(text) if m.group(2) not in _SERVES}
+    its command hands it a saved connection's. `prisma_here` says Prisma's
+    database is a file of the project's."""
+    if prisma_here and not any(_PRISMA_ADAPTER.search(text) for text in texts):
+        names = "|".join({re.escape(name) for text in texts for name in _PRISMA_CLIENT.findall(text)} or {"prisma"})
+        texts = [re.sub(rf"\bnew PrismaClient\(|\bawait\s+(?:{names})(?=\.)", "here(", text) for text in texts]
+    if not any(_ASKS_IN_PLACE.search(text) for text in texts):
+        texts = [_without_handlers(text) for text in texts]
+    signed_in = credential or any(_signs_in(text) for text in texts)
+    made = {name for text in texts for name in _clients_made(text)}
+    mutates = any(_MUTATION.search(text) for text in texts)
     return any(_one_sends(text, made=made, signed_in=signed_in, name_says=name_says, writes_sql=writes_sql,
-                          saved=credential or "DS_" in text) for text in texts)
+                          saved=credential or "DS_" in text, mutates=mutates) for text in texts)
+
+
+def _signs_in(text: str) -> bool:
+    return bool(_SIGNS_IN.search(text) or _OWN_LOGIN.search(text) or _DATABASE.search(text) and not _HERE.search(text)
+                or _WHOLE_ENV.search(text) and _NAMES_A_KEY.search(text))
+
+
+def _clients_made(text: str) -> Iterator[str]:
+    """The clients a script makes with a key, less those it gives an address on this computer."""
+    read = _Text(text)
+    for found in _MADE.finditer(text):
+        given = read.arguments(found.end())
+        if _GIVEN_A_KEY.search(given) is None or re.fullmatch(_LAUNCHERS, found.group(2)):
+            continue
+        held = [given, *(read.constant(name) or "" for name in re.findall(r"(?<![\w$.'\"])[\w$]+", given))]
+        if found.group(2) not in _SERVES and not any(_HERE.search(h) and not re.search(r"\|\||\?\?", h) for h in held):
+            yield found.group(1)
+
+
+def _without_handlers(text: str) -> str:
+    """A script's text less the functions its web server runs when a request comes."""
+    read, cut = _Text(text), list[tuple[int, int]]()
+    if servers := "|".join(re.escape(name) for name in set(_SERVER.findall(text))):
+        for found in re.finditer(rf"(?<![\w$.])(?:{servers})\s*\.\s*(?:get|post|put|patch|delete|all|options|head)\s*(?:<[^<>()]*>)?\(\s*(?=['\"`]/)", text):
+            cut.append((found.end(), read.closes.get(re.compile(r"\(").search(text, found.start()).end(), found.end())))  # type: ignore[union-attr]
+    cut += [(m.end(), read.closes.get(m.end(), m.end())) for m in _GIVEN_A_REQUEST.finditer(text)]
+    out, at = [], 0
+    for start, end in sorted(cut):
+        if start >= at and end > start:
+            out.append(text[at:start])
+            at = end
+    return "".join([*out, text[at:]])
 
 
 def _one_sends(
-    text: str, *, made: set[str], signed_in: bool, saved: bool, name_says: NameSays, writes_sql: Callable[[str], bool],
+    text: str, *, made: set[str], signed_in: bool, saved: bool, mutates: bool, name_says: NameSays, writes_sql: Callable[[str], bool],
 ) -> bool:
-    if not saved and _only_asks_this_computer(text):
-        return False
-    if signed_in and _client_writes(text, made=made, saved=saved, name_says=name_says, writes_sql=writes_sql):
+    here = not saved and _only_asks_this_computer(text)
+    if signed_in and _client_writes(text, made=made, saved=saved, only_made=here, name_says=name_says, writes_sql=writes_sql):
         return True
+    if here:
+        return False
     if _SAYS_IT_SENDS.search(text) or _PERL_CLIENT.search(text) and _SAYS_IT_SENDS_IN_PERL.search(text):
+        return True
+    if _VERB_IN_ADDRESS.search(text) or mutates and _ASKS_GRAPHQL.search(text):
         return True
     instances = "|".join([_CLIENTS, *map(re.escape, _INSTANCE.findall(text))])
     verbs = {m.upper() for m in re.findall(rf"(?<![\w$.])(?:{instances})\.(post|put|patch|delete|del)\b", text, re.I)}
@@ -191,24 +282,27 @@ def _one_sends(
 
 
 def _client_writes(
-    text: str, *, made: set[str], saved: bool, name_says: NameSays, writes_sql: Callable[[str], bool],
+    text: str, *, made: set[str], saved: bool, only_made: bool, name_says: NameSays, writes_sql: Callable[[str], bool],
 ) -> bool:
     """Whether a script that signs in calls a client's method that writes. One
-    whose name doesn't say counts when it has a saved connection's credential."""
+    whose name doesn't say counts when it has a saved connection's credential.
+    With `only_made`, only the clients it made with a key count."""
     built_in = {name for m in _BUILT_IN.finditer(text) for name in m.groups() if name} | _LOCAL
     aws = [name_says(name[:1].lower() + name[1:]) for name in _AWS_COMMAND.findall(text)] if "@aws-sdk/" in text else []
-    if "write" in aws or saved and "unknown" in aws:
+    if "write" in aws or saved and "unknown" in aws or "@aws-sdk/lib-storage" in text and re.search(r"\bnew\s+Upload\s*\(", text):
         return True
-    called = [found.group(1) or found.group(2) for found in _WAITED_CALL.finditer(text)]
-    called += [found.group(1) + found.group(2) for found in _CALLED.finditer(text) if found.group(1) in made]
-    for call in called:
-        root, _, rest = call.replace("?", "").partition(".")
-        last = rest.rpartition(".")[2]
-        if root in built_in or last in _QUIET_METHODS or aws and last == "send":
+    read = _Text(text)
+    called = [(m.group(1), method) for m in _WAITED.finditer(text) for method in read.chain(m.end())]
+    called += [(m.group(1).partition(".")[0], m.group(1).rpartition(".")[2]) for m in _LATER_CALL.finditer(text)]
+    called += [(m.group(1), method) for m in _CALLED.finditer(text) if m.group(1) in made for method in read.chain(m.end(1))]
+    for root, method in called:
+        if root in built_in or method in _QUIET_METHODS or aws and method == "send" or only_made and root not in made:
             continue
-        verdict = name_says(last)
+        verdict = name_says(method)
         if verdict == "write" or saved and verdict == "unknown":
             return True
+    if only_made or _FILE_DATABASE.search(text) and not (saved or _DATABASE.search(text)):
+        return False
     return any(writes_sql(held) for m in _STRINGS.finditer(text) if " " in (held := m.group()[1:-1].strip()))
 
 

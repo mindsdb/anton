@@ -14,6 +14,7 @@ branch in place. No other test is judged, whatever it compares.
 from __future__ import annotations
 
 import ast
+import posixpath
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -32,6 +33,9 @@ class ScriptRun:
 
     args: tuple[str, ...] | None = None
     env: Mapping[str, str] = field(default_factory=dict)
+    #: The folder it runs in, where Python looks for modules when it runs one, `python -m app.sync`.
+    folder: str = "."
+    as_module: bool = False
 
     @property
     def words(self) -> tuple[str, ...] | None:
@@ -42,6 +46,82 @@ class ScriptRun:
     def local(self) -> dict[str, str]:
         """The settings that name this computer."""
         return {name: value for name, value in self.env.items() if names_this_computer(value)}
+
+
+# ── Paths ─────────────────────────────────────────────────────────────────
+
+_SAME_PATH = frozenset({"Path", "PurePath", "str", "fspath", "abspath", "realpath", "normpath", "expanduser", "resolve", "absolute", "as_posix"})
+
+
+def written_path(node: ast.AST | None, path: str, tree: ast.Module, *, depth: int = 0) -> str | None:
+    """The text a value in the file at `path` has, such as `str(HERE / "b.py")` with
+    `HERE = Path(__file__).parent`; None when the code doesn't write it all out."""
+    def of(inner: ast.AST | None) -> str | None:
+        return written_path(inner, path, tree, depth=depth + 1)
+
+    if depth > 12 or node is None:
+        return None
+    if isinstance(node, ast.Constant):
+        return str(node.value) if isinstance(node.value, (str, int)) else None
+    if isinstance(node, ast.Name):
+        if node.id == "__file__":
+            return path
+        stored = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == node.id and not isinstance(n.ctx, ast.Load)
+                  or isinstance(n, ast.arg) and n.arg == node.id]
+        made = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == node.id for t in n.targets)]
+        return of(made[0]) if len(stored) == len(made) == 1 else None
+    if isinstance(node, ast.JoinedStr):
+        parts = [of(part.value if isinstance(part, ast.FormattedValue) else part) for part in node.values]
+        return None if None in parts else "".join(p for p in parts if p is not None)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+        left, right = of(node.left), of(node.right)
+        if left is None or right is None:
+            return None
+        return posixpath.normpath(posixpath.join(left, right)) if isinstance(node.op, ast.Div) else left + right
+    if isinstance(node, ast.Attribute):
+        if ast.unparse(node) == "sys.executable":
+            return "python3"
+        held = of(node.value) if node.attr in ("parent", "name", "stem") else None
+        if held is None:
+            return None
+        base = posixpath.basename(held)
+        return _above(held, 1) if node.attr == "parent" else base if node.attr == "name" else posixpath.splitext(base)[0]
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents":
+        held, up = of(node.value.value), of(node.slice)
+        return _above(held, int(up) + 1) if held is not None and up is not None and up.isdigit() else None
+    if isinstance(node, ast.Call):
+        last = _last(node.func)
+        given = [of(a) for a in node.args]
+        if ast.unparse(node.func) in ("os.getcwd", "Path.cwd"):
+            return "."
+        if last == "join" and ast.unparse(node.func).endswith("path.join") or last == "joinpath" and isinstance(node.func, ast.Attribute):
+            parts = [of(node.func.value), *given] if last == "joinpath" and isinstance(node.func, ast.Attribute) else given
+            return None if None in parts else posixpath.normpath(posixpath.join(*(p for p in parts if p is not None)))
+        if last == "dirname" and len(given) == 1:
+            return None if given[0] is None else _above(given[0], 1)
+        if last in _SAME_PATH:
+            return given[0] if node.args else of(node.func.value) if isinstance(node.func, ast.Attribute) else None
+    return None
+
+
+def _above(path: str, levels: int) -> str:
+    """The folder some levels above a path, from the same place: above `s.py` is `.`, and above that `..`."""
+    for _ in range(levels):
+        path = posixpath.normpath(posixpath.join(path, ".."))
+    return path
+
+
+def folders_added(tree: ast.Module, path: str) -> tuple[str, ...]:
+    """The folders a script adds to where Python looks for modules: `sys.path.insert(0, str(HERE / "lib"))`."""
+    given = [n.args[-1] for n in ast.walk(tree) if isinstance(n, ast.Call) and n.args
+             and ast.unparse(n.func) in ("sys.path.insert", "sys.path.append")]
+    for node in ast.walk(tree):
+        target = node.target if isinstance(node, ast.AugAssign) else node.targets[0] if isinstance(node, ast.Assign) else None
+        if target is not None and ast.unparse(target).startswith("sys.path") and isinstance(node.value, ast.List):
+            given += node.value.elts
+        elif isinstance(node, ast.Call) and node.args and ast.unparse(node.func) == "sys.path.extend" and isinstance(node.args[0], ast.List):
+            given += node.args[0].elts
+    return tuple(dict.fromkeys(f for g in given if (f := written_path(g, path, tree)) is not None))
 
 
 # ── Python ────────────────────────────────────────────────────────────────
@@ -424,17 +504,17 @@ def _without_untaken(tree: ast.Module) -> None:
         todo += ast.iter_child_nodes(node)
 
 
-def _with_settings(tree: ast.Module, local: Mapping[str, str]) -> bool:
-    """Writes the addresses on this computer that the command sets where the code reads them,
-    unless it sets any itself, and says whether it wrote one."""
+def settings_read(tree: ast.Module, local: Mapping[str, str]) -> Callable[[ast.AST], str | None] | None:
+    """What gives, for a place the code reads a setting, the address on this computer that
+    the command sets there; None when the code sets any itself."""
     for node in ast.walk(tree):
         at = ast.unparse(node.value) if isinstance(node, (ast.Subscript, ast.Attribute)) else ""
         changes = isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load) and at in _ENVIRONMENT
         changes = changes or isinstance(node, ast.AugAssign) and ast.unparse(node.target) in _ENVIRONMENT
         if changes or at in _ENVIRONMENT and isinstance(node, ast.Attribute) and node.attr in ("update", "pop", "clear"):
-            return False
+            return None
         if isinstance(node, ast.keyword) and node.arg == "override" or _last(node) in ("putenv", "unsetenv", "setenv"):
-            return False
+            return None
 
     def address(node: ast.AST) -> str | None:
         key = None
@@ -444,12 +524,13 @@ def _with_settings(tree: ast.Module, local: Mapping[str, str]) -> bool:
             key = node.args[0]
         return local.get(key.value) if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
 
-    return _write_in(tree, address)
+    return address
 
 
 def python_as_run(tree: ast.Module, run: ScriptRun) -> bool:
     """Leaves out of a Python script's tree what `run` proves it doesn't run, and says whether it changed anything."""
-    changed = bool(run.local) and _with_settings(tree, run.local)
+    address = settings_read(tree, run.local) if run.local else None
+    changed = address is not None and _write_in(tree, address)
     if run.words is not None:
         flags = _Flags(tree, run.words)
         flags.fill()

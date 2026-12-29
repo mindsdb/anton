@@ -12,6 +12,7 @@ import ast
 import collections
 import contextlib
 import fnmatch
+import itertools
 import json
 import os
 import re
@@ -37,7 +38,7 @@ _TASK_FILES: dict[str, tuple[str, ...]] = {
 }
 TASK_RUNNERS = frozenset(_TASK_FILES)
 #: Where a name that is no program's may be a script of the project's own.
-_NAMES_SCRIPTS = ("pyproject.toml", "Pipfile")
+_NAMES_SCRIPTS = ("pyproject.toml", "Pipfile", "hatch.toml")
 _FUNCTION = re.compile(r"([\w.]+):(\w+)(?:\(.*\))?")
 #: Folders of installed packages, and the most files looked through for a pattern.
 _INSTALLED_FOLDERS = frozenset({"node_modules", "venv", "site-packages", "__pycache__"})
@@ -115,7 +116,8 @@ def tasks(verb: str, args: Sequence[str], *, place: Path, env: Mapping[str, str]
 
 def _named(verb: str, names: Sequence[str], *, place: Path) -> Iterator[Task]:
     runner = verb in _TASK_FILES
-    wanted = [n.rpartition(":")[2] if verb == "hatch" else n for n in names if n not in ("run", "task", "tasks")] if runner else [verb]
+    wanted = [n.rpartition(":")[2] if verb == "hatch" else n for n in names if n not in ("run", "task", "tasks")] if runner else [
+        verb, *([verb.partition(":")[2]] if ":" in verb else [])]  # `hatch run dev:sync` runs `sync`.
     for name in _TASK_FILES[verb] if runner else _NAMES_SCRIPTS:
         path = place / name
         if not path.is_file():
@@ -198,6 +200,9 @@ def _yaml_commands(text: str, wanted: Iterable[str]) -> Iterator[str]:
         blocks |= {m.group(2): m.group(4) for m in re.finditer(
             r"^([ \t]+)['\"]?([\w:.-]+)['\"]?:[ \t]*([^\n]*)\n((?:\1[ \t]+[^\n]*(?:\n|$)|[ \t]*(?:\n|$))*)", held, re.M)
             if m.group(2) not in ("cmds", "deps", "vars", "env", "sources", "generates", "status", "preconditions")}
+    values = dict(re.findall(r"^[ \t]+([A-Za-z_]\w*):[ \t]*['\"]?([^'\"\n]+)", text, re.M))
+    blocks = {name: re.sub(r"\{\{\s*\.(\w+)\s*\}\}", lambda m: values.get(m.group(1), f"${m.group(1)}"), held)
+              for name, held in blocks.items()}
     todo, seen = list(wanted), set[str]()
     for name in todo:
         if name in seen or name not in blocks:
@@ -231,6 +236,8 @@ _ALL_WORKSPACES = frozenset({"-r", "--recursive", "--workspaces", "-ws"})
 
 def _from_packages(verb: str, args: Sequence[str], names: Sequence[str], *, place: Path) -> list[Task]:
     """A package script's commands, from the folder it runs in or the packages of a repository it names."""
+    if verb == "pnpm":  # Its `-w` is the repository's own package.
+        args = [a for a in args if a not in ("-w", "--workspace-root")]
     flag = next((i for i, a in enumerate(args) if a.partition("=")[0] in _WORKSPACE_FLAGS), None)
     which = "" if flag is None else args[flag].partition("=")[2] or next(iter(args[flag + 1:flag + 2]), "")
     if verb == "yarn" and args[:1] == ["workspace"]:
@@ -303,6 +310,8 @@ _DEFINED = re.compile(r"^define[ \t]+([\w.-]+)[^\n]*\n(.*?)\n?^endef[^\n]*$", re
 _VALUE = re.compile(r"\$[({]([\w.-]+)[)}]")
 _SUBST = re.compile(r"\$\(subst ([^,()]*),([^,()]*),([^()]*)\)")
 _CALL = re.compile(r"\$[({]call[ \t]+([\w.-]+)((?:,[^(){}]*)?)[)}]")
+#: The most ways a line's variables are read in.
+_MOST_WAYS = 8
 #: A line that picks one of two parts of a makefile. Both parts count.
 _CONDITION = re.compile(r"^[ \t]*(?:ifn?(?:eq|def)\b|else\b(?=[ \t]*(?:$|if))|endif\b)[^\n]*$", re.M)
 _INCLUDE = re.compile(r"^[-s]?include[ \t]+([^\n#]+)$", re.M)
@@ -341,6 +350,23 @@ def _make_values(text: str, given: Sequence[str], env: Mapping[str, str]) -> dic
     return set_there | {m.group(1): m.group(2) for word in given if (m := _ASSIGNED.fullmatch(word))}
 
 
+def _set_in_branches(text: str) -> dict[str, list[str]]:
+    """The values of each variable a makefile sets more than once, as in both parts of an `ifdef`."""
+    out: dict[str, list[str]] = {}
+    grown = {m.group(1) for m in _SETTING.finditer(text) if m.group(2) == "+"}
+    for found in _SETTING.finditer(text):
+        if found.group(1) not in grown:
+            out.setdefault(found.group(1), []).append(found.group(3).strip())
+    return out
+
+
+def _either(line: str, several: Mapping[str, list[str]]) -> Iterator[dict[str, str]]:
+    """The values a line's variables may have together, or none when there are too many ways."""
+    names = [n for n in dict.fromkeys(_VALUE.findall(line)) if n in several]
+    ways = list(itertools.islice(itertools.product(*(several[n] for n in names)), _MOST_WAYS + 1))
+    yield from (dict(zip(names, way, strict=True)) for way in ways) if len(ways) <= _MOST_WAYS else ({},)
+
+
 def _make_line(line: str, values: Mapping[str, str]) -> str:
     """A recipe's line as its shell gets it. A variable the makefile doesn't set comes from the environment."""
     def called(found: re.Match[str]) -> str:
@@ -364,6 +390,7 @@ def _make_commands(text: str, names: Sequence[str], *, given: Sequence[str], env
     defined = {m.group(1): m.group(2) for m in _DEFINED.finditer(text)}
     text = _CONDITION.sub("\t", _DEFINED.sub("", text))
     values = defined | _make_values(text, given, env)
+    several = {name: held for name, held in _set_in_branches(text).items() if name not in values}
     # A rule's own line may end in a comment, such as the help text after `##`.
     rules = [(m.group(1).split(), re.sub(r"(^|[ \t])#.*", "", m.group(2)), m.group(3)) for m in re.finditer(
         r"^([\w.%/-][\w.%/ -]*):{1,2}(?![=:])([^\n]*)\n((?:\t[^\n]*\n?|[ \t]*\n)*)", text, re.M)]
@@ -385,7 +412,8 @@ def _make_commands(text: str, names: Sequence[str], *, given: Sequence[str], env
             todo += wanted
             seen |= set(wanted)
             for line in (inline, *recipe.splitlines()):
-                # A recipe's `@`, `-` and `+` are make's own.
-                filled = _make_line(line.strip().lstrip("@+-").strip(), {**values, **own, "@": target})
-                lines += [part.strip().lstrip("@+-").strip() for part in filled.splitlines()]
+                for either in _either(line, several):
+                    # A recipe's `@`, `-` and `+` are make's own.
+                    filled = _make_line(line.strip().lstrip("@+-").strip(), {**values, **either, **own, "@": target})
+                    lines += [part.strip().lstrip("@+-").strip() for part in filled.splitlines()]
     return "\n".join(lines)

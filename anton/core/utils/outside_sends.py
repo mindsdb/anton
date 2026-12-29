@@ -44,9 +44,10 @@ from anton.core.utils.known_reads import (
     HOLE, BodyFields, graphql_only_reads, is_this_computer, request_only_reads, slack_method_reads,
 )
 from anton.core.utils import other_code, task_files
-from anton.core.utils.project_reach import Loaded, Reach, module
+from anton.core.utils.linked_names import written_out
+from anton.core.utils.project_reach import Loaded, Reach, Sending, asks_to_read, is_a_display, module
 from anton.core.utils.script_runs import (
-    ScriptRun, js_as_run, python_as_run, without_comments,
+    ScriptRun, folders_added, js_as_run, python_as_run, without_comments, written_path,
 )
 from anton.core.utils.sender_programs import (
     KNOWN_PROGRAMS, SQL_PROGRAMS, CommandPart, command_sends, json_fields, looks_only, names_this_computer,
@@ -693,8 +694,8 @@ class _Values:
         """Whether a value can only be a dict, list, set or text the code makes itself."""
         if isinstance(node, ast.Name):
             bindings = self.reader.bindings_of(node.id, node=node)
-            return bool(bindings) and all(b.how == "value" and _is_a_display(b.value) for b in bindings)
-        return _is_a_display(node)
+            return bool(bindings) and all(b.how == "value" and is_a_display(b.value) for b in bindings)
+        return is_a_display(node)
 
     @functools.cached_property
     def set_on(self) -> dict[str, list[ast.expr]]:
@@ -819,7 +820,7 @@ class _Seen:
 
     files: dict[object, _FileSends] = field(default_factory=dict)
     calls: dict[object, bool] = field(default_factory=dict)
-    lines: dict[object, frozenset[int]] = field(default_factory=dict)
+    lines: dict[object, Sending] = field(default_factory=dict)
     modules: dict[str, list[Loaded]] = field(default_factory=dict)
     reaches: dict[tuple[str, str], Reach] = field(default_factory=dict)
     listed: dict[str | Path, list[str]] = field(default_factory=dict)
@@ -848,6 +849,8 @@ class _Reading:
     folders: tuple[str, ...] = ()
     env: Mapping[str, str] = field(default_factory=dict)
     alone: bool = False
+    #: With `alone`, the lines that send only for some calls of their function (`Sending.shared`).
+    shared: dict[int, set[int]] = field(default_factory=dict)
     seen: _Seen = field(default_factory=_Seen)
 
 
@@ -865,26 +868,30 @@ class _FileSends:
     credentials: frozenset[str] = frozenset()
 
 
-def _sending_lines(text: str, *, root: Path | None) -> frozenset[int] | None:
+def _sending_lines(text: str, path: str = "", *, files: _Files | None = None) -> Sending | None:
     """The lines of one Python file that send, by the same check, whatever the
     files it imports do; None when there is no time to read it. What it finds
     is kept for this check only, since the check reads other files too."""
     reading = _reading.get() or _Reading()
-    seen, key = reading.seen, (text, frozenset(reading.env.items()))
+    seen, key = reading.seen, (text, path, reading.folders, frozenset(reading.env.items()))
     if key in seen.lines:
         return seen.lines[key]
     until = seen.deadline()
-    token = _reading.set(replace(reading, alone=True))
+    made, text = written_out(text, path, files.imported_by, env=reading.env) if files is not None else ("", text)
+    alone = replace(reading, alone=True, shared={})
+    token = _reading.set(alone)
     try:
         out: set[int] = set()
         for part in _parts_of_file(text):
             if time.monotonic() > until:
                 return None
-            writes = wc.find_cell_writes(code=part, earlier=(), snapshots=(), scope="outside", project_root=root)
+            writes = wc.find_cell_writes(
+                code=part, earlier=(wc.EarlierCell(code=made),) if made else (), snapshots=(), scope="outside",
+                project_root=files.root if files is not None else None)
             out |= {w.line for w in (*writes.sql, *writes.calls, *writes.sends)}
     finally:
         _reading.reset(token)
-    seen.lines[key] = frozenset(out)
+    seen.lines[key] = Sending(frozenset(out), {line: frozenset(calls) for line, calls in alone.shared.items()})
     return seen.lines[key]
 
 
@@ -926,7 +933,8 @@ def _other_code_sends(text: str, *, files: _Files | None = None, path: str = "",
             if len(texts) >= _LOADED_FILES:
                 return True
             texts += [(place, t) for place, t in _loaded_files(name, files=files, path=at, read=read)]
-    if other_code.sends([t for _, t in texts], name_says=_method_says, credential=credential, writes_sql=_is_a_sql_write):
+    if other_code.sends([t for _, t in texts], name_says=_method_says, credential=credential, writes_sql=_is_a_sql_write,
+                        prisma_here=files is not None and files.prisma_here):
         return True
     shell = _Shell(files, folders=files.folders if files is not None else (), whole=False)
     return any(shell.script(command) for _, held in texts for command in other_code.commands(held))
@@ -1000,6 +1008,12 @@ _LAUNCHES = frozenset({
 })
 
 
+def _module_folders(env: Mapping[str, str]) -> list[str]:
+    """The folders a command's settings have Python look for modules in, from the one it runs in."""
+    named = [re.sub(r"^\$(PWD\b|\{PWD\})", ".", f) for f in env.get("PYTHONPATH", "").split(":") if f]
+    return [f for f in named if "$" not in f]
+
+
 def _read_script(
     path: str, text: str, run: ScriptRun | None = None, *, files: _Files | None = None, credential: bool = False,
 ) -> _FileSends:
@@ -1021,16 +1035,20 @@ def _read_script(
         sends = _other_code_sends(js_as_run(text, started), files=files, path=path, credential=credential)
         return _FileSends(path=path, text=text, at_top=sends)
     if files is None:
-        lines = _sending_lines(text, root=None)
-        return _FileSends(path=path, text=text, at_top=lines is None or bool(lines))
+        found = _sending_lines(text)
+        return _FileSends(path=path, text=text, at_top=found is None or bool(found.lines))
     reach = files.reach()
     if run is None:
         return _FileSends(path=path, text=text, at_top=reach.imports([Loaded(path, text)]))
-    code = text
-    if python_as_run(tree, files.as_its_modules_leave(run, tree, path=path)):
+    code, left = text, files.as_its_modules_leave(run, tree, path=path)
+    if python_as_run(tree, left):
         code = ast.unparse(tree)  # Written out again, so each line is the one the check of it names.
         tree = ast.parse(code)
-    return _FileSends(path=path, text=text, at_top=reach.runs(path, code, tree))
+    token = _reading.set(replace(_reading.get() or _Reading(), env=left.env))
+    try:
+        return _FileSends(path=path, text=text, at_top=reach.runs(path, code, tree))
+    finally:
+        _reading.reset(token)
 
 
 def _notebook_code(text: str) -> str:
@@ -1040,9 +1058,41 @@ def _notebook_code(text: str) -> str:
         sources = ["".join(c.get("source", "")) for c in cells if c.get("cell_type") == "code"]
     except (ValueError, AttributeError, TypeError):
         return "("  # Nothing the check can read, so it counts as code that sends.
-    lines = [line for source in sources for line in source.splitlines()]
-    return "\n".join(re.sub(r"^(\s*)!(.*)$", lambda m: f"{m.group(1)}__import__('os').system({m.group(2)!r})", line)
-                     if not line.lstrip().startswith("%") else re.sub(r"\S.*", "pass", line) for line in lines)
+    sql_here = any(re.search(r"^%sql\s+(?:sqlite|duckdb):", source, re.M) for source in sources)
+    return "\n".join(_as_plain_python(source, sql_here=sql_here) for source in sources)
+
+
+def _as_plain_python(source: str, *, sql_here: bool) -> str:
+    """One notebook cell with what only a notebook runs, `!ls`, `%run x.py`, `%%bash`, as the calls that do the same.
+    `sql_here` says the notebook's `%sql` reaches a database file."""
+    magic = re.match(r"\s*%%(\w+)[^\n]*\n?", source)
+    kind, rest = (magic.group(1), source[magic.end():]) if magic is not None else ("", source)
+    if kind in ("bash", "sh"):
+        return f"__import__('os').system({rest!r})"
+    if kind == "sql":
+        return "pass" if sql_here or not _is_a_sql_write(rest.strip()) else "("
+    if kind in ("html", "HTML", "javascript", "js", "latex", "markdown", "svg", "writefile"):
+        return "pass"
+    if kind and kind not in ("time", "timeit", "capture", "prun"):
+        return "("  # Another language, or a tool's own.
+    return "\n".join(_plain_line(line, sql_here=sql_here) for line in rest.splitlines())
+
+
+def _plain_line(line: str, *, sql_here: bool) -> str:
+    found = re.fullmatch(r"(\s*)((?:[\w, ]+=\s*)?)(!!?|%)(.*)", line)
+    if found is None:
+        return re.sub(r"\S.*", "pass", line) if re.fullmatch(r"\s*(?:\?{1,2}[\w.]+|[\w.]+\?{1,2})\s*", line) else line
+    indent, name, mark, said = found.groups()
+    word, _, given = said.partition(" ")
+    if mark != "%":
+        return f"{indent}{name}__import__('os').{'popen' if name else 'system'}({said!r})"
+    if word == "run" and given.strip():
+        return f"{indent}__import__('os').system({'python ' + given!r})"
+    if word in ("time", "timeit") and given.strip():
+        return f"{indent}{name}{given}"
+    if word == "sql" and not sql_here and _is_a_sql_write(given.strip()):
+        return "("
+    return f"{indent}{name}None" if name else f"{indent}pass"
 
 
 #: The ways a shell script names the folder it is in.
@@ -1102,8 +1152,10 @@ class _Files:
         folders = reading.folders
         if run is not None:
             # Python looks in the script's folder first, then in those the command names.
-            named = [f for f in run.env.get("PYTHONPATH", "").split(":") if f and "$" not in f]
-            folders = tuple(dict.fromkeys((posixpath.dirname(path), *named, *folders)))
+            named = [posixpath.normpath(posixpath.join(run.folder, f)) for f in _module_folders(run.env)]
+            added = folders_added(tree, path) if path.endswith(".py") and "sys.path" in text and (tree := module(text)) is not None else ()
+            own = run.folder if run.as_module else posixpath.dirname(path)
+            folders = tuple(dict.fromkeys((own, *named, *added, *folders)))
         inside = replace(reading, paths=reading.paths | {(path, words)}, folders=folders, alone=False,
                          env=reading.env if run is None else run.env)
         key = (path, text, run is None, words, credential, folders, frozenset(inside.env.items()))
@@ -1127,19 +1179,19 @@ class _Files:
     def reach(self) -> Reach:
         """A search of what running or importing the project's Python can reach."""
         seen = (_reading.get() or _Reading()).seen
-        return Reach(find=self.imported_by, sends=functools.partial(_sending_lines, root=self.root), starts=self.starts,
+        return Reach(find=self.imported_by, sends=functools.partial(_sending_lines, files=self), starts=self.starts,
                      until=seen.deadline())
 
-    def call_sends(self, path: str, text: str, name: str, *, on_an_object: bool = False) -> bool:
+    def call_sends(self, path: str, text: str, name: str, *, on_an_object: bool = False, to_read: bool = False) -> bool:
         """Whether calling something by its name in a module, or in one it imports,
         sends. `on_an_object` leaves only the methods of its classes."""
         seen = (_reading.get() or _Reading()).seen
-        key = (path, text, name, on_an_object)
+        key = (path, text, name, on_an_object, to_read)
         if key not in seen.calls:
             if (path, text) not in seen.reaches:
                 seen.reaches[path, text] = self.reach()
                 seen.reaches[path, text].imports([Loaded(path, text)])
-            seen.calls[key] = seen.reaches[path, text].calls(name, on_an_object=on_an_object)
+            seen.calls[key] = seen.reaches[path, text].calls(name, on_an_object=on_an_object, to_read=to_read)
         return seen.calls[key]
 
     def read(self, path: str, run: ScriptRun | None = None, *, credential: bool = False) -> list[_FileSends]:
@@ -1226,7 +1278,7 @@ class _Files:
         """The project files an import in the file at `path` loads, a package's
         own first; none for an installed package's."""
         added = (_reading.get() or _Reading()).folders
-        folders: Sequence[str] = [*added, *(f for f in ("", "src") if f not in added)]
+        folders: Sequence[str] = [*added, *(f for f in ("", "src", *self.packages) if f not in added)]
         modules = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
         inner = [a.name for a in node.names if a.name != "*"] if isinstance(node, ast.ImportFrom) else []
         if isinstance(node, ast.ImportFrom) and node.level:
@@ -1243,6 +1295,19 @@ class _Files:
                     out |= {m.path: m for m in (*above, *found)}
                     break
         return list(out.values())
+
+    @functools.cached_property
+    def prisma_here(self) -> bool:
+        """Whether the database the project's Prisma schema names is a file of its own."""
+        held = [t for p in self.matching("{,*/,*/*/}{schema,schema/*,prisma/schema/*}.prisma") for t in self.texts(p)]
+        named = [m for text in held for m in re.findall(r"^\s*datasource\s+\w+\s*\{[^}]*?\bprovider\s*=\s*\"(\w+)\"", text, re.M)]
+        return bool(named) and set(named) == {"sqlite"}
+
+    @functools.cached_property
+    def packages(self) -> list[str]:
+        """The folders of the other packages in a repository that has several, where Python finds each one's modules."""
+        held = [posixpath.dirname(p) for p in self.matching("{*,*/*}/pyproject.toml")]
+        return [f"{folder}{inside}" for folder in held for inside in ("/src", "")]
 
     def _module(self, base: str) -> list[Loaded]:
         """The file of a module, by its path without the end."""
@@ -1288,24 +1353,36 @@ class _Files:
         return self._modules_like(call.args[0]) or True
 
     def _launches(self, call: ast.Call, path: str) -> bool:
-        """Whether a program a script starts, by words it makes as it runs, is
-        a script that sends, `[sys.executable, str(HERE / "push.py")]`, or one
-        it can't name. One whose words are all written out is read where the
-        check reads commands."""
+        """Whether a program a script starts, by words it makes as it runs, sends:
+        `[sys.executable, str(HERE / "push.py")]`, or a script it can't name. One whose
+        words are all written out in the call is read where the check reads commands."""
         given = call.args[0]
-        words = given.elts if isinstance(given, (ast.List, ast.Tuple)) else call.args
-        own = [ast.unparse(w) == "sys.executable" for w in words]
-        if all(isinstance(w, ast.Constant) for w in words):
+        whole = given.elts if isinstance(given, (ast.List, ast.Tuple)) else call.args
+        tree = next((t for text in self.texts(path) if (t := module(text)) is not None), None)
+        if tree is None:
             return False
-        named = self._scripts_named(call, path)
-        if not named and any(own) and len(words) > own.index(True) + 1 and not any(
-            isinstance(n, ast.Constant) for n in ast.walk(words[own.index(True) + 1])
-        ):
-            held = [h for text in self.texts(path) for h in _held_by(words[own.index(True) + 1], _parsed(text))]
-            if not held or None in held:
+        folder = next((f for k in call.keywords if k.arg == "cwd" and (f := written_path(k.value, path, tree)) is not None), ".")
+        if folder == "." and all(isinstance(w, ast.Constant) for w in whole):
+            return False
+        shell = _Shell(self, folders=self.folders)
+        text = written_path(given, path, tree)
+        if text is not None and re.search(r"\s", text):
+            return bool(shell.script(text, folder=folder))
+        words = _words_of(given, tree) or list(whole)
+        said = [written_path(w, path, tree) for w in words]
+        runs_python = said[0] is not None and _PYTHON.match(posixpath.basename(said[0])) is not None
+        unnamed = said.index(None) if runs_python and None in said else 0
+        if unnamed and all(w is not None and w.startswith("-") for w in said[1:unnamed]):
+            # `for name in ("a.py", "b.py"): run([sys.executable, name])`, or a name the check can't tell.
+            named = self._scripts_named(ast.Call(func=call.func, args=[words[unnamed]], keywords=[]), path)
+            held = [] if named else _held_by(words[unnamed], tree)
+            if not named and (not held or None in held):
                 return True
-            named = [f for h in held if h is not None for f in self._scripts_named(ast.Call(func=call.func, args=[h], keywords=[]), path)]
-        return any(f.at_top for f in named)
+            named += [f for h in held if h is not None for f in self._scripts_named(ast.Call(func=call.func, args=[h], keywords=[]), path)]
+            return any(f.at_top for f in named)
+        if said[0] is None:
+            return any(f.at_top for f in self._scripts_named(call, path))
+        return bool(shell.words([w if w is not None else "$MADE_THERE" for w in said], folder=folder))
 
     def _scripts_named(self, call: ast.Call, path: str) -> list[_FileSends]:
         """What each script a call names sends when it runs with words the check
@@ -1353,6 +1430,27 @@ class _Files:
             for call in cell.calls:
                 if wc._last_name(call.func) in ("spec_from_file_location", "exec", "run_path", "SourceFileLoader"):
                     yield from ((Loaded(path, t), True) for path in self.named_in(call) for t in self.texts(path))
+
+
+def _words_of(given: ast.expr, tree: ast.Module) -> list[ast.expr]:
+    """The words of a command a script keeps in a name, `cmd = ["python", path]`, with those it adds
+    later: `cmd.append(x)`, `cmd += [y]`. None of them when it's set in more than one way."""
+    if isinstance(given, (ast.List, ast.Tuple)):
+        return [e.value if isinstance(e, ast.Starred) else e for e in given.elts]
+    if not isinstance(given, ast.Name):
+        return []
+    made = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == given.id for t in n.targets)]
+    if len(made) != 1 or not isinstance(made[0], (ast.List, ast.Tuple)):
+        return []
+    out = _words_of(made[0], tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == given.id:
+            out += _words_of(node.value, tree) if isinstance(node.value, ast.List) else [node.value]
+        elif isinstance(node, ast.Call) and node.args and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and (
+            node.func.value.id == given.id and node.func.attr in ("append", "extend")
+        ):
+            out += _words_of(node.args[0], tree) if isinstance(node.args[0], ast.List) else [node.args[0]]
+    return out
 
 
 #: What a path is made with, and holds no script's name of its own.
@@ -1405,13 +1503,6 @@ def _whole_parts(node: ast.AST) -> Iterator[ast.AST]:
     yield node
     for child in ast.iter_child_nodes(node):
         yield from _whole_parts(child)
-
-
-def _is_a_display(node: ast.AST | None) -> bool:
-    """Whether code writes out a dict, list, set or text: `{}`, `[x for x in y]`, `dict(a=1)`, `f"..."`."""
-    return isinstance(node, (
-        ast.Dict, ast.DictComp, ast.List, ast.ListComp, ast.Set, ast.SetComp, ast.JoinedStr, ast.Constant,
-    )) or isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("dict", "list", "set", "str")
 
 
 # ── Programs ──────────────────────────────────────────────────────────────
@@ -1521,7 +1612,8 @@ class _Shell:
         self, text: str, *, depth: int = 0, folder: str = ".", env: Mapping[str, str] = MappingProxyType({}),
     ) -> list[_ProgramSend]:
         """What a script sends, with the settings its shell is handed (`env`)."""
-        text = _ECHOED_INTO.sub(_fed_what_it_echoes, _RUNS_A_FILE.sub(_runs_file, self.with_sourced(text, folder=folder)))
+        text = _READS_INPUT.sub("python ", self.with_sourced(text, folder=folder))
+        text = _ECHOED_INTO.sub(_fed_what_it_echoes, _RUNS_A_FILE.sub(_runs_file, text))
         text = _CONTINUED.sub(lambda m: m.group() if m.group()[0] in "\"'" else " ", text)
         out: list[_ProgramSend] = []
         for found in _HERE_DOCUMENT.finditer(text):
@@ -1551,8 +1643,9 @@ class _Shell:
                     kept, exported = {}, set()
             elif not any(_HERE_MARK in word for word in command.words):
                 given, stays = _settings(command.words, kept)
-                given = {name: value for name, value in given.items() if name not in changes}
                 if stays:
+                    # One set before a single command holds for that command, wherever else it changes.
+                    given = {name: value for name, value in given.items() if name not in changes}
                     kept |= given
                     exported |= _exported(command.words)
                     continue
@@ -1628,9 +1721,13 @@ class _Shell:
         words = _through_runners(wc._command_words(list(given))[0])
         if not words or depth > _SHELL_DEPTH:
             return []
+        if ":::" in words[1:]:  # `parallel python ::: a.py b.py` runs the command once for each.
+            made, given_each = " ".join(words[:words.index(":::")]), words[words.index(":::") + 1:]
+            return [s for one in given_each for s in self.script(
+                made.replace("{}", one) if "{}" in made else f"{made} {one}", depth=depth + 1, folder=folder, env=handed)]
         verb, args = wc._program_name(words[0]), words[1:]
         line = _command_line(words)
-        if verb in _QUIET_PROGRAMS:
+        if verb in _QUIET_PROGRAMS or verb in ("node", "tsx") and "--test" in args:
             return []
         first_flags = itertools.takewhile(lambda a: a.startswith("-"), args)
         if verb in wc._SHELLS and any(re.fullmatch(r"-[a-z]*n[a-z]*", a) for a in first_flags):
@@ -1643,17 +1740,24 @@ class _Shell:
         if _picks_its_script(verb, words, given):
             return [_ProgramSend(line=line, note="The check can't tell which script it runs.")]
         at = args.index("-c") + 1 if _PYTHON.match(verb) and "-c" in args[:-1] else 0
-        if at and _FILLED_IN.search(raw[at + 1]):  # Code with nothing to fill in is read with the cell's own.
-            run = ScriptRun(None if not self.whole else tuple(args[at + 1:]), handed)
-            if _read_script("its code.py", _as_python(raw[at + 1], env), run, files=self.files).at_top:
+        # Code with nothing to fill in is read with the cell's own, unless it runs in another folder.
+        if at and (_FILLED_IN.search(raw[at + 1]) or folder not in ("", ".") and self.files is not None):
+            run = ScriptRun(None if not self.whole else tuple(args[at + 1:]), handed, folder)
+            code, place = _as_python(raw[at + 1], env), posixpath.join(folder, "its code.py")
+            if (_read_script(place, code, run) if self.files is None else self.files.sends(place, code, run)).at_top:
                 return [_ProgramSend(line=line, note=_RUNS_SENDING_CODE)]
         script, after = self._script_run(verb, words, folder=folder, env=handed)
         if script is not None:
             # A variable with several words in it may be any of them, quoted or not.
             split = any("$" in was and re.search(r"\s", now) for was, now in zip(raw, words, strict=True))
             fed = split or not self.whole or any(wc._program_name(w) in ("xargs", "parallel") for w in given[:-1])
-            run = ScriptRun(None if fed else tuple(words[after:]), handed)
+            as_module = any(w.startswith("-m") for w in words[1:after]) and _PYTHON.match(verb) is not None
+            run = ScriptRun(None if fed else tuple(words[after:]), handed, folder, as_module)
             return self._script_file(script, folder=folder, line=line, run=run, credential=bool(self._set_for(given)))
+        if verb == "flask" and self.files is not None and any(self.files.call_sends(*c) for c in self._flask_commands(args)):
+            return [_ProgramSend(line=line, note="It runs a script that sends something outside this computer.")]
+        if (handed_on := _handed_on(verb, args)) is not None:
+            return [s for command in handed_on for s in self.script(command, depth=depth + 1, folder=folder, env=handed)]
         self.cluster_here = self.cluster_here or starts_local_cluster(verb, args)
         if self.cluster_here and verb in ("kubectl", "helm") and "KUBECONFIG" not in env and not any(
             re.match(r"--(kube-?)?(context|config)\b", a) for a in args
@@ -1674,6 +1778,8 @@ class _Shell:
                              read_file=functools.partial(self._text_of, folder=folder))
         if sent is not None and verb == "dbt" and self._local_dbt_target(args, folder=folder):
             sent = None
+        if sent is not None and verb == "prisma" and self.files is not None and self.files.prisma_here:
+            return [s for command in self._prisma_seeds(folder) for s in self.script(command, depth=depth + 1, folder=folder, env=handed)]
         if sent is not None:
             parts = tuple(CommandPart(p.name, _shown(p.text), p.shown and not _FILLED_IN.search(p.text))
                           for p in sent.parts)
@@ -1755,6 +1861,8 @@ class _Shell:
             elif verb in ("deno", "bun", "tsx") and word in ("run", "watch"):
                 at += 1
             else:
+                if python and self._text_of(posixpath.join(word, "__main__.py"), folder=folder) is not None:
+                    return posixpath.join(word, "__main__.py"), at + 1
                 is_file = _SCRIPT_FILE.search(word) or shell or self._text_of(word, folder=folder) is not None
                 return word if is_file and "\n" not in word else None, at + 1
         return None, 0
@@ -1762,10 +1870,29 @@ class _Shell:
     def _module_file(self, module: str, *, folder: str, env: Mapping[str, str]) -> str | None:
         """The project file `python -m` runs, from the folder it runs in or one its settings name."""
         path = module.replace(".", "/")
-        folders = ["", *(f for f in env.get("PYTHONPATH", "").split(":") if f and "$" not in f), "src"]
+        folders = ["", *_module_folders(env), "src"]
         places = [posixpath.normpath(posixpath.join(base, f"{path}{end}")) for base in folders for end in (".py", "/__main__.py")]
         return next((p for p in places if path and self.files is not None
                      and self.files.texts(posixpath.normpath(posixpath.join(folder, p)))), None)
+
+    def _prisma_seeds(self, folder: str) -> list[str]:
+        """The command that fills the project's Prisma database, as its settings name it."""
+        package = self._text_of("package.json", folder=folder) or ""
+        held = [*re.findall(r"\"prisma\"\s*:\s*\{[^{}]*\}", package), self._text_of("prisma.config.ts", folder=folder) or ""]
+        return [m for text in held for m in re.findall(r"\bseed['\"]?\s*:\s*['\"]([^'\"\n]+)", text)]
+
+    def _flask_commands(self, args: Sequence[str]) -> Iterator[tuple[str, str, str]]:
+        """The functions behind the project's own flask commands, `@app.cli.command("sync")`, each with its file and text."""
+        names = {a.replace("-", "_") for a in args}
+        for path in self.files.matching("**/*.py") if self.files is not None else ():
+            for text in self.files.texts(path):
+                tree = module(text) if re.search(r"\bcli\.command\(|\bAppGroup\(", text) else None
+                for node in ast.walk(tree) if tree is not None else ():
+                    for by in node.decorator_list if isinstance(node, ast.FunctionDef) else ():
+                        if isinstance(by, ast.Call) and wc._last_name(by.func) == "command":
+                            called = next((a.value for a in by.args if isinstance(a, ast.Constant)), node.name)  # type: ignore[union-attr]
+                            if str(called).replace("-", "_") in names:
+                                yield path, text, node.name  # type: ignore[union-attr]
 
     def _is_a_script(self, name: str, *, folder: str) -> bool:
         """Whether a program is a script of the project's own, by its first line."""
@@ -1811,6 +1938,10 @@ class _Shell:
         if self.files is None:
             return []
         path = posixpath.normpath(posixpath.join(folder, script))
+        if posixpath.basename(path) == "manage.py" and run.args and run.args[0] == "shell":
+            code = next((b for a, b in itertools.pairwise(run.args) if a in ("-c", "--command")), "")
+            sends = bool(code) and self.files.sends(posixpath.join(folder, "its code.py"), code, replace(run, args=None)).at_top
+            return [_ProgramSend(line=line, note=_RUNS_SENDING_CODE)] if sends else []
         if posixpath.basename(path) == "manage.py" and run.args:
             for end in (f"{'*/' * deep}management/commands/{run.args[0]}.py" for deep in range(1, 4)):
                 for command in self.files.matching(end) if re.fullmatch(r"\w+", run.args[0]) else ():
@@ -2073,6 +2204,21 @@ def _named_program(words: list[str], text: str) -> list[str]:
         return words
 
 
+#: Programs that hand a command on to a shell or another program, after which of their own words.
+_HANDS_ON = {
+    "railway": ("run",), "sops": ("exec-env", "exec-file"),
+    "tmux": ("new", "new-session", "neww", "new-window", "splitw", "split-window", "send", "send-keys"),
+}
+
+
+def _handed_on(verb: str, args: Sequence[str]) -> list[str] | None:
+    """The commands a program hands on: `tmux new -d "python x.py"`. None for any other."""
+    if not set(args[:1]) & set(_HANDS_ON.get(verb, ())):
+        return None
+    at = next((i for i, a in enumerate(args) if i and _starts_code(wc._program_name(a))), len(args))
+    return [*(a for a in args[1:at] if " " in a), shlex.join(args[at:])]
+
+
 def _through_runners(words: list[str]) -> list[str]:
     """A command under the runners that start it: `npx wrangler@3 deploy` is `wrangler deploy`."""
     for _ in range(_SHELL_DEPTH):
@@ -2082,7 +2228,7 @@ def _through_runners(words: list[str]) -> list[str]:
         elif (verb, *words[1:2]) in _RUNNER_PAIRS:
             words = words[2:]
         elif _PYTHON.match(verb) and words[1:2] == ["-m"] and words[2:3] and words[2] in (
-            "twine", "alembic", "dbt", "awscli", *_RUNS_FILES, *task_files.TASK_RUNNERS,
+            "twine", "alembic", "dbt", "awscli", "flask", *_RUNS_FILES, *task_files.TASK_RUNNERS,
         ):
             words = words[2:]
         elif verb == "bundle" and words[1:2] == ["exec"]:
@@ -2130,6 +2276,12 @@ def _fed_what_it_echoes(found: re.Match[str]) -> str:
         text = text.replace("\\n", "\n")
     mark = "'ECHOED'" if found["text"][0] == "'" else "ECHOED"
     return f"{found['by']} <<{mark}{found['rest']}\n{text}\nECHOED\n"
+
+
+#: Python under the program that starts it, given its code as input: `uv run - < s.py`, `python manage.py shell < s.py`.
+_READS_INPUT = re.compile(
+    r"\b(?:uv|poetry|pdm)[ \t]+run[ \t]+(?:--with[= \t]+\S+[ \t]+)*(?:python[\d.]*[ \t]+)?(?=-(?:\s|$))"
+    r"|\bpython[\d.]*[ \t]+(?:[\w./-]*/)?manage\.py[ \t]+shell(?:_plus)?[ \t]*(?=$|[<;&|\n])")
 
 
 def _runs_file(found: re.Match[str]) -> str:
@@ -2434,11 +2586,18 @@ class _CellSends:
         if called is None:
             return found
         function, sites = called
-        out: list[OutsideSend] = []
+        each: list[tuple[ast.Call, list[OutsideSend]]] = []
         for site, bound in sites:
             with self.reader.calling(function, site, bound=bound):
-                out += self.at_each_call(site, read, depth=depth + 1)
-        return list(dict.fromkeys(out))
+                each.append((site, self.at_each_call(site, read, depth=depth + 1)))
+        reading = _reading.get() or _Reading()
+        if reading.alone and self.reader.cell_of(inside) is self.cell and all(self.reader.cell_of(site) is self.cell for site, _ in each):
+            here = {send.line for send in found}
+            if any(not sends or any(s.line not in here for s in sends) for _, sends in each):
+                # It sends only for some calls, so those calls are what sends.
+                reading.shared.setdefault(getattr(inside, "lineno", 0), set()).update(site.lineno for site, _ in each)
+                each = [(site, [s.model_copy(update={"line": site.lineno}) if s.line in here else s for s in sends]) for site, sends in each]
+        return list(dict.fromkeys(send for _, sends in each for send in sends))
 
     def calls_into(
         self, inside: ast.AST,
@@ -3026,6 +3185,6 @@ class _CellSends:
             named_so = by_path or stem in came_from or stem == "__init__" and package in came_from
             if file.text is None or not (named_so or on_an_object):
                 continue
-            if self.files.call_sends(file.path, file.text, last, on_an_object=not named_so):
+            if self.files.call_sends(file.path, file.text, last, on_an_object=not named_so, to_read=asks_to_read(node)):
                 yield self.made(node, route="script", action=last, target=file.path, parts=self.values.parts(node))
                 return

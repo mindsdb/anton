@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from anton.core.tools.run_command import command_cell
-from anton.core.utils.project_reach import Reach
+from anton.core.utils.project_reach import Reach, Sending
 from anton.core.utils.script_runs import ScriptRun, python_as_run
 from anton.core.utils.write_check import CellWrites, find_cell_writes
 from tests.script_run_projects import PROJECTS, ScriptProject
@@ -337,8 +337,8 @@ def test_every_way_a_flag_reaches_its_script_counts(command: str, held: bool, tm
     ("def push(f=go()):\n    pass\n", True),
 ])
 def test_a_function_counts_unless_nothing_that_runs_mentions_it(text: str, runs: bool):
-    sends = frozenset(i for i, held in enumerate(text.splitlines(), 1) if "go()" in held)
-    reach = Reach(find=lambda _node, _path: (), sends=lambda _text: sends)
+    sends = Sending(frozenset(i for i, held in enumerate(text.splitlines(), 1) if "go()" in held))
+    reach = Reach(find=lambda _node, _path: (), sends=lambda _text, _path: sends)
     assert reach.runs("s.py", text, ast.parse(text)) is runs
 
 

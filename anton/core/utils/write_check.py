@@ -8740,8 +8740,9 @@ def _is_sa_session(node: ast.AST, reader: _Reader, *, depth: int = 0) -> bool:
     if isinstance(node, ast.Call):
         if reader.dotted(node.func).split(".")[-1] in _SA_SESSION_MAKERS:
             return True
-        # A session a maker built, as in `sessionmaker(engine)()`.
-        return isinstance(node.func, ast.Call) and _is_sa_session(node.func, reader, depth=depth + 1)
+        # A session a maker built, as in `sessionmaker(engine)()`, or, under the outside scope, `SessionLocal()`.
+        maker = isinstance(node.func, ast.Call) or reader.outside is not None and isinstance(node.func, ast.Name)
+        return maker and _is_sa_session(node.func, reader, depth=depth + 1)
     return False
 
 
