@@ -13,6 +13,7 @@ import collections
 import contextlib
 import fnmatch
 import json
+import os
 import re
 import shlex
 import tomllib
@@ -38,6 +39,43 @@ TASK_RUNNERS = frozenset(_TASK_FILES)
 #: Where a name that is no program's may be a script of the project's own.
 _NAMES_SCRIPTS = ("pyproject.toml", "Pipfile")
 _FUNCTION = re.compile(r"([\w.]+):(\w+)(?:\(.*\))?")
+#: Folders of installed packages, and the most files looked through for a pattern.
+_INSTALLED_FOLDERS = frozenset({"node_modules", "venv", "site-packages", "__pycache__"})
+_FILES_LOOKED_THROUGH = 20_000
+_PATTERN_PARTS = re.compile(r"\*\*/|\*+|\?|[{},]|[^*?{},]+")
+
+
+def files_under(root: Path) -> list[str]:
+    """The files under a folder, by their paths from it, less installed packages' and hidden folders'."""
+    out: list[str] = []
+    for folder, folders, files in os.walk(root):
+        folders[:] = sorted(f for f in folders if f not in _INSTALLED_FOLDERS and not f.startswith("."))
+        under = os.path.relpath(folder, root).replace(os.sep, "/")
+        out += files if under == "." else [f"{under}/{f}" for f in files]
+        if len(out) > _FILES_LOOKED_THROUGH:
+            break
+    return out
+
+
+def files_matching(files: Iterable[str], pattern: str) -> list[str]:
+    """Those of `files` that a pattern names, such as `src/**/*.{js,ts}`."""
+    if pattern.startswith("/") or ".." in pattern.split("/"):
+        return []
+    braces = pattern.count("{") == pattern.count("}")
+    depth, made = 0, ""
+    for part in _PATTERN_PARTS.findall(pattern.removeprefix("./")):
+        if part in "{}" and braces:
+            depth += 1 if part == "{" else -1
+            made += "(?:" if part == "{" else ")"
+        elif part == "," and depth > 0:
+            made += "|"
+        else:
+            made += {"**/": "(?:.*/)?", "*": "[^/]*", "?": "[^/]"}.get(part) or (".*" if part.startswith("**") else re.escape(part))
+    try:
+        names = re.compile(made)
+    except re.error:  # `}{`
+        return []
+    return sorted(f for f in files if names.fullmatch(f))
 _FILLED_IN = re.compile(r"\$[\w{(]|`")
 _MOST_TARGETS = 2000
 
@@ -98,6 +136,11 @@ def _named(verb: str, names: Sequence[str], *, place: Path) -> Iterator[Task]:
                        functions=tuple((m.group(1).replace(".", "/"), m.group(2)) for m in named))
 
 
+def _written(node: ast.expr) -> str:
+    """What a part of a command says, or a variable's name for one the task makes as it runs."""
+    return str(node.value) if isinstance(node, ast.Constant) else "$MADE_THERE"
+
+
 def _python_commands(text: str, wanted: Sequence[str]) -> Iterator[str]:
     """The commands a Python task starts through what it is handed: `c.run("python x.py")`, `session.run("python", "x.py")`."""
     try:
@@ -107,8 +150,8 @@ def _python_commands(text: str, wanted: Sequence[str]) -> Iterator[str]:
     for task in (n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted):
         for call in (n for n in ast.walk(task) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)):
             if call.func.attr in ("run", "local", "sudo", "run_always"):  # type: ignore[attr-defined]
-                words = [a.value if isinstance(a, ast.Constant) else "$MADE_THERE" for a in call.args]
-                yield " ".join(str(w) for w in words) if len(words) == 1 else shlex.join(str(w) for w in words)
+                words = ["".join(_written(part) for part in (a.values if isinstance(a, ast.JoinedStr) else [a])) for a in call.args]
+                yield words[0] if len(words) == 1 else " ".join(w if _FILLED_IN.search(w) else shlex.quote(w) for w in words)
 
 
 def _table_commands(tree: object, wanted: Iterable[str]) -> Iterator[str]:
@@ -202,11 +245,9 @@ def _from_packages(verb: str, args: Sequence[str], names: Sequence[str], *, plac
     if verb == "nx":
         names = [part for n in names for part in reversed(n.split(":"))]
     out: list[Task] = []
-    for path in sorted({p for depth in ("*", "*/*", "*/*/*") for p in place.glob(f"{depth}/package.json")}):
-        if "node_modules" in path.parts:
-            continue
-        package = json.loads(path.read_text(encoding="utf-8"))
-        folder = path.parent.relative_to(place).as_posix()
+    for found in files_matching(files_under(place), "{*,*/*,*/*/*}/package.json"):
+        package = json.loads((place / found).read_text(encoding="utf-8"))
+        folder = found.removesuffix("/package.json")
         called = str(package.get("name", "")) if isinstance(package, dict) else ""
         plain = which.strip("./").replace("...", "")
         if many or fnmatch.fnmatch(called, plain) or called.rpartition("/")[2] == plain or fnmatch.fnmatch(folder, plain):
@@ -280,7 +321,7 @@ def _with_included(text: str, folder: Path) -> str:
     """A makefile with each file it includes in its place."""
     def held(found: re.Match[str]) -> str:
         names = re.sub(r"\$\(wildcard[ \t]+([^()]*)\)", r"\1", found.group(1)).split()
-        paths = [p for n in names if "$" not in n for p in (sorted(folder.glob(n)) if "*" in n else [folder / n])]
+        paths = [p for n in names if "$" not in n for p in ([folder / f for f in files_matching(files_under(folder), n)] if "*" in n else [folder / n])]
         texts = []
         for path in paths:
             with contextlib.suppress(OSError, UnicodeDecodeError):
@@ -323,7 +364,8 @@ def _make_commands(text: str, names: Sequence[str], *, given: Sequence[str], env
     defined = {m.group(1): m.group(2) for m in _DEFINED.finditer(text)}
     text = _CONDITION.sub("\t", _DEFINED.sub("", text))
     values = defined | _make_values(text, given, env)
-    rules = [(m.group(1).split(), m.group(2), m.group(3)) for m in re.finditer(
+    # A rule's own line may end in a comment, such as the help text after `##`.
+    rules = [(m.group(1).split(), re.sub(r"(^|[ \t])#.*", "", m.group(2)), m.group(3)) for m in re.finditer(
         r"^([\w.%/-][\w.%/ -]*):{1,2}(?![=:])([^\n]*)\n((?:\t[^\n]*\n?|[ \t]*\n)*)", text, re.M)]
     goal = values.get(".DEFAULT_GOAL") or next(iter(re.findall(r"^\.DEFAULT_GOAL[ \t]*:?=[ \t]*(\S+)", text, re.M)), None)
     first = goal or next((t for targets, _, _ in rules for t in targets if not t.startswith(".") and "%" not in t), None)

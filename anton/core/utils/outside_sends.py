@@ -36,7 +36,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from anton.core.utils import write_check as wc
@@ -44,7 +44,7 @@ from anton.core.utils.known_reads import (
     HOLE, BodyFields, graphql_only_reads, is_this_computer, request_only_reads, slack_method_reads,
 )
 from anton.core.utils import other_code, task_files
-from anton.core.utils.project_reach import Loaded, Reach
+from anton.core.utils.project_reach import Loaded, Reach, module
 from anton.core.utils.script_runs import (
     ScriptRun, js_as_run, python_as_run, without_comments,
 )
@@ -339,26 +339,30 @@ def _chain_calls(node: ast.AST) -> Iterator[ast.Call]:
             node = node.value
 
 
+def _once(read: Callable[..., Any]) -> Callable[..., Any]:
+    """A `_Values` method that follows a value back through names and calls, asked once about
+    each value at each depth. Without it, a function that calls itself in five places is
+    followed five times at every step. What a call passes is part of the question (`call_key`)."""
+    @functools.wraps(read)
+    def asked(self: _Values, node: ast.AST | None, *more: Any, depth: int = 0) -> Any:
+        key = (read.__name__, self.reader.call_key(), id(node), more, depth)
+        if key not in self.found:
+            self.found[key] = (node, read(self, node, *more, depth=depth))  # The node keeps its id its own.
+        return self.found[key][1]
+    return asked
+
+
 class _Values:
     """Reads what a value in a cell holds, through the names that lead to it."""
 
     def __init__(self, reader: wc._Reader) -> None:
         self.reader = reader
-        self._tracing: set[int] = set()
-        # What was read before, with the node, so that its id stays its own.
-        self._ones: dict[int, tuple[ast.AST, ast.AST]] = {}
-        self._found_addresses: dict[tuple[int, int], tuple[ast.AST, tuple[bool, ...]]] = {}
+        self.found: dict[object, tuple[ast.AST | None, Any]] = {}
 
-    def one(self, node: ast.AST) -> ast.AST:
+    @_once
+    def one(self, node: ast.AST, *, depth: int = 0) -> ast.AST:
         """What a name holds, when it surely holds one thing; else the name."""
-        if self.reader.reads_one_call or not isinstance(node, ast.Name):
-            return self._one(node)
-        if id(node) not in self._ones:
-            self._ones[id(node)] = (node, self._one(node))
-        return self._ones[id(node)][1]
-
-    def _one(self, node: ast.AST) -> ast.AST:
-        for _ in range(8):
+        for _ in range(8 - depth):
             if not isinstance(node, ast.Name):
                 break
             passed = self.reader.argument_of(node)
@@ -426,6 +430,7 @@ class _Values:
             for name, value in held.items()
         }
 
+    @_once
     def library(self, node: ast.AST, *, depth: int = 0) -> str:
         """The dotted name a value comes from: `WebClient(token=t).chat` is `slack_sdk.WebClient.chat`."""
         if depth > 8:
@@ -462,6 +467,7 @@ class _Values:
         root, names = _call_chain(node)
         return self._self_parts.get(names[0], []) if isinstance(root, ast.Name) and root.id == "self" and names else []
 
+    @_once
     def goes_through(self, node: ast.AST, names: AbstractSet[str], *, depth: int = 0) -> bool:
         """Whether a value comes out of a call or a part that goes by one of
         `names`: `df.pivot()` through `to_dataframe`, after `df = query.to_dataframe()`."""
@@ -474,6 +480,7 @@ class _Values:
         return any(self.goes_through(value, names, depth=depth + 1) for value in (*held, *self.set_on_self(node))
                    if value is not node)
 
+    @_once
     def signed_in(self, node: ast.AST, *, depth: int = 0) -> bool:
         """Whether the library client a value was reached through was made
         with a saved credential, whatever was read on the way:
@@ -530,17 +537,11 @@ class _Values:
         found = [here for source in sources for here in self._addresses(source)]
         return bool(found) and all(found)
 
+    @_once
     def _addresses(self, node: ast.AST, *, depth: int = 0) -> Iterable[bool]:
         """For each address a value's makers were given, whether it is this computer's."""
-        if depth > 8:
-            return ()
-        if self.reader.reads_one_call:
-            return self._read_addresses(node, depth=depth)
-        key = (id(node), depth)
-        if key not in self._found_addresses:
-            # One of each is enough, and keeps a name bound in many places from being counted over and over.
-            self._found_addresses[key] = (node, tuple(dict.fromkeys(self._read_addresses(node, depth=depth))))
-        return self._found_addresses[key][1]
+        # One of each is enough, and keeps a name bound in many places from being counted over and over.
+        return () if depth > 8 else tuple(dict.fromkeys(self._read_addresses(node, depth=depth)))
 
     def _read_addresses(self, node: ast.AST, *, depth: int) -> Iterator[bool]:
         root, _ = _call_chain(node)
@@ -638,6 +639,7 @@ class _Values:
             return [isinstance(a, ast.Constant) and isinstance(a.value, str) and names_this_computer(a.value) for a in given]
         return []
 
+    @_once
     def built_on_model_address(self, node: ast.AST | None, *, depth: int = 0) -> bool:
         """Whether an address starts from the model provider's own setting."""
         if node is None or depth > 6:
@@ -670,6 +672,7 @@ class _Values:
         name = self.text(key)
         return name is None or name.startswith(("DS_", HOLE))
 
+    @_once
     def holds_credential(self, node: ast.AST | None, *, depth: int = 0) -> bool:
         """Whether a value holds a saved credential, or a client made with one."""
         if node is None or depth > 10 or isinstance(node, (ast.Constant, ast.Compare, ast.UnaryOp, ast.Lambda)):
@@ -685,6 +688,13 @@ class _Values:
             return self._call_holds_credential(node, depth=depth)
         return any(self.holds_credential(child, depth=depth + 1) for child in ast.iter_child_nodes(node)
                    if isinstance(child, ast.expr))
+
+    def is_plain_data(self, node: ast.expr) -> bool:
+        """Whether a value can only be a dict, list, set or text the code makes itself."""
+        if isinstance(node, ast.Name):
+            bindings = self.reader.bindings_of(node.id, node=node)
+            return bool(bindings) and all(b.how == "value" and _is_a_display(b.value) for b in bindings)
+        return _is_a_display(node)
 
     @functools.cached_property
     def set_on(self) -> dict[str, list[ast.expr]]:
@@ -708,24 +718,18 @@ class _Values:
         return out
 
     def _name_holds_credential(self, node: ast.Name, *, depth: int) -> bool:
-        if id(node) in self._tracing:
-            return False
-        self._tracing.add(id(node))
-        try:
-            if any(self.holds_credential(value, depth=depth + 1) for value in self.set_on.get(node.id, ())):
+        if any(self.holds_credential(value, depth=depth + 1) for value in self.set_on.get(node.id, ())):
+            return True
+        for binding in self.reader.bindings_of(node.id, node=node):
+            if binding.how == "param":
+                values = [a.node for a in self.reader.args_for(binding.value, node.id) if a is not None]
+            elif binding.how in ("value", "context", "element"):
+                values = [binding.value]
+            else:
+                values = []
+            if any(self.holds_credential(value, depth=depth + 1) for value in values):
                 return True
-            for binding in self.reader.bindings_of(node.id, node=node):
-                if binding.how == "param":
-                    values = [a.node for a in self.reader.args_for(binding.value, node.id) if a is not None]
-                elif binding.how in ("value", "context", "element"):
-                    values = [binding.value]
-                else:
-                    values = []
-                if any(self.holds_credential(value, depth=depth + 1) for value in values):
-                    return True
-            return False
-        finally:
-            self._tracing.discard(id(node))
+        return False
 
     def _call_holds_credential(self, node: ast.Call, *, depth: int) -> bool:
         name = self.reader.dotted(node.func)
@@ -816,6 +820,9 @@ class _Seen:
     files: dict[object, _FileSends] = field(default_factory=dict)
     calls: dict[object, bool] = field(default_factory=dict)
     lines: dict[object, frozenset[int]] = field(default_factory=dict)
+    modules: dict[str, list[Loaded]] = field(default_factory=dict)
+    reaches: dict[tuple[str, str], Reach] = field(default_factory=dict)
+    listed: dict[str | Path, list[str]] = field(default_factory=dict)
     unsure: set[object] = field(default_factory=set)
     cuts: int = 0
     until: float = 0.0
@@ -940,7 +947,7 @@ def _loaded_files(name: str, *, files: _Files, path: str, read: set[str]) -> Ite
         typed = re.sub(r"\.([cm]?)js$", r".\1ts", base)
         places = [f"{b}{end}" for b in dict.fromkeys((base, typed)) for end in ends]
         if "*" in base:
-            places = [found for place in places for found in files.matching(place)]
+            places = files.matching(f"{{{','.join(places)}}}")
         for place in places:
             if place in read:
                 return
@@ -1023,7 +1030,7 @@ def _read_script(
     if python_as_run(tree, files.as_its_modules_leave(run, tree, path=path)):
         code = ast.unparse(tree)  # Written out again, so each line is the one the check of it names.
         tree = ast.parse(code)
-    return _FileSends(path=path, text=text, at_top=reach.runs(path, code, tree) or reach.unread)
+    return _FileSends(path=path, text=text, at_top=reach.runs(path, code, tree))
 
 
 def _notebook_code(text: str) -> str:
@@ -1123,14 +1130,16 @@ class _Files:
         return Reach(find=self.imported_by, sends=functools.partial(_sending_lines, root=self.root), starts=self.starts,
                      until=seen.deadline())
 
-    def call_sends(self, path: str, text: str, name: str) -> bool:
-        """Whether calling something by its name in a module, or in one it imports, sends."""
+    def call_sends(self, path: str, text: str, name: str, *, on_an_object: bool = False) -> bool:
+        """Whether calling something by its name in a module, or in one it imports,
+        sends. `on_an_object` leaves only the methods of its classes."""
         seen = (_reading.get() or _Reading()).seen
-        key = (path, text, name)
+        key = (path, text, name, on_an_object)
         if key not in seen.calls:
-            reach = self.reach()
-            reach.imports([Loaded(path, text)])
-            seen.calls[key] = reach.calls(name)
+            if (path, text) not in seen.reaches:
+                seen.reaches[path, text] = self.reach()
+                seen.reaches[path, text].imports([Loaded(path, text)])
+            seen.calls[key] = seen.reaches[path, text].calls(name, on_an_object=on_an_object)
         return seen.calls[key]
 
     def read(self, path: str, run: ScriptRun | None = None, *, credential: bool = False) -> list[_FileSends]:
@@ -1168,10 +1177,11 @@ class _Files:
 
     def matching(self, pattern: str) -> list[str]:
         """The project's files a pattern names, less installed packages'."""
-        if pattern.startswith(("/", "..")):
-            return []
-        found = {p.relative_to(folder).as_posix() for folder in self.folders[:2] for p in Path(folder).glob(pattern)}
-        return sorted(p for p in found if not _INSTALLED.search(p))
+        listed = (_reading.get() or _Reading()).seen.listed
+        for folder in self.folders[:2]:
+            if folder not in listed:
+                listed[folder] = task_files.files_under(Path(folder))
+        return sorted({p for folder in self.folders[:2] for p in task_files.files_matching(listed[folder], pattern)})
 
     def as_its_modules_leave(self, run: ScriptRun, tree: ast.Module, *, path: str) -> ScriptRun:
         """How a command starts a script, less the words and settings that a
@@ -1181,6 +1191,8 @@ class _Files:
         todo, read = [(path, tree)], {path}
         words, env = run.args, run.env
         for at, held in todo:
+            if words is None and not env:
+                break
             for node in ast.walk(held):
                 for m in self.imported_by(node, at) if isinstance(node, (ast.Import, ast.ImportFrom)) else ():
                     if m.path in read:
@@ -1190,7 +1202,7 @@ class _Files:
                         return ScriptRun()
                     words = None if _CHANGES_WORDS.search(m.text) else words
                     env = {} if _CHANGES_SETTINGS.search(m.text) else env
-                    if (inner := _parsed(m.text)) is not None:
+                    if (inner := module(m.text)) is not None:
                         todo.append((m.path, inner))
         return ScriptRun(words, env)
 
@@ -1234,6 +1246,12 @@ class _Files:
 
     def _module(self, base: str) -> list[Loaded]:
         """The file of a module, by its path without the end."""
+        found = (_reading.get() or _Reading()).seen.modules
+        if base not in found:
+            found[base] = self._module_at(base)
+        return found[base]
+
+    def _module_at(self, base: str) -> list[Loaded]:
         for path in (f"{posixpath.normpath(base)}{end}" for end in (".py", "/__init__.py")):
             if texts := self.texts(path):
                 return [Loaded(path, text) for text in texts]
@@ -1280,9 +1298,14 @@ class _Files:
         if all(isinstance(w, ast.Constant) for w in words):
             return False
         named = self._scripts_named(call, path)
-        unnamed = any(own) and len(words) > own.index(True) + 1 and not named and not any(
-            isinstance(n, ast.Constant) for n in ast.walk(words[own.index(True) + 1]))
-        return unnamed or any(f.at_top for f in named)
+        if not named and any(own) and len(words) > own.index(True) + 1 and not any(
+            isinstance(n, ast.Constant) for n in ast.walk(words[own.index(True) + 1])
+        ):
+            held = [h for text in self.texts(path) for h in _held_by(words[own.index(True) + 1], _parsed(text))]
+            if not held or None in held:
+                return True
+            named = [f for h in held if h is not None for f in self._scripts_named(ast.Call(func=call.func, args=[h], keywords=[]), path)]
+        return any(f.at_top for f in named)
 
     def _scripts_named(self, call: ast.Call, path: str) -> list[_FileSends]:
         """What each script a call names sends when it runs with words the check
@@ -1332,6 +1355,49 @@ class _Files:
                     yield from ((Loaded(path, t), True) for path in self.named_in(call) for t in self.texts(path))
 
 
+#: What a path is made with, and holds no script's name of its own.
+_MAKES_A_PATH = frozenset({"str", "Path", "os", "sys", "__file__", "join", "fspath", "resolve", "absolute"})
+
+
+def _held_by(word: ast.expr, tree: ast.Module | None, *, depth: int = 0) -> list[ast.expr | None]:
+    """The values written out in a file that a word made of its names may hold, a loop's
+    `for name in ("a.py", "b.py")` among them, with None for one that isn't written out."""
+    if tree is None or depth > 3:
+        return [None]
+    if any(isinstance(n, ast.Constant) for n in ast.walk(word)):
+        whole = all(isinstance(n, (ast.Constant, ast.Tuple, ast.List, ast.Set, ast.expr_context)) for n in ast.walk(word))
+        return [word if whole else None]
+    if any(isinstance(n, ast.Call) and wc._last_name(n.func) not in _MAKES_A_PATH for n in ast.walk(word)):
+        return [None]
+    out: list[ast.expr | None] = []
+    for name in {n.id for n in _whole_parts(word) if isinstance(n, ast.Name)} - _MAKES_A_PATH:
+        values: list[ast.expr | None] = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                bound, value = [node.target], node.iter
+            elif isinstance(node, ast.Assign):
+                bound, value = node.targets, node.value
+            else:
+                bound, value = [node] if isinstance(node, ast.arg) and node.arg == name else [], None
+            if any(isinstance(n, ast.arg) or isinstance(n, ast.Name) and n.id == name for b in bound for n in ast.walk(b)):
+                values.append(value)
+        stored = sum(isinstance(n, ast.Name) and n.id == name and not isinstance(n.ctx, ast.Load) for n in ast.walk(tree))
+        grows = any(isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.value, ast.Name) and n.value.id == name for n in ast.walk(tree))
+        if not values or None in values or stored != len(values) or grows:
+            return [None]
+        for value in values:
+            # A folder the scripts are in, `HERE = Path(__file__).parent`.
+            if value is not None and not _is_its_own_folder(value):
+                out += _held_by(value, tree, depth=depth + 1)
+    return out
+
+
+def _is_its_own_folder(value: ast.expr) -> bool:
+    """Whether a value is only the folder of the file it's in, or one above it."""
+    names = {n.id for n in ast.walk(value) if isinstance(n, ast.Name)}
+    return "__file__" in names and names <= _MAKES_A_PATH and not any(isinstance(n, ast.Constant) for n in ast.walk(value))
+
+
 def _whole_parts(node: ast.AST) -> Iterator[ast.AST]:
     """A value's parts, less what is only read for its folder: `__file__` isn't named in `Path(__file__).parent / "b.py"`."""
     if isinstance(node, ast.Attribute) and node.attr == "parent" or isinstance(node, ast.Call) and wc._last_name(node.func) == "dirname":
@@ -1339,6 +1405,13 @@ def _whole_parts(node: ast.AST) -> Iterator[ast.AST]:
     yield node
     for child in ast.iter_child_nodes(node):
         yield from _whole_parts(child)
+
+
+def _is_a_display(node: ast.AST | None) -> bool:
+    """Whether code writes out a dict, list, set or text: `{}`, `[x for x in y]`, `dict(a=1)`, `f"..."`."""
+    return isinstance(node, (
+        ast.Dict, ast.DictComp, ast.List, ast.ListComp, ast.Set, ast.SetComp, ast.JoinedStr, ast.Constant,
+    )) or isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("dict", "list", "set", "str")
 
 
 # ── Programs ──────────────────────────────────────────────────────────────
@@ -1389,7 +1462,9 @@ _RUNNER_VALUE_FLAGS = frozenset({
 _TASK_PROGRAMS = frozenset({*task_files.MAKE_PROGRAMS, "just"})
 #: The scripts that fetch and start a project's own build tool, and the folders installed programs are in.
 _BUILD_WRAPPERS = frozenset({"gradlew", "mvnw"})
-_INSTALLED = re.compile(r"(^|/)(node_modules|\.?venv|site-packages)/")
+_INSTALLED = re.compile(
+    r"(^|/)(node_modules|\.?venv|site-packages)/|^/(usr/(local/)?|nix/.*/|opt/homebrew/|opt/local/|home/linuxbrew/.*/)?s?bin/"
+    r"|^(~|\$\{?HOME\}?|/Users/[^/]+|/home/[^/]+|/root)/\.[\w.-]+/(.*/)?(bin|shims)/")
 #: Programs whose databases are files here, or in a container on this computer.
 _RUNS_SQL_HERE = frozenset({"docker", "docker-compose", "podman", "sqlite3", "duckdb"})
 #: Where a project's build puts the programs it makes.
@@ -1459,14 +1534,21 @@ class _Shell:
         bare = _HERE_DOCUMENT.sub(lambda m: f"{_HERE_MARK}{m.group(3)}\n" if self._reads_input(text, m)
                                   else f"{m.group(3)}\n", text)
         bare, inner = _set_apart(without_comments(bare))
+        bare = _SHELL_TEST.sub(r"\1true", bare)
+        functions = _shell_functions(bare)
         # A file it sources that isn't here may set any of them.
         kept = {} if _SOURCES_UNSEEN.search(bare) else dict(env)
         exported = set(kept)
         changes = _changing_names(bare, env) | _set_in_a_branch(bare)
         kept = {name: value for name, value in kept.items() if name not in changes}
+        ready: set[str] = set()
         for command in wc._script_walk(bare):
             if command.cd is not None:
                 folder = posixpath.join(folder, _with_values(command.cd, kept))
+            elif (made_ready := _sets_up_a_shell(command.words, inner)) is not None:
+                ready.add(made_ready)
+                if _SETS_VARIABLES.search(made_ready):
+                    kept, exported = {}, set()
             elif not any(_HERE_MARK in word for word in command.words):
                 given, stays = _settings(command.words, kept)
                 given = {name: value for name, value in given.items() if name not in changes}
@@ -1475,13 +1557,14 @@ class _Shell:
                     exported |= _exported(command.words)
                     continue
                 handed = {name: value for name, value in kept.items() if name in exported} | given
-                out += self.words(_named_program(command.words, bare), folder=folder, depth=depth, env=kept | given,
-                                  handed=handed)
+                for words in _through_functions(command.words, functions):
+                    out += self.words(_named_program(words, bare), folder=folder, depth=depth, env=kept | given, handed=handed)
                 if _reads_settings(command.words):
                     kept, exported = {}, set()
         if depth < _SHELL_DEPTH:
             for command in inner:
-                out += self.script(command, depth=depth + 1, folder=folder, env=kept)
+                if command.strip() not in ready:
+                    out += self.script(command, depth=depth + 1, folder=folder, env=kept)
 
         def whole(shown: str) -> str:
             return _SET_APART.sub(lambda m: f"$({_shown(inner[int(m.group(1))])})", shown)
@@ -1497,6 +1580,8 @@ class _Shell:
         files = self.files
 
         def inline(found: re.Match[str]) -> str:
+            if _SHELL_SET_UP_FILES.search(found.group(2)):
+                return found.group()
             held = files.texts(posixpath.normpath(posixpath.join(folder, found.group(2))))
             return f"{found.group(1)}\n{held[0]}\n" if held else found.group()
 
@@ -1886,9 +1971,31 @@ def _starts_code(name: str) -> bool:
     return _PYTHON.match(name) is not None or name in _STARTS_CODE
 
 
+#: What makes a shell ready to use a tool: `eval "$(pyenv init -)"`, `. ~/.nvm/nvm.sh`.
+_SHELL_SET_UP = re.compile(
+    r"(?:[\w./~-]*/)?(?:pyenv|rbenv|nodenv|goenv|jenv|fnm|mise|asdf|direnv|brew|conda|mamba|micromamba|ssh-agent|starship|zoxide|opam|dircolors"
+    r"|register-python-argcomplete|rustup|thefuck|atuin)\b[^;&|\n]*")
+_SHELL_SET_UP_FILES = re.compile(
+    r"(?:^|/)(?:activate|nvm\.sh|conda\.sh|mamba\.sh|asdf\.sh|sdkman-init\.sh|\.cargo/env|\.(?:bash|zsh)rc|\.(?:bash_)?profile|bash_completion)$")
+
+#: Those of them that set a project's or a person's own variables too.
+_SETS_VARIABLES = re.compile(r"\b(?:direnv|mise)\b|(?:rc|profile)$")
+
+
+def _sets_up_a_shell(words: Sequence[str], inner: Sequence[str]) -> str | None:
+    """The file or command that makes the shell ready for a tool, when that's all this command
+    does, or None. `inner` holds the commands substituted into the script's."""
+    if words[:1] in (["source"], ["."]):
+        file = "".join(words[1:2])
+        return file if _SHELL_SET_UP_FILES.search(file) else None
+    made = _SET_APART.fullmatch("".join(words[1:])) if words[:1] == ["eval"] else None
+    command = inner[int(made.group(1))].strip() if made is not None else ""
+    return command if _SHELL_SET_UP.fullmatch(command) else None
+
+
 def _reads_settings(words: Sequence[str]) -> bool:
     """Whether a command sets variables the check can't see: a file it sources, or a line it makes as it runs."""
-    return words[:1] in (["source"], ["."]) and not "".join(words[1:2]).endswith("/activate") or words[:1] == ["eval"]
+    return words[:1] in (["source"], ["."], ["eval"])
 
 
 #: Where a shell script's branches, loops and functions start and end, and the variables it sets.
@@ -1908,6 +2015,49 @@ def _set_in_a_branch(text: str) -> set[str]:
         if found["then"] or found["name"] and depth:
             out.add(found["then"] or found["name"])
     return out
+
+
+#: `[[ -f x && $a != b ]]`, which only looks, and whose `&&` starts no command.
+_SHELL_TEST = re.compile(
+    r"((?:^|[;&|\n({]|\b(?:if|elif|while|until|then|do|else)\b|!)[ \t]*)\[\[\s(?:\"[^\"]*\"|'[^']*'|[^;\"'\n])*?\s\]\](?=[\s;&|)]|$)")
+_FUNCTION_STARTS = re.compile(r"(?:^|(?<=[;&|\n{}]))[ \t]*(?:function[ \t]+([\w:.-]+)[ \t]*(?:\(\))?|([\w:.-]+)[ \t]*\(\))\s*\{")
+#: All the words a function is called with, or those from one on: `"$@"`, `$*`, `"${@:2}"`.
+_CALLED_WITH = re.compile(r"\$(?:[@*]|\{[@*](?::[ ]*(\d+))?\})")
+
+
+def _shell_functions(text: str) -> dict[str, str]:
+    """The functions a shell script defines, by name, with what each holds."""
+    out: dict[str, str] = {}
+    for found in _FUNCTION_STARTS.finditer(text):
+        rest = text[found.end():]
+        line = rest.partition("\n")[0]
+        end = re.search(r"[;&][ \t]*\}", line) or re.search(r"\n\}", rest)
+        name = found.group(1) or found.group(2)
+        out[name] = f"{out.get(name, '')}\n{rest[:end.start()] if end else rest}"
+    return out
+
+
+def _through_functions(words: list[str], functions: Mapping[str, str], *, depth: int = 0) -> Iterator[list[str]]:
+    """What a command runs, given the script's own functions: itself, or for a call of one,
+    each command in it that takes all the call's words, `"$@"`. The rest of a function is
+    read where it's written."""
+    bare = wc._command_words(list(words))[0]
+    held = functions.get(bare[0]) if bare else None
+    if held is None or depth > _SHELL_DEPTH:
+        yield words
+        return
+    settings, given = words[:len(words) - len(bare)], bare[1:]
+    dropped = sum(int(n or 1) for n in re.findall(r"\bshift\b[ \t]*(\d*)", held))
+    for command in wc._script_walk(held):
+        at = next(((i, m) for i, w in enumerate(command.words) if (m := _CALLED_WITH.fullmatch(w))), None)
+        if at is None:
+            continue
+        i, all_of_them = at
+        before = [w for w in command.words[:i] if not re.match(r"\$\{\w+\[[@*]\]\+", w)]
+        for start in {0, dropped, int(all_of_them.group(1) or 1) - 1}:
+            made = [*settings, *before, *given[max(start, 0):], *command.words[i + 1:]]
+            if made != words:
+                yield from _through_functions(made, functions, depth=depth + 1)
 
 
 def _named_program(words: list[str], text: str) -> list[str]:
@@ -2817,6 +2967,8 @@ class _CellSends:
             return False  # a builtin, or a function of the pad, read where it is called
         if name in self.own_methods and not self.values.library(node.func):
             return False
+        if isinstance(node.func, ast.Attribute) and self.values.is_plain_data(node.func.value):
+            return False  # `settings.update(...)` changes a dict here.
         client = isinstance(node.func, ast.Attribute) and self.values.holds_credential(node.func.value)
         if name in _CHANGES_ITSELF and isinstance(node.func, ast.Attribute) and not node.args and (
             self.values.signed_in(node.func.value)
@@ -2846,6 +2998,16 @@ class _CellSends:
             if any(f.at_top for f in self.files.read(module.path)):
                 yield self.made(node, route="script", action="import", target=module.path)
 
+    def may_be_the_projects(self, method: ast.Attribute) -> bool:
+        """Whether a method may be one of a project class: `k.push` for a `k` that isn't
+        an installed library's, or data the code writes out."""
+        library = self.values.library(method)
+        if library and not self.files.imported_by(ast.Import([ast.alias(library.partition(".")[0])]), ""):
+            return False
+        if library.removesuffix(f".{method.attr}").rpartition(".")[2][:1].isupper():
+            return True  # `kit.Kit`: made by the project's own class.
+        return not self.values.is_plain_data(method.value) and not any(hasattr(t, method.attr) for t in (dict, list, str, set))
+
     def file_function(
         self, node: ast.Call, named: ast.expr, loaded: Sequence[tuple[Loaded, bool]],
     ) -> Iterator[OutsideSend]:
@@ -2854,13 +3016,16 @@ class _CellSends:
             return
         function = self.values.one(named) if isinstance(named, ast.Name) else named
         last = wc._last_name(function if isinstance(function, (ast.Attribute, ast.Name)) else named)
-        came_from = (self.reader.dotted(named) or self.values.library(named)).split(".")
+        came_from = self.reader.dotted(named).split(".")
         # `from lib.notify import mail_out as send` calls `mail_out`.
         last = came_from[-1] if isinstance(named, ast.Name) and len(came_from) > 1 else last
+        on_an_object = isinstance(function, ast.Attribute) and self.may_be_the_projects(function)
         for file, by_path in loaded:
             stem = posixpath.basename(file.path).removesuffix(".py")
             package = posixpath.basename(posixpath.dirname(file.path))
             named_so = by_path or stem in came_from or stem == "__init__" and package in came_from
-            if named_so and file.text is not None and self.files.call_sends(file.path, file.text, last):
+            if file.text is None or not (named_so or on_an_object):
+                continue
+            if self.files.call_sends(file.path, file.text, last, on_an_object=not named_so):
                 yield self.made(node, route="script", action=last, target=file.path, parts=self.values.parts(node))
                 return

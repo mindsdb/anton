@@ -230,3 +230,11 @@ def test_a_program_the_check_does_not_know_is_held_for_the_credential_it_names()
 
 def test_a_step_that_starts_no_program_hands_no_credential_on():
     assert _check("import os\nprint(len(os.environ['DS_ACME__TOKEN']))\n").program_credentials == ()
+
+
+def test_a_function_that_calls_itself_many_times_over_is_read_once():
+    calls = "".join(f"    if isinstance(obj, K{i}):\n        return encode(obj.x{i}, a0=a0, a1=a1, a2=a2)\n" for i in range(6))
+    code = f"def encode(obj, a0=None, a1=None, a2=None):\n{calls}    return obj.dump(a0, a1, a2)\nprint(encode(thing, a0=1))\n"
+    start = time.monotonic()
+    assert not _check(code).needs_approval()
+    assert time.monotonic() - start < 5

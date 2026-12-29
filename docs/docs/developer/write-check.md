@@ -63,7 +63,19 @@ A project script or module is read where the step runs it, with what it runs, so
 - a function that nothing the script runs mentions;
 - a send to an address on this computer that the command sets, as `BASE_URL=http://localhost:8000 python seed.py` does.
 
-A flag the script may set some other way, such as from a config file, proves nothing, so the branch stays. A script the check can't name, such as `python "$file"`, asks, and so does a chain of scripts more than 12 deep.
+A flag the script may set some other way, such as from a config file or a module it imports, proves nothing, so the branch stays.
+
+`project_reach.py` follows a Python script. It starts at the code that runs, reaches each function and class that code names, in any of the project's files, and reads a file once however many others import it. A name is enough: `Thread(target=push)` and a table `{"a": push}` both reach `push`.
+
+`task_files.py` finds the commands behind a name: a make target, a package script in any of a repository's packages, a `just` recipe, a task for Taskfile, `poe`, `nox`, `invoke`, `rake`, `deno` or `mise`, and a script `pyproject.toml` names. A program the check doesn't know that starts one it does, as `doppler run -- python sync.py` does, is read from there on.
+
+`other_code.py` reads Node, Ruby, PHP and Perl scripts by their words, not as code. A script counts as sending when its text has a request that writes, a client that signs in and is told to write, or a command that sends. It stays quiet for this computer only when every request it makes goes to a `localhost` address it writes out itself, so `process.env.API || "http://localhost:3000"` asks.
+
+These ask because the check can't tell what runs:
+
+- a script the check can't name or find, such as `python "$file"`;
+- Python it can't parse, such as Python 2;
+- a chain of scripts more than 12 deep, or a project it can't finish reading in four seconds.
 
 A helper is read with what each call passes it: `ask("query { me { id } }")` doesn't ask, whatever `ask` posts, and one call of it with a mutation does.
 
@@ -91,4 +103,4 @@ An app's backend started with `launch_backend`, or by the page builder, asks fir
 - `git push`, which never asks.
 - Code written to get around the check.
 
-`tests/outside_send_cells.py` holds the cells both ways by the shape of a step, `tests/outside_send_pairs.py` by client and program, `tests/script_run_projects.py` by how a command runs a script, `tests/sending_scripts.py` the scripts that are easy to read wrong, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).
+`tests/outside_send_cells.py` holds the cells both ways by the shape of a step, `tests/outside_send_pairs.py` by client and program, `tests/script_run_projects.py` by how a command runs a script, `tests/task_and_node_projects.py` by the tool that runs it and for scripts in other languages, `tests/sending_scripts.py` the scripts that are easy to read wrong, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).

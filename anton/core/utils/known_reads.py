@@ -210,11 +210,16 @@ def sql_only_reads(text: str) -> bool:
     return bool(statements) and all(_SQL_LEAD.match(s) and not _SQL_WRITES.search(s) for s in statements)
 
 
+#: A GraphQL document's block strings, where only `\\"""` is escaped, its strings and its comments.
+_GRAPHQL_QUOTED = re.compile(r'"""(?:\\"""|(?!""")[\s\S])*+(""")?|"(?!"")(?:[^"\\\r\n]|\\.)*+(")?|#[^\r\n]*')
+
+
 def graphql_only_reads(text: str) -> bool:
     """Whether a GraphQL document's text is there and holds no mutation or
-    subscription. A document the code picks whole when it runs isn't there."""
-    bare = re.sub(r'"""(?s:.*?)"""|"(?:[^"\\\n]|\\.)*"|#[^\n]*', " ", text)
-    return bool(bare.strip()) and not bare.lstrip().startswith(HOLE) and not re.search(
+    subscription. A document the code picks whole when it runs isn't there,
+    and one whose quotes don't pair can't be read."""
+    bare = _GRAPHQL_QUOTED.sub(lambda m: " " if m.group(1) or m.group(2) or m.group()[0] == "#" else '"', text)
+    return bool(bare.strip()) and '"' not in bare and not bare.lstrip().startswith(HOLE) and not re.search(
         r"\b(mutation|subscription)\b", bare
     )
 

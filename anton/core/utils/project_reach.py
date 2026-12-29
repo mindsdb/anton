@@ -47,7 +47,7 @@ _PLAIN_DECORATORS = frozenset({
 #: Base classes that never call the methods a class of the project's own adds.
 _PLAIN_BASES = frozenset({
     "object", "ABC", "Protocol", "Generic", "BaseModel", "BaseSettings", "Enum", "StrEnum", "IntEnum", "Exception",
-    "RuntimeError", "ValueError", "NamedTuple", "TypedDict", "DeclarativeBase", "SQLModel", "Base", "dict", "list", "str",
+    "RuntimeError", "ValueError", "ABCMeta", "EnumMeta", "NamedTuple", "TypedDict", "DeclarativeBase", "SQLModel", "Base", "dict", "list", "str",
 })
 
 
@@ -140,35 +140,39 @@ class Reach:
     def runs(self, path: str, text: str, tree: ast.Module) -> bool:
         """Whether running a script reaches a send."""
         self._add(path, text, tree, runs=True)
-        return self._search()
+        return self._search() or self.unread
 
     def imports(self, loaded: Iterable[Loaded]) -> bool:
         """Whether importing files reaches a send."""
         for file in loaded:
             self._load(file)
-        return self._search()
+        return self._search() or self.unread
 
-    def calls(self, name: str) -> bool:
+    def calls(self, name: str, *, on_an_object: bool = False) -> bool:
         """Whether calling something the files loaded so far name reaches a
-        send, apart from what importing them sends."""
+        send, apart from what importing them sends. `on_an_object` leaves only methods.
+        It can be asked about one name after another."""
         while self._search():
             (self.loading or self.todo).pop()
         self.reached.clear()
         self.wanted.clear()
         self.wanted_methods.clear()
-        self.any_class = True
-        self._want(name)
+        self.any_class, self.started = True, False
+        if not on_an_object:
+            self._want(name)
         self._want_method(name)
+        if on_an_object:
+            return self._search() or self.unread and bool(self.reached)
         if name in _STARTS or not self.reached and any(name in f.variables for f in self.files.values()):
             self._start()
-        return self._search()
+        return self._search() or self.unread
 
     # ── loading ──────────────────────────────────────────────────────────
 
     def _load(self, loaded: Loaded) -> None:
-        if loaded.path in self.files:
+        if loaded.path in self.files or self.unread:
             return
-        tree = _module(loaded.text) if loaded.text is not None else None
+        tree = module(loaded.text) if loaded.text is not None else None
         if tree is None:
             self.files[loaded.path] = _File(loaded.path, ast.Module([], []))
             self.unread = True
@@ -204,6 +208,9 @@ class Reach:
 
     def _search(self) -> bool:
         while waiting := self.loading or self.todo:
+            self.unread |= time.monotonic() > self.until
+            if self.unread:
+                return True  # What it couldn't read may send, whatever the rest does.
             file, owner, code = waiting.pop()
             if owner in file.sending or self._read(file, code):
                 waiting.append((file, owner, code))  # So that it answers the same when asked again.
@@ -219,7 +226,8 @@ class Reach:
             return
         bases = [last_name(b.value if isinstance(b, ast.Subscript) else b) for b in node.bases]
         own = {b for b in bases if self.functions.get(b)} | _PLAIN_BASES
-        called_by_base = any(b not in own for b in bases)
+        called_by_base = any(b not in own for b in bases) or any(
+            k.arg == "metaclass" and last_name(k.value) not in _PLAIN_BASES for k in node.keywords)
         for method in node.body:
             if isinstance(method, FUNCTIONS) and (
                 called_by_base or method.name.startswith("__") or method.name in self.wanted_methods
@@ -250,7 +258,6 @@ class Reach:
         self.started = True
         for file, node in self.by_app:
             self._reach(file, node)
-        self.by_app.clear()
 
     def _all_of(self, file: _File) -> None:
         for node in ast.walk(file.tree):
@@ -258,6 +265,12 @@ class Reach:
                 self._reach(file, node)
 
     def _import(self, file: _File, node: ast.Import | ast.ImportFrom) -> None:
+        if self.unread:
+            return
+        if isinstance(node, ast.Import) and len(node.names) > 1:
+            for alias in node.names:  # `import lib, shutil`: each is its own module.
+                self._import(file, ast.Import([alias]))
+            return
         found = self.find(node, file.path)
         for alias in node.names:
             name = alias.asname or alias.name.partition(".")[0]
@@ -281,10 +294,12 @@ class Reach:
             root = _root(decorator)
             if last in _PLAIN_DECORATORS and not file.runs:
                 continue
-            if file.runs or self.started or root == "atexit" or file.named.get(root) or self.functions.get(file.imported.get(root, "")):
+            if file.runs or root == "atexit" or file.named.get(root) or self.functions.get(file.imported.get(root, "")):
                 self._reach(file, node)
             elif root not in file.installed:
                 self.by_app.append((file, node))
+                if self.started:
+                    self._reach(file, node)
 
     def _read(self, file: _File, code: list[ast.AST]) -> bool:
         """Reaches what code mentions, and says whether it starts another file that sends."""
@@ -345,7 +360,8 @@ class Reach:
                 self._want(str(name.value))
             elif file.runs or _root(node.args[0]) in ("self", "cls"):
                 self._all_of(file)
-        if last in ("getattr", "getmembers", "Fire", "vars"):
+        named = last == "getattr" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
+        if last in ("getattr", "getmembers", "Fire", "vars") and not named:
             for given in node.args[:1]:
                 stem = file.imported.get(_root(given))
                 for other in [f for f in self.files.values() if stem and re.search(rf"(^|/){re.escape(stem)}(/__init__)?\.py$", f.path)]:
@@ -360,7 +376,7 @@ class Reach:
 
 
 @functools.lru_cache(maxsize=512)
-def _module(text: str) -> ast.Module | None:
+def module(text: str) -> ast.Module | None:
     """A module's code as an import runs it; None when it doesn't parse. Nothing changes the tree it gives."""
     try:
         tree = ast.parse(text)

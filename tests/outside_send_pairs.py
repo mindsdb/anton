@@ -64,6 +64,12 @@ build:
 }
 
 SENDING_CODE: tuple[str, ...] = (
+    # A name that is a dict on one path and a client on another.
+    """import os, acme
+box = {}
+if ready:
+    box = acme.Client(os.environ["DS_ACME__TOKEN"])
+box.update(name="x")""",
     """import requests
 requests.patch("https://api.example.com/v1/x/1", json={"a":1})""",
     """import httpx
@@ -869,6 +875,14 @@ A().go()""",
 )
 
 QUIET_CODE: tuple[str, ...] = (
+    # A dict or a list that holds a saved credential, changed here.
+    """import os
+merged = {k: v for k, v in os.environ.items() if k.startswith("DS_")}
+merged.update(extra or {})""",
+    """import os
+rows = [os.environ["DS_ACME__TOKEN"]]
+rows.append(input())
+rows.insert(0, "x")""",
     """from unittest.mock import patch
 import requests
 with patch("requests.post") as m:

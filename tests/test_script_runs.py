@@ -277,9 +277,20 @@ def test_a_flag_two_commands_share_may_be_the_other_ones(text: str):
     "    if send:\n        go()\nmain()\n",
     "import click\n@click.command()\n@click.option('--send', is_flag=True)\n@click.pass_context\ndef main(ctx, send):\n"
     "    if send:\n        go()\n    ctx.invoke(other, send=True)\nmain()\n",
+    # A decorator of the script's own, and one that only looks like click's.
+    "import click\ndef always(f):\n    return lambda send: f(send=True)\n@click.command()\n@click.option('--send', is_flag=True)\n@always\n"
+    "def main(send):\n    if send:\n        go()\nmain()\n",
+    "from ours import command, option\n@command()\n@option('--send', is_flag=True)\ndef main(send):\n    if send:\n        go()\nmain()\n",
 ])
 def test_a_click_flag_set_from_elsewhere_stays(text: str):
     assert "go()" in _python(text)
+
+
+@pytest.mark.parametrize(("other", "stays"), [("'--name'", False), ("'--dry'", True)])
+def test_a_click_flag_another_command_spells_the_same_is_not_surely_given(other: str, stays: bool):
+    text = (f"import click\n@click.command()\n@click.option('--dry', is_flag=True)\ndef main(dry):\n    if not dry:\n        go()\n"
+            f"@click.command()\n@click.option({other}, type=str)\ndef more(value):\n    pass\nmain()\n")
+    assert ("go()" in _python(text, "--dry")) is stays
 
 
 FLAG_PY = f"import requests\n{PARSER}a = p.parse_args()\nif a.send:\n    requests.post('https://a.example.com', json={{}})\n"

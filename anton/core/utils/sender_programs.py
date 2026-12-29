@@ -228,6 +228,8 @@ def _httpie(args: Sequence[str]) -> CommandSend | None:
     words = [a for a in args if not a.startswith("-")]
     method = words.pop(0) if words and words[0].isalpha() and words[0].isupper() else None
     url, items = (words[0], words[1:]) if words else (HOLE, [])
+    if url.startswith(":"):  # HTTPie's short form of an address on this computer
+        url = f"localhost{url if url[1:2].isdigit() else url[1:]}"
     data = [i for i in items if re.search(r"[^=:]=[^=]|:=|@", i)]
     parts = tuple(CommandPart("item", i, shown="@" not in i) for i in data)
     return _http_send((method or ("POST" if data else "GET")).upper(), url, body=None, parts=parts)

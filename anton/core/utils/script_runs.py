@@ -309,20 +309,19 @@ def _click_flags(tree: ast.Module, words: tuple[str, ...]) -> dict[int, dict[str
     if "click" not in used or used & (_SETS_UNNAMED | _SETS_CLICK_FLAGS):
         return {}
     options = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and _called(n) == "option"]
-    spelled = [_plain_flag(o, on="is_flag") or [a.value for a in o.args if isinstance(a, ast.Constant)] for o in options]
+    spelled = [{a.value for a in o.args if isinstance(a, ast.Constant)} for o in options]
     named = [_last(n) for n in ast.walk(tree) if isinstance(n, (ast.Name, ast.Attribute))]
     started = [_called(n) for n in ast.walk(tree) if isinstance(n, ast.Call) and not n.args and not n.keywords]
     out: dict[int, dict[str, bool]] = {}
     for function in (n for n in ast.walk(tree) if isinstance(n, _FUNCTIONS)):
-        makers = {_called(d) or _last(d) for d in function.decorator_list}
-        if not {"command", "group"} & makers or not makers <= _CLICK_DECORATORS or named.count(function.name) != started.count(function.name):
+        if not {_called(d) or _last(d) for d in function.decorator_list} <= _CLICK_DECORATORS or named.count(function.name) != started.count(function.name):
             continue
         for option in function.decorator_list:
             flags = _plain_flag(option, on="is_flag") if isinstance(option, ast.Call) and _called(option) == "option" else None
             if flags is None:
                 continue
             name = max(flags, key=lambda f: f.startswith("--")).lstrip("-").replace("-", "_").lower()
-            told = _given(words, flags, alone=sum(bool(set(flags) & set(s)) for s in spelled) == 1)
+            told = _given(words, flags, alone=sum(bool(s & set(flags)) for s in spelled) == 1)
             if told is not None:
                 out.setdefault(id(function), {})[name] = told
     return out
