@@ -208,6 +208,15 @@
         "error": "tab_limit",
         "message": "This task keeps at most 2 tabs open. Close one you're done with first (note what you still need from it): you can always go back to a page by its address."
       }
+    },
+    "not_found": {
+      "where": "any unknown route, e.g. POST /sessions/{id}/inspect on a host that has no inspect",
+      "kind": "response",
+      "status": 404,
+      "body": {
+        "error": "not_found",
+        "message": "no route for POST /sessions/s1/inspect"
+      }
     }
   }
 }
