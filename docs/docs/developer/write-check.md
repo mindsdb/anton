@@ -57,7 +57,13 @@ A step is held when the check reads that it:
 
 `anton/core/utils/known_reads.py` lists the POST requests that only read, such as a Notion search or a GraphQL query, and `sender_programs.py` the programs that send. A request to an address the lists don't name asks.
 
-A project script or module is read where the step runs it, with what it runs, sources and imports in turn, three files deep (`script_runs.py`). It is read as that one command runs it: the words and settings the command gives fill in `sys.argv`, `argparse`, `click`, `$1`, `case "$1"` and `process.argv`, and a branch they rule out is left out. So a script that only computes doesn't ask, and one whose send waits for `--send` asks only when the step gives it. A word the check can't tell, such as `"$MODE"`, rules nothing out. A script it can't name, such as `python "$file"`, asks.
+A project script or module is read where the step runs it, with what it runs, sources and imports in turn. Any send in it that its run can reach asks, whichever words the command gives, so `python sync.py pull` asks when `sync.py` can also push. `script_runs.py` leaves out only what the command proves:
+
+- a branch that waits for an on/off flag, where `argparse` or `click` alone sets the flag and every word of the command is known. `python labels.py` doesn't ask when the changes wait for `--apply`;
+- a function that nothing the script runs mentions;
+- a send to an address on this computer that the command sets, as `BASE_URL=http://localhost:8000 python seed.py` does.
+
+A flag the script may set some other way, such as from a config file, proves nothing, so the branch stays. A script the check can't name, such as `python "$file"`, asks, and so does a chain of scripts more than 12 deep.
 
 A helper is read with what each call passes it: `ask("query { me { id } }")` doesn't ask, whatever `ask` posts, and one call of it with a mutation does.
 
@@ -85,4 +91,4 @@ An app's backend started with `launch_backend`, or by the page builder, asks fir
 - `git push`, which never asks.
 - Code written to get around the check.
 
-`tests/outside_send_cells.py` holds the cells both ways by the shape of a step, `tests/outside_send_pairs.py` by client and program, `tests/script_run_projects.py` by how a command runs a script, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).
+`tests/outside_send_cells.py` holds the cells both ways by the shape of a step, `tests/outside_send_pairs.py` by client and program, `tests/script_run_projects.py` by how a command runs a script, `tests/sending_scripts.py` the scripts that are easy to read wrong, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).

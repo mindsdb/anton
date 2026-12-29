@@ -41,8 +41,7 @@ class ScriptRun:
     @property
     def local(self) -> dict[str, str]:
         """The settings that name this computer."""
-        return {name: value for name, value in self.env.items()
-                if not _RUN_TIME.search(value) and names_this_computer(value)}
+        return {name: value for name, value in self.env.items() if names_this_computer(value)}
 
 
 # ── Python ────────────────────────────────────────────────────────────────
@@ -105,7 +104,12 @@ def _plain_flag(call: ast.Call, *, on: str) -> list[str] | None:
     plain = given.get(on) in ("store_true", True) and given.get("default", False) is False
     if not plain or not set(given) <= {on, "default", "help", "dest", "show_default"} or len(words) != len(call.args):
         return None
-    return words if words and all(w.startswith("-") and "/" not in w for w in words) else None
+    return words if words and all(w.startswith("-") for w in words) else None
+
+
+def _takes_the_rest(call: ast.Call) -> bool:
+    """Whether an option takes every word after it, a flag's too: `nargs="..."`, as `argparse.REMAINDER` is."""
+    return any(k.arg == "nargs" and isinstance(k.value, ast.Constant) and k.value.value in ("...", "A...") for k in call.keywords)
 
 
 def _given(words: Iterable[str], flags: list[str], *, alone: bool) -> bool | None:
@@ -115,6 +119,10 @@ def _given(words: Iterable[str], flags: list[str], *, alone: bool) -> bool | Non
     if not any(_may_give(word, flag) for word in words for flag in flags):
         return False
     return True if alone and "--" not in words and any(w in flags for w in words) else None
+
+
+def _makes_a_parser(value: ast.AST | None) -> bool:
+    return isinstance(value, ast.Call) and ast.unparse(value.func) in ("argparse.ArgumentParser", "ArgumentParser")
 
 
 class _Flags:
@@ -135,29 +143,34 @@ class _Flags:
         """The one variable that holds what `parse_args()` gives and nothing else, or ""."""
         used = _names(self.tree)
         parses = [n for n in self.nodes if isinstance(n, (ast.Assign, ast.AnnAssign)) and _called(n.value) == "parse_args"]
-        if len(parses) != 1 or sum(_called(c) == "parse_args" for c in self.calls) != 1 or used & _SETS_UNNAMED:
+        if len(parses) != 1 or used & _SETS_UNNAMED:
             return ""
         targets = parses[0].targets if isinstance(parses[0], ast.Assign) else [parses[0].target]
         name = targets[0].id if len(targets) == 1 and isinstance(targets[0], ast.Name) else ""
-        if not (name and self._reads_the_command(parses[0].value) and self._plain_parser(used) and self._only(name, targets[0])):
+        if not (name and self._reads_the_command(parses[0].value) and self._plain_parser(parses[0].value) and self._only(name, targets[0])):
             return ""
         return name
 
-    def _plain_parser(self, used: set[str]) -> bool:
-        """Whether the parser is `argparse`'s own, and only code in this file touches it."""
-        makers = {n for n in used if n.lower().endswith(("argparser", "argumentparser", "argparse"))}
-        imports = [a for n in self.nodes if isinstance(n, ast.Import) for a in n.names if "argparse" in (a.name, a.asname)]
-        taken = [n for n in self.nodes if isinstance(n, ast.ImportFrom) and any("arser" in a.name or a.name == "*" for a in n.names)]
-        if not makers <= {"argparse", "ArgumentParser"} or any(a.name != "argparse" or a.asname for a in imports):
+    def _plain_parser(self, parse: ast.expr | None) -> bool:
+        """Whether `argparse`'s own parser reads the words, and only code in this file touches it."""
+        for node in self.nodes:
+            module = f"{node.module}." if isinstance(node, ast.ImportFrom) else ""
+            for alias in node.names if isinstance(node, (ast.Import, ast.ImportFrom)) else ():
+                known = {"argparse": "argparse", "ArgumentParser": "argparse.ArgumentParser"}.get(alias.asname or alias.name)
+                if known is not None and known != f"{module}{alias.name}":
+                    return False
+            if isinstance(node, ast.ClassDef) and node.name == "ArgumentParser":
+                return False
+        makes = {"add_argument_group", "add_mutually_exclusive_group", "add_subparsers", "add_parser"}
+        own = {f.name for f in self.functions}
+        assigned = [(t.id, n.value) for n in self.nodes if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)]
+        reader = parse.func.value if isinstance(parse, ast.Call) and isinstance(parse.func, ast.Attribute) else None
+        name = reader.id if isinstance(reader, ast.Name) else ""
+        made = [value for given, value in assigned if given == name] if name else [reader]
+        if not made or not all(_makes_a_parser(value) or _called(value) in own for value in made):
             return False
-        if any(n.module != "argparse" for n in taken) or not (imports or taken):
-            return False
-        if any(_last(base) == "ArgumentParser" for n in self.nodes if isinstance(n, ast.ClassDef) for base in n.bases):
-            return False
-        makes = {"ArgumentParser", "add_argument_group", "add_mutually_exclusive_group", "add_subparsers", "add_parser"}
-        parsers = {t.id for n in self.nodes if isinstance(n, ast.Assign) and _called(n.value) in makes
-                   for t in n.targets if isinstance(t, ast.Name)}
-        return all(self._stays_here(p) for p in parsers)
+        parsers = {given for given, value in assigned if given == name or _makes_a_parser(value) or _called(value) in makes}
+        return all(self._stays_here(given) for given in parsers)
 
     def _stays_here(self, name: str) -> bool:
         """Whether a variable is handed only to this file's own functions, or printed."""
@@ -241,6 +254,8 @@ class _Flags:
     def _values(self) -> dict[str, bool]:
         made: defaultdict[str, list[list[str] | None]] = defaultdict(list)
         for call in (c for c in self.calls if _called(c) == "add_argument"):
+            if _takes_the_rest(call):
+                return {}
             words = [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
             dest = next((k.value for k in call.keywords if k.arg == "dest"), None)
             if len(words) != len(call.args) or any(k.arg is None for k in call.keywords) or dest and not isinstance(dest, ast.Constant):
@@ -314,13 +329,12 @@ def _passed(tree: ast.Module) -> dict[int, dict[str, bool]]:
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
     named = [_last(n) for n in ast.walk(tree) if isinstance(n, (ast.Name, ast.Attribute))]
     functions = [n for n in ast.walk(tree) if isinstance(n, _FUNCTIONS)]
-    made = [f.name for f in functions]
     out: dict[int, dict[str, bool]] = {}
     for function in functions:
         args = function.args
         own = [c for c in calls if isinstance(c.func, ast.Name) and c.func.id == function.name]
         places = [a.arg for a in (*args.posonlyargs, *args.args)]
-        if (not own or named.count(function.name) != len(own) or made.count(function.name) != 1 or function.decorator_list
+        if (not own or named.count(function.name) != len(own) or function.decorator_list
                 or any(isinstance(a, ast.Starred) for c in own for a in c.args) or any(k.arg is None for c in own for k in c.keywords)):
             continue
         defaults = dict(zip(reversed(places), reversed(args.defaults), strict=False))

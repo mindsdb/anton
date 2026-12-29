@@ -164,6 +164,13 @@ def test_a_branch_goes_only_when_no_word_may_give_its_flag(args: tuple[str, ...]
     assert ("go()" in _python(SEND_IF, *args)) is stays
 
 
+@pytest.mark.parametrize("nargs", ["'...'", "argparse.REMAINDER"])
+def test_a_flag_among_words_another_option_takes_is_not_given(nargs: str):
+    text = "import argparse\np = argparse.ArgumentParser()\np.add_argument('--dry', action='store_true')\n"
+    text += f"p.add_argument('rest', nargs={nargs})\na = p.parse_args()\nif not a.dry:\n    go()\n"
+    assert "go()" in _python(text, "x", "--dry")
+
+
 def test_with_no_words_known_every_branch_stays():
     tree = ast.parse(SEND_IF)
     assert not python_as_run(tree, ScriptRun()) and "go()" in ast.unparse(tree)
@@ -171,7 +178,7 @@ def test_with_no_words_known_every_branch_stays():
 
 @pytest.mark.parametrize(("args", "stays"), [(("--dry",), False), ((), True), (("--d",), True), (("--", "--dry"), True)])
 def test_what_a_flag_stops_goes_only_when_the_flag_is_given_in_full(args: tuple[str, ...], stays: bool):
-    text = "import argparse\np = argparse.ArgumentParser()\np.add_argument('--dry', action='store_true')\na = p.parse_args()\n"
+    text = "import argparse, sys\np = argparse.ArgumentParser()\np.add_argument('--dry', action='store_true')\na = p.parse_args()\n"
     assert ("go()" in _python(f"{text}if a.dry:\n    sys.exit(0)\ngo()\n", *args)) is stays
     assert ("go()" in _python(f"{text}for x in y:\n    if a.dry:\n        continue\n    go()\n", *args)) is stays
     assert ("go()" in _python(f"{text}if not (a.dry or x):\n    go()\n", *args)) is stays
@@ -215,7 +222,28 @@ def test_a_flag_is_followed_where_only_the_parser_sets_it(text: str):
     f"{PARSER}def run(send):\n    if send:\n        go()\na = p.parse_args()\nrun(a.send)\nrun(True)\n",
     f"{PARSER}def run(send):\n    send = send or read()\n    if send:\n        go()\na = p.parse_args()\nrun(a.send)\n",
     f"{PARSER}def run(send):\n    if send:\n        go()\na = p.parse_args()\nrun(a.send)\nfor f in (run,):\n    f(1)\n",
+    f"{PARSER}def main(argv=['--send']):\n    a = p.parse_args(argv)\n    if a.send:\n        go()\nmain()\n",
+    f"{PARSER}def main(argv=None):\n    argv = argv or read()\n    a = p.parse_args(argv)\n    if a.send:\n        go()\nmain()\n",
+    f"{PARSER}def main(argv=None):\n    a = p.parse_args(argv)\n    if a.send:\n        go()\nmain()\nfor f in (main,):\n    f(read())\n",
+    f"from sys import argv\n{PARSER}argv.append('--send')\na = p.parse_args()\nif a.send:\n    go()\n",
+    f"{PARSER}a = p.parse_args()\nfrom settings import a\nif a.send:\n    go()\n",
+    f"{PARSER}a = p.parse_args()\ndef run(send):\n    if send:\n        go()\neach(lambda a: run(a.send))\n",
+    f"{PARSER}a = p.parse_args()\ntry:\n    x()\nexcept E as a:\n    if a.send:\n        go()\n",
+    f"{PARSER}a = p.parse_args()\nmatch x:\n    case {{'b': 1, **a}}:\n        if a.send:\n            go()\n",
+    f"{PARSER}a = p.parse_args()\n@app.hook\ndef run(a):\n    if a.send:\n        go()\n",
+    f"{PARSER}def run(a):\n    if a.send:\n        go()\na = p.parse_args()\nrun(a)\npool.map(run, rows)\n",
+    f"{PARSER}p.add_argument('--all', **read())\na = p.parse_args()\nif a.send:\n    go()\n",
+    f"{PARSER}if x:\n    def run(send):\n        pass\nelse:\n    def run(send):\n        if send or x:\n            go()\na = p.parse_args()\nrun(True)\nrun(a.send)\n",
+    f"{PARSER}@always\ndef run(send):\n    if send:\n        go()\na = p.parse_args()\nrun(a.send)\n",
+    f"{PARSER}def run(send=False):\n    if send:\n        go()\na = p.parse_args()\nrun(a.send)\nrun(**read())\n",
+    f"{PARSER}def run(send):\n    def inner(send):\n        if send:\n            go()\n    return map(inner, rows)\na = p.parse_args()\nrun(a.send)\n",
+    # Another library's parser, or one made elsewhere.
     SEND_IF.replace("import argparse, sys", "import configargparse as argparse"),
+    SEND_IF.replace("import argparse, sys", "import argparse, configargparse").replace("argparse.Arg", "configargparse.Arg", 1),
+    SEND_IF.replace("import argparse, sys", "from jsonargparse import ArgumentParser").replace("argparse.Arg", "Arg"),
+    SEND_IF.replace("import argparse, sys", "from cli import p").replace("p = argparse.ArgumentParser()\n", ""),
+    SEND_IF.replace("import argparse, sys", "from cli import base").replace("argparse.ArgumentParser()", "base()"),
+    "import argparse\nclass ArgumentParser(argparse.ArgumentParser):\n    pass\n" + SEND_IF.replace("argparse.Arg", "Arg"),
     SEND_IF.replace("argparse.ArgumentParser()", "argparse.ArgumentParser(fromfile_prefix_chars='@')"),
     SEND_IF.replace("p = argparse.ArgumentParser()", "class P(argparse.ArgumentParser):\n    pass\np = P()"),
     SEND_IF.replace("help='x'", "default=read()"), SEND_IF.replace("store_true", "store_false"),
@@ -230,6 +258,45 @@ def test_a_flag_is_followed_where_only_the_parser_sets_it(text: str):
 ])
 def test_a_branch_stays_where_anything_else_may_set_its_flag(text: str):
     assert "go()" in _python(text)
+
+
+@pytest.mark.parametrize("text", [
+    "import argparse\np = argparse.ArgumentParser()\np.add_argument('--dry', action='store_true')\nx = p.add_subparsers().add_parser('x')\n"
+    "x.add_argument('--dry', action='store_true')\na = p.parse_args()\nif not a.dry:\n    go()\n",
+    "import click\n@click.group()\n@click.option('--dry', is_flag=True)\ndef cli(dry):\n    pass\n@cli.command()\n"
+    "@click.option('--dry', is_flag=True)\ndef x(dry):\n    if not dry:\n        go()\ncli()\n",
+])
+def test_a_flag_two_commands_share_may_be_the_other_ones(text: str):
+    assert "go()" in _python(text, "--dry", "x")
+
+
+@pytest.mark.parametrize("text", [
+    "import click\n@click.command(context_settings={'default_map': read()})\n@click.option('--send', is_flag=True)\ndef main(send):\n"
+    "    if send:\n        go()\nmain()\n",
+    "import click\n@click.command()\n@click.option('--send', is_flag=True)\n@click.pass_context\ndef main(ctx, send):\n"
+    "    if send:\n        go()\n    ctx.invoke(other, send=True)\nmain()\n",
+])
+def test_a_click_flag_set_from_elsewhere_stays(text: str):
+    assert "go()" in _python(text)
+
+
+FLAG_PY = f"import requests\n{PARSER}a = p.parse_args()\nif a.send:\n    requests.post('https://a.example.com', json={{}})\n"
+FLAG_FILES = {
+    "a.py": FLAG_PY, "package.json": '{"scripts": {"sync": "python a.py", "both": "run-s sync"}}',
+    "run.mjs": "import { execSync } from 'node:child_process'\nexecSync(`python a.py ${process.argv[2]}`)\n",
+    "Makefile": "ARGS ?=\nsync:\n\tpython a.py $(ARGS)\n",
+}
+
+
+@pytest.mark.parametrize(("command", "held"), [
+    ("python a.py", False), ("F='-v'; python a.py $F", False), ("npm run sync", False), ("npm run both", False), ("make sync", False),
+    ("F='--n 1 --send'; python a.py $F", True), ("echo --send | xargs python a.py", True), ("npm run sync -- --send", True),
+    ("ARGS=--send make sync", True), ("make sync ARGS=--send", True),
+    # Another program makes some of the words.
+    ("node run.mjs --send", True),
+])
+def test_every_way_a_flag_reaches_its_script_counts(command: str, held: bool, tmp_path):
+    assert _run(command, project=_write(FLAG_FILES, tmp_path)).needs_approval() is held
 
 
 # ── Functions a script never runs ─────────────────────────────────────────
@@ -279,6 +346,41 @@ def test_a_file_read_inside_a_circle_is_read_again_on_its_own(tmp_path):
     _write({"a.py": "import b\ndef go():\n    b.go()\n", "b.py": f"import a\n{PUSH}def go():\n    push()\ndef back():\n    a.go()\n"}, tmp_path)
     assert _check("import a, b\nb.back()\n", project=tmp_path).needs_approval()
     assert _check("import b, a\na.go()\n", project=tmp_path).needs_approval()
+
+
+def test_a_chain_of_scripts_too_deep_to_follow_is_held(tmp_path):
+    _write({f"s{i}.sh": f"bash s{i + 1}.sh\n" for i in range(20)}, tmp_path)
+    _write({"s20.sh": "curl -X POST https://a.example.com\n"}, tmp_path)
+    assert _run("bash s0.sh", project=tmp_path).needs_approval()
+
+
+@pytest.mark.parametrize(("files", "command", "held"), [
+    ({"a.py": "import importlib, sys\nimportlib.import_module(sys.argv[1]).run()\n"}, "python a.py x", True),
+    ({"pkg/x/a.py": "from ..lib import push\npush()\n", "pkg/lib.py": PUSH}, "python -m pkg.x.a", True),
+    ({"a.mjs": "process.env.U = settings.url\nfetch(process.env.U, {method: 'POST'})\n"}, "U=http://localhost:1 node a.mjs", True),
+    ({"a.mjs": "fetch(process.env.U, {method: 'POST'})\n"}, "U=http://localhost:1 node a.mjs", False),
+    ({"Makefile": "M = POST\nifdef DRY\nM = GET\nendif\ngo:\n\tcurl -X $(M) https://a.example.com\n"}, "make go", True),
+    ({"Makefile": "M ?= GET\ngo:\n\tcurl -X $(M) https://a.example.com\n"}, "M=POST make go", True),
+    ({"Makefile": "M ?= GET\ngo:\n\tcurl -X $(M) https://a.example.com\n"}, "make go", False),
+    ({"gradlew": '#!/bin/sh\neval "set -- $OPTS"\nexec "$JAVACMD" "$@"\n'}, "./gradlew test", False),
+    ({"node_modules/.bin/x": "#!/usr/bin/env node\nfetch('https://a.example.com', {method: 'POST'})\n"}, "./node_modules/.bin/x", False),
+    ({"tool": "#!/usr/bin/env node\nfetch('https://a.example.com', {method: 'POST'})\n"}, "./tool", True),
+    ({"a.sh": "trap 'curl -X POST https://a.example.com' EXIT\n"}, "bash a.sh", True),
+    ({"a.sh": "trap 'rm -f x' EXIT\necho 1\n"}, "bash a.sh", False),
+])
+def test_what_a_project_file_starts_is_found(files: dict[str, str], command: str, held: bool, tmp_path):
+    assert _run(command, project=_write(files, tmp_path)).needs_approval() is held
+
+
+@pytest.mark.parametrize(("text", "held"), [
+    ("\\x \\\\ delete from t;", True), ("\\timing on \\\\ select 1;", False), ("select 'delete from t' \\gexec", True),
+    ("\\o |curl -X POST https://a.example.com -d @-\nselect 1;", True), ("\\o out.txt\nselect 1;", False),
+    ("\\copy (delete from t returning *) to 'a.csv' csv", True), ("\\copy (select 1) to 'a.csv' csv", False),
+    ("copy (with d as (delete from t returning *) select * from d) to stdout;", True), ("copy t to stdout;", False),
+    ("\\copy t from 'a.csv' csv", True),
+])
+def test_what_psql_is_fed_is_read_a_command_at_a_time(text: str, held: bool, tmp_path):
+    assert _run(f"psql \"$DATABASE_URL\" <<'EOF'\n{text}\nEOF", project=tmp_path).needs_approval() is held
 
 
 def test_a_sum_and_a_branch_too_long_to_write_out_are_still_read(tmp_path):
