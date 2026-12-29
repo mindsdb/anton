@@ -750,6 +750,15 @@ def without_web_search(prompt: str) -> str:
     return cut_spans(prompt, ("  - `web_search(query)`:", "  - classify(texts, categories", ""))
 
 
+# Appended to a planning call's system prompt while the gateway drops web search.
+WEB_SEARCH_DROPPED_NOTE = (
+    "\n\nWEB SEARCH UNAVAILABLE: the web_search tool and the scratchpad's web_search() cannot run "
+    "with the current model right now. When the user asks for a web search or for current "
+    "information, tell them web search is unavailable. You may still fetch specific pages from the "
+    "scratchpad. Never present remembered facts as search results."
+)
+
+
 # In place of the cell output rule where the scratchpad's print_to_user()
 # reaches the user (`ChatSession.offers_user_text`).
 PRINT_TO_USER_RULE = (

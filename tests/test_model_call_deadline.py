@@ -31,6 +31,7 @@ from anton.core.llm.provider import (
     StreamTextDelta,
     StreamToolUseDelta,
     StreamToolUseStart,
+    StreamWebToolsDropped,
     Usage,
 )
 from pydantic import BaseModel
@@ -154,6 +155,17 @@ async def test_a_silent_stream_ends_with_the_deadline_error(entry, role):
     exc, elapsed = await _outcome(_drain(getattr(client, entry)(system="s", messages=[])))
 
     _assert_deadline_error(exc, elapsed, role=role)
+
+
+async def test_a_dropped_tools_report_is_not_output():
+    """It comes off the headers, so silence after it is still a model that never answered."""
+    async def _reports_then_silent(**_kwargs):
+        yield StreamWebToolsDropped(tools=frozenset({"web_search"}))
+        await asyncio.Event().wait()
+
+    client = _client(_ScriptedProvider(stream_events=_reports_then_silent))
+    exc, elapsed = await _outcome(_drain(client.plan_stream(system="s", messages=[])))
+    _assert_deadline_error(exc, elapsed, role="planning")
 
 
 async def test_a_stream_silent_after_some_output_is_cut_too():
