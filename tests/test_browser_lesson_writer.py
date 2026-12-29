@@ -214,6 +214,20 @@ async def test_no_shortcut_from_a_visit_that_did_not_end_well():
     assert BOOKING not in storage.texts or parse(BOOKING, storage.texts[BOOKING]).templates == []
 
 
+async def test_no_path_from_a_visit_that_did_not_end_well():
+    steps = booking_8_then_9() + [
+        StepRecord(action="click", url_before=RESULTS + "&nflt=9", url_after=RESULTS + "&nflt=9", role="link", name="Next", result="browser_page_blocked"),
+    ]
+    draft = SiteLessonsDraft(
+        paths=[{"text": 'Tick "Wonderful: 9+" under Review score', "goal": "rating filter", "step": 4}],
+        pitfalls=[{"text": "The 8+ chip is not the 9+ filter", "step": 2}],
+    )
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps), storage, FakeLLM(draft), today=TODAY)
+    saved = parse(BOOKING, storage.texts[BOOKING])
+    assert saved.paths == [] and [p.text for p in saved.pitfalls] == ["The 8+ chip is not the 9+ filter"]
+
+
 async def test_the_same_template_again_keeps_its_failure_count():
     stored = SiteLessons(site=KAYAK_SITE, templates=[lesson(KAYAK_TEMPLATE, fails=1)])
     storage = MemoryStorage({KAYAK_SITE: render(stored)})

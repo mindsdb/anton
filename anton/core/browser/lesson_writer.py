@@ -227,7 +227,8 @@ def _changes(
             logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": kind, "reason": reason})
         return reason is None
 
-    for draft_path in draft.paths:
+    # A path is a way that worked, so only a visit that ended well proves one.
+    for draft_path in draft.paths if visit.ended_well else ():
         if kept(draft_path.text, "path") and kept(draft_path.goal, "goal"):
             changes.paths.append(Lesson(
                 text=draft_path.text.strip(), goal=draft_path.goal.strip(), place=place_of(draft_path.step),
