@@ -49,6 +49,7 @@ async def test_increment(store):
     counters = Collection(store, "counters")
     assert await counters.increment("visits", field="n") == 1
     assert await counters.increment("visits", field="n", by=2) == 3
+    assert await counters.increment("visits", field="n", pk="p1") == 1
 
 
 async def test_update(store):
@@ -130,3 +131,16 @@ async def test_put_rejects_item_copied_to_another_partition(store):
     await c.put("a", {"n": 1}, pk="room1")
     with pytest.raises(StateValidationError, match="do not match"):
         await c.put("a", await c.get("a", pk="room1"), pk="room2")
+
+
+async def test_constructor_rejects_pk_and_names_the_methods(store):
+    with pytest.raises(TypeError, match=r"pass pk= to its methods"):
+        Collection(store, "votes", pk="poll")
+
+
+async def test_put_if_not_exists_raises_and_keeps_the_existing_item(store):
+    slots = Collection(store, "slots")
+    await slots.put("10:00", {"booked_by": "Ann"}, if_not_exists=True)
+    with pytest.raises(ConditionalCheckFailed, match="catch ConditionalCheckFailed"):
+        await slots.put("10:00", {"booked_by": None}, if_not_exists=True)
+    assert (await slots.get("10:00"))["booked_by"] == "Ann"
