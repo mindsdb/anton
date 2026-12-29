@@ -983,23 +983,6 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
     return held != _folded(str(body.get("text", ""))).casefold().strip()
 
 
-def _slider_wanted(body: dict, slid: Element | None) -> float | None:
-    """The number a select asked a slider for, when the slider stopped beside
-    it: a slider that moves in steps can. None when it stopped on it, or the
-    step asked for no number."""
-    if slid is None or slid.range is None:
-        return None
-    try:
-        wanted = float(str(body.get("value", "")).strip())
-    except ValueError:
-        return None
-    scale = slid.range
-    # A host can report a float with rounding error for a fractional step.
-    if math.isfinite(wanted) and abs(wanted - scale.now) > (scale.max - scale.min) * 1e-9:
-        return wanted
-    return None
-
-
 _TIME = r"(\d{1,2}):([0-5]\d)(?:\s*([ap])\.?\s?m\.?(?![a-z]))?"
 
 
@@ -1014,6 +997,26 @@ def _minutes(match: re.Match[str]) -> int | None:
     return (hour % 12 + (12 if half.lower() == "p" else 0)) * 60 + minutes
 
 
+def _slider_missed(body: dict, slid: Element | None) -> bool:
+    """Whether a select left a slider beside the number or time it asked for
+    ("9:00"): a slider that moves in steps can. False when it stopped on it,
+    or the step asked for neither."""
+    if slid is None or slid.range is None:
+        return False
+    asked = str(body.get("value", "")).strip()
+    try:
+        wanted = float(asked)
+    except ValueError:
+        # A day word before the time, as a handle shows it ("Fri 9:00 AM"), is no part of the time.
+        time = re.fullmatch(_TIME, re.sub(r"^[a-z]+\.?,?\s+", "", asked, flags=re.IGNORECASE), re.IGNORECASE)
+        wanted_minutes = _minutes(time) if time else None
+        shown = {_minutes(m) for m in re.finditer(_TIME, slid.value or "", re.IGNORECASE)} - {None}
+        return wanted_minutes is not None and wanted_minutes not in shown
+    scale = slid.range
+    # A host can report a float with rounding error for a fractional step.
+    return math.isfinite(wanted) and abs(wanted - scale.now) > (scale.max - scale.min) * 1e-9
+
+
 def _slider_line(body: dict, slid: Element | None, other: SliderStop | None) -> str:
     """What a slider shows after a select. When it stopped beside the number or
     time asked ("9:00"), as a slider in steps can, the stop on the other side
@@ -1023,20 +1026,15 @@ def _slider_line(body: dict, slid: Element | None, other: SliderStop | None) -> 
     shows = json.dumps(slid.value or "", ensure_ascii=False)
     line = f" It now shows {shows}."
     asked = str(body.get("value", "")).strip()
+    missed = _slider_missed(body, slid)
     try:
         wanted = float(asked)
     except ValueError:
-        # A day word before the time, as a handle shows it ("Fri 9:00 AM"), is no part of the time.
-        time = re.fullmatch(_TIME, re.sub(r"^[a-z]+\.?,?\s+", "", asked, flags=re.IGNORECASE), re.IGNORECASE)
-        wanted_minutes = _minutes(time) if time else None
-        shown = {_minutes(m) for m in re.finditer(_TIME, slid.value or "", re.IGNORECASE)} - {None}
-        if other is None and (wanted_minutes is None or wanted_minutes in shown):
+        if other is None and not missed:
             return line
         return f" It now shows {shows}, not {asked}.{_stop_across(asked, other)}"
-    scale = slid.range
-    # A host can report a float with rounding error for a fractional step.
-    if math.isfinite(wanted) and abs(wanted - scale.now) > (scale.max - scale.min) * 1e-9:
-        line += f" That is {number_text(scale.now)} on its scale, not {number_text(wanted)}.{_stop_across(number_text(wanted), other)}"
+    if missed:
+        line += f" That is {number_text(slid.range.now)} on its scale, not {number_text(wanted)}.{_stop_across(number_text(wanted), other)}"
     return line
 
 
@@ -1570,7 +1568,7 @@ def _step_signals(body: dict, before: Page, after: Page) -> tuple[str, ...]:
     signals = []
     slid = _element(after, body.get("element")) if body.get("action") == "select" else None
     if (
-        _slider_wanted(body, slid) is not None
+        _slider_missed(body, slid)
         or _new_field_typed(body, before, after) is not None
         or _stale_suggestions(body, before, after)
     ):

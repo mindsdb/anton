@@ -59,6 +59,16 @@ async def test_a_slider_that_stopped_off_the_number_did_not_take_the_value(tmp_p
     assert step.signals == (VALUE_NOT_APPLIED,) and step.value == "180"
 
 
+@pytest.mark.parametrize(("shows", "signals"), [("Fri 9:30 AM", (VALUE_NOT_APPLIED,)), ("Fri 9:00 AM", ())])
+async def test_a_slider_that_stopped_off_the_time_did_not_take_the_value(tmp_path, shows, signals):
+    host = FakeHost(pages=[_slider_page(1420, "Fri 12:00 AM"), _slider_page(1420, "Fri 12:00 AM"), _slider_page(570, shows)])
+    session = _learning(host, tmp_path)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": "9:00"}})
+    [step] = session._browser_state.step_log
+    assert step.signals == signals
+
+
 async def test_a_step_the_tool_refused_keeps_its_reason(tmp_path):
     session = _learning(FakeHost(pages=[PAGE]), tmp_path)
     await browser_tool.handle_browser(session, {"action": "page"})
