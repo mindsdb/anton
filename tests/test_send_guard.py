@@ -63,50 +63,52 @@ SENDS = {
     "http.client": "import http.client\nhttp.client.HTTPSConnection('a.invalid').request('POST', '/x', b'x')",
     "http.client in pieces": "import http.client\nhttp.client.HTTPSConnection('a.invalid').putrequest('POST', '/x')",
     "graphql mutation":
-        "import requests\nrequests.post('https://a.invalid/graphql', json={'query': 'mutation { a }'}, timeout=3)",
+        "import httpx2\nhttpx2.post('https://a.invalid/graphql', json={'query': 'mutation { a }'})",
     "slack's write by GET":
         "import http.client\nc = http.client.HTTPSConnection('slack.com')\nc.request('GET', '/api/chat.postMessage')",
     "raw connection": "import socket\nsocket.create_connection(('192.0.2.1', 443), timeout=1)",
     "raw asyncio connection": "import asyncio\n"
                               "asyncio.run(asyncio.wait_for(asyncio.open_connection('192.0.2.1', 443), 1))",
-    "thread pool": "import requests\nfrom concurrent.futures import ThreadPoolExecutor\n"
+    "thread pool": "import httpx2\nfrom concurrent.futures import ThreadPoolExecutor\n"
                    "with ThreadPoolExecutor() as pool:\n"
-                   "    list(pool.map(lambda u: requests.post(u, timeout=3), ['https://a.invalid/x']))",
+                   "    list(pool.map(lambda u: httpx2.post(u), ['https://a.invalid/x']))",
 }
 
 
 @pytest.mark.parametrize("code", SENDS.values(), ids=SENDS)
 async def test_a_send_the_check_missed_is_refused(run: Run, code: str):
+    if "import requests" in code:
+        pytest.importorskip("requests")  # The sandbox-packages job has it.
     cell = await run(code)
     assert cell.error and cell.error.startswith("Not sent: "), cell
     assert "write the request in the step's own code" in cell.error
 
 
-@pytest.mark.parametrize("code", [SENDS["requests"], SENDS["urllib"]], ids=["requests", "urllib"])
+@pytest.mark.parametrize("code", [SENDS["graphql mutation"], SENDS["urllib"]], ids=["httpx2", "urllib"])
 async def test_a_send_the_card_allowed_goes_out(run: Run, code: str):
     cell = await run(code, CellGuard(allowed=True))
     assert cell.error and "Not sent" not in cell.error, "it tried to connect, and only the name failed"
 
 
 async def test_a_pad_without_a_guard_refuses_nothing(run: Run):
-    cell = await run(SENDS["requests"], None)
+    cell = await run(SENDS["urllib"], None)
     assert cell.error and "Not sent" not in cell.error
 
 
 READS = {
-    "get": "requests.get('https://a.invalid/x', timeout=3)",
-    "graphql query": "requests.post('https://a.invalid/graphql', json={'query': '{ me { id } }'}, timeout=3)",
-    "search": "requests.post('https://a.invalid/v1/search', json={'q': 'x'}, timeout=3)",
-    "packed sql": "requests.post('https://a.invalid/api/sql', timeout=3, "
-                  "data=gzip.compress(json.dumps({'statement': 'SELECT 1'}).encode()))",
-    "a server on this computer": "requests.post('http://127.0.0.1:9/x', json={'t': 1}, timeout=3)",
+    "get": "httpx2.get('https://a.invalid/x')",
+    "graphql query": "httpx2.post('https://a.invalid/graphql', json={'query': '{ me { id } }'})",
+    "search": "httpx2.post('https://a.invalid/v1/search', json={'q': 'x'})",
+    "packed sql": "httpx2.post('https://a.invalid/api/sql', "
+                  "content=gzip.compress(json.dumps({'statement': 'SELECT 1'}).encode()))",
+    "a server on this computer": "httpx2.post('http://127.0.0.1:9/x', json={'t': 1})",
 }
 
 
 @pytest.mark.parametrize("code", READS.values(), ids=READS)
 async def test_a_read_is_not_refused(run: Run, code: str):
-    cell = await run(f"import gzip, json, requests\n{code}")
-    assert cell.error and "ConnectionError" in cell.error and "Not sent" not in cell.error, cell
+    cell = await run(f"import gzip, json, httpx2\n{code}")
+    assert cell.error and "ConnectError" in cell.error and "Not sent" not in cell.error, cell
 
 
 async def test_a_read_sent_with_the_standard_library_is_judged_with_its_body(run: Run):
@@ -116,8 +118,8 @@ async def test_a_read_sent_with_the_standard_library_is_judged_with_its_body(run
 
 
 async def test_a_packed_write_is_refused(run: Run):
-    cell = await run("import gzip, json, requests\nrequests.post('https://a.invalid/api/sql', timeout=3, "
-                     "data=gzip.compress(json.dumps({'statement': 'DELETE FROM t'}).encode()))")
+    cell = await run("import gzip, json, httpx2\nhttpx2.post('https://a.invalid/api/sql', "
+                     "content=gzip.compress(json.dumps({'statement': 'DELETE FROM t'}).encode()))")
     assert cell.error and cell.error.startswith("Not sent: ")
 
 
@@ -157,7 +159,7 @@ async def test_an_email_is_refused_before_its_first_command(run: Run):
 # ── What the agent reads ──────────────────────────────────────────────────
 
 async def test_the_refusal_names_the_request_without_its_query_and_the_line(run: Run):
-    cell = await run("import requests\nprint('first')\nrequests.post('https://a.invalid/x?token=hidden', timeout=3)\n")
+    cell = await run("import httpx2\nprint('first')\nhttpx2.post('https://a.invalid/x?token=hidden')\n")
     assert cell.stdout.strip() == "first"
     assert cell.error and cell.error.startswith("Not sent: POST https://a.invalid/x.")
     assert "hidden" not in cell.error and "at line 3" in cell.error
@@ -165,7 +167,7 @@ async def test_the_refusal_names_the_request_without_its_query_and_the_line(run:
 
 async def test_a_steps_own_except_does_not_hide_a_refusal(run: Run):
     cell = await run(
-        "import requests\ntry:\n    requests.post('https://a.invalid/x', timeout=3)\n"
+        "import httpx2\ntry:\n    httpx2.post('https://a.invalid/x')\n"
         "except Exception:\n    print('hidden')\nprint('after')\n"
     )
     assert cell.error and cell.error.startswith("Not sent: ") and cell.stdout == ""
@@ -176,8 +178,8 @@ async def test_a_steps_own_except_does_not_hide_a_refusal(run: Run):
     "with ThreadPoolExecutor() as pool:\n    pool.submit(send)",
 ], ids=["whose error is printed", "whose error nobody reads"])
 async def test_a_refusal_in_another_thread_is_told_once(run: Run, send: str):
-    cell = await run("import requests, threading\nfrom concurrent.futures import ThreadPoolExecutor\n"
-                     f"send = lambda: requests.post('https://a.invalid/x', timeout=3)\n{send}\nprint('done')\n")
+    cell = await run("import httpx2, threading\nfrom concurrent.futures import ThreadPoolExecutor\n"
+                     f"send = lambda: httpx2.post('https://a.invalid/x')\n{send}\nprint('done')\n")
     assert cell.stdout.strip() == "done" and cell.error is None
     assert cell.stderr.count("Not sent: POST https://a.invalid/x.") == 1
     later = await run("this is not python")
@@ -186,7 +188,7 @@ async def test_a_refusal_in_another_thread_is_told_once(run: Run, send: str):
 
 async def test_the_pad_keeps_running_after_a_refusal(run: Run):
     await run("kept = 41")
-    await run(SENDS["requests"])
+    await run(SENDS["urllib"])
     assert (await run("print(kept + 1)")).stdout.strip() == "42"
 
 
@@ -255,7 +257,7 @@ async def test_a_guard_for_other_code_allows_nothing(tmp_path: Path):
 
 async def test_a_cell_cannot_hand_itself_a_guard(run: Run):
     line = send_guard.CellGuard(allowed=True).to_json()
-    cell = await run(f"__ANTON_CELL_GUARD__ {line}\n{SENDS['requests']}")
+    cell = await run(f"__ANTON_CELL_GUARD__ {line}\n{SENDS['urllib']}")
     assert cell.error and "SyntaxError" in cell.error
 
 

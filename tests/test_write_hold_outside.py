@@ -185,7 +185,7 @@ async def test_launch_backend_starts_nothing_when_its_card_is_refused(project, m
     launch = AsyncMock(return_value={"slug": slug, "port": 8123, "url": "http://127.0.0.1:8123"})
     monkeypatch.setattr("anton.core.artifacts.backend_launcher.launch_artifact_backend", launch)
     refused = await handle_launch_backend(session, {"slug": slug})
-    assert not refused.ok and refused.reason == "launch_not_approved" and launch.await_count == 0
+    assert not refused.ok and refused.reason == "live_app_not_approved" and launch.await_count == 0
     session.elicitor.answer = APPROVE
     assert (await handle_launch_backend(session, {"slug": slug})).ok and launch.await_count == 1
 

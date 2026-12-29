@@ -80,6 +80,9 @@ jobs:
             tests/test_artifact_verify_backend.py tests/test_xlsx_office_check.py tests/test_office_open_check.py \
             "tests/test_cloud_turn_attachments.py::test_bmp_bytes_named_png_are_converted_not_shipped_as_raw" \
             "tests/test_tool_reads_under_sandbox.py::test_the_size_comes_from_the_bytes_read" \
+            "tests/test_send_guard.py::test_a_send_the_check_missed_is_refused[requests]" \
+            "tests/test_send_guard.py::test_a_send_the_check_missed_is_refused[requests delete]" \
+            "tests/test_send_guard.py::test_a_send_the_check_missed_is_refused[requests session]" \
             --junitxml="$RUNNER_TEMP/sandbox-packages.xml"
           python3 .github/scripts/require_no_skips.py "$RUNNER_TEMP/sandbox-packages.xml"
 

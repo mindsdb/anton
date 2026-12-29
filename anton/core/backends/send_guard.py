@@ -103,8 +103,9 @@ _BODY_LIMIT = 5_000_000
 
 _ADVICE = (
     "Nothing went out with this send, but what the step did before it has happened. To send it, write the request in "
-    "the step's own code with its method and address written out, as in requests.post(\"https://...\", json=...), so "
-    "the user's card can show it. Don't send it another way, and don't repeat what already went out."
+    "the step's own code, in a step with no mocked requests, with its method and address written out, as in "
+    "requests.post(\"https://...\", json=...), so the user's card can show it. Don't send it another way, and don't "
+    "repeat what already went out."
 )
 
 
@@ -141,8 +142,8 @@ def _under_way() -> Iterator[None]:
 
 # ── Requests ──────────────────────────────────────────────────────────────
 
-def _body_fields(body: object) -> BodyFields | None:
-    """What a request's body holds, for `known_reads`; None when it isn't a JSON object or a form."""
+def _body_text(body: object) -> str | None:
+    """A request's body as text, unpacked; None when it isn't whole here, as a stream isn't."""
     if isinstance(body, Mapping):
         body = json.dumps(body, default=str)
     if isinstance(body, str):
@@ -154,8 +155,7 @@ def _body_fields(body: object) -> BodyFields | None:
         with contextlib.suppress(OSError, EOFError):
             with gzip.GzipFile(fileobj=io.BytesIO(raw)) as unpacked:
                 raw = unpacked.read(_BODY_LIMIT)
-    text = raw.decode("utf-8", errors="replace")
-    return json_fields(text) or dict(parse_qsl(text)) or None
+    return raw.decode("utf-8", errors="replace")
 
 
 def _header(headers: object, wanted: str) -> str | None:
@@ -179,7 +179,10 @@ def _judge_request(method: object, url: str, *, body: object = None, headers: ob
         return
     name = method.decode("latin-1") if isinstance(method, bytes) else str(method)
     host = urlsplit(url).hostname or ""
-    if request_only_reads(name, url, body=_body_fields(body), operation=_header(headers, "x-amz-target"),
+    text = _body_text(body)
+    # A JSON object's fields, or a form's.
+    fields: BodyFields | None = None if text is None else json_fields(text) or dict(parse_qsl(text)) or None
+    if request_only_reads(name, url, body=fields, text=text, operation=_header(headers, "x-amz-target"),
                           model_provider=host in _model_hosts()):
         return
     if _is_judged_by_the_check():
@@ -280,8 +283,21 @@ def _guard_botocore(module: ModuleType) -> None:
     client._make_api_call = guarded
 
 
+def _guard_windows_loop(module: ModuleType) -> None:
+    """asyncio on Windows connects through the system's own call, past `socket.connect`."""
+    proactor = module.IocpProactor
+    connect = proactor.connect
+
+    def guarded(self, conn, address):
+        _judge_connection(conn, address)
+        return connect(self, conn, address)
+
+    proactor.connect = guarded
+
+
 #: Libraries a cell may import after the guard starts, each guarded as it loads.
 _GUARDED_LIBRARIES: dict[str, Callable[[ModuleType], None]] = {
+    "asyncio.windows_events": _guard_windows_loop,
     "urllib3.connectionpool": _guard_urllib3,
     "httpcore": _guard_httpcore,
     "httpcore2": _guard_httpcore,
