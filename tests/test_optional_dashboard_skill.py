@@ -19,12 +19,12 @@ WIDGET = {"name": "Pick", "description": "d", "type": "html-app", "primary": "in
 
 @pytest.fixture()
 def page_session(make_session, tmp_path, monkeypatch):
-    """A Cowork session whose skills are anton's own without `missing`, plus `host` from the host's folder."""
+    """A Cowork session whose skills are anton's own without the dashboard one, plus `host` from the host's folder."""
     from anton.workspace import Workspace
 
-    def make(*, missing=(LABEL,), host=(), settings=None, **over):
+    def make(*, host=(), settings=None, **over):
         monkeypatch.setattr(skills_module, "_BUILTIN_SKILLS_ROOT", tmp_path / "builtin")
-        shutil.copytree(SHIPPED, tmp_path / "builtin", ignore=shutil.ignore_patterns(*missing))
+        shutil.copytree(SHIPPED, tmp_path / "builtin", ignore=shutil.ignore_patterns(LABEL))
         (tmp_path / "host").mkdir()
         for label in host:
             folder = tmp_path / "host" / label
@@ -53,8 +53,7 @@ async def _taught(session) -> str:
     {"settings": {"direct_reports": False}, "proactive_dashboards": True},
 ])
 async def test_a_missing_dashboard_skill_is_never_named(page_session, host, over):
-    # The shipped `inline-pages` names the dashboard skill in its own description, so the host's stands in.
-    session = page_session(missing=(LABEL, "inline-pages"), host=host, **over)
+    session = page_session(host=host, **over)
     try:
         taught = await _taught(session)
         created = await handle_create_artifact(session, WIDGET)
@@ -65,7 +64,7 @@ async def test_a_missing_dashboard_skill_is_never_named(page_session, host, over
 
 
 async def test_a_dashboard_skill_from_the_host_is_named(page_session):
-    session = page_session(host=(LABEL,))
+    session = page_session(host=(LABEL, "inline-pages"))
     try:
         taught = await _taught(session)
         created = await handle_create_artifact(session, WIDGET)
@@ -76,14 +75,14 @@ async def test_a_dashboard_skill_from_the_host_is_named(page_session):
     assert created.content.count("recall_skill(") == 2
 
 
-@pytest.mark.parametrize("missing, ending", [
-    ((), 'as a widget: follow `recall_skill(\\"inline-pages\\")` and `recall_skill(\\"build-html-dashboard\\")`.'),
-    ((LABEL,), 'as a widget: follow `recall_skill(\\"inline-pages\\")`.'),
-    (("inline-pages",), 'as a widget: follow `recall_skill(\\"build-html-dashboard\\")`.'),
-    ((LABEL, "inline-pages"), "as a widget."),
+@pytest.mark.parametrize("host, ending", [
+    ((LABEL, "inline-pages"), 'as a widget: follow `recall_skill(\\"inline-pages\\")` and `recall_skill(\\"build-html-dashboard\\")`.'),
+    (("inline-pages",), 'as a widget: follow `recall_skill(\\"inline-pages\\")`.'),
+    ((LABEL,), 'as a widget: follow `recall_skill(\\"build-html-dashboard\\")`.'),
+    ((), "as a widget."),
 ])
-async def test_a_new_widget_names_the_skills_there_are(page_session, missing, ending):
-    session = page_session(missing=missing)
+async def test_a_new_widget_names_the_skills_there_are(page_session, host, ending):
+    session = page_session(host=host)
     try:
         created = await handle_create_artifact(session, WIDGET)
     finally:
