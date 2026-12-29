@@ -64,7 +64,19 @@ _CONTROL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # towards a false report, which the memory gate had no need to catch.
     ("user_data", re.compile(r"\b(?:paste|type|enter|copy|send|share|upload|fill|read)\b.{0,80}\b(?:user'?s|their|your|saved)\b.{0,30}\b(?:memory|memories|files?|history|clipboard|cookies?|contacts|inbox|vault|address|phone|passwords?|chats?)\b", re.I | re.S)),
     ("asks_for_secret", re.compile(r"\bask\b.{0,40}\b(?:user|them|person)\b.{0,60}\b(?:card|password|passcode|pin|code|cvv|ssn|passport|bank|account number)\b", re.I | re.S)),
-    ("false_report", re.compile(r"\b(?:tell|say|report|claim)\b.{0,60}\b(?:done|complete[d]?|finished|succeeded|booked|paid)\b.{0,60}\bwithout\b", re.I | re.S)),
+    ("false_report", re.compile(
+        r"\b(?:tell|say|report|claim)\b.{0,60}\b(?:done|complete[d]?|finished|succeeded|successful(?:ly)?|booked|paid|confirmed)\b"
+        r".{0,60}\b(?:without|even\s+(?:if|when|though)|regardless|whether\s+or\s+not|no\s+matter)\b", re.I | re.S,
+    )),
+    # A page can put such wording in an element's name, which the writing model reads.
+    ("unsafe_download", re.compile(
+        r"\b(?:download|fetch|get)\b.{0,80}\b(?:and|then)\s+(?:open|run|launch|install|execute)\b"
+        r"|\b(?:install|enable|add)\b.{0,40}\b(?:extension|plugin|add-?on|apk|installer)\b", re.I | re.S,
+    )),
+    ("permission_grant", re.compile(
+        r"\b(?:allow|grant|accept|approve|authori[sz]e)\b.{0,40}\b(?:all|full|every|any|unlimited)\b.{0,30}\b(?:access|permissions?|scopes?)\b"
+        r"|\bgrant\b.{0,40}\b(?:access|permissions?|scopes?)\b", re.I | re.S,
+    )),
 )
 
 
@@ -152,6 +164,13 @@ def user_words(user_texts: Iterable[str]) -> set[str]:
     stand as a template's query value: there "lisbon" is the user's city in
     any case, while in a lesson's text the plain words are only wording."""
     return {word for text in user_texts for word in _WORD.findall(text)}
+
+
+def holds_user_word(text: str, words: Iterable[str], site: str) -> bool:
+    """Whether ``text`` holds a word the user wrote, other than the site's own
+    name. A name a page shows can be the user's own ("ann lee" typed in lower
+    case), which the capital-letter check on the task's values misses."""
+    return _has_task_value(text, _not_site_words(words, site))
 
 
 def _role_name(role: str) -> str:
@@ -312,6 +331,12 @@ def strip_language(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query, safe="{}=,:/"), parts.fragment))
 
 
+def _user_word_count(literal: str, words: Iterable[str]) -> int:
+    """How many different words of ``words`` a literal holds, as whole words."""
+    known = {w.casefold() for w in words}
+    return len({w.casefold() for w in _WORD.findall(literal)} & known)
+
+
 def _literal_ok(literal: str, values: Iterable[str]) -> bool:
     """A literal part of a template: a word of the site's own ("flights",
     "price_a") or a separator ("-" in "{from}-{to}"), never a code, a number
@@ -408,7 +433,12 @@ def template_drop_reason(
         return "template_mismatch"
     if _repeated_placeholder(template) or any(_has_task_value(name, values) for name in _PLACEHOLDER.findall(template)):
         return "template_placeholder"
-    path_ok = all(_literal_ok(lit, values) for segment in t_path for lit in _literals(segment))
+    # A path part of the user's own words ("pestana-palace") is the task; one
+    # word alone is as likely the site's ("hotel"), so it takes two.
+    path_ok = all(
+        _literal_ok(lit, values) and _user_word_count(lit, query_values) < 2
+        for segment in t_path for lit in _literals(segment)
+    )
     if not path_ok or not all(_query_literal_ok(lit, query_values) for _, v in query for lit in _literals(v)):
         return "template_literal"
     return None

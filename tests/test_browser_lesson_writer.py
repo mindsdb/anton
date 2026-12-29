@@ -133,6 +133,18 @@ async def test_a_place_with_the_users_data_is_not_stored():
     assert parse(BOOKING, storage.texts[BOOKING]).pitfalls[0].place == ""
 
 
+async def test_a_place_with_a_name_the_user_wrote_in_lower_case_is_not_stored():
+    steps = [
+        StepRecord(action="click", url_before=RESULTS, url_after=RESULTS, role="button", name="Ann Lee (Genius level 2)", signals=(PAGE_UNCHANGED,)),
+        StepRecord(action="click", url_before=RESULTS, url_after=RESULTS, role="button", name="Ann Lee (Genius level 2)", signals=(PAGE_UNCHANGED,)),
+    ]
+    storage = MemoryStorage()
+    draft = SiteLessonsDraft(pitfalls=[{"text": "The account button does nothing here", "step": 1}])
+    await write_site_lessons(job(steps, user_texts=("I'm ann lee, find hotels in Rome",)), storage, FakeLLM(draft), today=TODAY)
+    saved = parse(BOOKING, storage.texts[BOOKING])
+    assert "Ann Lee" not in storage.texts[BOOKING] and saved.pitfalls[0].place == ""
+
+
 async def test_a_lesson_with_an_email_or_a_task_value_is_dropped():
     storage = MemoryStorage()
     llm = FakeLLM(SiteLessonsDraft(pitfalls=[

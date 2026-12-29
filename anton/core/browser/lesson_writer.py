@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from anton.core.browser.lesson_filters import (
     Placeholders,
     drop_reason,
+    holds_user_word,
     opened_values,
     strip_language,
     task_roles,
@@ -222,8 +223,11 @@ def _changes(
             return ""
         record = records[visit.steps[step - 1]]
         where = place(record.url_before, record.role, record.name) if record.name else ""
-        # Element names come from the page and can hold the user's own data.
-        return where if where and drop_reason(where, site, values) is None else ""
+        # Element names come from the page and can hold the user's own data,
+        # in the user's own spelling: so no name keeps a word the user wrote.
+        if not where or drop_reason(where, site, values) is not None or holds_user_word(record.name, words, site):
+            return ""
+        return where
 
     def kept(text: str, kind: str) -> bool:
         reason = drop_reason(text, site, values)
