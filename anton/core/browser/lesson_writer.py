@@ -27,6 +27,7 @@ from anton.core.browser.lesson_filters import (
     task_roles,
     task_values,
     template_drop_reason,
+    user_words,
     without_bad_query_keys,
 )
 from anton.core.browser.lesson_store import (
@@ -210,7 +211,7 @@ def _needs_model(visit: SiteVisit, stretches: list[Stretch], lessons: SiteLesson
 
 def _changes(
     draft: SiteLessonsDraft, records: list[StepRecord], visit: SiteVisit, stretches: list[Stretch],
-    values: set[str], today: date,
+    values: set[str], words: set[str], today: date,
 ) -> _Changes:
     """The draft's lessons that pass the filters, with places taken from the steps."""
     changes = _Changes(replace=list(draft.replace))
@@ -252,14 +253,14 @@ def _changes(
             logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": "template", "reason": "template_step"})
             continue
         template = strip_language(shortcut.template.strip())
-        trimmed = without_bad_query_keys(template, site, values)
+        trimmed = without_bad_query_keys(template, site, values, words)
         if trimmed is None:
             logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": "template", "reason": "template_literal"})
             continue
         if trimmed != template:
             logger.info("site lesson key dropped", extra={"event": "site_lesson_dropped", "kind": "template_key", "reason": "template_literal"})
             template = trimmed
-        reason = template_drop_reason(template, reached[index], site, values)
+        reason = template_drop_reason(template, reached[index], site, values, words)
         if reason is not None:
             logger.info("site lesson dropped", extra={"event": "site_lesson_dropped", "kind": "template", "reason": reason})
             continue
@@ -316,13 +317,13 @@ async def _draft(llm: LLMClient, prompt: str) -> SiteLessonsDraft:
 
 async def _write_site(
     job: LessonJob, storage: LessonStorage, llm: LLMClient, visit: SiteVisit, stretches: list[Stretch],
-    snapshot: str | None, values: set[str], ph: Placeholders, today: date,
+    snapshot: str | None, values: set[str], words: set[str], ph: Placeholders, today: date,
 ) -> None:
     lessons = parse(visit.site, snapshot)
     changes = _Changes()
     if _needs_model(visit, stretches, lessons):
         prompt = _visit_prompt(job.steps, visit, stretches, lessons, ph)
-        changes = _changes(await _draft(llm, prompt), job.steps, visit, stretches, values, today)
+        changes = _changes(await _draft(llm, prompt), job.steps, visit, stretches, values, words, today)
     # The model call is the only await: the re-read, merge and save below run
     # without yielding, and no lock is held across the call.
     for _ in range(2):
@@ -357,6 +358,7 @@ async def write_site_lessons(job: LessonJob, storage: LessonStorage, llm: LLMCli
         opened = opened_values(job.steps, [t for site_templates in templates.values() for t in site_templates])
         opened_texts = [value for _, value in opened]
         values = task_values(job.steps, job.user_texts, inputs, opened=opened_texts)
+        words = user_words(job.user_texts)
         # The model sees coded address sections as they are, so it learns their
         # form; the filters still treat them as task values.
         ph = Placeholders(
@@ -368,6 +370,6 @@ async def write_site_lessons(job: LessonJob, storage: LessonStorage, llm: LLMCli
         return
     for site, visit in visits.items():
         try:
-            await _write_site(job, storage, llm, visit, stretches, snapshots.get(site), values, ph, today)
+            await _write_site(job, storage, llm, visit, stretches, snapshots.get(site), values, words, ph, today)
         except Exception as exc:  # one site's failure must not cost the others
             logger.warning("site lessons for one site failed: %s\n%s", type(exc).__name__, _frames(exc))

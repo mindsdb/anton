@@ -14,6 +14,7 @@ from anton.core.browser.lesson_filters import (
     strip_language,
     task_values,
     template_drop_reason,
+    user_words,
 )
 from anton.core.browser.step_log import StepRecord
 
@@ -100,6 +101,18 @@ def test_query_values_of_an_address_the_agent_opened_are_task_values():
     # A stored shortcut's own literal is the site's word; what filled it is the task's.
     assert opened == [("ss", "lisbon"), ("lang", "en"), ("fs", "stops")]
     assert "lisbon" in task_values(records, [], opened=[v for _, v in opened])
+
+
+def test_a_users_plain_word_never_stays_a_template_query_value():
+    words = user_words(["find me a hotel in lisbon for two, sort by price"])
+    source = "https://www.booking.com/searchresults.html?ss=lisbon&order=price&group_adults=2"
+    template = "https://www.booking.com/searchresults.html?ss=lisbon&order=price&group_adults={adults}"
+    assert template_drop_reason(template, source, BOOKING, [], words) == "template_literal"
+    kept = without_bad_query_keys(template, BOOKING, [], words)
+    assert kept == "https://www.booking.com/searchresults.html?group_adults={adults}"
+    # Path sections are not held to the plain words: "hotel" is the site's.
+    card = "https://www.booking.com/hotel/pt/{hotel}.html"
+    assert template_drop_reason(card, "https://www.booking.com/hotel/pt/x.html", BOOKING, [], words) is None
 
 
 def test_plain_words_of_a_run_input_are_not_task_values():

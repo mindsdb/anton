@@ -263,6 +263,20 @@ async def test_a_value_the_agent_put_in_an_address_itself_stays_out_of_a_shortcu
     assert [t.text for t in parse(BOOKING, storage.texts[BOOKING]).templates] == ["https://www.booking.com/searchresults.html?nflt={nflt}"]
 
 
+async def test_the_users_city_picked_from_a_suggestion_stays_out_of_a_shortcut():
+    home, results = "https://www.booking.com/", "https://www.booking.com/searchresults.html?ss=lisbon"
+    steps = [
+        StepRecord(action="type", url_before=home, url_after=home, role="combobox", name="Where are you going?", value="Lis"),
+        StepRecord(action="click", url_before=home, url_after=home, role="option", name="Lisbon Portugal"),
+        StepRecord(action="click", url_before=home, url_after=results, role="button", name="Search"),
+    ]
+    template = "https://www.booking.com/searchresults.html?ss=lisbon"
+    llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut("https://www.booking.com/searchresults.html?ss={ss}", 3), shortcut(template, 3, opens="x")]))
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps, ["find me a hotel in lisbon for two"]), storage, llm, today=TODAY)
+    assert "lisbon" not in storage.texts[BOOKING]
+
+
 async def test_the_same_template_again_keeps_its_failure_count():
     stored = SiteLessons(site=KAYAK_SITE, templates=[lesson(KAYAK_TEMPLATE, fails=1)])
     storage = MemoryStorage({KAYAK_SITE: render(stored)})

@@ -142,6 +142,13 @@ def task_values(
     return values
 
 
+def user_words(user_texts: Iterable[str]) -> set[str]:
+    """Every word of three or more letters in the user's messages. None may
+    stand as a template's query value: there "lisbon" is the user's city in
+    any case, while in a lesson's text the plain words are only wording."""
+    return {word for text in user_texts for word in _WORD.findall(text)}
+
+
 def _role_name(role: str) -> str:
     return _ROLE_CHARS.sub("_", role.casefold()).strip("_")[:30]
 
@@ -315,13 +322,15 @@ def _query_literal_ok(literal: str, values: Iterable[str]) -> bool:
     return letters_ok and not _has_task_value(literal, values, short_names=True)
 
 
-def without_bad_query_keys(template: str, site: str, values: Iterable[str] = ()) -> str | None:
+def without_bad_query_keys(
+    template: str, site: str, values: Iterable[str] = (), words: Iterable[str] = (),
+) -> str | None:
     """``template`` without the query keys whose literal value fails the
-    checks (an internal id, a task value): the rest can still be a shortcut.
-    None when such a key also holds a placeholder: it carried the task, and
-    the rest opens something else. A bad path part is left for
-    ``template_drop_reason``."""
-    values = _not_site_words(values, site)
+    checks (an internal id, a task value, one of the user's ``words``): the
+    rest can still be a shortcut. None when such a key also holds a
+    placeholder: it carried the task, and the rest opens something else. A
+    bad path part is left for ``template_drop_reason``."""
+    values = _not_site_words([*values, *words], site)
     try:
         parts = urlsplit(template)
     except ValueError:
@@ -349,11 +358,15 @@ def _repeated_placeholder(template: str) -> bool:
     return len(names) != len(set(names))
 
 
-def template_drop_reason(template: str, source_url: str, site: str, values: Iterable[str] = ()) -> str | None:
+def template_drop_reason(
+    template: str, source_url: str, site: str, values: Iterable[str] = (), words: Iterable[str] = (),
+) -> str | None:
     """Why a URL template from the model must not be stored, or None. Run it
     on ``strip_language(template)``: the template must be on the site, follow
     the address the site produced (``source_url``) in its path and query
-    keys, and keep only the site's own words as literals."""
+    keys, and keep only the site's own words as literals: no task value, and
+    in the query none of the user's ``words``."""
+    query_values = _not_site_words([*values, *words], site)
     values = _not_site_words(values, site)
     try:
         t, source = urlsplit(template), urlsplit(source_url)
@@ -380,7 +393,7 @@ def template_drop_reason(template: str, source_url: str, site: str, values: Iter
     if _repeated_placeholder(template) or any(_has_task_value(name, values) for name in _PLACEHOLDER.findall(template)):
         return "template_placeholder"
     path_ok = all(_literal_ok(lit, values) for segment in t_path for lit in _literals(segment))
-    if not path_ok or not all(_query_literal_ok(lit, values) for _, v in query for lit in _literals(v)):
+    if not path_ok or not all(_query_literal_ok(lit, query_values) for _, v in query for lit in _literals(v)):
         return "template_literal"
     return None
 
