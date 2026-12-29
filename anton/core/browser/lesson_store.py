@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
-from anton.core.memory.hippocampus import _entry_text, rewrite_if_unchanged
+from anton.core.memory.hippocampus import entry_text, rewrite_if_unchanged
 
 logger = logging.getLogger(__name__)
 
@@ -222,7 +222,7 @@ def _meta(lesson: Lesson, *, with_goal: bool) -> str:
 
 
 def _line(lesson: Lesson, *, with_goal: bool = False) -> str:
-    return f"- {_entry_text(lesson.text)} <!-- {_meta(lesson, with_goal=with_goal)} -->"
+    return f"- {entry_text(lesson.text)} <!-- {_meta(lesson, with_goal=with_goal)} -->"
 
 
 def render(lessons: SiteLessons) -> str:

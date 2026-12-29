@@ -29,7 +29,7 @@ from typing import Literal
 
 from anton.core.memory.base import Engram, MemoryPresence
 
-def _entry_text(text: str) -> str:
+def entry_text(text: str) -> str:
     """Make `text` safe to store as one entry line, changing nothing else.
 
     Every slot file is line-per-entry with an optional trailing ``<!-- meta -->``,
@@ -99,7 +99,7 @@ def _entry_line(entry: Engram) -> str:
     ]
     ts = entry.updated_at.strftime("%Y-%m-%d") if entry.updated_at else time.strftime("%Y-%m-%d")
     parts.append(f"ts:{ts}")
-    return f"- {_entry_text(entry.text)} <!-- {' '.join(parts)} -->\n"
+    return f"- {entry_text(entry.text)} <!-- {' '.join(parts)} -->\n"
 
 
 def _rule_lines(content: str) -> list[tuple[str, Engram | None]]:
@@ -375,7 +375,7 @@ class Hippocampus:
             ]
 
             for fact in entries:
-                fact = _entry_text(fact) if isinstance(fact, str) else fact
+                fact = entry_text(fact) if isinstance(fact, str) else fact
                 if isinstance(fact, str) and fact and fact not in existing_entries:
                     # Check if this updates an existing fact (same key prefix)
                     key = fact.split(":")[0].strip().lower() if ":" in fact else ""
@@ -401,7 +401,7 @@ class Hippocampus:
     def _save_identities_unlocked(self, entries: list[Engram]) -> None:
         """Rewrite profile.md from `entries`; the caller holds its writer lock."""
         self._dir.mkdir(parents=True, exist_ok=True)
-        content = "# Profile\n" + "\n".join(f"- {_entry_text(e.text)}" for e in entries) + "\n"
+        content = "# Profile\n" + "\n".join(f"- {entry_text(e.text)}" for e in entries) + "\n"
         self._write_unlocked(self._profile_path, content, mode="write")
 
     def clear_identity(self) -> None:
@@ -632,7 +632,7 @@ class Hippocampus:
         # Sanitize at ingest too, not just on write: the dedupe below compares
         # against text parsed back off disk, which is already sanitized.
         new_rule = Engram(
-            text=_entry_text(text),
+            text=entry_text(text),
             updated_at=dt.datetime.now(),
             confidence=confidence,
             kind=kind,
@@ -708,7 +708,7 @@ class Hippocampus:
             if entry is None or entry.id != id or updated:
                 out.append(line)
             elif text is not None:
-                entry.text = _entry_text(text)
+                entry.text = entry_text(text)
                 entry.updated_at = dt.datetime.now()
                 out.append(_entry_line(entry))
                 updated = True
@@ -725,7 +725,7 @@ class Hippocampus:
 
         # Sanitize before the dedupe check below, which compares against text
         # parsed back off disk.
-        text = _entry_text(text)
+        text = entry_text(text)
         if not text:
             return
         ts = time.strftime("%Y-%m-%d")
