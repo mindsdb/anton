@@ -69,11 +69,11 @@ A flag the script may set some other way, such as from a config file or a module
 
 `linked_names.py` gives a file what it imports from the project's other files: a client, a database handle, an address or a function that returns one. So `slack.chat_postMessage(...)` asks when `clients.py` makes `slack`, and a post to `settings.API` doesn't when `settings.py` says `http://localhost:8000`. Python's own rules say where a module is found: the folder the command runs in, `PYTHONPATH`, what the script adds to `sys.path`, and the other packages of a repository that has several.
 
-A function a web server runs for an address, `@app.post("/pay")` or Express's `app.post("/pay", ...)`, doesn't count when the step only starts the server. A test client that asks the server in place reaches it.
+A function a web server runs for an address, `@app.post("/pay")` or Express's `app.post("/pay", ...)`, doesn't count when the step only starts the server. A test client that asks the server in place reaches it, whether a test file or the step itself makes the client: `TestClient(app).post("/pay")` asks when the project's `pay` sends, and `.get("/orders")` doesn't.
 
 `task_files.py` finds the commands behind a name: a make target, a package script in any of a repository's packages, a `just` recipe, a task for Taskfile, `poe`, `nox`, `invoke`, `rake`, `deno` or `mise`, and a script `pyproject.toml` names. A program the check doesn't know that starts one it does, as `doppler run -- python sync.py` does, is read from there on. A flask or django command of the project's own is read as the function behind it.
 
-`other_code.py` reads Node, Ruby, PHP and Perl scripts by their words, not as code. A script counts as sending when its text has a request that writes, a client that signs in and is told to write, or a command that sends. It follows a chain of calls, `db.from("users").insert(row)`, to each method it names. It stays quiet for this computer only when every request it makes goes to a `localhost` address it writes out itself, so `process.env.API || "http://localhost:3000"` asks. Prisma's client counts as local when the project's schema says `sqlite`.
+`other_code.py` reads Node, Ruby, PHP and Perl scripts by their words, not as code. A script counts as sending when its text has a request that writes, a client that signs in and is told to write, or a command that sends. It follows a chain of calls, `db.from("users").insert(row)`, to each method it names. It stays quiet for this computer only when every request it makes goes to a `localhost` address it writes out itself, so `process.env.API || "http://localhost:3000"` asks. A client counts as local when every address it is made with, as `baseURL` or `host`, is on this computer. A few packages whose methods say nothing by their names, such as Redis and Knex, have lists of their own. Prisma's client counts as local when the project's schema says `sqlite`.
 
 A notebook's own lines are read as the calls that do the same: `!cmd`, `%run`, `%%bash` and `%sql`. A cell in another language counts as code the check can't read.
 
@@ -82,6 +82,8 @@ These ask because the check can't tell what runs:
 - a script the check can't name or find, such as `python "$file"`;
 - Python it can't parse, such as Python 2;
 - a chain of scripts more than 12 deep, or a project it can't finish reading in four seconds.
+
+A client the check doesn't know is judged by its methods' names, and so is what it reads: `item = client.items.get("a")` doesn't ask, and `item.delete()` after it does. A database's own function goes by its name too, so `db.rpc("close_month")` asks and `db.rpc("get_totals")` doesn't.
 
 A helper is read with what each call passes it: `ask("query { me { id } }")` doesn't ask, whatever `ask` posts, and one call of it with a mutation does.
 
@@ -110,4 +112,4 @@ An app's backend started with `launch_backend`, or by the page builder, asks fir
 - Code written to get around the check.
 - A server the step starts, which sends later, when something asks it to.
 
-`tests/outside_send_cells.py` holds the cells both ways by the shape of a step, `tests/outside_send_pairs.py` by client and program, `tests/script_run_projects.py` by how a command runs a script, `tests/task_and_node_projects.py` by the tool that runs it and for scripts in other languages, `tests/test_project_reach.py` by what a script's run can reach, `tests/test_linked_names.py` by what a file gets from the project's others, `tests/sending_scripts.py` the scripts that are easy to read wrong, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).
+`tests/outside_send_cells.py` holds the cells both ways by the shape of a step, `tests/outside_send_pairs.py` by client and program, `tests/outside_send_clients.py` the everyday reads and writes of popular services' clients, in Python and Node, `tests/test_other_code.py` what a Node script's words say, `tests/script_run_projects.py` by how a command runs a script, `tests/task_and_node_projects.py` by the tool that runs it and for scripts in other languages, `tests/test_project_reach.py` by what a script's run can reach, `tests/test_linked_names.py` by what a file gets from the project's others, `tests/sending_scripts.py` the scripts that are easy to read wrong, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).
