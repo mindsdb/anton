@@ -26,6 +26,7 @@ from anton.core.backends.seatbelt import (
     WRITE_REFUSED_NOTE,
     SeatbeltSandbox,
 )
+from anton.core.backends.user_text import UserText, shown_note
 from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall, Usage
 from anton.core.utils.scratchpad import cell_result_for_model, format_cell_result
 from tests.conftest import make_mock_llm
@@ -39,7 +40,7 @@ darwin = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS 
 
 #: cowork-server's split of a cell result into its labeled parts
 #: (cowork/harnesses/anton_harness/stream_formatter.py, _CELL_RESULT_PART).
-_COWORK_SERVER_PARTS = re.compile(r"^\[(?:output|logs|stderr|error|artifact lint|live app)\]\n", re.MULTILINE)
+_COWORK_SERVER_PARTS = re.compile(r"^\[(?:output|logs|stderr|shown to user|error|artifact lint|live app)\]\n", re.MULTILINE)
 
 
 @pytest.fixture
@@ -99,6 +100,42 @@ def test_a_refused_write_gets_its_note_in_the_last_part(layout):
     assert labels == ["[output]\n", "[stderr]\n", "[error]\n"]
 
 
+def _shown_part(text: str, *, failed: bool = False) -> tuple[list[UserText], str]:
+    texts = [UserText(text, "text", len(text))]
+    return texts, shown_note(texts, failed=failed)
+
+
+@pytest.mark.parametrize("shown", ["rows", "[error]\nrows"], ids=["plain", "holds-a-label"])
+@pytest.mark.parametrize("printed_on", ["stdout", "stderr"])
+def test_the_note_stays_out_of_the_text_shown_to_the_user(layout, printed_on, shown):
+    """In that part, the model would take the note for text the user already read."""
+    caught = f"caught: [Errno 1] Operation not permitted: {str(layout.sibling_file)!r}\n"
+    cell = Cell(**{"code": "x", "stdout": "", "stderr": "", "error": None, printed_on: caught})
+    texts, about_shown = _shown_part(shown)
+    result = cell_result_for_model(cell, SimpleNamespace(seatbelt_sandbox=layout.sandbox), user_texts=texts)
+    note = OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file)))
+    assert result == f"{format_cell_result(cell, shown_to_user=about_shown)}\n[logs]\n{note}"
+
+
+def test_a_raised_refusal_keeps_the_shown_text_and_ends_with_the_note(layout):
+    cell = Cell(code="x", stdout="", stderr="", error=_refused(layout.sibling_file))
+    texts, about_shown = _shown_part("rows", failed=True)
+    result = cell_result_for_model(cell, SimpleNamespace(seatbelt_sandbox=layout.sandbox), user_texts=texts)
+    note = OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file)))
+    assert result == f"[shown to user]\n{about_shown}\n[error]\n{cell.error}\n{note}"
+
+
+def test_a_refusal_only_the_user_was_shown_gets_the_note(layout):
+    """The refusal sits where the model's excerpt of a long text leaves it out."""
+    refused = f"cat: {layout.sibling_file}: Operation not permitted"
+    texts, about_shown = _shown_part("\n".join(["row"] * 400 + [refused] + ["row"] * 400))
+    assert refused not in about_shown
+    cell = Cell(code="x", stdout="", stderr="", error=None)
+    result = cell_result_for_model(cell, SimpleNamespace(seatbelt_sandbox=layout.sandbox), user_texts=texts)
+    note = OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file)))
+    assert result.endswith(f"\n[logs]\n{note}")
+
+
 def test_a_name_with_a_lone_surrogate_gets_a_note_the_provider_can_send(layout):
     """A name from non-UTF-8 bytes decodes to a lone surrogate; raw in the note, no JSON body can carry it."""
     refused = layout.sibling_file.parent / "caf\udce9.csv"
@@ -140,12 +177,16 @@ async def _sandboxed_pad(layout):
     return pad
 
 
-def _session(tmp_path: Path, llm=None):
+def _shows_the_refusal(layout) -> str:
+    return f"try:\n    {_opens_the_sibling_file(layout)}\nexcept OSError as e:\n    print_to_user(f'Could not read it: {{e}}')"
+
+
+def _session(tmp_path: Path, llm=None, **config):
     from anton.core.session import ChatSession, ChatSessionConfig
 
     workspace = MagicMock(base=tmp_path)
     workspace.artifacts_dir = tmp_path / "artifacts"
-    return ChatSession(ChatSessionConfig(llm_client=llm or make_mock_llm(), workspace=workspace))
+    return ChatSession(ChatSessionConfig(llm_client=llm or make_mock_llm(), workspace=workspace, **config))
 
 
 @darwin
@@ -168,7 +209,8 @@ async def test_the_exec_tool_hands_the_model_the_note(layout, tmp_path):
 
 
 @darwin
-async def test_the_streaming_turn_hands_the_model_the_note(layout, tmp_path):
+@pytest.mark.parametrize("code", [_opens_the_sibling_file, _shows_the_refusal], ids=["raised", "shown-to-the-user"])
+async def test_the_streaming_turn_hands_the_model_the_note(layout, tmp_path, code):
     """The inline exec in `turn_stream` is the path desktop runs."""
     from anton.core.session import _VerifierVerdict
 
@@ -177,7 +219,7 @@ async def test_the_streaming_turn_hands_the_model_the_note(layout, tmp_path):
     exec_call = LLMResponse(
         content="reading it",
         tool_calls=[ToolCall(id="tc_read", name="scratchpad",
-                             input={"action": "exec", "name": "main", "code": _opens_the_sibling_file(layout)})],
+                             input={"action": "exec", "name": "main", "code": code(layout)})],
         usage=Usage(input_tokens=1, output_tokens=1),
         stop_reason="tool_use",
     )
@@ -197,7 +239,7 @@ async def test_the_streaming_turn_hands_the_model_the_note(layout, tmp_path):
         return gen()
 
     llm.plan_stream = plan_stream
-    session = _session(tmp_path, llm)
+    session = _session(tmp_path, llm, tool_messages=True)
     pad = await _sandboxed_pad(layout)
     session._scratchpads.get_or_create = AsyncMock(return_value=pad)
     try:

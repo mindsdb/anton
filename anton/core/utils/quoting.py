@@ -12,4 +12,3 @@ def code_span(text: str) -> str:
     ticks = max((len(run) for run in _BACKTICK_RUN.findall(text)), default=0) + 1
     pad = " " if text[:1] in ("`", " ") or text[-1:] in ("`", " ") else ""
     return "`" * ticks + pad + text + pad + "`" * ticks
-

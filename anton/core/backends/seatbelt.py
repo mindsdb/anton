@@ -291,7 +291,8 @@ class SeatbeltSandbox:
     def refusal_note(self, *texts: str) -> str | None:
         """What to tell the agent about a file this sandbox refused, or None.
 
-        ``texts`` are a cell's error, stderr and printed output. The first
+        ``texts`` are a cell's error, stderr, printed output and the text it
+        showed the user. The first
         absolute path a permission error names that this sandbox refuses
         gets one of five notes. A file in another Cowork project gets
         ``OTHER_PROJECT_NOTE``. Cowork's other private data gets

@@ -6,6 +6,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -15,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
 from anton.core.backends.seatbelt import SeatbeltSandbox
+from anton.core.backends.user_text import SHOWN_LABEL, UserText, shown_note
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
@@ -1195,7 +1197,9 @@ def observe_scratchpad_cell(session, name: str, cell) -> None:
         )
 
 
-async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat"):
+async def prepare_scratchpad_exec(
+    session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat", agent_cell: bool = True
+):
     """Validate and prepare a scratchpad exec call.
 
     Returns (pad, code, description, estimated_time, estimated_seconds) or
@@ -1211,7 +1215,9 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     events live here, not in `handle_scratchpad` (which the streaming path
     bypasses). `origin` says whose step it is: the page builder's loops
     pass "page_builder" through `handle_scratchpad`; every other path,
-    the streaming one included, is the chat's.
+    the streaming one included, is the chat's. `agent_cell` is False for a
+    cell the host wrote (`run_command`): it leaves none of the agent's
+    variables, so it doesn't make the pad one the agent works in.
     """
     name = tc_input.get("name", "")
     code = tc_input.get("code")
@@ -1267,9 +1273,15 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
                 known |= persisted
         except Exception:
             pass
+    # Pads `run_command` used this turn. Its result names the pad and cut output stays
+    # there in `last_output`, so the agent may go to it from its own pad.
+    command_pads = getattr(session, "_command_scratchpad_names", None)
+    if not isinstance(command_pads, set):
+        command_pads = set()
+        session._command_scratchpad_names = command_pads
     confirm_new = bool(tc_input.get("confirm_new_scratchpad", False))
     challenged_before = getattr(session, "_scratchpad_challenged", False) is True
-    if name not in known and known and not confirm_new and not challenged_before:
+    if name not in known | command_pads and known and not confirm_new and not challenged_before:
         session._scratchpad_challenged = True
         existing = "', '".join(sorted(known))
         # ok=True: the challenge is guidance, not a tool failure — it must
@@ -1293,12 +1305,15 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
             # guidance from a cell that ran (`discovery.engine`).
             reason="new_scratchpad_challenged",
         )
-    seen.add(name)
-    if manager is not None and hasattr(manager, "record_agent_pad"):
-        try:
-            manager.record_agent_pad(name)
-        except Exception:
-            pass
+    if agent_cell:
+        seen.add(name)
+        if manager is not None and hasattr(manager, "record_agent_pad"):
+            try:
+                manager.record_agent_pad(name)
+            except Exception:
+                pass
+    else:
+        command_pads.add(name)
 
     pad = await session._scratchpads.get_or_create(name)
 
@@ -1351,18 +1366,20 @@ _LLM_LOGS_MAX = 1_200
 _LLM_STDERR_MAX = 2_500
 
 
-#: A part format_cell_result writes after [output].
+#: A part after [output] that can take the sandbox note.
 _LAST_PART_AFTER_OUTPUT = re.compile(r"^\[(?:logs|stderr|error)\]\n", re.MULTILINE)
 
 
-def format_cell_result(cell) -> str:
+def format_cell_result(cell, *, shown_to_user: str = "") -> str:
     """Format a Cell into a tool result string.
 
     Every section is labeled so the LLM can tell what came from where:
     [output] — print() / stdout from the cell code
     [logs]   — library logging (httpx, urllib3, etc.) captured at INFO+
     [stderr] — warnings and stderr writes
-    [error]  — Python traceback if the cell raised an exception
+    [shown to user] — `shown_to_user`, about the text the cell showed the user
+    [error]  — Python traceback if the cell raised an exception; last, because
+               what clips a long result keeps its end
 
     cowork-server's figure sources read these labels and the no-output
     sentence (cowork/harnesses/anton_harness/stream_formatter.py),
@@ -1384,29 +1401,40 @@ def format_cell_result(cell) -> str:
             half = _LLM_STDERR_MAX // 2
             stderr = stderr[:half] + "\n... (stderr truncated)\n" + stderr[-half:]
         parts.append(f"[stderr]\n{stderr}")
+    if not parts and not cell.error:
+        parts.append("Code executed successfully (no output).")
+    if shown_to_user:
+        parts.append(f"{SHOWN_LABEL}\n{shown_to_user}")
     if cell.error:
         parts.append(f"[error]\n{cell.error}")
-    if not parts:
-        return "Code executed successfully (no output)."
     return "\n".join(parts)
 
 
-def cell_result_for_model(cell, pad: object) -> str:
+def cell_result_for_model(cell, pad: object, *, user_texts: Sequence[UserText] = ()) -> str:
     """``format_cell_result``, with the desktop sandbox's note on a file it refused.
 
     ``pad`` is the scratchpad that ran ``cell``; only a pad under the desktop
-    sandbox (``seatbelt_sandbox``) gets a note. The note goes in the result's
-    last part. A result that is printed output alone gets it as ``[logs]``,
-    so a host replaying ``[output]`` as what the cell printed leaves it out.
+    sandbox (``seatbelt_sandbox``) gets a note. ``user_texts`` is what the cell
+    showed the user, which may be the only place it reports the refusal.
+
+    The note goes in the result's last part. It gets its own ``[logs]`` part
+    when that last part is printed output, which a host replays as what the
+    cell printed, or is about ``user_texts``, which would tell the model the
+    user saw the note.
     """
-    text = format_cell_result(cell)
+    text = format_cell_result(
+        cell, shown_to_user=shown_note(user_texts, failed=bool((cell.error or "").strip())),
+    )
     # Read leniently: this only explains a refusal, it enforces nothing.
     sandbox = getattr(pad, "seatbelt_sandbox", None)
     if not isinstance(sandbox, SeatbeltSandbox):
         return text
-    note = sandbox.refusal_note(cell.error or "", cell.stderr or "", cell.stdout or "")
+    note = sandbox.refusal_note(
+        cell.error or "", cell.stderr or "", cell.stdout or "", *(shown.text for shown in user_texts),
+    )
     if note is None:
         return text
-    if text.startswith("[output]\n") and not _LAST_PART_AFTER_OUTPUT.search(text):
+    ends_with_shown = bool(user_texts) and not cell.error
+    if ends_with_shown or (text.startswith("[output]\n") and not _LAST_PART_AFTER_OUTPUT.search(text)):
         return f"{text}\n[logs]\n{note}"
     return f"{text}\n{note}"

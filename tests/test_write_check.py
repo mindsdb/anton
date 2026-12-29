@@ -355,6 +355,12 @@ def test_reads_and_prose(text):
     assert write_statements(text) == ()
 
 
+@pytest.mark.parametrize("show", ["print", "print_to_user"])
+def test_showing_a_statement_is_not_a_write(show, snap):
+    assert not _held(f"ddl = 'DROP TABLE users;'\n{show}(ddl)", snap)
+    assert _held(f"ddl = 'DROP TABLE users;'\n{show}(ddl)\ncur.execute(ddl)", snap, earlier=(PG,))
+
+
 PYODBC = "import os, pyodbc\nconn = pyodbc.connect(os.environ['DSN'])\ncur = conn.cursor()\n"
 
 
