@@ -1955,6 +1955,23 @@ async def test_a_number_from_inspect_is_approved_by_its_name_now(elicit_answers)
     assert host.posted("/action") == []
 
 
+async def test_a_select_on_a_slider_from_inspect_reads_where_it_stopped_live():
+    host = FakeHost()
+    slider = {"id": 412, "role": "slider", "name": "Take-off"}
+    host.inspects += [
+        _fragment({**slider, "value": "Fri 12:00 AM", "range": {"now": 0, "min": 0, "max": 95}}),
+        _fragment({**slider, "value": "Fri 8:57 AM", "range": {"now": 10, "min": 0, "max": 95}}),
+    ]
+    host.other_stop = {"value": 12, "text": "Fri 10:21 AM"}
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 412, "value": "9:00"}})
+    assert result.content.split("\n", 1)[0].endswith(
+        '. It now shows "Fri 8:57 AM", not 9:00. The stop on the other side of 9:00 is "Fri 10:21 AM" (12):'
+        ' keep the one the request needs, and to move there select 12.'
+    )
+    assert host.posted("/inspect") == [{"element": 412}, {"element": 412}]
+
+
 @pytest.mark.parametrize("answer", [
     httpx.Response(409, json={"error": "stale_element", "message": "element 300 is no longer on the page"}),
     httpx.Response(404, json={"error": "not_found", "message": "no route"}),

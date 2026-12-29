@@ -1499,6 +1499,16 @@ async def _with_live_records(state: _BrowserState, page: Page, body: dict) -> Pa
     return page.model_copy(update={"elements": [*page.elements, *live]})
 
 
+async def _select_slider_line(state: _BrowserState, body: dict, page: Page, other: SliderStop | None) -> str:
+    """The slider line after a select, reading live a slider only inspect listed."""
+    try:
+        page = await _with_live_records(state, page, body)
+    except BrowserError as exc:
+        # The step already ran, so a failed read only costs the slider line.
+        logger.info("browser slider unreadable after a select: %s", exc.code)
+    return _slider_line(body, _element(page, body.get("element")), other)
+
+
 async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     state = _state(session)
     body = _step_body(tc_input)
@@ -1554,7 +1564,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     went = f" The text went into [{new_field.id}] {_named(new_field)}, a new field, not [{body['element']}]." if new_field else ""
     focus = _focus_moved(body, current, page)
     focus_line = f" The focus is now in [{focus.id}] {_named(focus)}." if focus else ""
-    slider_line = _slider_line(body, _element(page, body.get("element")), result.other_stop) if body.get("action") == "select" else ""
+    slider_line = await _select_slider_line(state, body, page, result.other_stop) if body.get("action") == "select" else ""
     calendar_line = " The calendar is still open." if _calendar_stayed(body, current, page) else ""
     return f"Done: {_describe(body)}.{went}{focus_line}{slider_line}{calendar_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
 
