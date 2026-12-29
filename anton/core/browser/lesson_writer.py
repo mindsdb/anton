@@ -12,6 +12,7 @@ text. Every lesson it returns passes the filters before it is stored.
 from __future__ import annotations
 
 import logging
+import traceback
 from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING
@@ -335,9 +336,15 @@ async def _write_site(
     logger.info("site lessons not saved: the file kept changing", extra={"event": "site_lessons_conflict"})
 
 
+def _frames(exc: BaseException) -> str:
+    """Where ``exc`` was raised, without its message: a message can quote the
+    steps' values, which stay off the logs."""
+    return "".join(traceback.format_tb(exc.__traceback__))
+
+
 async def write_site_lessons(job: LessonJob, storage: LessonStorage, llm: LLMClient, *, today: date | None = None) -> None:
     """Learn from one turn's browser steps. Never raises: a failure costs
-    that site's lessons for this turn and is logged by type."""
+    that site's lessons for this turn and is logged by type and place."""
     today = today or date.today()
     try:
         stretches = flag_wasted(job.steps)
@@ -353,10 +360,10 @@ async def write_site_lessons(job: LessonJob, storage: LessonStorage, llm: LLMCli
             task_values(job.steps, job.user_texts, inputs, coded_paths=False), task_roles(job.steps, job.run_inputs),
         )
     except Exception as exc:  # background work: never break the turn
-        logger.warning("site lessons skipped: %s", type(exc).__name__)
+        logger.warning("site lessons skipped: %s\n%s", type(exc).__name__, _frames(exc))
         return
     for site, visit in visits.items():
         try:
             await _write_site(job, storage, llm, visit, stretches, snapshots.get(site), values, ph, today)
         except Exception as exc:  # one site's failure must not cost the others
-            logger.warning("site lessons for one site failed: %s", type(exc).__name__)
+            logger.warning("site lessons for one site failed: %s\n%s", type(exc).__name__, _frames(exc))

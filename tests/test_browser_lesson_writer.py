@@ -305,8 +305,10 @@ async def test_a_template_that_failed_twice_is_paused():
 
 async def test_a_model_failure_is_logged_and_never_raises(caplog):
     storage = MemoryStorage()
-    await write_site_lessons(job(booking_8_then_9()), storage, FakeLLM(error=RuntimeError("down")), today=TODAY)
+    await write_site_lessons(job(booking_8_then_9()), storage, FakeLLM(error=RuntimeError("down at Rome")), today=TODAY)
     assert storage.texts == {} and "RuntimeError" in caplog.text
+    # Where it failed is logged, its message is not: it can quote the task.
+    assert "generate_object_router" in caplog.text and "Rome" not in caplog.text
 
 
 async def test_steps_that_change_nothing_never_write_an_empty_file():
