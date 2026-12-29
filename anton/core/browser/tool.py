@@ -53,7 +53,19 @@ from anton.core.browser.client import (
     BrowserError,
     cut_reason,
 )
-from anton.core.browser.models import ActionResult, Element, Fragment, HeldStep, Page, SavedTab, Site, SliderStop, StepKey, Tab, WaitFor
+from anton.core.browser.models import (
+    ActionResult,
+    Element,
+    Fragment,
+    HeldStep,
+    Page,
+    SavedTab,
+    Site,
+    SliderStop,
+    StepKey,
+    Tab,
+    WaitFor,
+)
 from anton.core.browser.page import (
     CAPTCHA_NAME,
     calendar_grids,
