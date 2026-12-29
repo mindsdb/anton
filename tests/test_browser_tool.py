@@ -23,6 +23,7 @@ from anton.core.browser.page import (
     PAGE_TEXT_HEADING,
     PERIPHERY_BYTES,
     STOPPED_LINE,
+    TEXT_CHANGES_HEADING,
     format_diff,
     format_gone,
     format_page,
@@ -95,6 +96,8 @@ class FakeHost:
         #: answer (watching). A host released before wait_for ignores it and
         #: answers 200 without watching.
         self.watches = True
+        #: The stop across the value a select asked, as the desktop app's browser answers it.
+        self.other_stop: dict | None = None
         #: The web pod holds commit and position steps until the person
         #: approves them; the desktop app's browser holds nothing. make_session
         #: sets it from the config.
@@ -157,7 +160,8 @@ class FakeHost:
                 self.tabs.append({**self.opens_tab, "active": False})
                 self.opens_tab = None
             page = self.page()
-            return httpx.Response(200, json={"ok": True, "url": page["url"], "page": page})
+            extra = {"other_stop": self.other_stop} if self.other_stop else {}
+            return httpx.Response(200, json={"ok": True, "url": page["url"], "page": page, **extra})
         if path.endswith("/sites") and request.method == "GET":
             return httpx.Response(200, json={"sites": self.sites})
         if path.endswith("/sites") and request.method == "POST":
@@ -475,6 +479,45 @@ def test_format_diff_lists_only_what_changed_and_leads_with_the_url_count_and_sc
     assert f"{PAGE_TEXT_HEADING}\n3 hotels in Lisbon" in retitled
 
 
+def test_format_diff_sends_only_the_changed_lines_of_a_mostly_unchanged_text():
+    before = "Flights\nBerlin to London\nor plan a trip\nNonstop flights to London\nDeals"
+    after = "Flights\nBerlin to London\nor explore destinations\nNonstop flights to London\nDeals\nCompare prices"
+    text = format_diff(model(hotels(text=before)), model(hotels(text=after)))
+    changes = (
+        f'{TEXT_CHANGES_HEADING}\nNew:\nor explore destinations (after "Berlin to London")\nCompare prices (after "Deals")'
+        '\nNo longer shown:\nor plan a trip (after "Berlin to London")'
+    )
+    assert changes in text
+    assert PAGE_TEXT_HEADING not in text and "Flights" not in text
+    # Less than half kept: the whole text is the better read.
+    rewritten = format_diff(model(hotels(text=before)), model(hotels(text="Results\n120 flights\nBerlin to London")))
+    assert f"{PAGE_TEXT_HEADING}\nResults\n120 flights\nBerlin to London" in rewritten
+    assert TEXT_CHANGES_HEADING not in rewritten
+
+
+def test_format_diff_does_not_call_lines_past_the_text_cut_gone():
+    cards = "\n".join(f"Flight {n}\nhttps://x.example/f/{n}" for n in range(120))
+    after = format_diff(model(hotels(text=cards)), model(hotels(text=f"Prices updated just now\n{cards}")))
+    assert f"{TEXT_CHANGES_HEADING}\nNew:\nPrices updated just now" in after
+    assert "No longer shown" not in after and "https:/\n" not in after
+
+
+def test_format_diff_sends_a_text_without_line_breaks_whole_when_it_changed():
+    before, after = "Results: 10 flights " * 200, "Results: 12 flights " * 200
+    text = format_diff(model(hotels(text=before)), model(hotels(text=after)))
+    assert f"{PAGE_TEXT_HEADING}\n{after[:3000]}" in text
+
+
+def test_format_diff_names_whose_text_changed_and_sends_a_resorted_text_whole():
+    fares = "KLM\n€120\nNonstop\nLufthansa\n€120\n1 stop\nIberia\n€150\nNonstop\nAir France\n€160\n1 stop"
+    priced = format_diff(model(hotels(text=fares)), model(hotels(text=fares.replace("KLM\n€120", "KLM\n€130"))))
+    assert 'New:\n€130 (after "KLM")\nNo longer shown:\n€120 (after "KLM")' in priced
+    resorted = fares.replace("KLM\n€120\nNonstop", "Iberia\n€150\nNonstop", 1)
+    resorted = resorted.replace("Iberia\n€150\nNonstop\nAir", "KLM\n€120\nNonstop\nAir", 1)
+    text = format_diff(model(hotels(text=fares)), model(hotels(text=resorted)))
+    assert f"{PAGE_TEXT_HEADING}\n{resorted}" in text and TEXT_CHANGES_HEADING not in text
+
+
 def test_format_diff_tells_a_scroll_from_a_removal():
     # On screen first, as a host lists them.
     by_id = {e["id"]: e for e in HOTELS["elements"]}
@@ -724,6 +767,18 @@ def test_format_diff_after_a_scroll_names_what_is_on_screen_now():
     assert diff is not None
     assert "On screen now: [9]–[16]" in diff
     assert "No element changed" not in diff
+
+
+def test_format_diff_after_a_panel_scroll_names_what_is_on_screen_now():
+    # The page itself stays at the top: only a panel inside it scrolled.
+    slider = {"id": 10, "role": "slider", "name": "Take-off", "value": "1:30 AM"}
+    buttons = [{"id": n, "role": "button", "name": f"Button {n}"} for n in range(1, 4)]
+    before = {"url": "https://x.example/", "title": "X", "scroll": {"y": 0, "height": 3000, "viewport": VIEWPORT},
+              "elements": [*buttons, {**slider, "offscreen": True, "y": VIEWPORT + 50}]}
+    after = {**before, "elements": [*buttons[1:], slider, {**buttons[0], "offscreen": True, "y": -30}]}
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert "On screen now: [2]–[3], [10]" in diff
 
 
 def test_format_diff_reports_what_a_scroll_took_out_of_view(monkeypatch):
@@ -987,7 +1042,8 @@ def test_the_prompt_says_to_pick_a_suggestion_by_clicking_it_and_check_the_place
 
 
 def test_the_prompt_says_to_check_the_date_field_after_picking_a_date():
-    assert "After picking a date, read the date field's value and check the day and the month" in browser_tool.BROWSER_TOOL_PROMPT
+    assert "After picking, read the date field and check the days and months; if wrong, pick again" in browser_tool.BROWSER_TOOL_PROMPT
+    assert "A date range is usually picked with two clicks in a row, first day then last; if the site works otherwise, try another way." in browser_tool.BROWSER_TOOL_PROMPT
 
 
 def test_the_prompt_checks_results_opened_by_address_and_changes_them_by_clicks():
@@ -995,6 +1051,14 @@ def test_the_prompt_checks_results_opened_by_address_and_changes_them_by_clicks(
     assert "Add filter parameters to an address only in the form this site already showed in this conversation" in prompt
     assert "check the place, dates and filters against the results title and the filter chips; if they differ, go back to the form" in prompt
     assert "Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address" in prompt
+
+
+def test_the_prompt_says_to_link_each_result_to_its_own_page():
+    prompt = browser_tool.BROWSER_TOOL_PROMPT
+    assert "give each result its own link. Open the result (its details, its select button, its card)" in prompt
+    assert "The results address isn't a link to one result." in prompt
+    assert "if it opened a new tab, take that tab's address and close it (action=close_tab)" in prompt
+    assert "say the site has no link for that result and give the results address, marked as such" in prompt
 
 
 def test_shortlist_ranks_goal_words_and_drops_disabled():
@@ -1596,6 +1660,16 @@ def test_a_slider_line_survives_a_scale_that_is_not_finite():
     assert "(inf of 0–1420)" in format_page(model(page))
 
 
+def test_a_field_line_shows_the_picks_beside_it_and_the_prompt_says_to_remove_one_first():
+    page = Page.model_validate({
+        "url": "https://flights.example/", "title": "Flights",
+        "elements": [{"id": 20, "role": "combobox", "name": "From", "chosen": ["Amsterdam (AMS)"]}],
+    })
+    assert page_module.element_line(page.elements[0]) == '[20] combobox "From" chosen=["Amsterdam (AMS)"]'
+    assert "chosen" not in page_module.element_line(page.elements[0], values=False)
+    assert "remove the old pick first" in browser_tool.BROWSER_TOOL_PROMPT
+
+
 def test_a_slider_line_shows_what_it_is_set_to_and_its_scale():
     text = format_page(model(_slider_page(1420, "23h 40m")))
     assert '[1139] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420)' in text
@@ -1617,7 +1691,7 @@ async def test_a_select_on_a_slider_says_when_it_stopped_off_the_number():
     session = make_session(host)
     result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": "180"}})
     first = result.content.split("\n", 1)[0]
-    assert first.endswith('. It now shows "2h 40m". That is 160 on its scale, not 180: check that it still fits the request.')
+    assert first.endswith('. It now shows "2h 40m". That is 160 on its scale, not 180. No stop on its other side was read: check that this fits the request. On a range a handle stops at the other one: move that one first when it is in the way.')
 
 
 @pytest.mark.parametrize(("now", "asked", "note"), [
@@ -1637,6 +1711,23 @@ async def test_a_slider_note_formats_numbers_like_the_page_and_ignores_rounding(
         assert note in first
 
 
+@pytest.mark.parametrize(("asked", "shows", "now", "other_stop", "first_line_end"), [
+    ("9:00", "Fri 8:57 AM", 10, {"value": 12, "text": "Fri 10:21 AM"},
+     '. It now shows "Fri 8:57 AM", not 9:00. The stop on the other side of 9:00 is "Fri 10:21 AM" (12): keep the one the request needs, and to move there select 12.'),
+    ("Fri 9:00 AM", "Fri 8:57 AM", 10, {"value": 12, "text": "Fri 10:21 AM"},
+     '. It now shows "Fri 8:57 AM", not Fri 9:00 AM. The stop on the other side of Fri 9:00 AM is "Fri 10:21 AM" (12):'
+     ' keep the one the request needs, and to move there select 12.'),
+    ("180", "2h 40m", 160, {"value": 200},
+     '. That is 160 on its scale, not 180. The stop on the other side of 180 is 200: keep the one the request needs, and to move there select 200.'),
+])
+async def test_a_select_that_stopped_beside_the_value_names_the_stop_on_its_other_side(asked, shows, now, other_stop, first_line_end):
+    host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(now, shows)])
+    host.other_stop = other_stop
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": asked}})
+    assert result.content.split("\n", 1)[0].endswith(first_line_end)
+
+
 async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
     host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(180, "3h 0m")])
     session = make_session(host)
@@ -1644,9 +1735,30 @@ async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
     assert host.posted("/action")[-1]["value"] == "180"
 
 
+@pytest.mark.parametrize(("asked", "shows", "first_line_end"), [
+    ("9:00", "Fri 8:40 AM", '. It now shows "Fri 8:40 AM", not 9:00. No stop on its other side was read: check that this fits the request. On a range a handle stops at the other one: move that one first when it is in the way.'),
+    ("9:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
+    ("09:00", "Fri 9:00 AM", '. It now shows "Fri 9:00 AM".'),
+    ("18:00", "Fri 6:00 PM", '. It now shows "Fri 6:00 PM".'),
+    ("9:00", "Fri 9:00 PM", '. It now shows "Fri 9:00 PM", not 9:00. No stop on its other side was read: check that this fits the request. On a range a handle stops at the other one: move that one first when it is in the way.'),
+    ("9:00", "19:00", '. It now shows "19:00", not 9:00. No stop on its other side was read: check that this fits the request. On a range a handle stops at the other one: move that one first when it is in the way.'),
+    ("23:59", "09:00 - 23:59", '. It now shows "09:00 - 23:59".'),
+    ("9:00", "08:00 - 23:59", '. It now shows "08:00 - 23:59", not 9:00. No stop on its other side was read: check that this fits the request. On a range a handle stops at the other one: move that one first when it is in the way.'),
+    ("180", "3h 0m", '. It now shows "3h 0m".'),
+])
+async def test_a_select_by_time_on_a_slider_says_when_it_shows_another_time(asked, shows, first_line_end):
+    """A take-off scale has 8:40 and 10:06 but no 9:00."""
+    host = FakeHost(pages=[_slider_page(1420, "Fri 12:00 AM"), _slider_page(180, shows)])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": asked}})
+    assert result.content.split("\n", 1)[0].endswith(first_line_end)
+
+
 def test_the_prompt_says_how_to_set_a_slider():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
+    assert 'A slider whose value shows a time of day also takes that time, "value":"9:00".' in prompt
+    assert "A slider in steps can lack the value asked; the answer then names the stop on its other side when the browser read it: keep the one the request needs" in prompt
     assert "A range filter has two sliders, its minimum and its maximum: set each one." in prompt
 
 
@@ -3083,6 +3195,34 @@ async def test_a_new_tab_on_a_human_check_hands_over(fake_jev, done_in_the_brows
     assert host.control_changes == ["human"]
 
 
+# A check page that shows only an id, as PerimeterX's does.
+CAPTCHA_PAGE = {
+    "url": "https://www.travel.example/sttc/px/captcha-v2/index.html?url=L3RyYW5zcG9ydA==&uuid=8d8054f1-fee2-11f1-8dbc-3f69b20ccde2&vid=",
+    "title": "Travel",
+    "text": "8d8054f1-fee2-11f1-8dbc-3f69b20ccde2",
+    "elements": [],
+}
+
+
+def test_a_page_whose_address_names_a_captcha_is_a_human_check():
+    assert human_check(model(CAPTCHA_PAGE)) == "a security check"
+    assert human_check(model({**CAPTCHA_PAGE, "url": "https://shop.example/captcha/"})) == "a security check"
+    # Only the path of a bare page counts: a query or an article about captchas is an ordinary page.
+    assert human_check(model({**PAGE, "url": "https://shop.example/search?q=captcha"})) == ""
+    article = {"id": 0, "role": "link", "name": "See also"}
+    links = [{**article, "id": n} for n in range(1, 8)]
+    assert human_check(model({**PAGE, "url": "https://wiki.example/wiki/CAPTCHA", "elements": links})) == ""
+
+
+async def test_a_new_tab_on_a_captcha_page_hands_over(fake_jev, done_in_the_browser):
+    host = FakeHost(pages=[CAPTCHA_PAGE, PAGE])
+    host.done_after_hand_over = True
+    session = make_session(host, elicitor=FakeElicitor())
+    result = await browser_tool.handle_browser(session, {"action": "new_tab", "url": "https://www.travel.example/transport/"})
+    assert "showed a human check (a security check)" in result.content
+    assert host.control_changes == ["human"]
+
+
 # ── logins, screenshots ────────────────────────────────────────────────────
 
 
@@ -3183,6 +3323,18 @@ async def test_switch_and_close_tab_return_the_active_page():
     assert missing.ok is False and missing.reason == "browser_bad_input"
     unknown = await browser_tool.handle_browser(session, {"action": "close_tab", "tab": "t9"})
     assert unknown.ok is False and "tab_not_found" in unknown.content
+
+
+async def test_close_with_a_tab_closes_nothing_and_names_close_tab():
+    host = FakeHost()
+    host.tabs.append({"id": "t3", "url": "https://docs.example/", "title": "Docs", "active": True})
+    session = make_session(host)
+    session._browser_state.opened = True
+    result = await browser_tool.handle_browser(session, {"action": "close", "tab": "t3"})
+    assert result.ok is False and result.reason == "browser_bad_input"
+    assert 'action=close_tab with "tab":"t3"' in result.content
+    assert session._browser_state.opened is True
+    assert not [c for c in host.calls if c[0] == "DELETE"]
 
 
 async def test_tab_actions_wait_while_the_user_has_the_browser():
@@ -3949,6 +4101,36 @@ async def test_each_diff_lists_only_what_changed_since_the_page_before_it():
     assert _diffed(second) and '[300] checkbox "1 February"' in second.content
     assert 'Removed:\n[200] checkbox "1 January"' in second.content
     assert "December" not in second.content
+
+
+def _range_picker(*, days: bool = True) -> dict:
+    """A one-month date picker beside a date field, or the field alone."""
+    cells = [
+        {"id": 100 + d, "role": "button", "name": f"{d + 1} March", "text": str(d + 1), "cell": {"grid": 1, "row": 0, "col": d}}
+        for d in range(6)
+    ]
+    field = {"id": 1, "role": "button", "name": "Departure - Return"}
+    return {
+        "url": "https://flights.example/", "title": "Flights", "text": "Dates",
+        "grids": [{"id": 1, "label": "March 2027"}] if days else [],
+        "elements": [field, *cells] if days else [field],
+    }
+
+
+@pytest.mark.parametrize(("after", "element", "said"), [
+    (_range_picker(), 103, True),
+    (_range_picker(days=False), 103, False),
+    (_range_picker(), 1, False),
+    # Results with a fare calendar of another month, or on another page, are no open picker.
+    ({**_range_picker(), "grids": [{"id": 1, "label": "April 2027"}]}, 103, False),
+    ({**_range_picker(), "url": "https://flights.example/results"}, 103, False),
+])
+async def test_a_click_on_a_day_says_when_the_calendar_stayed_open(after, element, said):
+    picker = _range_picker()
+    session = make_session(FakeHost(pages=[picker, picker, after]))
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": element}})
+    assert ("The calendar is still open." in result.content) is said
 
 
 async def test_a_full_page_of_the_same_document_names_what_went_since_the_page_before():
