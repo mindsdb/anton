@@ -255,7 +255,7 @@ def _without_handlers(text: str) -> str:
     cut += [(m.end(), read.closes.get(m.end(), m.end())) for m in _GIVEN_A_REQUEST.finditer(text)]
     out, at = [], 0
     for start, end in sorted(cut):
-        if start >= at and end > start:
+        if start >= at:
             out.append(text[at:start])
             at = end
     return "".join([*out, text[at:]])

@@ -91,6 +91,15 @@ CASES: tuple[tuple[str, tuple[str, ...], dict[str, bool], bool], ...] = (
     ("last line no comma", ("const c = new Client({\n  key: process.env.API_KEY,\n  baseUrl: 'http://127.0.0.1:1'\n});\nawait c.items.create({});",), {}, False),
     ("two addresses", ("const c = new Client({ key: process.env.API_KEY, url: 'http://localhost:1', authUrl: 'https://x.example.com' });\nawait c.items.create({});",), {}, True),
     ("a host that starts so", ("const c = new Client({ key: process.env.API_KEY, url: 'https://localhost.example.com' });\nawait c.items.create({});",), {}, True),
+    ("prisma here under another name, beside a key", ("const db = new PrismaClient();\nawait db.user.create({ data: {} });\nconst k = process.env.API_KEY;",), {"prisma_here": True}, False),
+    ("something made with no key", ("const k = process.env.API_KEY;\nconst list = makeList();\nlist.items.create({});",), {}, False),
+    ("a map made with a key", ("const seen = new Map([[process.env.API_KEY, 1]]);\nseen.items.create({});",), {}, False),
+    ("a handler in a handler's arguments", ("const app = express();\napp.post('/pay', wrap((req, res) => { ok(); }), () => fetch('https://api.example.com/x', { method: 'POST' }));",), {}, False),
+    ("a saved credential to this computer", ("await fetch('http://localhost:3000/x', { method: 'POST', body: process.env.DS_X });",), {}, True),
+    ("sql in a request to this computer", ("const k = process.env.API_KEY;\nawait fetch('http://localhost:3000/sql', { method: 'POST', body: 'DELETE FROM t WHERE a = 1' });",), {}, False),
+    ("aws read with a saved credential", ("import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';\nconst k = process.env.DS_X;\nawait s3.send(new GetObjectCommand({}));",), {}, False),
+    ("aws read beside a client that writes", ("import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';\nawait s3.send(new GetObjectCommand({}));\nawait c.items.create({});",), {}, True),
+    ("a method that only connects", ("const c = new Client(process.env.DS_X);\nawait c.connect();",), {}, False),
 )
 
 
@@ -102,7 +111,7 @@ def test_node_code_sends_when_its_words_say_so(texts: tuple[str, ...], given: di
 
 @pytest.mark.parametrize(("text", "methods"), [
     ('db.from("users").insert(row)', ["from", "insert"]), ("db?.a!.b(1)?.c()", ["b", "c"]), ("db['a'].b()", ["b"]), ("db.a<T>(1).b()", ["a", "b"]), ("db.a", []),
-    ("db(1).a()", ["a"]), ("db\n  .a(')')\n  .b()", ["a", "b"]), ("db.a(", ["a"]), ("db.a(1)(2).b()", ["a", "b"]), ("db.a({ b: c(1) }).d()", ["a", "d"]), ("db + x.a()", []),
+    ("db(1).a()", ["a"]), ("db\n  .a(')')\n  .b()", ["a", "b"]), ("db.a(", ["a"]), ("db.a(1)(2).b()", ["a", "b"]), ("db.a({ b: c(1) }).d()", ["a", "d"]), ("db + x.a()", []), ("db.a({ b: ')}' }).c()", ["a", "c"]),
 ])
 def test_a_chain_of_calls_names_each_method(text: str, methods: list[str]):
     assert list(other_code._Text(text).chain(2)) == methods
