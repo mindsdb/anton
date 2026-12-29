@@ -544,10 +544,27 @@ IN_REPLY_VISUALS_PROMPT_NO_SKILL = cut_spans(
 )
 
 
-def in_reply_visuals(*, proactive: bool, inline_pages_skill: bool = True) -> str:
+def in_reply_visuals(*, proactive: bool, inline_pages_skill: bool = True, dashboard_skill: bool = True) -> str:
     """The IN-REPLY VISUALS block for the proactive-dashboards setting."""
     head = IN_REPLY_VISUALS_PROACTIVE_HEAD if proactive else IN_REPLY_VISUALS_ON_REQUEST_HEAD
-    return f"{head}\n{IN_REPLY_VISUALS_PROMPT if inline_pages_skill else IN_REPLY_VISUALS_PROMPT_NO_SKILL}"
+    body = IN_REPLY_VISUALS_PROMPT if inline_pages_skill else IN_REPLY_VISUALS_PROMPT_NO_SKILL
+    if not dashboard_skill:
+        body = cut_spans(body, (
+            (" + `build-html-dashboard`", " and write", "") if inline_pages_skill
+            else ("recall `build-html-dashboard` and ", "write", "")
+        ))
+    return f"{head}\n{body}"
+
+
+def without_dashboard_skill(output_format: str) -> str:
+    """A VISUALIZATIONS_*_OUTPUT_FORMAT_PROMPT for a session with no `build-html-dashboard` skill to recall."""
+    if "Only then call `recall_skill(" in output_format:
+        cut = ("Only then call `recall_skill(", " Repairing a page", "Only then write it yourself, as one "
+               "self-contained HTML file.")
+    else:
+        cut = ("call `recall_skill(\"build-html-dashboard\")`", ". A page that came back",
+               "write one self-contained HTML file")
+    return cut_spans(output_format, cut)
 
 
 NO_DIRECT_REPORTS_VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT = cut_spans(
