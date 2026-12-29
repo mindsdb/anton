@@ -969,6 +969,21 @@ def test_a_host_config_registers_the_browser(tmp_path):
         assert "browser" in {t.name for t in session.tool_registry.get_tool_defs()}
 
 
+def test_the_browser_tools_prompt_follows_whether_every_control_asks(tmp_path):
+    from anton.core.browser.config import BrowserConfig
+    from anton.core.browser.tool import build_browser_tool
+
+    prompts = []
+    for asks in (False, True):
+        config = BrowserConfig(base_url=_ROUTER, profile="t-1", ask_every_control=asks)
+        session = _real_session_with_workspace(tmp_path, browser=config)
+        session._build_tools()
+        [tool] = [t for t in session.tool_registry.get_tool_defs() if t.name == "browser"]
+        assert tool.prompt == build_browser_tool(ask_every_control=asks).prompt
+        prompts.append(tool.prompt)
+    assert prompts[0] != prompts[1]
+
+
 async def test_closing_the_session_closes_the_browsers_clients(tmp_path):
     """The browser state owns the browser's HTTP client and the Jev client its
     steps share; the session's close is what releases both."""

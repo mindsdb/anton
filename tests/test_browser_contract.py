@@ -187,6 +187,19 @@ def test_the_page_fixture_carries_boxes_on_screen_and_the_open_window():
     assert cart.dialog is None and all(el.box is None for el in cart.elements)
 
 
+def test_the_page_fixture_says_which_controls_change_nothing():
+    pages = _load("page").examples
+    pull = Page.model_validate(pages["a page with a plain link, a menu opener and a form"].body)
+    said = {el.id: (el.href, el.opens, el.in_form) for el in pull.elements}
+    assert said == {
+        1: ("https://code.example.test/ada/shop/pull/7/commits", None, None),
+        2: (None, None, None), 3: (None, True, None), 4: (None, None, True), 5: (None, None, None), 6: (None, None, None),
+    }
+    # A page without them, from an older host, vouches for nothing.
+    cart = Page.model_validate(pages["a page with no check"].body)
+    assert all((el.href, el.opens, el.in_form) == (None, None, None) for el in cart.elements)
+
+
 def test_the_page_fixture_says_when_the_browser_stopped_the_loading():
     pages = _load("page").examples
     stopped = Page.model_validate(pages["a page whose loading was stopped"].body)

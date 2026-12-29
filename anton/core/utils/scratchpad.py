@@ -723,11 +723,15 @@ async def ask_approval_card(
     *,
     approve_detail: str,
     cancel_detail: str,
+    approve_label: str = "Approve",
+    cancel_label: str = "Cancel",
     log_label: str = "write approval",
     summary: str = "",
 ) -> RefusalCause | None:
     """Ask the gate's Approve or Cancel card with `prompt`. None when the user
     picks Approve, else why not. The live-app launch card asks through it too.
+    The labels are the words on the two buttons; the values they answer with
+    stay `approve` and `cancel`.
 
     One unanswered card per turn: after a card times out, every later card in
     the turn is refused without asking, so an unattended turn doesn't wait
@@ -737,8 +741,8 @@ async def ask_approval_card(
 
     choice = await ask_approval_choice(
         session, prompt,
-        options=(AskOption(value="approve", label="Approve", detail=approve_detail),),
-        cancel_detail=cancel_detail, log_label=log_label, summary=summary,
+        options=(AskOption(value="approve", label=approve_label, detail=approve_detail),),
+        cancel_detail=cancel_detail, cancel_label=cancel_label, log_label=log_label, summary=summary,
     )
     return choice.cause
 
@@ -757,6 +761,7 @@ async def ask_approval_choice(
     *,
     options: tuple[AskOption, ...],
     cancel_detail: str = "Leave things as they are",
+    cancel_label: str = "Cancel",
     log_label: str = "write approval",
     question_id: str | None = None,
     summary: str = "",
@@ -776,7 +781,7 @@ async def ask_approval_choice(
         return ApprovalChoice(None, "unanswered_earlier")
     request = ApprovalRequest(
         prompt=prompt,
-        options=(*options, AskOption(value="cancel", label="Cancel", detail=cancel_detail)),
+        options=(*options, AskOption(value="cancel", label=cancel_label, detail=cancel_detail)),
         timeout_s=getattr(session.elicitor, "timeout_s", None),
         summary=summary,
     )

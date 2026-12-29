@@ -132,6 +132,13 @@ class BrowserConfig(BaseModel):
     carries, since it holds no key. With neither, Jev on the session's
     MindsHub connection picks them, where there is one.
 
+    ``ask_every_control`` makes a click or a key press wait for the user's
+    approval unless it is known to change nothing
+    (``anton.core.browser.tool._asks``). Only a host sets it, in its own
+    process, with this constructor: ``from_dict`` never reads it and
+    ``to_dict`` refuses it, so neither a turn request nor a setting can
+    turn it on or off.
+
     Validation errors never echo the input, so a refused config can be
     logged without its key. ``repr`` masks the key too.
     """
@@ -144,6 +151,7 @@ class BrowserConfig(BaseModel):
     token: SecretStr | None = None
     decisions: DecisionsTarget | None = None
     decisions_proxy: DecisionsProxy | None = None
+    ask_every_control: bool = False
 
     @field_validator("base_url", mode="before")
     @classmethod
@@ -201,9 +209,10 @@ class BrowserConfig(BaseModel):
         key of any value, a base_url that isn't an https router, or a
         missing or malformed ``profile``. A malformed ``project`` reads as
         none, and so does a malformed ``decisions_proxy``
-        (``DecisionsProxy.from_dict``); a ``decisions`` key is never read. So
-        nothing a request carries can point the tool at a browser that takes
-        its own key, or hand it a decision model's key.
+        (``DecisionsProxy.from_dict``); a ``decisions`` or an
+        ``ask_every_control`` key is never read. So nothing a request carries
+        can point the tool at a browser that takes its own key, hand it a
+        decision model's key, or say which steps ask.
         """
         if not isinstance(raw, dict) or "token" in raw:
             return None
@@ -231,12 +240,17 @@ class BrowserConfig(BaseModel):
         The in-app browser's config has no dict form: its launch key stays in
         the host's process. Nor has one with a decision model of the host's
         own (``decisions``), for its key: a host hands a turn elsewhere the
-        same model as a ``decisions_proxy``. Raises ValueError for either.
+        same model as a ``decisions_proxy``. Nor has one that asks before
+        every control (``ask_every_control``): the block can't say so, and the
+        turn that read it would ask before fewer steps. Raises ValueError for
+        each.
         """
         if self.in_app:
             raise ValueError("the in-app browser's config stays in the host's process")
         if self.decisions is not None:
             raise ValueError("a config with the host's own decision model stays in the host's process")
+        if self.ask_every_control:
+            raise ValueError("a config that asks before every control stays in the host's process")
         block = {"base_url": self.base_url, "profile": self.profile}
         if self.project:
             block["project"] = self.project
