@@ -38,6 +38,9 @@ from anton.core.utils.known_reads import (
     ("POST", "https://query.example.com/sparql", {"query": "SELECT ?a WHERE { ?a ?b ?c }"}),
     ("POST", "https://node.example.com", {"jsonrpc": "2.0", "method": "eth_getBalance"}),
     ("POST", "https://monitor.example.com/api_jsonrpc.php", {"jsonrpc": "2.0", "method": "host.get"}),
+    ("POST", "https://events.example.com/api/projects/1/query/", {"query": None}),
+    ("POST", "https://logs.example.com:8089/services/search/jobs/export", {"search": "search index=web | stats count by host"}),
+    ("POST", "https://logs.example.com:8089/servicesNS/a/web/search/v2/jobs", {"search": "search index=web | head 5"}),
 ], ids=lambda v: str(v)[:60])
 def test_a_request_that_only_reads(method: str, url: str, body: dict | None):
     assert request_only_reads(method, url, body=body)
@@ -58,6 +61,12 @@ def test_a_request_that_only_reads(method: str, url: str, body: dict | None):
     ("POST", HOLE, None),
     ("POST", "https://portal.example.com/sessions", {"title": "Standup"}),
     ("POST", "https://id.example.com/token", {"name": "ci"}),
+    ("POST", "https://events.example.com/api/projects/1/insights/", {"query": None}),
+    ("POST", "https://logs.example.com:8089/services/search/jobs", None),
+    ("POST", "https://logs.example.com:8089/services/search/jobs", {"search": f"search {HOLE}"}),
+    ("POST", "https://logs.example.com:8089/services/search/jobs", {"search": "search index=web |outputlookup a.csv"}),
+    ("POST", "https://logs.example.com:8089/services/search/jobs", {"search": "search index=web | sendemail to=a"}),
+    ("POST", "https://logs.example.com:8089/services/search/jobs/1/control", {"action": "cancel"}),
     ("POST", "https://api.example.com/rest/api/3/filter", {"name": "mine", "jql": "project = X"}),
     ("POST", "https://api.example.com/v2/embeddings/items", {"input": "a"}),
     ("POST", "https://storage.googleapis.com/v1/b/x/o/y:compose", None),

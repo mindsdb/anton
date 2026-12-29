@@ -872,6 +872,66 @@ class A:
 A().go()""",
     "import subprocess\nsubprocess.run(['psql', '-h', 'db.example.com', '-c', 'DELETE FROM t'])\n",
     "import subprocess\nsubprocess.run(['acme-sql', '--host', 'db.example.com', 'DELETE FROM orders'])\n",
+    """import os, acme
+c = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])
+item = c.items.get('a')
+item.delete()
+""",
+    """import os, acme
+c = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])
+item = c.items.find('a')
+item.publish()
+""",
+    """import os, acme
+c = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])
+item = c.items.get('a')
+item.create_note('hi')
+""",
+    """import os, acme
+c = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])
+for item in c.search('old'):
+    item.archive()
+""",
+    """import os, acme
+c = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])
+c.spaces.get('s').entries().create({'title': 'x'})
+""",
+    """import os
+import contentful_management as cm
+env = cm.Client(os.environ['DS_CONTENTFUL_MAIN__TOKEN']).environments('s').find('master')
+entry = env.entries().create(None, {'fields': {}})
+entry.publish()
+""",
+    """import os, requests
+requests.post(f"{os.environ['DS_SPLUNK_MAIN__URL']}/services/search/jobs/export", data={'search': 'search index=web | outputlookup hosts.csv'})
+""",
+    """import boto3
+kw = dict(endpoint_url='https://sqs.example.com')
+boto3.client('sqs', **kw).send_message(QueueUrl='q', MessageBody='x')
+""",
+    """from sqlalchemy import create_engine, text
+from app.db import url
+with create_engine(url()).begin() as c:
+    c.execute(text('DELETE FROM t'))
+""",
+    """import os
+from supabase import create_client
+db = create_client(os.environ['DS_SUPABASE_MAIN__URL'], os.environ['DS_SUPABASE_MAIN__KEY'])
+db.table('t').update({'a': 1}).eq('id', 1).execute()
+""",
+    """import os, shopping
+shopping.Client(os.environ['DS_SHOP_MAIN__TOKEN']).order('sku-1')
+""",
+    """import os
+code = open('gen.py').read()
+exec(compile(code, 'gen.py', 'exec'))
+""",
+    "import os, harvest\nharvest.create_client(os.environ['DS_HARVEST_MAIN__TOKEN'], 'Acme')\n",
+    "import os, harvest\nh = harvest.Harvest(os.environ['DS_HARVEST_MAIN__TOKEN'])\nc = h.create_client('Acme')\n",
+    "import os, supabase\nsupabase.create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY']).table('t').insert({'a': 1}).execute()\n",
+    "import os\nfrom supabase import create_client\ncreate_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY']).rpc('close_month').execute()\n",
+    "import os\nfrom supabase import create_client\ndb = create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY'])\nr = db.rpc('close_month', {'month': 1}).execute()\n",
+    "import os, acme\nc = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])\nc.items.get('a').rename('b')\n",
 )
 
 QUIET_CODE: tuple[str, ...] = (
@@ -1894,6 +1954,69 @@ A().save()""",
     "import subprocess\nsubprocess.run(['docker', 'compose', 'exec', '-T', 'db', 'psql', '-U', 'a', '-c', 'DELETE FROM t'])\n",
     "import subprocess\nsubprocess.run(['sqlite3', 'x.db', 'DELETE FROM t'])\n",
     "import subprocess\nsubprocess.run(['psql', 'postgresql://localhost/a', '-c', 'DELETE FROM t'])\n",
+    """import os, acme
+c = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])
+rows = c.items.list()
+rows.append({'a': 1})
+rows.sort()
+print(rows)
+""",
+    """import os, acme
+c = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])
+import pandas as pd
+df = pd.DataFrame(c.items.list())
+df = df.rename(columns={'a': 'b'}).drop_duplicates()
+print(df)
+""",
+    """import os, contentful
+cda = contentful.Client('space', os.environ['DS_CONTENTFUL_MAIN__TOKEN'])
+print(len(cda.entries({'content_type': 'post', 'limit': 5})))
+""",
+    """import os, requests
+requests.post(f"{os.environ['DS_SPLUNK_MAIN__URL']}/services/search/jobs/export", data={'search': 'search index=web | stats count by host', 'output_mode': 'json'})
+""",
+    """import os, requests
+requests.post(f"{os.environ['DS_POSTHOG_MAIN__HOST']}/api/projects/1/query/", json={'query': {'kind': 'HogQLQuery', 'query': 'select count() from events'}})
+""",
+    """import boto3
+kw = dict(endpoint_url='http://localhost:4566', region_name='us-east-1')
+boto3.client('sqs', **kw).send_message(QueueUrl='q', MessageBody='x')
+""",
+    """from sqlalchemy import create_engine, text
+from testcontainers.postgres import PostgresContainer
+with PostgresContainer('postgres:16') as pg:
+    e = create_engine(pg.get_connection_url())
+    with e.begin() as c:
+        c.execute(text('CREATE TABLE t (id int)'))
+        c.execute(text('DELETE FROM t'))
+""",
+    """from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+async def ok(request):
+    return web.json_response({})
+app = web.Application()
+app.router.add_post('/orders', ok)
+async with TestClient(TestServer(app)) as c:
+    r = await c.post('/orders', json={'a': 1})
+    print(r.status)
+""",
+    """import os
+from supabase import create_client
+db = create_client(os.environ['DS_SUPABASE_MAIN__URL'], os.environ['DS_SUPABASE_MAIN__KEY'])
+print(db.table('t').select('id').is_('done', 'null').order('id').limit(5).execute().data)
+""",
+    """from pathlib import Path
+for p in Path('.').rglob('*.py'):
+    compile(p.read_text(), str(p), 'exec')
+""",
+    "import os, supabase\ndb = supabase.create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY'])\nprint(db.table('t').select('id').execute().data)\n",
+    "import os\nfrom supabase import create_client\nprint(create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY']).table('t').select('id').execute().data)\n",
+    "import os, acme\nc = await acme.create_async_client(os.environ['DS_ACME_MAIN__TOKEN'])\nprint(await c.items.list())\n",
+    "import os\nfrom supabase import create_client\ndb = create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY'])\nprint(db.rpc('get_totals', {'month': 1}).execute().data)\n",
+    "import os\nfrom supabase import create_client\ndb = create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY'])\nprint(db.rpc('match_documents', {'query_embedding': [0.1]}).execute().data)\n",
+    "import os, acme\nc = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])\nrows = c.query('select 1')\nrows = rows.rename(columns={'a': 'b'})\nprint(rows)\n",
+    "import os, acme\nc = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])\nrows = c.query('select 1')\nprint(rows.rename({'a': 'b'}))\n",
+    "import os, acme\nc = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])\nrows = c.query('select 1')\nrows.drop_nulls().register(axis=1)\n",
 )
 
 SENDING_COMMANDS: tuple[str, ...] = (
@@ -2156,6 +2279,35 @@ curl -X POST https://a.example.com -d "it's"\
     'curl https://a.example.com/#x -X POST',
     """echo hi # don't
 curl -X DELETE https://a.example.com/1""",
+    "bq query --use_legacy_sql=false --destination_table=shop:staging.web --replace 'SELECT 1 AS a'",
+    "bq query --append_table --destination_table shop:staging.web 'SELECT 1 AS a'",
+    "bq query --schedule='every 24 hours' 'SELECT 1 AS a'",
+    'npm --prefix packages/ui publish --access restricted',
+    'npm -w ui publish',
+    'pnpm -C packages/ui publish',
+    'yarn --cwd packages/ui publish',
+    'bun --cwd packages/ui publish',
+    "mongosh 'mongodb+srv://a.example.com/shop' --eval 'db.t.deleteMany({})'",
+    "mongosh --host db.example.com --eval 'db.t.deleteMany({})'",
+    'mongosh shop --eval \'connect("mongodb://db.example.com/a").t.deleteMany({})\'',
+    'mongosh "$MONGO_URL" --eval \'db.t.deleteMany({})\'',
+    "mongosh shop -f seed.js --eval 'db.t.deleteMany({})'",
+    """cat > q.json <<'EOF'
+{"query": "mutation { purge }"}
+EOF
+curl https://api.example.com/graphql --data @q.json""",
+    """cat > q.json <<'EOF'
+{"query": "{ viewer { id } }"}
+EOF
+cp other.json q.json
+curl https://api.example.com/graphql --data @q.json""",
+    """cat > a/q.json <<'EOF'
+{"query": "{ viewer { id } }"}
+EOF
+curl https://api.example.com/graphql --data @b/q.json""",
+    "curl https://splunk.example.com:8089/services/search/jobs -d 'search=search index=web | delete'",
+    "curl https://splunk.example.com:8089/services/search/jobs -d 'search=search+index%3Dweb+%7C+delete'",
+    'curl https://splunk.example.com:8089/services/search/jobs --data-urlencode "search=$QUERY"',
 )
 
 QUIET_COMMANDS: tuple[str, ...] = (
@@ -2554,4 +2706,15 @@ PY""",
     'lerna run build',
     'nx test a',
     'turbo run build',
+    "bq query --use_legacy_sql=false 'SELECT 1 AS a'",
+    'npm --prefix packages/ui run-script --help',
+    'npm --prefix publish ls',
+    "mongosh mongodb://localhost:27017/shop --eval 'db.t.deleteMany({})'",
+    "mongosh shop --eval 'db.t.deleteMany({})'",
+    "mongosh --host 127.0.0.1 --port 27018 --eval 'db.t.deleteMany({})'",
+    """cat > tmp/q.json <<EOF
+{"query": "query { zones(filter: {tag: \\"$ZONE\\"}) { name } }"}
+EOF
+curl -s https://api.example.com/graphql --data @tmp/q.json | jq .""",
+    "curl https://splunk.example.com:8089/services/search/jobs --data-urlencode 'search=search index=web | stats count' -d output_mode=json",
 )

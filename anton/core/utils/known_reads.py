@@ -31,7 +31,7 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 BodyValue = Union[str, None, "Mapping[str, BodyValue]"]
 BodyFields = Mapping[str, BodyValue]
 
-BodyTest = Literal["any", "graphql", "sql", "query", "bigquery", "mcp", "unnamed", "signin"]
+BodyTest = Literal["any", "graphql", "sql", "query", "bigquery", "mcp", "unnamed", "signin", "splunk"]
 
 
 @dataclass(frozen=True)
@@ -53,7 +53,8 @@ KNOWN_READS: tuple[KnownRead, ...] = (
     KnownRead(r"api\.notion\.com", rf"/v1/(databases|data_sources)/{_SEG}/query"),
     KnownRead(r"api\.hubapi\.com", rf"/crm/{_VERSION}/objects/{_SEG}/(search|batch/read)"),
     KnownRead(r"api\.hubapi\.com", rf"/crm/{_VERSION}/associations/{_SEG}/{_SEG}/batch/read"),
-    KnownRead(r"(us|eu|app)(\.i)?\.posthog\.com", rf"/api/(projects|environments)/{_SEG}/query"),
+    KnownRead(None, rf"/api/(projects|environments)/{_SEG}/query"),  # PostHog, which people also host themselves.
+    KnownRead(None, rf"/services(NS/{_SEG}/{_SEG})?/search/(v2/)?jobs(/export)?", "splunk"),
     KnownRead(r"api\.airtable\.com", rf"/v0/{_SEG}/{_SEG}/listRecords"),
     KnownRead(r"([\w-]+\.)?mixpanel\.com", r"(/api)?/(query|2\.0)/jql"),
     KnownRead(None, r"(/[^/]+)*/rest/api/(\d|latest)/(search(/jql)?|jql/parse|issue/bulkfetch)"),
@@ -224,6 +225,11 @@ def graphql_only_reads(text: str) -> bool:
     )
 
 
+#: What a Splunk search changes or sends something with.
+_SPLUNK_WRITES = re.compile(
+    r"\|\s*(collect|mcollect|meventcollect|tscollect|summaryindex|delete|output\w+|send\w+|script|run\w*|map|dump|rest|dbx\w+)\b", re.I)
+
+
 def _body_reads(test: BodyTest, body: BodyFields | None) -> bool:
     if test == "any":
         return True
@@ -231,6 +237,9 @@ def _body_reads(test: BodyTest, body: BodyFields | None) -> bool:
         return False
     if test == "signin":
         return bool(_SIGNS_IN & set(body))
+    if test == "splunk":
+        search = body.get("search")
+        return isinstance(search, str) and HOLE not in search and _SPLUNK_WRITES.search(search) is None
     if test == "unnamed":
         return not _NAMES_A_RECORD & set(body)
     if test == "graphql":

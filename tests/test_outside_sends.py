@@ -16,6 +16,7 @@ from anton.core.tools.run_command import command_cell
 from anton.core.utils.outside_sends import _OWN_TRANSPORT, _SERVICE_LIBRARIES
 from anton.core.utils.write_check import CellWrites, EarlierCell, find_cell_writes, snapshot_project_files
 from tests.outside_send_cells import MISSED, NEEDLESS, PROJECT_FILES, QUIET, SENDS, SendCell
+from tests.outside_send_clients import NODE_CLIENTS, PYTHON_CLIENTS, Client
 from tests.outside_send_pairs import PAIR_FILES, QUIET_CODE, QUIET_COMMANDS, SENDING_CODE, SENDING_COMMANDS
 
 SLACK_POST = (
@@ -95,6 +96,69 @@ def test_a_client_or_program_that_sends_is_held(code: str, pair_project: Path):
 def test_a_client_or_program_that_reads_is_not_held(code: str, pair_project: Path):
     writes = _check(code, project=pair_project)
     assert not writes.needs_approval(), (writes.kinds(), writes.sends, writes.causes)
+
+
+_SENDS = "    requests.post('https://hooks.example.com/x', json={})\n    return {}\n"
+APP_FILES = {
+    "app/__init__.py": "",
+    "app/api.py": "import requests\nfrom fastapi import FastAPI\napp = FastAPI()\n"
+                  f"@app.post('/notify')\ndef notify():\n{_SENDS}@app.get('/a')\ndef a():\n    return {{}}\n",
+    "app/site.py": "import requests\nfrom flask import Flask\napp = Flask(__name__)\n"
+                   f"@app.route('/notify', methods=['POST'])\ndef notify():\n{_SENDS}@app.route('/a')\ndef a():\n    return {{}}\n",
+    "app/quiet.py": "from fastapi import FastAPI\napp = FastAPI()\n@app.post('/sum')\ndef total():\n    return {'a': 1}\n",
+    "app/routes.py": f"import requests\nfrom fastapi import APIRouter\nrouter = APIRouter()\n@router.post('/pay')\ndef pay():\n{_SENDS}",
+    "app/main.py": "from fastapi import FastAPI\nfrom app.routes import router\napp = FastAPI()\napp.include_router(router)\n"
+                   "@app.get('/a')\ndef a():\n    return {}\n",
+}
+_ASGI = "async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as c:\n    r = await c."
+
+
+@pytest.mark.parametrize("module, code, sends", [
+    ("api", "c = TestClient(app)\nr = c.post('/notify')\n", True),
+    ("api", "TestClient(app).post('/notify')\n", True),
+    ("api", "with TestClient(app) as c:\n    print(c.post('/notify').status_code)\n", True),
+    ("api", "print(TestClient(app).request('POST', '/notify'))\n", True),
+    ("api", "print(TestClient(app).request(verb, '/notify'))\n", True),
+    ("api", "print(TestClient(app).request('GET', '/a'))\n", False),
+    ("api", "print(TestClient(app).get('/a').json())\n", False),
+    ("api", f"{_ASGI}post('/notify')\n", True),
+    ("api", f"{_ASGI}get('/a')\n", False),
+    ("main", "print(TestClient(app).post('/pay').json())\n", True),
+    ("main", "print(TestClient(app).get('/a').json())\n", False),
+    ("quiet", "print(TestClient(app).post('/sum').json())\n", False),
+    ("quiet", f"{_ASGI}post('/sum')\n", False),
+    ("site", "print(app.test_client().post('/notify').status_code)\n", True),
+    ("site", "print(app.test_client().open('/notify', method='POST'))\n", True),
+    ("site", "print(app.test_client().get('/a').status_code)\n", False),
+], ids=lambda v: _said(v) if isinstance(v, str) else str(v))
+@pytest.mark.parametrize("guarded", [True, False], ids=["guarded", "open"])
+def test_a_test_client_asks_when_the_projects_app_sends_as_it_answers(
+    module: str, code: str, sends: bool, guarded: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    project = _project(APP_FILES, tmp_path, monkeypatch)
+    lead = f"import httpx\nfrom fastapi.testclient import TestClient\nfrom app.{module} import app\n"
+    assert _check(lead + code, project=project, guarded=guarded).needs_approval() is sends
+
+
+def _each_call(clients: tuple[Client, ...]) -> pytest.MarkDecorator:
+    calls = [(client, line, sends) for client in clients
+             for lines, sends in ((client.reads, False), (client.writes, True)) for line in lines]
+    return pytest.mark.parametrize("client, line, sends", calls, ids=[f"{c.name}: {_said(line)}" for c, line, _ in calls])
+
+
+@_each_call(PYTHON_CLIENTS)
+def test_a_popular_client_asks_only_for_its_writes(client: Client, line: str, sends: bool):
+    setup = f"import os\n{client.setup}\n"
+    assert _check(f"{setup}{line}\n").needs_approval() is sends
+    assert _check(f"{line}\n", earlier=(setup,)).needs_approval() is sends
+
+
+@_each_call(NODE_CLIENTS)
+def test_a_popular_node_client_asks_only_for_its_writes(client: Client, line: str, sends: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    for key in ("DS_X__KEY", "API_KEY"):  # a saved connection's credential, and the project's own
+        script = f"{client.setup}\n{line}\n".replace("DS_X__KEY", key)
+        project = _project({"a.mjs": script}, tmp_path / key, monkeypatch)
+        assert _check(_step("node a.mjs"), project=project).needs_approval() is sends
 
 
 @_named(MISSED)

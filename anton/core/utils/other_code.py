@@ -78,6 +78,36 @@ _GIVEN_A_KEY = re.compile(r"\b(?:(?:process|Bun)\.env\.|Deno\.env\.)|\b\w*(?:tok
 #: Where a client connects, as its first argument or by a name that says so, `baseURL: "http://localhost:3000"`. Not where a sign-in returns to.
 _CONNECTS_TO = re.compile(
     rf"(?:^\s*|(?<![\w$])(?!\w*(?:redirect|callback))\w*(?:url|uri|host|endpoint|server|address)\w*['\"]?\s*:\s*)(?:({_STRING})|([\w$]+))\s*(?=[,}}\n]|$)", re.I)
+#: Linear's client reads by plain nouns: `await linear.issues()`, `await linear.team("ENG")`.
+_NOUN_CLIENT = re.compile(r"\b([\w$]+)\s*(?::[^=\n]{1,200})?=\s*new\s+LinearClient\s*\(")
+#: What a call's answer is kept in, right before it.
+_KEPT = re.compile(r"[\w$\]}]\s*=\s*$")
+_SAVES = re.compile(r"(?!saveAs$)(?:save|finalize|void)[A-Z]\w*")
+_FILLS_A_COLLECTION = re.compile(r"\$(?:out|merge)['\"]?\s*:")
+#: A model provider's client, whose calls write nothing but through the parts that keep files and jobs.
+_MODEL_CLIENT = re.compile(
+    r"\b([\w$]+)\s*(?::[^=\n]{1,200})?=\s*new\s+(?:(?:Azure)?OpenAI|Anthropic\w*|GoogleGenAI|GoogleGenerativeAI|Groq|Mistral|Together|CohereClient\w*)\s*\(")
+_MODEL_STORES = re.compile(r"(?:\s*\.\s*beta)?\s*\.\s*(?:files|uploads|batches|fineTuning|vectorStores|containers)\b|\s*\.\s*messages\s*\.\s*batches\b")
+_REDIS = re.compile(r"['\"](?:ioredis|redis|@redis/client|@upstash/redis)['\"]")
+#: Methods a package's own objects read by, or close their connection by, whose names say nothing elsewhere.
+_PACKAGE_READS = (
+    (_REDIS, re.compile(
+        r"h(?:get|len|keys|vals|exists|scan|strlen|mget)\w*|[lz](?:range|len|index|pos|score|rank|card|count)\w*|zrev\w+|p?ttl|dbsize|strlen"
+        r"|s(?:members|card|m?ismember|rand\w+|inter|union|diff)|x(?:range|revrange|read|len|info)|type|getbit|bitcount|exists|keys", re.I)),
+    (re.compile(r"['\"](?:knex|typeorm)['\"]"), re.compile(r"destroy")),
+)
+#: Methods a package's own objects write by, whose names say nothing elsewhere.
+_PACKAGE_WRITES = (
+    (_REDIS, re.compile(
+        r"del|flush(?:all|db)|(?:set|p?set)(?:ex|nx|range|bit)|m(?:sub)?set(?:nx)?|h(?:m?set|del|incrby)\w*|(?:in|de)cr(?:by)?|p?expire(?:at)?"
+        r"|persist|[lr](?:push|pop|rem|trim|set|insert)x?|s(?:add|rem|pop|move)|z(?:add|rem|incrby|popm\w+)\w*|x(?:add|del|trim|ack)|getdel"
+        r"|rename(?:nx)?", re.I)),
+    (re.compile(r"['\"](?:mongoose|typeorm)['\"]"), re.compile(r"save")),
+    (re.compile(r"['\"](?:sequelize|airtable)['\"]"), re.compile(r"save|destroy")),
+    (re.compile(r"['\"]knex['\"]"), re.compile(r"del|truncate|increment|decrement")),
+)
+#: A function of the database's that a client calls by name: `db.rpc("close_month")`.
+_DATABASE_FUNCTION = re.compile(r"\brpc\s*\(\s*['\"`]([\w$.-]+)['\"`]")
 _AWS_COMMAND = re.compile(r"\bnew\s+([A-Z]\w+)Command\s*\(")
 _BUILT_IN = re.compile(
     r"\bimport\s+(?:\*\s+as\s+)?(\w+)\s+from\s+['\"](?:node:|fs|path|os|util|crypto|readline)"
@@ -284,6 +314,11 @@ def _one_sends(
     return not (queries or _INTROSPECTION.search(text))
 
 
+def database_function_reads(name: str, name_says: NameSays) -> bool:
+    """Whether a database's own function only reads, by its name: `get_totals`, or `match_documents`, as vector searches are called."""
+    return name.startswith("match_") or name_says(name) == "read"
+
+
 def _client_writes(
     text: str, *, made: set[str], local: set[str], saved: bool, only_made: bool, name_says: NameSays, writes_sql: Callable[[str], bool],
 ) -> bool:
@@ -296,14 +331,32 @@ def _client_writes(
     if "write" in aws or saved and "unknown" in aws or "@aws-sdk/lib-storage" in text and re.search(r"\bnew\s+Upload\s*\(", text):
         return True
     read = _Text(text)
-    called = [(m.group(1), method) for m in _WAITED.finditer(text) for method in read.chain(m.end())]
-    called += [(m.group(1).partition(".")[0], m.group(1).rpartition(".")[2]) for m in _LATER_CALL.finditer(text)]
-    called += [(m.group(1), method) for m in _CALLED.finditer(text) if m.group(1) in made for method in read.chain(m.end(1))]
-    for root, method in called:
-        if root in built_in or method in _QUIET_METHODS or aws and method == "send" or only_made and root not in made:
+    # Each chain of calls, with whether it is only kept: `const index = client.index("docs")` gives a part of the client.
+    called = [(m.group(1), list(read.chain(m.end())), False) for m in _WAITED.finditer(text)]
+    called += [(m.group(1).partition(".")[0], [m.group(1).rpartition(".")[2]], False) for m in _LATER_CALL.finditer(text)]
+    called += [(m.group(1), list(read.chain(m.end(1))), _KEPT.search(text, max(0, m.start() - 200), m.start()) is not None)
+               for m in _CALLED.finditer(text) if m.group(1) in made]
+    names_reads = {m.group(1) for m in _NOUN_CLIENT.finditer(text)}
+    models = {name for m in _MODEL_CLIENT.finditer(text) if not re.search(rf"\b{re.escape(name := m.group(1))}{_MODEL_STORES.pattern}", text)}
+    reads = [words for package, words in _PACKAGE_READS if package.search(text)]
+    writes = [words for package, words in _PACKAGE_WRITES if package.search(text)]
+
+    def says(method: str) -> str:
+        if method == "rpc" and (functions := _DATABASE_FUNCTION.findall(text)):
+            return "read" if all(database_function_reads(name, name_says) for name in functions) else "write"
+        if method == "aggregate" and _FILLS_A_COLLECTION.search(text) or any(words.fullmatch(method) for words in writes):
+            return "write"
+        if any(words.fullmatch(method) for words in reads):
+            return "read"
+        return "write" if _SAVES.fullmatch(method) else name_says(method)
+
+    for root, methods, kept in called:
+        if root in built_in or root in models or only_made and root not in made:
             continue
-        verdict = name_says(method)
-        if verdict == "write" or saved and verdict == "unknown":
+        sorts = "select" in methods  # `db.from("t").select("id").order("id")`: a query's `order` sorts it.
+        verdicts = {says(m) for m in methods if not (
+            m in _QUIET_METHODS or aws and m == "send" or sorts and m == "order" or m == "exec" and len(methods) > 1)}
+        if "write" in verdicts or saved and verdicts == {"unknown"} and not kept and root not in names_reads:
             return True
     if only_made or _FILE_DATABASE.search(text) and not (saved or _DATABASE.search(text)):
         return False

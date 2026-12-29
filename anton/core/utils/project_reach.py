@@ -89,6 +89,17 @@ def _is_a_route(decorator: ast.expr) -> bool:
             and isinstance(given.value, str) and (not given.value or given.value.startswith("/")))
 
 
+def _answers(route: Definition, verb: str) -> bool:
+    """Whether a function answers a request sent with `verb`, `"post"`, or with one the code picks, ``""``."""
+    for decorator in filter(_is_a_route, route.decorator_list):
+        name = called_name(decorator)
+        methods = next((k.value for k in decorator.keywords if k.arg == "methods"), None)  # type: ignore[attr-defined]
+        named = {e.value.lower() for e in ast.walk(methods) if isinstance(e, ast.Constant) and isinstance(e.value, str)} if methods else {"get"}
+        if not verb or name == verb or name in ("route", "api_route") and verb in named:
+            return True
+    return False
+
+
 def last_name(node: ast.AST | None) -> str:
     return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
 
@@ -213,11 +224,7 @@ class Reach:
         send, apart from what importing them sends. `on_an_object` leaves only methods.
         `to_read` says the call names a method that reads, `"GET"`. It can be
         asked about one name after another."""
-        while self._search():
-            (self.loading or self.todo).pop()
-        self.reached.clear()
-        self.wanted.clear()
-        self.wanted_methods.clear()
+        self._forget()
         self.any_class, self.started, self.asked_in_place = True, False, False
         self.asks_to_send = bool(self.shared.get(name)) and not to_read
         if not on_an_object:
@@ -228,6 +235,24 @@ class Reach:
         if name in _STARTS or not self.reached and any(name in f.variables for f in self.files.values()):
             self._start()
         return self._search() or self.unread
+
+    def answers(self, verb: str) -> bool:
+        """Whether an app the files loaded so far define sends as it answers a
+        request that `verb` makes, as a test client asks it in place."""
+        self._forget()
+        self.any_class, self.started, self.asked_in_place = True, False, False
+        for file, route in list(self.routes):
+            if _answers(route, verb):
+                self._reach(file, route)
+        return self._search() or self.unread and bool(self.reached)
+
+    def _forget(self) -> None:
+        """Drops what an earlier question reached, and what loading the files sends."""
+        while self._search():
+            (self.loading or self.todo).pop()
+        self.reached.clear()
+        self.wanted.clear()
+        self.wanted_methods.clear()
 
     # ── loading ──────────────────────────────────────────────────────────
 

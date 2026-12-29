@@ -82,6 +82,7 @@ _SERVICE_LIBRARIES = frozenset({
 #: Clients that read by a name the words below take for a write, and what they read by.
 _LIBRARY_READS: dict[str, re.Pattern[str]] = {
     "plaid": re.compile(r"\w+_(get|sync|search|refresh)"),
+    "contentful": re.compile(r"\w+"),  # Its delivery client only reads; `contentful_management` is the one that writes.
     "wandb.Api": re.compile(r"runs?|artifacts?|sweeps?|projects?|history|scan_history|file|files|summary"),
 }
 #: Clients that write by a name that says nothing of it elsewhere, and what they write by.
@@ -90,7 +91,7 @@ _LIBRARY_WRITES: dict[str, re.Pattern[str]] = {
         r"(batch_)?format|resize|freeze|sort|(un)?hide|duplicate\w*|\w*auto_resize|\w*protect\w*|\w*group\w*"),
     "pygsheets": re.compile(r"apply_format|adjust_\w+|resize|frozen_\w+|sort_range"),
     "boto3": re.compile(r"start|stop"), "azure": re.compile(r"start|stop|begin_\w+"),
-    "google.cloud": re.compile(r"start|stop"),
+    "google.cloud": re.compile(r"start|stop"), "databricks.sdk": re.compile(r"(re)?start|stop"),
 }
 #: Libraries that carry a connection to another computer over an address on this one.
 _TUNNELS = frozenset({"sshtunnel"})
@@ -112,6 +113,7 @@ _MOCKS = frozenset({
     "responses", "requests_mock", "respx", "moto", "pytest_httpx", "aioresponses", "werkzeug.test", "vcr", "betamax",
     "httpretty", "pook", "mocket",
 })
+_APP_TRANSPORTS = frozenset({"ASGITransport", "WSGITransport"})
 _MOCK_TRANSPORTS = frozenset({"MockTransport", "ASGITransport", "WSGITransport", "ASGIWebSocketTransport"})
 #: Browsers a cell drives, and what it does on a page that may change something there.
 _BROWSER_LIBRARIES = frozenset({"playwright", "patchright", "pyppeteer", "selenium"})
@@ -167,7 +169,7 @@ _LOCAL_LIBRARIES = frozenset({
 })
 #: Frameworks whose `.post("/path")` declares a route or tests one in this process.
 _SERVER_LIBRARIES = frozenset({
-    "fastapi", "starlette", "flask", "django", "sanic", "bottle", "litestar", "aiohttp.web", "falcon", "quart",
+    "fastapi", "starlette", "flask", "django", "sanic", "bottle", "litestar", "aiohttp.web", "aiohttp.test_utils", "falcon", "quart",
 })
 
 # ── What a method's name says it does ─────────────────────────────────────
@@ -178,7 +180,7 @@ _READ_WORDS = frozenset(
     "profile permalink ls stat fetchall fetchone peek poll receive tail watch validate estimate preview diff compare "
     "login connect authenticate auth whoami me uid noop listdir nlst mlsd retr retrbinary retrlines cwd pwd translate "
     "transcribe detect classify embed summarize recognize analyze extract parse geocode directions synthesize "
-    "cat health stats mget msearch knn aggregate".split()
+    "cat health stats mget msearch knn aggregate indices ttl".split()
 )
 _WRITE_WORDS = frozenset(
     "create add append insert update upsert put post send delete remove publish upload write patch replace merge "
@@ -189,6 +191,12 @@ _WRITE_WORDS = frozenset(
     "buy sell import stor storbinary storlines exec sendall set fire store expunge pushadd invalidate unlink edit".split()
 )
 _READ_LEADS = frozenset({"get", "list", "search", "find", "fetch", "describe", "read", "download", "is", "has"})
+#: What a service's client changes a record with, where the same word on other objects changes nothing outside.
+_SERVICE_WRITES = re.compile(
+    r"(save|finalize|void|pause|resume|suspend|confirm|capture|reopen|resolve|accept|decline|dismiss|pin|unpin|mute|unmute"
+    r"|lock|unlock|enable|disable|activate|deactivate|uninstall)(_(?!session\b)\w+)?")
+#: The ones that save what they hold in a file here.
+_SAVES_HERE = frozenset({"mlflow", "huggingface_hub", "discord", "docker", "zeep", "suds"})
 #: Methods that open, close or shape, and say nothing about a write.
 _NEUTRAL_METHODS = frozenset({
     "close", "connect", "login", "quit", "starttls", "ehlo", "commit", "rollback", "auth", "authenticate", "configure",
@@ -196,6 +204,8 @@ _NEUTRAL_METHODS = frozenset({
     "format", "join", "keys", "values", "items", "setdefault", "set_missing_host_key_policy", "load_host_keys",
     "load_system_host_keys", "from_transport", "open_sftp", "invoke_shell",
 })
+#: A library's own function that gives back a client, `create_client(url, key)`, where a client's method makes a record.
+_MAKES_A_CLIENT = re.compile(r"(create|make|build|new|open|init)_(\w+_)?(client|connection|conn|engine|pool)")
 #: Methods that turn a client's answer into data of the pad's own.
 _GIVES_DATA = frozenset({
     "to_dataframe", "to_geodataframe", "to_pandas", "to_polars", "to_arrow", "to_dict", "to_list", "to_dicts", "to_json",
@@ -205,6 +215,11 @@ _GIVES_DATA = frozenset({
 _CHANGES_ITSELF = frozenset({
     "save", "publish", "unpublish", "delete", "destroy", "archive", "unarchive", "trash", "restore", "remove", "cancel",
     "close_issue", "merge", "submit", "send", "approve", "reject", "activate", "deactivate", "enable", "disable",
+})
+#: Methods that write by their name and that a list, a dict, text or a table of data has too.
+_CHANGES_DATA_TOO = _CHANGES_ITSELF | frozenset({
+    "append", "add", "insert", "update", "replace", "merge", "copy", "move", "drop", "clear", "assign", "truncate", "order", "log", "set",
+    "add_prefix", "add_suffix", "drop_duplicates", "drop_nulls", "drop_vars", "set_index", "set_axis", "set_flags", "merge_asof",
 })
 _TEST_CLIENTS = frozenset({"test_client", "TestClient", "test_request_context"})
 #: What a client is handed its connection's settings by, when another call makes them.
@@ -229,6 +244,10 @@ def _name_verdict(name: str) -> Verdict:
         words[0] in _GETS_A_TOKEN and "token" in words or words[0] in ("set", "clear") and _SETTINGS & set(words[1:])
     ):
         return "read"
+    if words[1:] == ["by"] and words[0] in ("order", "group", "sort"):
+        return "read"  # `db.collection("a").order_by("b")`
+    if any(joins in ("and", "or") and then in _WRITE_WORDS for joins, then in itertools.pairwise(words)):
+        return "write"  # `find_one_and_update`, `get_or_create`
     if words and words[0] not in _READ_LEADS and any(w in _WRITE_WORDS for w in words):
         return "write"
     return "read" if words[:1] and (words[0] in _READ_LEADS or any(w in _READ_WORDS for w in words)) else "unknown"
@@ -482,6 +501,19 @@ class _Values:
                    if value is not node)
 
     @_once
+    def goes_to_an_app(self, node: ast.AST, *, depth: int = 0) -> bool:
+        """Whether an HTTP client was made to ask an app in this process,
+        `httpx.AsyncClient(transport=ASGITransport(app=app))`, not a server."""
+        if any(isinstance(n, ast.Call) and wc._last_name(n.func) in _APP_TRANSPORTS
+               for made in _chain_calls(node) for k in made.keywords if k.arg == "transport" for n in [self.one(k.value)]):
+            return True
+        root, _ = _call_chain(node)
+        if depth > 6 or not isinstance(root, ast.Name):
+            return False
+        held = [b.value for b in self.reader.bindings_of(root.id, node=root) if b.how in ("value", "context")]
+        return bool(held) and all(self.goes_to_an_app(value, depth=depth + 1) for value in held if value is not node)
+
+    @_once
     def signed_in(self, node: ast.AST, *, depth: int = 0) -> bool:
         """Whether the library client a value was reached through was made
         with a saved credential, whatever was read on the way:
@@ -490,9 +522,8 @@ class _Values:
         if depth > 6 or not isinstance(root, ast.Name):
             return False
         if self.reader.import_of(root):
-            made = next((c for c in _chain_calls(node) if _call_chain(c.func)[0] is root), None)
-            return made is not None and any(
-                self.holds_credential(v) for v in (*made.args, *(k.value for k in made.keywords)))
+            return any(self.holds_credential(v) for made in _chain_calls(node)
+                       for v in (*made.args, *(k.value for k in made.keywords)))
         held = [b.value for b in self.reader.bindings_of(root.id, node=root) if b.how in ("value", "context", "element")]
         return any(self.signed_in(value, depth=depth + 1) for value in (*held, *self.set_on_self(node)) if value is not node)
 
@@ -573,7 +604,10 @@ class _Values:
 
     def _given_addresses(self, made: ast.Call, *, depth: int) -> Iterator[bool]:
         """The addresses a library's own function was handed, as `connect("postgresql://localhost/app")` was."""
-        given = [("", a) for a in made.args] + [(k.arg or "", k.value) for k in made.keywords]
+        given = [("", a) for a in made.args]
+        for k in made.keywords:
+            spread = self.fields(k.value) if k.arg is None else None  # `client("sqs", **settings)`
+            given += [(k.arg or "", k.value)] if spread is None else [(name, value) for name, value in spread.items() if isinstance(value, ast.expr)]
         named = False
         for name, value in given:
             if isinstance(value, ast.Name) and self.reader.import_of(value) is None and not isinstance(
@@ -584,6 +618,10 @@ class _Values:
             if name in _CONNECTION_ARGUMENTS and (made_there := self._made_elsewhere(value, depth=depth)):
                 named = True
                 yield from made_there
+                continue
+            if isinstance(value, ast.Call) and _comes_from(self.library(value), _HERE_ALWAYS):
+                named = True
+                yield True  # `create_engine(container.get_connection_url())`
                 continue
             held = self.fields(value) if not name else None
             if held is not None:
@@ -1188,11 +1226,20 @@ class _Files:
         seen = (_reading.get() or _Reading()).seen
         key = (path, text, name, on_an_object, to_read)
         if key not in seen.calls:
-            if (path, text) not in seen.reaches:
-                seen.reaches[path, text] = self.reach()
-                seen.reaches[path, text].imports([Loaded(path, text)])
-            seen.calls[key] = seen.reaches[path, text].calls(name, on_an_object=on_an_object, to_read=to_read)
+            seen.calls[key] = self._loaded_reach(path, text).calls(name, on_an_object=on_an_object, to_read=to_read)
         return seen.calls[key]
+
+    def answer_sends(self, path: str, text: str, verb: str) -> bool:
+        """Whether an app a module defines, or one it imports, sends as it answers a request made with `verb`."""
+        return self._loaded_reach(path, text).answers(verb)
+
+    def _loaded_reach(self, path: str, text: str) -> Reach:
+        """The search through a module and what it imports, kept for the check, since loading them is the slow part."""
+        seen = (_reading.get() or _Reading()).seen
+        if (path, text) not in seen.reaches:
+            seen.reaches[path, text] = self.reach()
+            seen.reaches[path, text].imports([Loaded(path, text)])
+        return seen.reaches[path, text]
 
     def read(self, path: str, run: ScriptRun | None = None, *, credential: bool = False) -> list[_FileSends]:
         """What `path` may hold when the checked cell imports it, or when
@@ -1605,6 +1652,8 @@ class _Shell:
         self.folders = folders or (".",)
         # The scripts a here-document of the script being read writes, by file name.
         self.written: dict[str, str] = {}
+        # Those it writes once and otherwise only hands to a request, `curl -d @body.json`.
+        self.handed_over: dict[str, str] = {}
         # The saved connections' variables that programs known to only read name.
         self.credentials: set[str] = set()
         # Whether a command made a Kubernetes cluster on this computer, which later ones then act on.
@@ -1618,6 +1667,7 @@ class _Shell:
         text = _ECHOED_INTO.sub(_fed_what_it_echoes, _RUNS_A_FILE.sub(_runs_file, text))
         text = _CONTINUED.sub(lambda m: m.group() if m.group()[0] in "\"'" else " ", text)
         out: list[_ProgramSend] = []
+        made: dict[str, str] = {}
         for found in _HERE_DOCUMENT.finditer(text):
             out += self._here_document(text, found, depth=depth, folder=folder, env=env)
             into = _WRITTEN_INTO.search(self._line_of(text, found))
@@ -1625,10 +1675,15 @@ class _Shell:
                 name = posixpath.basename(into.group(1))
                 filled = name.endswith(".py") and not found.group(1)
                 self.written[name] = _as_python(found.group(4), env) if filled else found.group(4)
+                made[into.group(1)] = self.written[name]
         bare = _HERE_DOCUMENT.sub(lambda m: f"{_HERE_MARK}{m.group(3)}\n" if self._reads_input(text, m)
                                   else f"{m.group(3)}\n", text)
         bare, inner = _set_apart(without_comments(bare))
         bare = _SHELL_TEST.sub(r"\1true", bare)
+        for path, held in made.items():
+            named = re.findall(rf"(@?)(?:[^\s'\"@=]*/)?(?<![\w.-]){re.escape(posixpath.basename(path))}(?![\w-])", bare)
+            if named.count("") == 1:
+                self.handed_over[path] = held
         functions = _shell_functions(bare)
         # A file it sources that isn't here may set any of them.
         kept = {} if _SOURCES_UNSEEN.search(bare) else dict(env)
@@ -1734,8 +1789,6 @@ class _Shell:
             return []
         if verb in wc._SHELLS and any(re.fullmatch(r"-[a-z]*n[a-z]*", a) for a in first_flags):
             return []  # `bash -n` reads a script and runs none of it.
-        if _ONLY_CHECKS.get(verb, frozenset()) & set(first_flags):
-            return []
         raw = words
         words = [words[0], *(_with_values(w, env) for w in words[1:])] if verb not in SQL_PROGRAMS else words
         args = words[1:]
@@ -1777,7 +1830,7 @@ class _Shell:
             return [s for command in wc._find_exec_commands(args)
                     for s in self.words(command.words, folder=folder, depth=depth + 1, env=env, handed=handed)]
         sent = command_sends(verb, [_with_values(a, env) for a in args], stdin=stdin, sql_reads=_sql_reads, env=env,
-                             read_file=functools.partial(self._text_of, folder=folder))
+                             read_file=functools.partial(self._text_of, folder=folder), written=self.handed_over)
         if sent is not None and verb == "dbt" and self._local_dbt_target(args, folder=folder):
             sent = None
         if sent is not None and verb == "prisma" and self.files is not None and self.files.prisma_here:
@@ -2402,6 +2455,8 @@ class OutsideSends:
             return True
         if wc._rebound_member(node, reader) is not None:
             return True
+        if isinstance(node, ast.Call) and reader.exec_builtin(node.func) == "compile" and isinstance(cell.parents.get(node), ast.Expr):
+            return False  # `compile(text, path, "exec")` on its own only checks that the text parses.
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             return False  # `sends` reads the project's own modules; an installed package's sends as it is called.
         values = _Values(reader)
@@ -2570,6 +2625,10 @@ class _CellSends:
 
     def one_call(self, node: ast.Call, loaded: Sequence[tuple[Loaded, bool]]) -> list[OutsideSend]:
         """What one call sends."""
+        verb = self.asks_in_place(node)
+        if verb is not None:
+            return [self.made(node, route="script", action=verb or "request", target=file.path, parts=self.values.parts(node))
+                    for file, _ in loaded if file.text is not None and self.files.answer_sends(file.path, file.text, verb)][:1]
         requests = self.requests(node)
         if requests is not None:
             return [] if self.stays or self.only_prepared(node) else requests
@@ -2721,6 +2780,21 @@ class _CellSends:
         held = self.values.fields(headers) or {}
         return next((self.values.text(v) for name, v in held.items() if name.lower() == "x-amz-target"), None)
 
+    def asks_in_place(self, node: ast.Call) -> str | None:
+        """The verb of a request a test client makes to an app in this
+        process, `TestClient(app).post("/pay")`, "" where the code picks it,
+        or None for any other call. The app's own functions do what it does."""
+        if not isinstance(node.func, ast.Attribute) or node.func.attr not in (*wc._HTTP_VERBS, "request", "open"):
+            return None
+        client = node.func.value
+        if not (_TEST_CLIENTS & set(self.values.library(client).split(".")) or self.values.goes_through(client, _TEST_CLIENTS)
+                or self.values.goes_to_an_app(client)):
+            return None
+        if node.func.attr not in ("request", "open"):
+            return node.func.attr
+        method = node.args[0] if node.func.attr == "request" and node.args else wc._keyword(node, "method")
+        return (self.values.text(method) or "").lower().replace(HOLE, "") if method is not None else ""
+
     def client_request(self, node: ast.Call) -> wc._HttpCall | None:
         """A request through a client `write_check` doesn't know, by its shape:
         `session.post("https://...")` or `client.request("POST", path, json=body)`."""
@@ -2728,9 +2802,7 @@ class _CellSends:
             return None
         verb = node.func.attr
         library = self.values.library(node.func.value)
-        if _comes_from(library, _SERVER_LIBRARIES | _LOCAL_LIBRARIES) or (
-            self.values.goes_through(node.func.value, _TEST_CLIENTS)
-        ):
+        if _comes_from(library, _SERVER_LIBRARIES | _LOCAL_LIBRARIES):
             return None
         method_first = verb in ("request", "urlopen")
         method = (node.args[0] if node.args else wc._keyword(node, "method")) if method_first else verb.upper()
@@ -3056,8 +3128,10 @@ class _CellSends:
                for client, writes in _LIBRARY_WRITES.items()):
             yield self.made(node, route="library", action=names[-1], target=library, parts=values.parts(node))
             return
-        if names[-2:-1] == ["Client"] and names[-1] == "create":
+        if re.search(r"Client(Sync|Async)?\.create$", library) and not isinstance(self.cell.parents.get(node), ast.Expr):
             return  # `hubspot.Client.create(access_token=...)` makes the client.
+        if "run" in names[:-1] and library.startswith("neo4j"):
+            return  # `session.run(query).single()`: the query was read on its own, and the rest takes its answer apart.
         if library.startswith("docker") and "push" not in names and not self.talks_to_another_docker():
             return  # Like the `docker` program: it builds and runs on this computer.
         if last in ("exec_command", "run", "sudo") and library.startswith(("paramiko", "fabric")):
@@ -3073,17 +3147,31 @@ class _CellSends:
             return
         if "service" in names and library.startswith(("zeep", "suds")):
             names = [f"{name[:1].lower()}{name[1:]}" for name in names]
-        verdicts = {_name_verdict(name) for name in names if name not in _NEUTRAL_METHODS}
+        for call in _chain_calls(node):
+            if wc._last_name(call.func) == "rpc" and call.args and (text := values.text(call.args[0])) is not None:
+                # `db.rpc("close_month").execute()` runs a function of the database's, which only its name describes.
+                names = [*names, "select" if other_code.database_function_reads(text, _name_verdict) else "write"]
+        if values.goes_through(node.func, frozenset({"select"})):
+            names = [name for name in names if name != "order"] or ["select"]  # A query's `order` sorts it; a shop's makes one.
         module = reader.import_of(root) if isinstance(root, ast.Name) else None
-        if module and _name_verdict(module.rpartition(".")[2]) == "write":
+        kept = not isinstance(self.cell.parents.get(node), ast.Expr)
+        if module and kept and _MAKES_A_CLIENT.fullmatch(names[0]):
+            names = names[1:] or ["client"]  # `db = supabase.create_client(url, key)`
+        verdicts = {_name_verdict(name) for name in names if name not in _NEUTRAL_METHODS}
+        if module and _name_verdict(last_part := module.rpartition(".")[2]) == "write" and not (
+            _MAKES_A_CLIENT.fullmatch(last_part)
+        ):
             verdicts.add("write")  # `paho.mqtt.publish.single(...)`: the module says what its functions do.
         if not verdicts:
             return
         if _comes_from(library, _SERVICE_LIBRARIES):
             if "Consumer" in library:
                 return
+            if _SERVICE_WRITES.fullmatch(names[-1]) and not _comes_from(library, _SAVES_HERE):
+                verdicts.add("write")
             # A method no word places counts too, on a client the code made and gave something.
-            unplaced = "read" not in verdicts and isinstance(node.func, ast.Attribute) and (node.args or node.keywords)
+            unplaced = "read" not in verdicts and isinstance(node.func, ast.Attribute) and (node.args or node.keywords) and not (
+                kept and names[-1][:1].isupper())  # `pc.Index("docs")` gives the part of the service later calls act on.
             made = isinstance(root, ast.Name) and reader.import_of(root) is None
             seen = self.guarded and not _comes_from(library, _OWN_TRANSPORT)
             runs = "read" not in verdicts and any(re.match(r"run(_|$)", name) for name in names)
@@ -3130,11 +3218,15 @@ class _CellSends:
             return False
         if isinstance(node.func, ast.Attribute) and self.values.is_plain_data(node.func.value):
             return False  # `settings.update(...)` changes a dict here.
-        client = isinstance(node.func, ast.Attribute) and self.values.holds_credential(node.func.value)
-        if name in _CHANGES_ITSELF and isinstance(node.func, ast.Attribute) and not node.args and (
-            self.values.signed_in(node.func.value)
+        if any(k.arg in ("columns", "axis", "inplace") for k in node.keywords) or name == "rename" and any(
+            isinstance(a, ast.Dict) for a in node.args
         ):
-            return True  # `entry.publish()`: the record came from a client that signs in.
+            return False  # `rows.rename(columns={"a": "b"})`: a table's own method.
+        client = isinstance(node.func, ast.Attribute) and self.values.holds_credential(node.func.value)
+        if isinstance(node.func, ast.Attribute) and (
+            name in _CHANGES_ITSELF and not node.args or name not in _CHANGES_DATA_TOO and _name_verdict(name) == "write"
+        ) and self.values.signed_in(node.func.value):
+            return True  # `entry.publish()`, `space.entries().create(...)`: what they act on came from a client that signs in.
         handed = (*node.args, *(k.value for k in node.keywords))
         if self.values.library(node.func) and _HANDS_OVER.match(name) and any(
             (text := self.values.text(v)) and _REMOTE_ADDRESS.match(text) and not names_this_computer(text) for v in handed

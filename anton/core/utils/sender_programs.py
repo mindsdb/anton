@@ -18,6 +18,7 @@ import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
+from urllib.parse import unquote_plus
 
 from anton.core.utils.known_reads import (
     HOLE, SAFE_METHODS, BodyFields, graphql_only_reads, is_this_computer, request_only_reads,
@@ -77,6 +78,11 @@ _VALUE_FLAGS: dict[str, frozenset[str]] = {
     "stripe": frozenset({"--api-key", "--project-name", "--config", "--color"}),
     "bq": frozenset({"--project_id", "--dataset_id", "--location", "--format", "--credential_file"}),
     "gsutil": frozenset({"-o", "-u", "-h"}),
+    "npm": frozenset({"--prefix", "-C", "--workspace", "-w", "--registry", "--tag", "--access", "--otp", "--userconfig", "--loglevel"}),
+    "pnpm": frozenset({"-C", "--dir", "--filter", "-F", "--registry", "--tag", "--access", "--otp"}),
+    "yarn": frozenset({"--cwd"}), "bun": frozenset({"--cwd"}),
+    "mongosh": frozenset({"--eval", "-f", "--file", "--host", "--port", "-u", "--username", "-p", "--password",
+                          "--authenticationDatabase", "--authenticationMechanism"}),
     "redis-cli": frozenset({"-h", "-p", "-s", "-a", "--user", "--pass", "-u", "-n", "-r", "-i", "--pattern", "--count"}),
 }
 
@@ -143,6 +149,7 @@ _SHELL_VARIABLE = re.compile(r"\$\{[^}]*\}|\$\w+|\$\([^)]*\)|`[^`]*`")
 _CURL_DATA = ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--json", "-F",
               "--form", "--form-string", "-T", "--upload-file")
 _CURL_UPLOAD = frozenset({"-T", "--upload-file"})
+_CURL_READS_FILE = frozenset({"-d", "--data", "--data-binary", "--data-ascii", "--json"})
 _CURL_FORM = frozenset({"-F", "--form", "--form-string"})
 _CURL_VALUE_FLAGS = frozenset({
     "-H", "--header", "-u", "--user", "-o", "--output", "-A", "--user-agent", "-e", "--referer", "-b", "--cookie",
@@ -182,11 +189,26 @@ def _http_send(
     return CommandSend(why=method, parts=parts)
 
 
-def _curl(args: Sequence[str]) -> CommandSend | None:
+def _form_fields(data: Sequence[tuple[str, str]]) -> BodyFields | None:
+    """The fields of the form curl's data flags make, `-d a=1 -d b=2`; None for anything else, or a name given twice."""
+    out: dict[str, str] = {}
+    for flag, value in data:
+        encodes = flag == "--data-urlencode"  # It encodes the text itself; the others send it as it is written.
+        for part in [value] if encodes else value.split("&"):
+            name, given, held = part.partition("=")
+            if not given or name in out or not re.fullmatch(r"[\w.\[\]-]+", name) or held.startswith("@"):
+                return None
+            out[name] = held if encodes else unquote_plus(held)
+    return out
+
+
+def _curl(args: Sequence[str], *, written: Mapping[str, str]) -> CommandSend | None:
     words = _split_curl_flags(args)
     if _value(words, "-K", "--config") is not None:
         return CommandSend(why="reads its request from a file", parts=(CommandPart("--config", "a file", shown=False),))
-    data = _values(words, *_CURL_DATA)
+    # `-d @body.json`, where the same script writes `body.json` out, sends what it wrote.
+    data = [(flag, written.get(value[1:], value) if value.startswith("@") and flag in _CURL_READS_FILE else value)
+            for flag, value in _values(words, *_CURL_DATA)]
     operands, skip = [], False
     for word in words:
         if skip:
@@ -210,6 +232,8 @@ def _curl(args: Sequence[str]) -> CommandSend | None:
         for flag, value in data
     )
     body = json_fields(_SHELL_VARIABLE.sub("x", data[0][1])) if len(data) == 1 and parts[0].shown else None
+    if body is None and data and all(part.shown and flag not in _CURL_FORM for part, (flag, _) in zip(parts, data, strict=True)):
+        body = _form_fields([(flag, _SHELL_VARIABLE.sub(HOLE, value)) for flag, value in data])
     text = _SHELL_VARIABLE.sub(HOLE, data[0][1]) if len(data) == 1 and parts[0].shown else None
     return next((sent for url in urls or [HOLE]
                  if (sent := _http_send(method.upper(), url, body=body, parts=parts, text=text)) is not None), None)
@@ -572,6 +596,8 @@ def _sql(
         if not ops or ops[0] in ("ls", "show", "head", "version", "wait"):
             return None
         said = [("query", ops[-1])] if ops[0] == "query" and len(ops) > 1 else []
+        if said and any(a.partition("=")[0].lstrip("-") in _BQ_KEEPS for a in args):
+            return CommandSend(why="a table its query fills", parts=(CommandPart("query", ops[-1]),))
     else:
         said = _values(args, *_SQL_FLAGS[verb])
         if not said and stdin is not None:
@@ -585,8 +611,17 @@ def _sql(
     return CommandSend(why="SQL", parts=parts)
 
 
+#: The flags that have a BigQuery query keep its answer in a table, or run again later.
+_BQ_KEEPS = frozenset({"destination_table", "append_table", "replace", "schedule"})
+
+
 def _mongosh(args: Sequence[str]) -> CommandSend | None:
     text = _value(args, "--eval")
+    places = [*_operands("mongosh", args), *(value for _, value in _values(args, "--host"))]
+    if text is not None and all(names_this_computer(p) or re.fullmatch(r"[\w-]+", p) for p in places) and (
+        _value(args, "-f", "--file") is None and not re.search(r"\b(connect|Mongo|load)\(", text)
+    ):
+        return None  # With no address, or only a database's name, it goes to the server on this computer.
     if text is not None and not re.search(r"\.(insert|update|delete|drop|replace|remove|create|rename|bulk)\w*\(", text):
         return None
     return CommandSend(why="a database script", parts=() if text is None else (CommandPart("--eval", text),))
@@ -727,15 +762,17 @@ def _another_service(verb: str, ops: Sequence[str], args: Sequence[str]) -> Comm
 def command_sends(
     verb: str, args: Sequence[str], *, stdin: str | None, sql_reads: SqlReads,
     read_file: ReadFile = lambda name: None, env: Mapping[str, str] = MappingProxyType({}),
+    written: Mapping[str, str] = MappingProxyType({}),
 ) -> CommandSend | None:
     """What `verb`, a program's name, sends outside this computer given
     `args`, with the text its input gives it; None when it surely sends
     nothing, or when nothing here says it does. `read_file` gives a project
-    file's text, and `env` what the shell sets for the command."""
+    file's text, `env` what the shell sets for the command, and `written` the
+    text of each file the script around it writes out."""
     if verb == "git" or "--help" in args or len(args) == 1 and args[0] in _HELP:
         return None
     if verb == "curl":
-        return _curl(args)
+        return _curl(args, written=written)
     if verb in ("wget", "wget2"):
         return _wget(args)
     if verb in ("http", "https", "xh", "xhs"):
