@@ -106,6 +106,7 @@ from anton.core.llm.prompts import (
     SCRATCHPAD_SILENT_TIMEOUT_NUDGE,
     SCRATCHPAD_STUCK_NUDGE,
     SCRATCHPAD_TIMEOUT_NUDGE,
+    WEB_SEARCH_DROPPED_NOTE,
 )
 from anton.core.llm.provider import (
     CURATED_PROVIDER_ERRORS,
@@ -128,6 +129,7 @@ from anton.core.llm.provider import (
     StreamToolResult,
     StreamServedModels,
     StreamTurnEnded,
+    StreamWebToolsDropped,
     StructuredOutputError,
     TokenLimitExceeded,
     ToolCall,
@@ -2904,6 +2906,8 @@ class ChatSession:
         provider_native = self._llm.planning_provider.native_web_tools()
         self._native_web_tools: set[str] = desired_web & provider_native
         self._fallback_web_tools: set[str] = desired_web - provider_native
+        # Whether the gateway dropped web search from the last call that offered it.
+        self._web_search_dropped = False
 
     @property
     def history(self) -> list[dict]:
@@ -6382,7 +6386,7 @@ class ChatSession:
             kwargs["native_web_tools"] = self._native_web_tools
 
         try:
-            async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
+            async for event in self._plan_stream_noting_drops(factory_validated, kwargs):
                 if book_filter:
                     self._book_content_filter(event)
                 self._confirm_user_inputs_read(event)
@@ -6400,7 +6404,7 @@ class ChatSession:
                 message="Context was getting long — older history has been summarized."
             )
         try:
-            async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
+            async for event in self._plan_stream_noting_drops(factory_validated, kwargs):
                 if book_filter:
                     self._book_content_filter(event)
                 self._confirm_user_inputs_read(event)
@@ -6413,11 +6417,39 @@ class ChatSession:
         yield StreamContextCompacted(
             message="Context still exceeded limits — older history was hard-truncated."
         )
-        async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
+        async for event in self._plan_stream_noting_drops(factory_validated, kwargs):
             if book_filter:
                 self._book_content_filter(event)
             self._confirm_user_inputs_read(event)
             yield event
+
+    async def _plan_stream_noting_drops(
+        self, messages: Callable[[], list[dict]], kwargs: dict
+    ) -> AsyncIterator[StreamEvent]:
+        """One planning stream; the model is told when the gateway dropped web search.
+
+        The first drop is reported before any output, so that call restarts once
+        with the note. The turn's later calls carry it until search runs again.
+        """
+        offered = "web_search" in (kwargs.get("native_web_tools") or ())
+        while True:
+            noted = offered and self._web_search_dropped
+            call = {**kwargs, "system": kwargs["system"] + WEB_SEARCH_DROPPED_NOTE} if noted else kwargs
+            dropped = False
+            events = self._llm.plan_stream(messages=messages(), **call)
+            async for event in events:
+                if isinstance(event, StreamWebToolsDropped):
+                    dropped = "web_search" in event.tools
+                    if dropped and not noted:
+                        break
+                    continue
+                yield event
+            if offered:
+                self._web_search_dropped = dropped
+            if not dropped or noted:
+                return
+            logger.info("Web search was dropped by the gateway; restarting the call with a note")
+            await events.aclose()
 
     def _book_content_filter(self, event: StreamEvent) -> None:
         """Note a call the provider's content filter stopped, so the turn ends naming it."""
@@ -6966,6 +6998,8 @@ class ChatSession:
         # session per turn get the same result either way.
         self._artifacts_touched = set()
         self._images_this_turn = 0
+        # Asked again each turn: search may be back.
+        self._web_search_dropped = False
         # Re-decided at this turn's start (`_settle_image_offer`).
         self._image_offer = None
         self._artifacts_touched_complete = True

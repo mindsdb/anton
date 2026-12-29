@@ -230,6 +230,19 @@ class ActionResult(_Answer):
     other_stop: SliderStop | None = None
 
 
+class Fragment(_Answer):
+    """``POST /sessions/{id}/inspect``: a cleaned HTML fragment of one place on
+    the page. Each numbered node in ``html`` carries its number as ``n``, and
+    ``elements`` holds its page list element; the numbers share the page
+    list's, so a step names them like any number."""
+
+    url: str
+    html: str
+    elements: list[Element] = []
+    #: The fragment hit the host's size limit and was cut at a node boundary.
+    truncated: bool = False
+
+
 class Control(_Answer):
     """Who holds the browser.
 
