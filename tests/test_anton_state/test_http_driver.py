@@ -134,3 +134,14 @@ async def test_collection_put_accepts_item_read_back_from_broker(monkeypatch):
     assert sent["put"]["item"]["moves"] == ["A1"]
     assert (sent["put"]["pk"], sent["put"]["sk"]) == ("_", "game#current")
     assert sent["put"]["cond"] == {"if_version": 7}
+
+
+async def test_put_if_not_exists_conflict_from_the_broker_says_to_catch_it(monkeypatch):
+    def responder(op, payload):
+        raise _WireError(409, "conditional", "nope")
+
+    games = Collection(Store(_drv(monkeypatch, responder), _S), "game")
+    with pytest.raises(ConditionalCheckFailed, match="nope; .*catch ConditionalCheckFailed"):
+        await games.put("current", {}, if_not_exists=True)
+    with pytest.raises(ConditionalCheckFailed, match="^nope$"):
+        await games.put("current", {}, if_version=1)
