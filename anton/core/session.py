@@ -80,6 +80,7 @@ from anton.core.llm.liveness import (
     disarm_turn_tracker,
 )
 from anton.core.llm.prompt_builder import (
+    DASHBOARD_SKILL,
     INLINE_PAGES_SKILL,
     ChatSystemPromptBuilder,
     SystemPromptContext,
@@ -187,6 +188,7 @@ from anton.core.tools.tool_defs import (
     scratchpad_tool as _scratchpad_tool_def,
     ToolDef,
     without_display,
+    without_dashboard_skill,
     without_inline_pages_skill,
 )
 from anton.core.interaction.elicit import Elicitor, asks_approvals
@@ -3756,6 +3758,7 @@ class ChatSession:
             # ENG-4684. Declared by the host and fixed for the session.
             chart_blocks=renders_chart_blocks(self),
             inline_pages_skill=self._skill_available(INLINE_PAGES_SKILL),
+            dashboard_skill=self._skill_available(DASHBOARD_SKILL),
             volatile_marker=True,
         )
 
@@ -4101,6 +4104,8 @@ class ChatSession:
                 create, update, listing = (without_display(t) for t in (create, update, listing))
             elif not self._skill_available(INLINE_PAGES_SKILL):
                 create = without_inline_pages_skill(create)
+            if not self._skill_available(DASHBOARD_SKILL):
+                create = without_dashboard_skill(create)
             self.tool_registry.register_tool(create)
             self.tool_registry.register_tool(listing)
             if inline_pages:

@@ -1554,10 +1554,8 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             f"Created artifact `{artifact.slug}` ({artifact.type}). "
             f"Write output files under: {folder}"
             + (f" (primary: {artifact.primary})" if artifact.primary else "")
-            + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}: "
-               "follow "
-               + ("`recall_skill(\"inline-pages\")` and " if _inline_pages_skill(session) else "")
-               + "`recall_skill(\"build-html-dashboard\")`."
+            + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}"
+               + _page_skills(session)
                if artifact.display else "")
         ),
         resource_id=artifact.slug,
@@ -1574,11 +1572,16 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
     ).to_outcome()
 
 
-def _inline_pages_skill(session: "ChatSession") -> bool:
-    from anton.core.llm.prompt_builder import INLINE_PAGES_SKILL
+def _page_skills(session: "ChatSession") -> str:
+    """Ends the result of registering a page shown in the reply: the skills to follow, of those it can recall."""
+    from anton.core.llm.prompt_builder import DASHBOARD_SKILL, INLINE_PAGES_SKILL
 
     available = getattr(session, "_skill_available", None)
-    return available(INLINE_PAGES_SKILL) if callable(available) else True
+    calls = [
+        f"`recall_skill(\"{label}\")`" for label in (INLINE_PAGES_SKILL, DASHBOARD_SKILL)
+        if not callable(available) or available(label)
+    ]
+    return f": follow {' and '.join(calls)}." if calls else "."
 
 
 def _artifact_display(
