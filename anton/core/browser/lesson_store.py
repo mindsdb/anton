@@ -38,6 +38,8 @@ _PITFALLS = "## Pitfalls"
 _SECTIONS = (_TEMPLATE, _PATHS, _PITFALLS)
 _FILE_CHARS = re.compile(r"[a-z0-9.-]+")
 _LINE = re.compile(r"^- (?P<text>.*?)\s*<!--(?P<meta>[^>]*)-->\s*$")
+#: Two lowercase words joined by a hyphen, as in an item's slug.
+_SLUG = re.compile(r"[a-z]-[a-z]")
 
 
 def filename(site: str) -> str | None:
@@ -162,12 +164,18 @@ def _parse_line(line: str) -> Lesson | None:
         return None
 
 
+def _varying_section(segment: str) -> bool:
+    """A path section that names one item, not a kind of page: a code
+    ("BER-PAR", "2027") or a slug ("pestana-palace.html")."""
+    return any(c.isupper() or c.isdigit() for c in segment) or _SLUG.search(segment) is not None
+
+
 def url_shape(url: str) -> str:
     """A short digest of an address's form: host, path with coded sections
-    as wildcards, and query keys. The same form means the same kind of
-    address, and the digest keeps the address itself off disk."""
+    and slugs as wildcards, and query keys. The same form means the same kind
+    of address, and the digest keeps the address itself off disk."""
     parts = urlsplit(url)
-    path = "/".join("*" if any(c.isupper() or c.isdigit() for c in seg) else seg for seg in parts.path.split("/"))
+    path = "/".join("*" if _varying_section(seg) else seg for seg in parts.path.split("/"))
     keys = ",".join(sorted({k for k, _ in parse_qsl(parts.query, keep_blank_values=True)}))
     form = f"{(parts.hostname or '').lower()}{path}?{keys}"
     return hashlib.sha256(form.encode()).hexdigest()[:16]

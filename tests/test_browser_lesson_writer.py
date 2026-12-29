@@ -228,6 +228,26 @@ async def test_no_path_from_a_visit_that_did_not_end_well():
     assert saved.paths == [] and [p.text for p in saved.pitfalls] == ["The 8+ chip is not the 9+ filter"]
 
 
+def search_then_card(card: str, last_result: str = "ok") -> list[StepRecord]:
+    return [
+        StepRecord(action="click", url_before="https://www.booking.com/", url_after=RESULTS, role="button", name="Search"),
+        StepRecord(action="click", url_before=RESULTS, url_after=card, role="link", name="Hotel", result=last_result),
+    ]
+
+
+async def test_a_clean_visit_to_another_card_of_a_known_kind_needs_no_model_call():
+    storage, llm = MemoryStorage(), FakeLLM()
+    await write_site_lessons(job(search_then_card("https://www.booking.com/hotel/pt/pestana-palace.html?checkin=a")), storage, llm, today=TODAY)
+    await write_site_lessons(job(search_then_card("https://www.booking.com/hotel/pt/tivoli-oriente.html?checkin=b")), storage, llm, today=TODAY)
+    assert len(llm.prompts) == 1
+
+
+async def test_a_visit_that_ended_badly_without_flags_needs_no_model_call():
+    llm = FakeLLM()
+    await write_site_lessons(job(search_then_card("https://www.booking.com/hotel/pt/x.html", "browser_page_blocked")), MemoryStorage(), llm, today=TODAY)
+    assert llm.prompts == []
+
+
 async def test_the_same_template_again_keeps_its_failure_count():
     stored = SiteLessons(site=KAYAK_SITE, templates=[lesson(KAYAK_TEMPLATE, fails=1)])
     storage = MemoryStorage({KAYAK_SITE: render(stored)})

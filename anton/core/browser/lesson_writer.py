@@ -198,8 +198,9 @@ def _needs_model(visit: SiteVisit, stretches: list[Stretch], lessons: SiteLesson
     if any(s.site == visit.site for s in stretches):
         return True
     # Only an address of a new form, that no shortcut covers, is worth a call:
-    # the model saw the others before and kept what it wanted of them.
-    return any(
+    # the model saw the others before and kept what it wanted of them. A visit
+    # that ended badly keeps no shortcut or path, so its addresses are not.
+    return visit.ended_well and any(
         url_shape(url) not in lessons.url_shapes and not any(template_matches(t.text, url) for t in lessons.templates)
         for _, url in visit.addresses
     )
