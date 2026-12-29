@@ -31,6 +31,7 @@ from anton.core.tools.tool_handlers import (
     handle_create_artifact,
     handle_update_artifact_metadata,
 )
+from tests.conftest import write_host_skill
 
 _RECORD = dict(
     id="3f2c1a9b7d4e4c0f9a51b2e6c8d0f413",
@@ -394,22 +395,7 @@ def test_the_markdown_variant_speaks_of_the_chat_only_where_it_is_one():
 # ── skill ───────────────────────────────────────────────────────
 
 
-_INLINE_SKILL_MD = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/inline-pages/SKILL.md"
 _DASHBOARD_SKILL_MD = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-
-
-def test_the_inline_skill_has_the_inline_contract():
-    inline = _skill_inline_section()
-    for needle in ('data-theme="dark"', ":root[data-theme=\"dark\"]", "600 px", "100vh",
-                   "NO NETWORK", "fetch", "echarts@5.5.1", "MutationObserver"):
-        assert needle in inline, needle
-
-
-def test_the_inline_skill_sends_the_model_to_the_dashboard_contract_too():
-    text = _INLINE_SKILL_MD.read_text(encoding="utf-8")
-    assert "Recall build-html-dashboard as well" in text
-    assert "Everything in `build-html-dashboard` still holds" in text
-    assert "`build-html-dashboard` item 10" in text
 
 
 def test_the_dashboard_skill_no_longer_mentions_inline_pages():
@@ -420,21 +406,7 @@ def test_the_dashboard_skill_no_longer_mentions_inline_pages():
         assert gone not in text, gone
 
 
-def test_the_inline_skill_documents_the_page_api():
-    inline = _skill_inline_section()
-    for needle in ("anton.setState(obj)", "32 KB", "`state.json`", "anton.getState()", "anton.onState(cb)",
-                   "anton.submit(obj, message)", "if (window.anton)", "Render from the data in the page first",
-                   "same slug", "a checklist in that state shape", "api.submit(", "api.onState(apply)"):
-        assert needle in inline, needle
-    assert "innerHTML" not in inline.split("a checklist in that state shape", 1)[1]
-
-
 # ── widget (ENG-4684) ───────────────────────────────────────────
-
-
-def _skill_inline_section() -> str:
-    body = _INLINE_SKILL_MD.read_text(encoding="utf-8")
-    return body.split('INLINE AND WIDGET (display="inline" or "widget")', 1)[1]
 
 
 def test_store_writes_widget_and_turns_it_inline_in_place(tmp_path: Path):
@@ -511,23 +483,6 @@ def test_the_widget_rung_is_voice_friendly():
         assert needle in flat, needle
 
 
-def test_the_skill_teaches_widgets_and_voice():
-    inline = _skill_inline_section()
-    for needle in ('display="widget"', "not a deliverable", "no Share", "Artifacts list",
-                   'update_artifact(slug=..., display="inline")', "VOICE", "voice call",
-                   '{"people":[{"name":"Ana Li","picked":true}]}', "Render fully from `onState`",
-                   "pushed from outside at any time", "short and human"):
-        assert needle in inline, needle
-
-
-def test_the_skill_example_uses_the_readable_state_shape():
-    example = _skill_inline_section().split("```html", 1)[1].split("```", 1)[0]
-    assert "people:" in example and "name:" in example and "picked:" in example
-    assert "api.onState(apply)" in example and "api.submit(" in example
-    assert "Contact " in example  # a short, human submit message
-    assert "innerHTML" not in example
-
-
 # ── gating: only a chat that draws inline pages is offered `display` ─────────
 
 
@@ -581,10 +536,15 @@ def test_a_session_without_inline_pages_is_not_offered_display(make_session, tmp
     assert "widget" not in tools["list_artifacts"].description
 
 
-def _builtin_store(tmp_path):
+def _host_store(tmp_path):
+    """anton's own skills, and `inline-pages` from the host."""
     from anton.core.memory.skills import SkillStore
 
-    return SkillStore(root=tmp_path / "skills", builtin_root=_DASHBOARD_SKILL_MD.parents[1])
+    if not (tmp_path / "host").exists():
+        write_host_skill(tmp_path / "host", "inline-pages", "INLINE AND WIDGET")
+    return SkillStore(
+        root=tmp_path / "skills", builtin_root=_DASHBOARD_SKILL_MD.parents[1], extra_roots=[tmp_path / "host"],
+    )
 
 
 @pytest.mark.parametrize("chart_blocks", [True, False])
@@ -592,7 +552,7 @@ def test_the_skill_list_offers_inline_pages_only_with_the_flag(tmp_path, chart_b
     prompt = ChatSystemPromptBuilder().build(
         conversation_started="2026-11-26T00:00:00+00:00",
         system_prompt_context=SystemPromptContext(runtime_context="test runtime"),
-        proactive_dashboards=True, output_dir="", skill_store=_builtin_store(tmp_path),
+        proactive_dashboards=True, output_dir="", skill_store=_host_store(tmp_path),
         chart_blocks=chart_blocks,
     )
     assert ("`inline-pages`" in prompt) is chart_blocks
@@ -604,7 +564,7 @@ def test_the_skill_list_offers_inline_pages_only_with_the_flag(tmp_path, chart_b
 async def test_recall_skill_serves_inline_pages_only_with_the_flag(tmp_path, inline_visuals):
     from anton.core.tools.recall_skill import handle_recall_skill
 
-    session = SimpleNamespace(_skill_store=_builtin_store(tmp_path), history=[], inline_visuals=inline_visuals)
+    session = SimpleNamespace(_skill_store=_host_store(tmp_path), history=[], inline_visuals=inline_visuals)
     outcome = await handle_recall_skill(session, {"label": "inline-pages"})
     if inline_visuals:
         assert "INLINE AND WIDGET" in outcome.content
@@ -618,7 +578,7 @@ async def test_the_dashboard_skill_is_the_same_with_or_without_the_flag(tmp_path
     from anton.core.tools.recall_skill import handle_recall_skill
 
     def recall(flag):
-        session = SimpleNamespace(_skill_store=_builtin_store(tmp_path), history=[], inline_visuals=flag)
+        session = SimpleNamespace(_skill_store=_host_store(tmp_path), history=[], inline_visuals=flag)
         return handle_recall_skill(session, {"label": "build-html-dashboard"})
 
     on, off = await recall(True), await recall(False)
