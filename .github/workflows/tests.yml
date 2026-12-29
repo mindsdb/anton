@@ -160,7 +160,7 @@ jobs:
       - name: Check PowerShell release installation
         run: uv run --locked --group dev pytest tests/test_release_installers.py -k powershell -v
       - name: Run the Windows tests
-        run: uv run --locked --group dev pytest tests/windows/ -v -rs
+        run: uv run --locked --group dev pytest tests/windows/ tests/test_send_guard.py tests/test_write_hold_outside.py -v -rs
 
   # Each caller's terminal check. pr-tests.yml selects the staging run's
   # "unit-tests / run-tests" by name. Fail even if a dependency was skipped.
