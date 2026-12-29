@@ -933,6 +933,8 @@ exec(compile(code, 'gen.py', 'exec'))
     "import os\nfrom supabase import create_client\ndb = create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY'])\nr = db.rpc('close_month', {'month': 1}).execute()\n",
     "import os, acme\nc = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])\nc.items.get('a').rename('b')\n",
     "import os, acme\nacme.Client(os.environ['DS_ACME_MAIN__TOKEN']).items.delete_by(id=1)\n",
+    "import os, acme\nr = acme.create_invoice(os.environ['DS_ACME_MAIN__TOKEN'], 5)\nprint(r)\n",
+    "import os, acme\nc = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])\nc.items.select('a').delete()\n",
     "import httpx\nwith httpx.Client(transport=httpx.HTTPTransport(retries=2)) as c:\n    c.post('https://api.example.com/x', json={'a': 1})\n",
 )
 
@@ -2015,6 +2017,9 @@ for p in Path('.').rglob('*.py'):
     "import os\nfrom supabase import create_client\nprint(create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY']).table('t').select('id').execute().data)\n",
     "import os, acme\nc = await acme.create_async_client(os.environ['DS_ACME_MAIN__TOKEN'])\nprint(await c.items.list())\n",
     "import os\nfrom supabase import create_client\ndb = create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY'])\nprint(db.rpc('get_totals', {'month': 1}).execute().data)\n",
+    "import os\nfrom supabase import create_client\ndb = create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY'])\nq = db.table('a').select('b')\nprint(q.order('c'))\n",
+    "from huggingface_hub import ModelCard\ncard = ModelCard('text')\ncard.save('README.md')\n",
+    "import os, acme\nr = acme.Client(os.environ['DS_ACME_MAIN__TOKEN']).reports.get('x')\nr.save('report.pdf')\n",
     "import os\nfrom supabase import create_client\ndb = create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY'])\nprint(db.rpc('match_documents', {'query_embedding': [0.1]}).execute().data)\n",
     "import os, acme\nc = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])\nrows = c.query('select 1')\nrows = rows.rename(columns={'a': 'b'})\nprint(rows)\n",
     "import os, acme\nc = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])\nrows = c.query('select 1')\nprint(rows.rename({'a': 'b'}))\n",
