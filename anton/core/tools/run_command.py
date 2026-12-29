@@ -184,9 +184,9 @@ def _pad_name(session: ChatSession) -> str:
     return live[-1] if live else min(known)
 
 
-def _with_pad_name(outcome: str | ToolOutcome, pad: str) -> str | ToolOutcome:
-    """The result with the scratchpad named: only there does `last_output` hold the text of cut output."""
-    if not isinstance(outcome, ToolOutcome) or outcome.reason in CELL_NOT_RUN_REASONS:
+def _with_pad_name(outcome: ToolOutcome, pad: str) -> ToolOutcome:
+    """Name the scratchpad in the result, so the agent can read `last_output` there when the output was cut."""
+    if outcome.reason in CELL_NOT_RUN_REASONS:
         return outcome
     note = f"[scratchpad: {pad}]"
     if isinstance(outcome.content, str):
@@ -232,10 +232,10 @@ RUN_COMMAND_TOOL = ToolDef(
     name="run_command",
     description=(
         "Run one shell command line and get its output (stdout and stderr together, 10,000-char cap) "
-        "and exit code. Runs in your scratchpad's sandbox, working folder and environment, or in a new "
-        f"scratchpad `{DEFAULT_PAD}` when you have none; the result names it. "
-        "A command that changes or deletes files may need the user's approval first. Not interactive: "
-        "stdin is empty. Use that scratchpad for Python."
+        "and exit code. Runs in your scratchpad's sandbox, working folder and environment. If you "
+        f"have none, it opens `{DEFAULT_PAD}`: use that one for Python too. The result names the scratchpad; "
+        "`last_output` of a cut result is there. A command that changes or deletes files may need the user's approval first. Not interactive: "
+        "stdin is empty."
     ),
     input_schema={
         "type": "object",

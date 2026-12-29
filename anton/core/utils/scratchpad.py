@@ -1277,9 +1277,15 @@ async def prepare_scratchpad_exec(
                 known |= persisted
         except Exception:
             pass
+    # Pads `run_command` used this turn. Its result names the pad and cut output stays
+    # there in `last_output`, so the agent may go to it from its own pad.
+    command_pads = getattr(session, "_command_scratchpad_names", None)
+    if not isinstance(command_pads, set):
+        command_pads = set()
+        session._command_scratchpad_names = command_pads
     confirm_new = bool(tc_input.get("confirm_new_scratchpad", False))
     challenged_before = getattr(session, "_scratchpad_challenged", False) is True
-    if name not in known and known and not confirm_new and not challenged_before:
+    if name not in known | command_pads and known and not confirm_new and not challenged_before:
         session._scratchpad_challenged = True
         existing = "', '".join(sorted(known))
         # ok=True: the challenge is guidance, not a tool failure — it must
@@ -1310,6 +1316,8 @@ async def prepare_scratchpad_exec(
                 manager.record_agent_pad(name)
             except Exception:
                 pass
+    else:
+        command_pads.add(name)
 
     pad = await session._scratchpads.get_or_create(name)
 

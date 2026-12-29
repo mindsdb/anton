@@ -321,7 +321,8 @@ class ScratchpadManager:
 
         Deliberately NOT derived from `self._pads` or from the snapshot files: both
         include system-created pads (the artifact backend launcher's slug pad), which
-        must never count against the agent. Only names the guard explicitly recorded.
+        must never count against the agent. Only names the guard explicitly recorded,
+        so a pad only `run_command` has used is not here either.
 
         Under a sandbox policy the record is read from the workspace root without
         following a link, as `record_agent_pad` writes it, so a linked folder or

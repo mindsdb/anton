@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from anton.core.backends.base import Cell
 from anton.core.backends.local import LocalScratchpadRuntime
 from anton.core.backends.manager import ScratchpadManager
 from anton.core.tools import tool_handlers
@@ -27,6 +26,7 @@ from anton.core.tools.run_command import (
 )
 from anton.core.utils.scratchpad import prepare_scratchpad_exec
 from anton.core.utils.write_check import find_cell_writes, snapshot_project_files
+from tests.test_scratchpad_observer_dispatch import _fake_session
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
 
@@ -110,6 +110,14 @@ async def test_a_command_that_did_not_run_names_no_scratchpad(monkeypatch):
     assert await handle_run_command(_session(), {"command": "rm -rf build"}) is refused
 
 
+async def test_a_command_whose_cell_failed_names_the_scratchpad(monkeypatch):
+    killed = ToolOutcome(content="[error]\nCell timed out.", ok=False, reason="timeout")
+    monkeypatch.setattr(tool_handlers, "handle_scratchpad", AsyncMock(return_value=killed))
+    outcome = await handle_run_command(_session(), {"command": "ls"})
+    assert outcome.content == f"[error]\nCell timed out.\n[scratchpad: {DEFAULT_PAD}]"
+    assert (outcome.ok, outcome.reason) == (False, "timeout")
+
+
 async def test_a_result_with_a_screenshot_names_the_scratchpad_after_it(monkeypatch):
     blocks = [{"type": "text", "text": "ran"}, {"type": "image", "source": {}}]
     monkeypatch.setattr(tool_handlers, "handle_scratchpad", AsyncMock(return_value=ToolOutcome(content=blocks, ok=True)))
@@ -119,17 +127,14 @@ async def test_a_result_with_a_screenshot_names_the_scratchpad_after_it(monkeypa
 
 def _turn(tmp_path: Path) -> MagicMock:
     """A new turn of one conversation: a fresh session and manager over the same project folder."""
-    pad = MagicMock(start=AsyncMock(), execute=AsyncMock(return_value=Cell(code="", stdout="hi", stderr="", error=None)))
-    return MagicMock(
-        _scratchpad_observers=[],
-        _agent_scratchpad_names=set(),
-        _scratchpad_challenged=False,
-        _scratchpads=ScratchpadManager(
-            runtime_factory=lambda **kw: pad,
-            coding_provider="", coding_model="", coding_api_key="", coding_base_url="",
-            workspace_path=tmp_path, session_id="conv-1",
-        ),
+    session, pad = _fake_session()
+    pad.start = AsyncMock()
+    session._scratchpads = ScratchpadManager(
+        runtime_factory=lambda **kw: pad,
+        coding_provider="", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=tmp_path, session_id="conv-1",
     )
+    return session
 
 
 async def _challenged(session: MagicMock, name: str) -> bool:
@@ -139,31 +144,31 @@ async def _challenged(session: MagicMock, name: str) -> bool:
 
 
 @pytest.mark.parametrize("next_turn", [False, True])
-async def test_after_a_command_the_agents_first_cell_runs_under_any_name(tmp_path: Path, next_turn: bool):
+@pytest.mark.parametrize("first", ["analysis", DEFAULT_PAD])
+async def test_after_a_command_the_agents_first_cell_runs_under_any_name(tmp_path: Path, first: str, next_turn: bool):
     session = _turn(tmp_path)
     outcome = await handle_run_command(session, {"command": "ls"})
     assert outcome.content.endswith(f"[scratchpad: {DEFAULT_PAD}]")
     if next_turn:
         session = _turn(tmp_path)
-    assert not await _challenged(session, "analysis")
+    assert not await _challenged(session, first)
     # That scratchpad is the agent's own, so the next new name is a second one.
     assert await _challenged(session, "report")
 
 
-@pytest.mark.parametrize("next_turn", [False, True])
-async def test_a_command_in_the_agents_own_scratchpad_leaves_it_counted(tmp_path: Path, next_turn: bool):
+async def test_a_command_in_the_agents_own_scratchpad_leaves_it_counted(tmp_path: Path):
     session = _turn(tmp_path)
     assert not await _challenged(session, "analysis")
     outcome = await handle_run_command(session, {"command": "ls"})
     assert outcome.content.endswith("[scratchpad: analysis]")
-    if next_turn:
-        session = _turn(tmp_path)
     assert await _challenged(session, "report")
 
 
-async def test_the_agents_own_cell_in_the_commands_scratchpad_makes_it_count(tmp_path: Path):
+async def test_the_commands_scratchpad_stays_open_to_the_agent_after_its_own(tmp_path: Path):
+    """Cut output waits there in `last_output`, and the one challenge a turn has is kept for a real extra."""
     session = _turn(tmp_path)
     await handle_run_command(session, {"command": "ls"})
+    assert not await _challenged(session, "analysis")
     assert not await _challenged(session, DEFAULT_PAD)
     assert await _challenged(session, "report")
 
@@ -434,7 +439,7 @@ class _FakeAsyncIter:
         return self._items.pop(0)
 
 
-async def test_a_turn_that_calls_run_command_runs_the_cell_and_gets_its_output(tmp_path: Path):
+async def test_a_turn_runs_the_command_then_the_agents_cell_in_another_scratchpad(tmp_path: Path):
     from anton.core.backends.base import Cell
     from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall, Usage
     from anton.core.session import ChatSession, ChatSessionConfig, _VerifierVerdict
@@ -449,19 +454,28 @@ async def test_a_turn_that_calls_run_command_runs_the_cell_and_gets_its_output(t
             ran.append(code)
             return Cell(code=code, stdout="On branch main\n\n[exit code: 0]\n", stderr="", error=None)
 
-    def reply(text: str, tool_input: dict | None = None) -> LLMResponse:
+        async def execute_streaming(self, code, **kwargs):
+            ran.append(code)
+            yield Cell(code=code, stdout="42\n", stderr="", error=None)
+
+    def reply(text: str, tool: str = "", tool_input: dict | None = None) -> LLMResponse:
         return LLMResponse(
             content=text,
-            tool_calls=[ToolCall(id="tc_1", name="run_command", input=tool_input)] if tool_input else [],
+            tool_calls=[ToolCall(id=f"tc_{tool}", name=tool, input=tool_input)] if tool else [],
             usage=Usage(input_tokens=10, output_tokens=20),
-            stop_reason="tool_use" if tool_input else "end_turn",
+            stop_reason="tool_use" if tool else "end_turn",
         )
 
     workspace = MagicMock(base=tmp_path)
     workspace.artifacts_dir = tmp_path / "artifacts"
     llm = make_mock_llm()
     llm.generate_object_code = AsyncMock(return_value=_VerifierVerdict(status="COMPLETE", reason="done"))
-    replies = [reply("Checking.", {"command": "git status"}), reply("Done.")]
+    own_cell = {"action": "exec", "name": "analysis", "code": "print(42)", "one_line_description": "Compute"}
+    replies = [
+        reply("Checking.", "run_command", {"command": "git status"}),
+        reply("Computing.", "scratchpad", own_cell),
+        reply("Done."),
+    ]
     llm.plan_stream = lambda **kw: _FakeAsyncIter([StreamComplete(response=replies.pop(0))])
     session = ChatSession(ChatSessionConfig(llm_client=llm, workspace=workspace))
     session._scratchpads.get_or_create = AsyncMock(return_value=_Pad())
@@ -471,10 +485,11 @@ async def test_a_turn_that_calls_run_command_runs_the_cell_and_gets_its_output(t
     finally:
         await session.close()
 
-    assert len(ran) == 1 and repr("git status") in ran[0]
+    assert len(ran) == 2 and repr("git status") in ran[0] and ran[1] == "print(42)"
     results = [
         block["content"]
         for message in session.history if message["role"] == "user" and isinstance(message["content"], list)
         for block in message["content"] if block.get("type") == "tool_result"
     ]
-    assert len(results) == 1 and "On branch main" in str(results[0]) and "[exit code: 0]" in str(results[0])
+    assert len(results) == 2 and "42" in str(results[1])
+    assert all(part in str(results[0]) for part in ("On branch main", "[exit code: 0]", f"[scratchpad: {DEFAULT_PAD}]"))
