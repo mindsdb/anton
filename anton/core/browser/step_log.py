@@ -409,9 +409,8 @@ class SiteVisit:
 
     site: str
     steps: list[int] = field(default_factory=list)
-    #: The last address the site produced after a step other than a navigate.
-    success_url: str | None = None
-    #: No flagged step after the step that produced the success address.
+    #: No flagged step after the last step on which the site produced an
+    #: address, and the last step found the page answering.
     ended_well: bool = False
     #: (step index, address) for each distinct address the site produced in
     #: the visit, by a step that ran, in order: where a shortcut can come from.
@@ -444,11 +443,11 @@ def _page_down(record: StepRecord) -> bool:
 def host_visits(
     records: list[StepRecord], stretches: list[Stretch], templates: dict[str, list[str]] | None = None,
 ) -> dict[str, SiteVisit]:
-    """Per site key, what the turn's steps on it showed: the success address,
-    the addresses reached, whether the visit ended well, which stored URL
-    shortcuts were used and failed, and the places that failed or worked. A
-    site visited twice in a turn gets one entry; its later visit decides how
-    it ended."""
+    """Per site key, what the turn's steps on it showed: the addresses the
+    site produced, whether the visit ended well, which stored URL shortcuts
+    were used and failed, and the places that failed or worked. A site
+    visited twice in a turn gets one entry; its later visit decides how it
+    ended."""
     flagged = {i for s in stretches for i in range(s.start, s.end + 1)}
     visits: dict[str, SiteVisit] = {}
     for indices in _visits(records):
@@ -469,7 +468,7 @@ def host_visits(
             if where is not None:
                 (visit.failed_places if i in flagged else visit.passed_places).add(where)
             if record.action not in _NO_SUCCESS_STEPS and record.url_after:
-                visit.success_url, success_at = record.url_after, i
+                success_at = i
             url = _bare_url(record.url_after)
             if record.action not in _NO_SUCCESS_STEPS and url and url not in seen and site_key(url) == site:
                 seen.add(url)

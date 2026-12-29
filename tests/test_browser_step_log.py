@@ -327,7 +327,6 @@ def test_a_template_that_worked():
     records = [step("navigate", "", after=KAYAK), step(url=KAYAK, after=KAYAK + "&fs=stops=0", role="checkbox", name="Nonstop", checked_before=False)]
     visit = host_visits(records, flag_wasted(records), {"www.kayak.com": [template]})["www.kayak.com"]
     assert visit.templates_used == {template} and not visit.templates_failed and visit.ended_well
-    assert visit.success_url == KAYAK + "&fs=stops=0"
     assert visit.passed_places == {"/flights checkbox Nonstop"}
 
 
@@ -367,7 +366,6 @@ def test_a_visit_keeps_every_address_the_site_produced_once():
     ]
     visit = host_visits(records, flag_wasted(records))["www.booking.com"]
     assert visit.addresses == [(1, BOOKING + "&nflt=9"), (3, card)]
-    assert visit.success_url == card + "#rooms"
 
 
 def test_failed_places_and_a_visit_that_did_not_end_well():
@@ -382,7 +380,7 @@ def test_failed_places_and_a_visit_that_did_not_end_well():
 def test_user_steps_end_a_visit_and_never_give_the_success_address():
     records = [step("navigate", "", after=BOOKING), StepRecord(action="hand_over", url_before=BOOKING, url_after=BOOKING + "&x=1", by_user=True)]
     visit = host_visits(records, flag_wasted(records))["www.booking.com"]
-    assert visit.success_url is None and not visit.ended_well
+    assert not visit.ended_well
 
 
 def test_template_matching():
