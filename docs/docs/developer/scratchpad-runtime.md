@@ -14,7 +14,7 @@ the LLM drives like a notebook. The code lives in `anton/core/backends/`:
 | `local.py` | `LocalScratchpadRuntime` — per-name venv + subprocess (the CLI default) |
 | `remote.py` | `RemoteScratchpadRuntime` — same ABC, delegates execution over REST + SSE |
 | `manager.py` | `ScratchpadManager` — lifecycle of named runtimes |
-| `scratchpad_boot.py` | The boot script that runs *inside* the subprocess: REPL loop, `get_llm()`, `progress()`, `sample()`, `agentic_loop()`, `web_search()`, `generate_image()`, `print_to_user()` |
+| `scratchpad_boot.py` | The boot script that runs *inside* the subprocess: REPL loop, `get_llm()`, `progress()`, `sample()`, `agentic_loop()`, `web_search()`, `generate_image()`, `generate_video()`, `print_to_user()` |
 | `user_text.py` | What `print_to_user()` sends, on the host: cleaned, scrubbed, capped, and as a chat message |
 | `wire.py` | Protocol markers (cell delimiter, progress marker, result delimiters) |
 | `sandbox.py` | `CellSandbox`, the per-session Landlock policy, and the launcher call each spawn goes through when a policy is set |
@@ -545,6 +545,21 @@ absolute path; its model is `ANTON_SCRATCHPAD_IMAGE_MODEL`, which the host sets
 from the session's image model or `ANTON_IMAGE_MODEL`; local runtime only,
 bound only while the turn offers it, and held to the turn's remaining `ANTON_MAX_IMAGES_PER_TURN`,
 which the host sends with each cell),
+`generate_video(prompt, *, seconds, ratio, mode, reference_images, reference_videos,
+reference_audios, previous_video, moderation, path)` (ENG-6075: one clip from the
+MindsHub videos API on the coding endpoint and key, `anton.core.llm.videos`:
+`POST /v1/videos`, polled at `GET /v1/videos/{id}`, downloaded from
+`GET /v1/videos/{id}/content`; saved to `path` or as a `mixed` artifact of its
+own, with a `.video.json` beside it, returning the MP4's absolute path; video
+references and `previous_video` are conformed to 24 fps at the output size
+first; its model is `ANTON_SCRATCHPAD_VIDEO_MODEL`, which the host sets from
+the session's video model or `ANTON_VIDEO_MODEL`, with no default; local
+runtime on a MindsHub coding connection only, never under zero data retention,
+bound only while the turn offers it, and held to the turn's remaining clips and
+seconds (`ANTON_MAX_VIDEO_CLIPS_PER_TURN`, `ANTON_MAX_VIDEO_SECONDS_PER_TURN`),
+which the host sends with each cell as `__ANTON_CELL_VIDEOS__ {"clips", "seconds"}`;
+the pad answers one `__ANTON_VIDEO__ {"event": "sent", "seconds"}` line per job
+the provider accepted),
 `progress(message)` (inactivity-timer reset), `sample(var)` (type-aware
 variable inspection), and `print_to_user(text, format)` (shows text to the
 user; see "Text for the user" above).
@@ -553,6 +568,34 @@ The session's preview policy reaches the pad as JSON in
 `ANTON_SCRATCHPAD_PREVIEW_POLICY`, unset for the default one.
 `report_tools.check()` reads it, so a page a cell checks is held to the hosts
 its preview may load from.
+
+The scratchpad's own description names `generate_video()` with its model, cost
+and per-turn limits wherever it can be offered; the `generate_image` tool's
+prompt names the pad's `generate_image()` the same way.
+
+### Video helpers: `anton.core.video`
+
+Cells make videos with `from anton.core import video as vt` (the
+`promo-video` built-in skill is the procedure): `research_site` (a site's
+brand, copy, fonts, assets and screenshots into brief.json), `open_site` /
+`film_clip` (Playwright with a frozen page clock, one screenshot per frame
+streamed to ffmpeg), `still_to_clip` / `parallax_clip` (motion on stills, such
+as generated images), `render_edit_list` (clips, in/out, speed, transitions →
+one ffmpeg command and timeline.json), `render_captions` /
+`render_html_overlay` (transparent PNG frames), `score` / `music_bed` / `Synth`
+(a NumPy soundtrack written as WAV), `compose`, `review` (contact sheets and
+loudness), `write_video_json` (the `.video.json` sidecar a preview reads), and
+`scenes_for_anchor` / `splice_clip` for edits scoped to a time range. Styles
+(`vt.PRESETS`) parameterise captions, transitions, pacing and music.
+
+What they need, and where it comes from: ffmpeg from PATH, else the
+`imageio-ffmpeg` package's binary (no ffprobe needed); NumPy, Pillow and
+Playwright installed on demand (`vt.PACKAGES`); a Chromium from
+`vt.ensure_chromium()` (Playwright's headless shell, downloaded on first use).
+The cloud image carries only the shared libraries that headless shell links,
+fontconfig and DejaVu (about 28 MB); fonts for captions, CJK included, are
+fetched per weight from Fontsource on jsDelivr. `vt.check_environment()`
+reports what a pad has.
 
 `last_output` is not a helper: it exists only after a cell whose output was cut.
 

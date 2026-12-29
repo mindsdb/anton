@@ -100,6 +100,10 @@ class AntonSettings(CoreSettings):
     # on MindsHub, the alias its catalogue marks `default_for: ["image"]`; else
     # `anton.core.llm.images.DEFAULT_IMAGE_MODEL`.
     image_model: str | None = None
+    # Video role (ENG-6075): the model the scratchpad's `generate_video()`
+    # asks for (ANTON_VIDEO_MODEL), on the MindsHub videos API of the coding
+    # endpoint. No default: unset, the helper is not offered.
+    video_model: str | None = None
 
     max_tokens: int = 8192  # max output tokens per LLM call
 

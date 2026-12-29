@@ -49,6 +49,14 @@ CELL_IMAGES_MARKER = "__ANTON_CELL_IMAGES__"
 # Pad to host, one line per image call: {"event": "sent"} as its request goes
 # out, then {"event": "usage", "model", ...counts} once it is billed.
 IMAGE_MARKER = "__ANTON_IMAGE__"
+# The video model the pad's generate_video() asks for (ENG-6075). Unset: the
+# helper is not offered; a clip is billed by the second, so there is no default.
+VIDEO_MODEL_ENV = "ANTON_SCRATCHPAD_VIDEO_MODEL"
+# Optional cell line, host to pad: {"clips": n, "seconds": s}, what
+# generate_video() may still make this turn. Absent, the helper is not offered.
+CELL_VIDEOS_MARKER = "__ANTON_CELL_VIDEOS__"
+# Pad to host, one line per accepted video job: {"event": "sent", "seconds": s}.
+VIDEO_MARKER = "__ANTON_VIDEO__"
 # Optional cell line, host to pad: {"allowed": true} when the text a cell passes
 # to print_to_user() reaches the user. Absent, the helper prints it instead.
 CELL_USER_TEXT_MARKER = "__ANTON_CELL_USER_TEXT__"
@@ -157,7 +165,7 @@ MISSING_MODULE_HINT = (
 INJECTED_HELPER_NAMES = frozenset(
     {
         "get_llm", "agentic_loop", "classify", "classify_yes_no", "web_search",
-        "generate_image", "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
+        "generate_image", "generate_video", "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
         "sample", "print_to_user",
     }
 )

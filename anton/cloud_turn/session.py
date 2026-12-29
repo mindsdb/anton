@@ -1068,6 +1068,9 @@ def build_cloud_chat_session(
         # MindsHub catalogue's `image` default.
         if llm.get("image_model"):
             settings_kwargs["image_model"] = llm["image_model"]
+        # The user's video model (ENG-6075). Without it generate_video() is not offered.
+        if llm.get("video_model"):
+            settings_kwargs["video_model"] = llm["video_model"]
     settings = AntonSettings(**settings_kwargs)
     # Cloud turns do not inherit the desktop Minds datasource configuration. A
     # short-lived LLM key alone must never advertise or enable the static-key

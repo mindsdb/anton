@@ -43,6 +43,7 @@ from anton.core.backends.uv_config import routed_uv_config
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_IMAGES_MARKER,
+    CELL_VIDEOS_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
     CELL_USER_TEXT_MARKER,
@@ -51,6 +52,8 @@ from anton.core.backends.wire import (
     HEARTBEAT_MARKER,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
+    VIDEO_MARKER,
+    VIDEO_MODEL_ENV,
     INSTALL_END_MARKER,
     INSTALL_START_MARKER,
     CLASSIFY_ENV,
@@ -74,6 +77,7 @@ from anton.core.backends.wire import (
 )
 from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.llm.images import current_turn_images
+from anton.core.llm.videos import current_turn_videos
 from anton.core.llm.provider import (
     USAGE_LOG_ENV,
     Usage,
@@ -167,6 +171,29 @@ def _record_pad_image(raw: str) -> None:
     except Exception:
         # The books must never fail the cell they count.
         logger.warning("could not book a scratchpad image call", exc_info=True)
+
+
+def _record_pad_video(raw: str) -> None:
+    """Count one accepted pad video job against the running turn's allowance.
+
+    Only the seconds reach the host: the line comes from a process running cell code.
+    """
+    budget = current_turn_videos()
+    if budget is None:
+        return
+    try:
+        sent = json.loads(raw)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(sent, dict) or sent.get("event") != "sent":
+        return
+    seconds = sent.get("seconds")
+    if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds < 0:
+        return
+    try:
+        budget.take(seconds)
+    except Exception:
+        logger.warning("could not count a scratchpad video call", exc_info=True)
 
 
 def _salvage_tail(chunks: list[str], dropped: bool) -> str:
@@ -638,6 +665,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         classify_enabled: bool = True,
         scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
+        video_model: str | None = None,
         inherit_server_env: bool = False,
         seatbelt_sandbox: SeatbeltSandbox | None = None,
         artifact_staging_root: Path | None = None,
@@ -689,6 +717,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # The model the pad's generate_image() asks for; None lets the boot
         # script resolve it (`anton.core.llm.images.resolve_image_model`).
         self._image_model: str | None = image_model
+        # The model the pad's generate_video() asks for; None (and no
+        # ANTON_VIDEO_MODEL) leaves the helper withheld.
+        self._video_model: str | None = video_model
         # The session's staging folder; None reads it from this process's environment.
         self._artifact_staging_root: Path | None = artifact_staging_root
         # The hosts the pad's report_tools.check() allows; None is the default policy.
@@ -1507,6 +1538,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env[IMAGE_MODEL_ENV] = image_model
         else:
             env.pop(IMAGE_MODEL_ENV, None)
+        video_model = self._video_model or env.get("ANTON_VIDEO_MODEL", "").strip()
+        if video_model:
+            env[VIDEO_MODEL_ENV] = video_model
+        else:
+            env.pop(VIDEO_MODEL_ENV, None)
         # A cloud pod mounts the project's artifacts folder outside the
         # workspace (anton.cloud_turn.session._ARTIFACTS_ROOT_ENV); elsewhere
         # the pad finds it under the workspace.
@@ -2014,6 +2050,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             if allowed == 0 and images.spend_limited():
                 line["spend_limit"] = True
             payload = f"{CELL_IMAGES_MARKER} {json.dumps(line)}\n" + payload
+        # The turn's remaining video allowance; without it the pad withholds generate_video().
+        videos = current_turn_videos()
+        video_left = videos.allowance() if videos is not None else None
+        if video_left is not None:
+            clips, seconds = video_left
+            vline = {"clips": clips, "seconds": seconds}
+            if (clips == 0 or seconds == 0) and videos.spend_limited():
+                vline["spend_limit"] = True
+            payload = f"{CELL_VIDEOS_MARKER} {json.dumps(vline)}\n" + payload
         # A child process the cell starts shares the pad's stdout, so only the
         # result block under this cell's own token is its result (`CELL_TOKEN_MARKER`).
         token = secrets.token_hex(16)
@@ -2393,6 +2438,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
             if line.startswith(IMAGE_MARKER):
                 _record_pad_image(line[len(IMAGE_MARKER):])
+                continue
+
+            if line.startswith(VIDEO_MARKER):
+                _record_pad_video(line[len(VIDEO_MARKER):])
                 continue
 
             if line.startswith(USAGE_MARKER) and usage_log_enabled():
@@ -2784,6 +2833,7 @@ def local_scratchpad_runtime_factory(
     classify_enabled: bool = True,
     scratchpad_web_search_enabled: bool = True,
     image_model: str | None = None,
+    video_model: str | None = None,
     inherit_server_env: bool = False,
     seatbelt_sandbox: SeatbeltSandbox | None = None,
     artifact_staging_root: Path | None = None,
@@ -2809,6 +2859,7 @@ def local_scratchpad_runtime_factory(
         classify_enabled=classify_enabled,
         scratchpad_web_search_enabled=scratchpad_web_search_enabled,
         image_model=image_model,
+        video_model=video_model,
         inherit_server_env=inherit_server_env,
         seatbelt_sandbox=seatbelt_sandbox,
         artifact_staging_root=artifact_staging_root,

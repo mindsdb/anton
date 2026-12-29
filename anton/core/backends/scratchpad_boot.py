@@ -12,6 +12,7 @@ from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_FILENAME,
     CELL_IMAGES_MARKER,
+    CELL_VIDEOS_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
     CELL_USER_TEXT_MARKER,
@@ -21,6 +22,8 @@ from anton.core.backends.wire import (
     EXPLAINABILITY_QUERIES_NAME,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
+    VIDEO_MARKER,
+    VIDEO_MODEL_ENV,
     INTERNET_RESEARCH_ENV,
     MISSING_MODULE_HINT,
     USAGE_MARKER,
@@ -479,6 +482,10 @@ _cell_trace = None
 # Taken under the lock: a cell can call the helper from several threads at once.
 _cell_images = {"made": 0, "allowed": None, "spend_limit": False}
 _cell_images_lock = threading.Lock()
+# The turn's video allowance for the running cell (CELL_VIDEOS_MARKER): clips
+# and seconds generate_video() may still use. "clips" None: not offered this cell.
+_cell_videos = {"clips": None, "seconds": 0, "spend_limit": False}
+_cell_videos_lock = threading.Lock()
 
 # --- Inject get_llm() for LLM access from scratchpad code ---
 _scratchpad_model = os.environ.get("ANTON_SCRATCHPAD_MODEL", "")
@@ -1098,9 +1105,217 @@ if _scratchpad_model:
                 raise
             return str(saved.resolve())
 
+
+        def _send_video_event(record):
+            with _wire_lock:
+                _real_stdout.write(VIDEO_MARKER + " " + json.dumps(record) + "\n")
+                _real_stdout.flush()
+
+        def generate_video(prompt, *, seconds=8, ratio="16:9", mode="new", reference_images=None,
+                           reference_videos=None, reference_audios=None, previous_video=None,
+                           moderation=None, path=None, timeout=900):
+            """Generate one video clip with the configured video model, save it, return its path.
+
+            ``seconds`` 4-30; ``ratio`` 16:9, 9:16, 4:3, 3:4, 1:1 or 21:9 (720p,
+            24 fps, H.264 with audio). ``mode``: "new"; "continue" with
+            ``previous_video`` (the clip returned is only the new part: join them
+            with anton.core.video.join_clips); "edit" with ``reference_videos``.
+            References are files (project-relative, absolute or in an artifact
+            folder) or https URLs; the prompt tags them @Image1, @Video1, @Audio1
+            in order. Video references are conformed to 24 fps at the output size
+            first. ``moderation`` "auto" or "low". Saved to ``path`` (.mp4) or as an
+            artifact of its own, with a .video.json beside it. Polls for up to
+            ``timeout`` seconds (a clip takes 1-4 minutes). Raises with a message to
+            relay; refused before any request when the turn's clips or seconds are used up.
+            """
+            import logging as _logging
+            from pathlib import Path
+
+            from anton.core.llm import images as _images
+            from anton.core.llm import videos as _videos
+
+            # Each poll would otherwise log a request line into the cell's output.
+            _logging.getLogger("httpx2").setLevel(_logging.WARNING)
+            if _scratchpad_provider_name not in ("openai", "openai-compatible") or not _images.is_mindshub_endpoint(
+                _llm_flavor, _llm_base_url
+            ):
+                raise RuntimeError("generate_video() needs a MindsHub connection for this scratchpad's model.")
+            if os.environ.get(WEB_SEARCH_ENV) == "off":
+                raise RuntimeError(
+                    "generate_video() is off because your organization has zero data retention, "
+                    "which video generation is not covered by."
+                )
+            model = (os.environ.get(VIDEO_MODEL_ENV) or "").strip()
+            if not model or _cell_videos["clips"] is None:
+                raise RuntimeError(
+                    "generate_video() is not available in this conversation: no video model is set in Settings."
+                )
+            seconds = _videos.normalize_seconds(seconds)
+            ratio = _videos.normalize_ratio(ratio)
+
+            def _ref(value, kind, conform=False):
+                text = os.fspath(value) if isinstance(value, os.PathLike) else str(value)
+                if text.startswith(("https://", "http://")):
+                    return text
+                local = _pad_path(text)
+                if conform and kind == "video":
+                    from anton.core.video.ffmpeg import conform_clip, probe as _probe
+
+                    info = _probe(local)
+                    if info.duration < _videos.MIN_REFERENCE_VIDEO_SECONDS:
+                        raise ValueError(
+                            f"{local.name} is {info.duration:.1f} s; reference videos need at least "
+                            f"{_videos.MIN_REFERENCE_VIDEO_SECONDS} s"
+                        )
+                    w, h = _videos.SIZES[ratio]
+                    import tempfile as _tempfile
+
+                    tmp = Path(_tempfile.mkdtemp(prefix="anton-video-ref-")) / (local.stem + ".mp4")
+                    local = conform_clip(local, tmp, fps=_videos.OUTPUT_FPS, width=w, height=h)
+                return _videos.data_uri(local, kind=kind)
+
+            def _many(values):
+                if values is None:
+                    return []
+                if isinstance(values, (str, os.PathLike)):
+                    return [values]
+                return list(values)
+
+            ref_videos = _many(reference_videos)
+            if ref_videos:
+                from anton.core.video.ffmpeg import probe as _probe
+
+                total = sum(
+                    _probe(_pad_path(v)).duration for v in ref_videos if not str(v).startswith(("http://", "https://"))
+                )
+                if total > _videos.MAX_REFERENCE_VIDEO_SECONDS + 0.5:
+                    raise ValueError(
+                        f"reference videos total {total:.1f} s; the limit is {_videos.MAX_REFERENCE_VIDEO_SECONDS} s"
+                    )
+            body = _videos.build_request(
+                model=model,
+                prompt=prompt,
+                seconds=seconds,
+                ratio=ratio,
+                mode=mode,
+                reference_images=[_ref(v, "image") for v in _many(reference_images)],
+                reference_videos=[_ref(v, "video", conform=True) for v in ref_videos],
+                reference_audios=[_ref(v, "audio") for v in _many(reference_audios)],
+                previous_video=_ref(previous_video, "video", conform=True) if previous_video else None,
+                moderation=moderation,
+            )
+            target = None
+            if path:
+                target = _pad_path(path)
+                if target.suffix.lower() != ".mp4":
+                    raise ValueError("generate_video() saves an .mp4; pass a path ending in .mp4")
+                from anton.core.artifacts.staging import folder_is_read_only
+
+                parent = target.parent
+                while not parent.exists() and parent != parent.parent:
+                    parent = parent.parent
+                if folder_is_read_only(parent):
+                    raise RuntimeError(
+                        f"generate_video() refused: {parent} is read-only for you in this turn, so no request "
+                        "was sent. Nothing was written."
+                    )
+            # Reserved before the request and kept once the provider accepts the
+            # job (it may bill from then on); released if it never does.
+            with _cell_videos_lock:
+                clips_left, seconds_left = _cell_videos["clips"] or 0, _cell_videos["seconds"] or 0
+                if clips_left < 1 or seconds_left < seconds:
+                    why = (
+                        "this turn reached its spend limit" if _cell_videos["spend_limit"]
+                        else f"this turn has {clips_left} clip(s) and {seconds_left} s of video left "
+                        "(ANTON_MAX_VIDEO_CLIPS_PER_TURN / ANTON_MAX_VIDEO_SECONDS_PER_TURN)"
+                    )
+                    raise RuntimeError(
+                        f"generate_video() refused: {why}, so no request was sent. Use the clips made so far, "
+                        "shorten the clip, or ask the user before making more."
+                    )
+                _cell_videos["clips"] = clips_left - 1
+                _cell_videos["seconds"] = seconds_left - seconds
+            accepted = {"done": False}
+
+            def _on_accepted(job):
+                accepted["done"] = True
+                _send_video_event({"event": "sent", "seconds": seconds})
+
+            def _on_poll(status):
+                state = status.get("status", "?")
+                pct = status.get("progress")
+                progress(f"video {state}" + (f" {pct}%" if isinstance(pct, (int, float)) else ""))
+
+            api_key = _current_llm_api_key() or _llm_provider_kwargs.get("api_key")
+            try:
+                result = _videos.generate_video(
+                    body,
+                    base_url=_llm_base_url,
+                    api_key=api_key,
+                    verify=_llm_ssl_verify,
+                    timeout=float(timeout),
+                    on_accepted=_on_accepted,
+                    on_poll=_on_poll,
+                )
+            except BaseException:
+                if not accepted["done"]:
+                    with _cell_videos_lock:
+                        _cell_videos["clips"] = (_cell_videos["clips"] or 0) + 1
+                        _cell_videos["seconds"] = (_cell_videos["seconds"] or 0) + seconds
+                raise
+            meta = {
+                "model": result.model, "id": result.id, "prompt": prompt, "mode": mode,
+                "seconds": result.seconds or seconds, "ratio": ratio,
+            }
+            if target is None:
+                from anton.core.artifacts.staging import pad_artifact_store
+
+                store = pad_artifact_store(os.environ, workspace=_resolved_workspace() or os.getcwd())
+                stem = _images.file_stem(None, prompt)
+                title = _images.image_title(None, prompt)
+                artifact = store.create(
+                    name=title,
+                    description=("Generated video: " + prompt)[:500],
+                    type="mixed",
+                    primary=f"{stem}.mp4",
+                )
+                directory = store.folder_for(artifact.slug)
+                conversation = getattr(_cell_trace, "session_id", None)
+                if conversation:
+                    turn = getattr(_cell_trace, "turn_id", None)
+                    store.record_turn(
+                        artifact.slug,
+                        conversation_id=str(conversation),
+                        conversation_title=None,
+                        turn_index=turn if isinstance(turn, int) else 0,
+                        summary=f"Generated video: {title}",
+                        files_touched=[],
+                    )
+                target = Path(directory) / f"{stem}.mp4"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            n = 2
+            final = target
+            while final.exists():
+                final = target.with_name(f"{target.stem}-{n}{target.suffix}")
+                n += 1
+            final.write_bytes(result.data)
+            from anton.core.video.sidecar import write_video_json
+
+            w, h = _videos.SIZES[ratio]
+            write_video_json(
+                final,
+                scenes=[{"id": "s1", "start": 0, "end": meta["seconds"], "label": prompt[:60], "source": "generated"}],
+                fps=_videos.OUTPUT_FPS,
+                width=w,
+                height=h,
+                extra={"generation": meta},
+            )
+            return str(final.resolve())
+
         _inject_helper("get_llm", get_llm)
         _inject_helper("agentic_loop", agentic_loop)
         _inject_helper("generate_image", generate_image)
+        _inject_helper("generate_video", generate_video)
         # A stub rather than no name: a NameError would read as a missing package.
         if os.environ.get(INTERNET_RESEARCH_ENV) == "off":
             _web_search_helper = _web_search_off
@@ -2359,6 +2574,16 @@ while True:
         lines.pop(0)
         _cell_shows_text = _cell_token is not None
 
+    _cell_video_allowance = None
+    if lines and lines[0].startswith(CELL_VIDEOS_MARKER + " {"):
+        try:
+            _videos_line = json.loads(lines.pop(0)[len(CELL_VIDEOS_MARKER):])
+            _v_clips, _v_seconds = _videos_line.get("clips"), _videos_line.get("seconds")
+            if all(isinstance(v, int) and not isinstance(v, bool) for v in (_v_clips, _v_seconds)):
+                _cell_video_allowance = (max(0, _v_clips), max(0, _v_seconds), _videos_line.get("spend_limit") is True)
+        except (ValueError, AttributeError):
+            _cell_video_allowance = None
+
     _cell_image_allowance = None
     _cell_spend_limit = False
     if lines and lines[0].startswith(CELL_IMAGES_MARKER + " {"):
@@ -2414,6 +2639,19 @@ while True:
         with _wire_lock:
             _cell_user_text["token"] = _cell_token if _cell_shows_text else None
             _cell_user_text["left"] = USER_TEXT_MAX
+        with _cell_videos_lock:
+            if _cell_video_allowance is None:
+                _cell_videos.update(clips=None, seconds=0, spend_limit=False)
+            else:
+                _cell_videos.update(clips=_cell_video_allowance[0], seconds=_cell_video_allowance[1],
+                                    spend_limit=_cell_video_allowance[2])
+        _video_helper = _INJECTED_HELPERS.get("generate_video")
+        if _video_helper is not None:
+            if _cell_video_allowance is None:
+                if namespace.get("generate_video") is _video_helper:
+                    del namespace["generate_video"]
+            else:
+                namespace.setdefault("generate_video", _video_helper)
         # Bound only while the host offers it this turn; an agent's own binding of the name stays.
         _image_helper = _INJECTED_HELPERS.get("generate_image")
         if _image_helper is not None:

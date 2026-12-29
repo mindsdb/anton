@@ -32,6 +32,7 @@ Setup flows save LLM and search provider keys globally so you can use them acros
 | `ANTON_CODING_PROVIDER` | `anthropic` | Provider for the coding model |
 | `ANTON_CODING_MODEL` | `claude-haiku-4-5-20251001` | Model used for code generation in the scratchpad |
 | `ANTON_IMAGE_MODEL` | unset | Model the `generate_image` tool and the scratchpad's `generate_image()` use. Unset: on MindsHub, its default image model, and the tool is offered only when MindsHub lists an image model; elsewhere `gpt-image-2.6-flare`. Images need a MindsHub or OpenAI connection |
+| `ANTON_VIDEO_MODEL` | unset | Model the scratchpad's `generate_video()` uses, on the MindsHub videos API of the coding connection. No default: unset, the helper is not offered. Never offered under zero data retention (`ANTON_SCRATCHPAD_WEB_SEARCH=off`), which video generation is not covered by |
 | `ANTON_MAX_TOKENS` | `8192` | Max output tokens per LLM call |
 | `ANTON_ANTHROPIC_API_KEY` | unset | Anthropic API key |
 | `ANTON_OPENAI_API_KEY` | unset | OpenAI (or OpenAI-compatible endpoint) API key |
@@ -79,6 +80,8 @@ see [Search providers](/configure/search-providers).
 | `ANTON_LANGFUSE_HEADERS` | unset | Set to `1` to attach Langfuse trace headers on any OpenAI-compatible endpoint — see [Trace headers](/configure/trace-headers) |
 | `ANTON_PROACTIVE_DASHBOARDS` | `false` | When `true`, Anton builds HTML dashboards proactively; when `false`, CLI output only |
 | `ANTON_MAX_IMAGES_PER_TURN` | `8` | Most images one turn makes, the `generate_image` tool and the scratchpad's `generate_image()` together |
+| `ANTON_MAX_VIDEO_CLIPS_PER_TURN` | `3` | Most clips one turn's `generate_video()` calls make; a call past it is refused before any request |
+| `ANTON_MAX_VIDEO_SECONDS_PER_TURN` | `30` | Most seconds of video one turn generates (video is billed per second of output) |
 | `ANTON_BACKEND` | `local` | Scratchpad backend: `local` or `remote` (remote requires Minds URL and API key) |
 | `ANTON_PUBLISH_URL` | `https://4nton.ai` | Publish service used when sharing artifacts |
 | `ANTON_MULTI_FILE_ARTIFACTS` | `false` | When `true`, a web page artifact can be a folder: attached images are copied into `assets/` and linked instead of embedded, a page's data is written to `data/observed.json` with a `data/observed.js` loader, the artifact editor can create text files (CSS, JS, JSON, SVG...) next to the page, and publishing sends the page with all its files. When `false`, pages are built as single files; pages that already have files next to them still check and publish correctly |

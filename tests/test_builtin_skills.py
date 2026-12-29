@@ -18,6 +18,7 @@ SHIPPED_LABELS = {
     "cowork-product",
     "reading-files",
     "inline-pages",
+    "promo-video",
 }
 
 

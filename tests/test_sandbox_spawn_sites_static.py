@@ -38,6 +38,7 @@ REFUSED = "refused"  # skipped by its caller under a policy
 CLI = "cli"  # the terminal app only; no host builds a policy there
 POD = "pod"  # the hosted cloud pod only, where the sandbox stays off
 HOST = "host"  # runs no agent code
+PAD = "pad"  # only called from cell code, inside the cell's process and its sandbox
 
 _SPAWN_MODULE_ATTRS = {
     "subprocess": {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"},
@@ -129,6 +130,14 @@ ALLOWLIST = (
     ("updater.py", "_install_release", "subprocess.run", CLI, "resolving the CLI release tag to its commit"),
     ("updater.py", "_install_release", "subprocess.run", CLI, "installing the CLI release with its contract"),
     ("updater.py", "_read_installed_anton_version", "subprocess.run", CLI, "the CLI self-updater"),
+    ("core/video/ffmpeg.py", "run_ffmpeg", "subprocess.run", PAD,
+     "the video helpers' ffmpeg, called by cell code; a child of the cell, under its sandbox"),
+    ("core/video/ffmpeg.py", "probe", "subprocess.run", PAD, "`ffmpeg -i` reading a clip for cell code"),
+    ("core/video/ffmpeg.py", "ClipWriter.__enter__", "subprocess.Popen", PAD,
+     "ffmpeg encoding frames a cell streams to it"),
+    ("core/video/fonts.py", "install_browser_font", "subprocess.run", PAD, "fc-cache after a cell adds a font"),
+    ("core/video/site.py", "ensure_chromium", "subprocess.run", PAD,
+     "`python -m playwright install` with the cell's own interpreter, for cell code"),
     ("cloud_turn/launcher.py", "run_turn_directly", "os.execv", POD, "the hosted pod's entrypoint"),
     ("cloud_turn/resident.py", "_Resident._fork", "os.fork", POD, "the hosted pod's resident server"),
 )

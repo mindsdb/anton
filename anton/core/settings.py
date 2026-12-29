@@ -174,6 +174,12 @@ class CoreSettings(BaseSettings):
     # tool and the scratchpad's `generate_image()` together; a call past it is
     # refused before any request is sent.
     max_images_per_turn: int = 8
+    # Clips and seconds of video one turn may generate with the scratchpad's
+    # `generate_video()` (ANTON_MAX_VIDEO_CLIPS_PER_TURN,
+    # ANTON_MAX_VIDEO_SECONDS_PER_TURN); a call past either is refused before
+    # any request is sent. Video is billed by the second.
+    max_video_clips_per_turn: int = 3
+    max_video_seconds_per_turn: int = 30
     context_pressure_threshold: float = 0.7
     # Prompt size (ANTON_CONTEXT_COMPACTION_MAX_TOKENS) at which history is
     # compacted whatever the window. On a 1M window 0.7 is 700k tokens, so a

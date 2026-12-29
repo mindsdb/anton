@@ -811,7 +811,9 @@ _IMAGES_PROMPT_HEAD = (
 # GENERATE_IMAGE_TOOL_NO_PAD_HELPER).
 _IMAGES_PROMPT_PAD_HELPER = (
     "- For multiple images (e.g. deck), call global `generate_image(prompt, size=None, "
-    "quality=None, reference_images=None, path=None)` in the scratchpad instead.\n"
+    "quality=None, reference_images=None, path=None)` in the scratchpad instead. It uses the "
+    "user's configured image model, shares this turn's image allowance, and returns the saved "
+    "file's path for later cells (e.g. video title cards, backgrounds, stickers, thumbnails).\n"
 )
 _IMAGES_PROMPT_TAIL = (
     "- Images cost money: generate only what was requested."
