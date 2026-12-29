@@ -54,6 +54,8 @@ SWE_COMPACTION_MAX_TOKENS = 400_000
 
 AGENT_TIMEOUT_ENV = "ANTON_FH_AGENT_TIMEOUT_SEC"
 
+# With no limit known, the first elapsed-time note; each later one comes at double the time.
+UNKNOWN_LIMIT_FIRST_NOTE_S = 600.0
 # Wall-clock cadence: 1/2, 1/4, and 1/10 remaining (50% / 75% / 90% elapsed).
 WALL_CLOCK_HALF_FRACTION = 0.50
 WALL_CLOCK_QUARTER_FRACTION = 0.75
@@ -1159,6 +1161,7 @@ class SweBashState:
     initial_cwd: Path
     cwd: Path
     turn_started_monotonic: float | None = None
+    next_elapsed_note_s: float = UNKNOWN_LIMIT_FIRST_NOTE_S
     wall_clock_50_emitted: bool = False
     wall_clock_75_emitted: bool = False
     wall_clock_90_emitted: bool = False
@@ -1208,6 +1211,7 @@ class SweBashState:
         self.turn_started_monotonic = (
             time.monotonic() if started_monotonic is None else started_monotonic
         )
+        self.next_elapsed_note_s = UNKNOWN_LIMIT_FIRST_NOTE_S
         self.wall_clock_50_emitted = False
         self.wall_clock_75_emitted = False
         self.wall_clock_90_emitted = False
@@ -1443,6 +1447,18 @@ class SweBashState:
                     elapsed_s=round(elapsed, 1),
                     budget_s=round(budget_s, 1),
                 )
+        else:
+            elapsed = max(0.0, cur_now - self.turn_started_monotonic)
+            if elapsed >= self.next_elapsed_note_s:
+                while self.next_elapsed_note_s <= elapsed:
+                    self.next_elapsed_note_s *= 2
+                notes.append(
+                    f"[Time: {_format_duration(elapsed)} elapsed, limit unknown. If a complete result is not at the "
+                    "required output path(s) yet, get one there next. Let a long run that is needed "
+                    "finish; do not repeat one unless its inputs changed. If everything required is "
+                    "done and verified, finish now.]"
+                )
+                _log_pacing_event("elapsed_no_limit", round=turn_rounds, elapsed_s=round(elapsed, 1))
 
         if not skip_streak_nudge and not self.wall_clock_90_emitted:
             if (
@@ -4182,7 +4198,9 @@ def build_swe_system_prompt(working_dir: Path | str) -> str:
         f"Time limit: {_format_duration(budget_s)} ({int(round(budget_s))}s). "
         "Plan implementation and verification to finish cleanly within this budget.\n"
         if budget_s > 0.0
-        else ""
+        else "Time limit: unknown. The work can be stopped without warning, so plan the long steps: test "
+        "on a small case first, start the full run once, and get a complete result to its final path "
+        "early. Do not cut required work short to save time.\n"
     )
     return (
         "You are an autonomous software engineering agent working directly in a Linux container.\n"
