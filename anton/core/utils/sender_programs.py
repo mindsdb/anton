@@ -11,8 +11,10 @@ git is never a sender. A push is the person's own setup to allow or refuse.
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
+import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -46,7 +48,7 @@ SqlReads = Callable[[str], bool]
 ReadFile = Callable[[str], "str | None"]
 
 _HELP = frozenset({"--help", "-h", "help", "--version", "version"})
-_DRY_RUN = re.compile(r"--dry-?run(=(client|server|true))?$")
+_DRY_RUN = re.compile(r"--dry[-_]?run(=(client|server|true))?$")
 
 # ── Flags that take a value, so the value isn't read as the command's verb ──
 
@@ -235,9 +237,10 @@ def _httpie(args: Sequence[str]) -> CommandSend | None:
 
 _GH_READS = frozenset({
     "view", "list", "status", "diff", "checks", "watch", "download", "clone", "checkout", "browse", "token", "verify",
-    "get", "co", "ports", "logs",
+    "get", "co", "ports", "logs", "ls", "show", "trace", "lint", "artifact", "export", "search", "contributors",
+    "verify-asset",
 })
-_GH_LOCAL = frozenset({"search", "status", "browse", "auth", "config", "completion", "alias", "extension", "co"})
+_GH_LOCAL = frozenset({"search", "status", "browse", "auth", "config", "completion", "alias", "extension", "co", "help"})
 
 
 def _gh(verb: str, args: Sequence[str]) -> CommandSend | None:
@@ -273,18 +276,26 @@ def _gh_api(args: Sequence[str]) -> CommandSend | None:
 
 _AWS_READS = re.compile(
     r"(describe|get|list|head|scan|query|batch-get|transact-get|filter|lookup|search|select|tail|wait|presign|test"
-    r"|validate|simulate|estimate|help|login|start-query|decode|detect|ls)\b"
+    r"|validate|simulate|estimate|help|login|start-query|start-live-tail|decode|detect|ls|update-kubeconfig)\b"
 )
+#: The flags an AWS command gives the SQL it runs in.
+_AWS_SQL = ("--query-string", "--sql", "--sqls", "--statement")
 
 
-def _aws(args: Sequence[str]) -> CommandSend | None:
+def _aws(args: Sequence[str], *, sql_reads: SqlReads) -> CommandSend | None:
     ops = _operands("aws", args)
     if len(ops) < 2 or ops[0] in ("configure", "sso", "help"):
         return None
     if ops[0] == "s3" and ops[1] in ("cp", "sync"):
         # A download writes a file here; an upload, or a copy between buckets, writes there.
         places = ops[2:4]
+        if len(places) == 1 and places[0].startswith("s3://") and "-" in args[args.index(places[0]):]:
+            return None  # `aws s3 cp s3://bucket/key -` prints the file.
         return None if len(places) == 2 and not places[1].startswith(("s3://", "$")) else CommandSend(why=f"s3 {ops[1]}")
+    said = _values(args, *_AWS_SQL)
+    if said and ops[0] != "logs" and re.search(r"(query|statement)(-execution)?$", ops[1]):
+        reads = all(sql_reads(text) for _, text in said)
+        return None if reads else CommandSend(why="SQL", parts=tuple(CommandPart(flag, text) for flag, text in said))
     if ops[0] in ("bedrock-runtime", "sts") or _AWS_READS.match(ops[1]):
         return None
     return CommandSend(why=" ".join(ops[:2]))
@@ -305,7 +316,8 @@ _WRITE_WORDS: dict[str, frozenset[str]] = {
     "netlify": frozenset({"deploy"}),
     "firebase": frozenset({"deploy", "hosting:clone", "hosting:disable", "database:set", "database:push",
                            "database:update", "database:remove", "firestore:delete", "functions:delete"}),
-    "fly": frozenset({"deploy", "launch", "destroy", "secrets", "scale", "machine", "machines", "apps", "volumes"}),
+    "fly": frozenset({"deploy", "launch", "destroy", "secrets", "scale", "machine", "machines", "apps", "volumes",
+                      "ssh"}),
     "railway": frozenset({"up", "deploy", "down", "delete", "redeploy", "variables"}),
     "gsutil": frozenset({"cp", "mv", "rm", "rsync", "mb", "rb", "acl", "iam", "setmeta", "rewrite", "compose"}),
     "rclone": frozenset({"copy", "copyto", "sync", "move", "moveto", "delete", "deletefile", "purge", "rmdir", "mkdir",
@@ -324,6 +336,12 @@ _READ_NEXT: dict[tuple[str, str], frozenset[str]] = {
     ("fly", "volumes"): frozenset({"list", "show"}),
 }
 
+#: A Kubernetes context a local cluster makes, by the name its tool gives it.
+_LOCAL_CLUSTER = re.compile(r"(kind|k3d|k3s|minikube|colima|microk8s|crc)([-_].*)?|docker-desktop|docker-for-desktop"
+                            r"|rancher-desktop|orbstack|podman-desktop")
+#: The commands that make or start one, after which `kubectl` with no context acts on it.
+_STARTS_CLUSTER = frozenset({("kind", "create"), ("minikube", "start"), ("k3d", "cluster"), ("colima", "start")})
+
 #: Programs with deep command groups, whose words read in any place.
 _CLOUD_WRITES = frozenset({
     "create", "delete", "update", "deploy", "set", "add", "remove", "import", "patch", "submit", "call", "publish",
@@ -332,8 +350,14 @@ _CLOUD_WRITES = frozenset({
     "remove-iam-policy-binding", "set-iam-policy", "upload", "attach", "detach", "failover", "promote", "put", "post",
     "insert", "append", "replace", "rollback", "destroy", "edit", "assign", "approve", "reject", "close", "reopen",
     "merge", "comment", "reply", "archive", "trigger", "rerun", "retry", "scale", "grant", "revoke", "invite", "sync",
-    "push", "write", "bulk", "terminate", "reboot", "drain", "pause", "transition", "notify", "run", "up", "down",
+    "push", "write", "bulk", "terminate", "reboot", "drain", "pause", "transition", "notify", "run", "up", "down", "rm",
+    "del", "redeploy", "finalize",
 })
+#: Programs whose first word is always a group, `run` in `gcloud run services list` among them.
+_GROUP_FIRST = frozenset({"gcloud", "az", "doctl", "ibmcloud", "oci"})
+#: Words that copy between places, where the last one says which way.
+_COPIES = frozenset({"cp", "copy", "mv", "rsync"})
+_REMOTE_PLACE = re.compile(r"(gs|s3|az|abfss?|dbfs|https?)://|dbfs:/|@")
 _CLOUD_READS = frozenset({
     "list", "ls", "show", "get", "describe", "view", "read", "tail", "logs", "log", "status", "info", "search", "find",
     "query", "download", "export", "wait", "diff", "inspect", "history", "validate", "lint", "test", "whoami", "version",
@@ -344,13 +368,30 @@ _CLOUD_LOCAL = frozenset({"config", "configure", "auth", "login", "logout", "com
 #: The ones clear enough to hand a saved credential to a program no table knows.
 _SAYS_IT_READS = frozenset({
     "list", "ls", "show", "get", "describe", "view", "read", "tail", "logs", "status", "info", "search", "find", "query",
-    "download", "export", "count", "whoami",
+    "download", "export", "count", "whoami", "pull", "fetch", "diff", "check", "validate", "history",
 })
+#: Database tools that copy data out, and those that load it.
+_DUMPS = frozenset({"pg_dump", "pg_dumpall", "pg_isready", "mysqldump", "mariadb-dump", "mongodump", "mongoexport"})
+_LOADS = frozenset({"pg_restore", "mongorestore", "mongoimport", "mysqlimport"})
 _CLOUD_PROGRAMS = frozenset({
     "gcloud", "az", "heroku", "doctl", "stripe", "ibmcloud", "oci", "wrangler", "sf", "sfdx", "databricks", "snow",
     "linear", "jira", "acli", "op", "sentry-cli", "circleci", "bk", "argocd", "pulumi", "cdk", "sam", "eb", "ecs-cli",
     "serverless", "sls", "copilot", "supabase", "neonctl", "pscale", "turso", "hf", "huggingface-cli", "twilio",
     "shopify", "launchdarkly", "ldcli", "wandb", "modal", "eas",
+})
+#: Programs that cut a release: push a tag, publish a package, post its notes. Any of the words, or any run at all.
+_RELEASES: dict[str, frozenset[str]] = {
+    "semantic-release": frozenset(), "release-it": frozenset(), "np": frozenset(), "release-please": frozenset(),
+    "goreleaser": frozenset({"release", "publish", "continue"}), "release-plz": frozenset({"release", "release-pr"}),
+    "auto": frozenset({"shipit", "release", "canary", "latest", "next"}),
+}
+#: What keeps a release on this computer.
+_RELEASE_STAYS = frozenset({"--snapshot", "--skip-publish", "--skip=publish", "--print", "-d", "--noop"})
+#: Commands that open a way from an address on this computer to another one's
+#: server. What goes through it later looks as if it stays here, so opening it asks.
+_OPENS_A_WAY = frozenset({
+    ("kubectl", "port-forward"), ("kubectl", "proxy"), ("fly", "proxy"), ("flyctl", "proxy"), ("cloud-sql-proxy",),
+    ("cloud_sql_proxy",), ("pscale", "connect"), ("heroku", "ps:forward"), ("tsh", "proxy"),
 })
 #: The one word that says a program no table knows sends. Any other word needs a group before it, as `issue create`.
 _ONE_WORD_SENDS = frozenset({"deploy", "publish", "upload", "push"})
@@ -431,8 +472,33 @@ _SERVER_READS = frozenset({
 })
 #: The settings a migration tool or a client reads its server's address from.
 _ADDRESS_SETTING = re.compile(r"(\w+_)?(URL|URI|DSN|HOST|ENDPOINT|CONNECTION_STRING)", re.I)
+_NAMES_A_DATABASE = re.compile(r"DATABASE|DB|PG|POSTGRES|SQL|DSN|MONGO", re.I)
 #: A connection's address or settings, given as one word, that name this computer.
 _LOCAL_DATABASE = re.compile(r"^\w+://([^/@]*@)?(localhost|127\.0\.0\.1|\[::1\])([:/?]|$)|(^|\s)host=(localhost|127\.0\.0\.1)(\s|$)")
+
+#: What a command on another computer may run and only look: these programs, and these words of the others.
+_REMOTE_LOOKS = frozenset({
+    "cat", "ls", "head", "tail", "grep", "egrep", "zgrep", "zcat", "less", "wc", "sort", "uniq", "cut", "tr", "df", "du",
+    "free", "uptime", "ps", "top", "who", "w", "whoami", "id", "uname", "printenv", "echo",
+    "printf", "stat", "file", "readlink", "realpath", "md5sum", "sha256sum", "journalctl", "dmesg", "lsof", "ss",
+    "netstat", "vmstat", "iostat", "nproc", "lscpu", "lsblk", "pwd", "which", "test", "[", "true", "jq", "pgrep",
+    "cd", "column",
+})
+_REMOTE_WORDS: dict[str, frozenset[str]] = {
+    "systemctl": frozenset({"status", "show", "cat", "is-active", "is-enabled", "is-failed", "list-units", "list-timers"}),
+    "docker": frozenset({"ps", "logs", "images", "stats", "inspect", "top", "version", "info"}),
+    "git": frozenset({"status", "log", "diff", "show", "rev-parse", "branch", "describe"}),
+    "supervisorctl": frozenset({"status", "tail"}),
+    "pm2": frozenset({"list", "ls", "status", "logs", "show"}),
+    "kubectl": frozenset({"get", "describe", "logs", "top", "version"}),
+    "crontab": frozenset({"-l"}),
+}
+_SSH_VALUE_FLAGS = frozenset({
+    "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S",
+    "-W", "-w",
+})
+#: What keeps a remote command from only looking: a file it writes, or a command made as it runs.
+_REMOTE_WRITES = re.compile(r"(?<![0-9&])>(?!\s*(&|/dev/null))|[12&]>(?!\s*(&|/dev/null))|\$\(|`|<<")
 
 _MAIL_AND_SHELLS = frozenset({"ssh", "sftp", "ftp", "mail", "mailx", "sendmail", "mutt", "msmtp", "swaks", "telnet",
                               "nc", "ncat", "socat", "websocat", "grpcurl"})
@@ -449,8 +515,8 @@ _REDIS_LOOKS = frozenset({"--scan", "--bigkeys", "--memkeys", "--hotkeys", "--st
 #: nothing for only reads, so it may be handed a saved connection's credential.
 KNOWN_PROGRAMS = frozenset({
     "curl", "wget", "wget2", "http", "https", "xh", "xhs", "gh", "glab", "aws", "vercel", "gcloud", "az", "heroku",
-    "doctl", "stripe", "ibmcloud", "oci", "scp", "rsync", "ansible", "ansible-playbook", *_SERVER_FLAGS, *_CLOUD_PROGRAMS, *_WRITE_WORDS, *_MAIL_AND_SHELLS, *SQL_PROGRAMS,
-    *_MIGRATIONS,
+    "doctl", "stripe", "ibmcloud", "oci", "scp", "rsync", "ansible", "ansible-playbook", *_SERVER_FLAGS,
+    *_CLOUD_PROGRAMS, *_WRITE_WORDS, *_MAIL_AND_SHELLS, *SQL_PROGRAMS, *_MIGRATIONS, *_DUMPS, *_LOADS,
 })
 
 
@@ -463,9 +529,26 @@ def names_this_computer(text: str) -> bool:
 
 
 def _uses_a_local_server(env: Mapping[str, str]) -> bool:
-    """Whether every server address the command's own shell sets names this computer."""
-    addresses = [value for name, value in env.items() if _ADDRESS_SETTING.fullmatch(name)]
-    return bool(addresses) and all(names_this_computer(value) for value in addresses)
+    """Whether every server address the command is started with names this
+    computer, a database's among them."""
+    addresses = {name: value for name, value in env.items() if _ADDRESS_SETTING.fullmatch(name)}
+    return any(_NAMES_A_DATABASE.search(name) for name in addresses) and all(
+        names_this_computer(value) for value in addresses.values())
+
+
+#: What psql does for itself, a line at a time: it describes, sets how it prints, or copies a table to a file here.
+_PSQL_LOOKS = re.compile(
+    r"^[ \t]*\\(d\w*\+?|l\+?|z|conninfo|timing|x|pset|echo|q|a|t|H|c|connect|set|encoding|sf\+?|sv\+?|o|copy\b[^\n]*\bto\b"
+    r"(?![^\n]*\bprogram\b))(?!\w)[^\n]*$", re.M | re.I)
+_COPIES_OUT = re.compile(r"\bcopy\s+(\(.*?\)|[\w.\"]+(\s*\([^)]*\))?)\s+to\s+stdout\b[^;]*", re.I | re.S)
+
+
+def _statements_read(text: str, *, sql_reads: SqlReads) -> bool:
+    """Whether what a SQL program is given only reads, psql's own commands and `COPY ... TO STDOUT` included."""
+    rest = _PSQL_LOOKS.sub("", text)
+    copied = [m.group(1) for m in _COPIES_OUT.finditer(rest)]
+    rest = _COPIES_OUT.sub("select 1", rest)
+    return (not rest.strip(" \t\n;") or sql_reads(rest)) and all(not c.startswith("(") or sql_reads(c) for c in copied)
 
 
 def _sql(
@@ -486,7 +569,7 @@ def _sql(
             said = [("input", stdin)]
     files = [(flag, name, read_file(name)) for flag, name in _values(args, *_SQL_FILES)] if verb != "mysql" else []
     texts = [text for _, text in said] + [text for _, _, text in files]
-    if texts and all(text is not None and (sql_reads(text) or text.lstrip().startswith("\\d")) for text in texts):
+    if texts and all(text is not None and _statements_read(text, sql_reads=sql_reads) for text in texts):
         return None
     parts = tuple(CommandPart(flag, text) for flag, text in said)
     parts += tuple(CommandPart(f"{flag} {name}", text or name, shown=text is not None) for flag, name, text in files)
@@ -510,7 +593,7 @@ def _decisive_word(ops: Sequence[str], args: Sequence[str]) -> str | None:
             break
         before_flags.append(word)
     for op in before_flags:
-        for word in (op, *re.split(r"[:_-]", op)[:1], *re.split(r":", op)[1:]):
+        for word in (op, *re.split(r"[:_-]", op)[:1], *re.split(r":", op)[1:], *op.split("-")[1:][-1:]):
             if word in _CLOUD_READS:
                 return None
             if word in _CLOUD_WRITES:
@@ -518,9 +601,77 @@ def _decisive_word(ops: Sequence[str], args: Sequence[str]) -> str | None:
     return None
 
 
+def _past_first_flags(args: Sequence[str]) -> Sequence[str]:
+    """The words past the flags a command starts with, each taken with the
+    value after it: `tool --config f.json --api-key k push` starts at `push`."""
+    at = 0
+    while at < len(args) and args[at].startswith("-"):
+        alone = "=" in args[at] or at + 1 < len(args) and (
+            args[at + 1].startswith("-") or args[at + 1] in _CLOUD_WRITES | _CLOUD_READS
+        )
+        at += 1 if alone else 2
+    return args[at:]
+
+
 def says_it_reads(args: Sequence[str]) -> bool:
     """Whether the first word a program is given says it only reads, as `query` does."""
-    return bool(args) and args[0] in _SAYS_IT_READS
+    words = _past_first_flags(args)
+    return bool(words) and words[0] in _SAYS_IT_READS
+
+
+def starts_local_cluster(verb: str, args: Sequence[str]) -> bool:
+    """Whether a command makes or starts a Kubernetes cluster on this computer."""
+    return (verb, *args[:1]) in _STARTS_CLUSTER
+
+
+def _only_looks(args: Sequence[str], *, sql_reads: SqlReads) -> bool:
+    """Whether what `ssh` runs on another computer only looks."""
+    at = 0
+    while at < len(args) and args[at].startswith("-"):
+        at += 2 if args[at] in _SSH_VALUE_FLAGS else 1
+    remote = " ".join(args[at + 1:])
+    tunnels = any(a.startswith(("-L", "-R", "-D")) for a in args[:at])
+    return bool(remote.strip()) and not tunnels and looks_only(remote, sql_reads=sql_reads)
+
+
+def looks_only(text: str, *, sql_reads: SqlReads) -> bool:
+    """Whether a command line run on another computer only looks: each
+    command of it is one that prints something, and none writes a file."""
+    if _REMOTE_WRITES.search(re.sub(r"'[^']*'|\"[^\"$`]*\"", " x ", text)):
+        return False
+    reader = shlex.shlex(text, posix=True, punctuation_chars="|&;\n")
+    reader.whitespace, reader.whitespace_split, reader.commenters = " \t\r", True, ""
+    commands: list[list[str]] = [[]]
+    try:
+        for word in reader:
+            if word.strip("|&;\n"):
+                commands[-1].append(word)
+            else:
+                commands.append([])
+    except ValueError:
+        return False
+    return all(_words_look_only(words, sql_reads=sql_reads) for words in commands if words)
+
+
+def _words_look_only(words: Sequence[str], *, sql_reads: SqlReads) -> bool:
+    words = list(itertools.dropwhile(lambda w: re.fullmatch(r"\w+=\S*|sudo|2?>&?\S*", w), words))
+    if not words:
+        return True
+    verb, rest = words[0].rpartition("/")[2], words[1:]
+    if verb in ("sh", "bash", "ash") and len(rest) == 2 and re.fullmatch(r"-l?c", rest[0]):
+        return looks_only(rest[1], sql_reads=sql_reads)
+    if verb in ("psql", "mysql", "mariadb"):
+        said = _values(rest, *_SQL_FLAGS[verb])
+        return bool(said) and not _values(rest, *_SQL_FILES) and all(
+            _statements_read(text, sql_reads=sql_reads) for _, text in said)
+    if verb == "redis-cli":
+        return any(w.lower() in _REDIS_READS for w in _operands(verb, rest)[:1])
+    first = next((w for w in rest if not w.startswith("-") or verb == "crontab"), None)
+    if verb == "docker" and first == "exec":
+        inner = rest[rest.index("exec") + 1:]
+        named = next((i for i, w in enumerate(inner) if not w.startswith("-")), len(inner))
+        return _words_look_only(inner[named + 1:], sql_reads=sql_reads) and len(inner) > named + 1
+    return verb in _REMOTE_LOOKS or words == ["env"] or first in _REMOTE_WORDS.get(verb, frozenset())
 
 
 def _wrangler(ops: Sequence[str], args: Sequence[str], *, sql_reads: SqlReads) -> CommandSend | None:
@@ -535,16 +686,31 @@ def _wrangler(ops: Sequence[str], args: Sequence[str], *, sql_reads: SqlReads) -
     return None if word is None else CommandSend(why=" ".join(ops[:3]))
 
 
+def _copies_to_here(verb: str, ops: Sequence[str]) -> bool:
+    """Whether a cloud program's copy brings a file here: `gcloud storage cp gs://bucket/key .`."""
+    at = next((i for i, op in enumerate(ops[:4]) if op in _COPIES), None)
+    return verb in _CLOUD_PROGRAMS and at is not None and len(ops) > at + 2 and not _REMOTE_PLACE.match(ops[-1])
+
+
 def _another_service(verb: str, ops: Sequence[str], args: Sequence[str]) -> CommandSend | None:
     """A service's own program: its words say what it does as a method's name
     does. One no table knows counts when a group and a verb say it writes, as
     `issue create`, or one word does, as `deploy`."""
+    if _copies_to_here(verb, ops):
+        return None
     if ops[:1] and ops[0] in _CLOUD_LOCAL or "--local" in args or any((verb, *ops[:n]) in _RUNS_HERE for n in (1, 2)):
         return None
-    word = _decisive_word(ops, args)
+    if verb not in _CLOUD_PROGRAMS and args[:1] and args[0].startswith("-"):
+        args = _past_first_flags(args)
+        ops = _operands(verb, args)
+    word = _decisive_word(ops[1:] if verb in _GROUP_FIRST else ops, args)
+    if verb in _CLOUD_PROGRAMS:
+        copies = next((op for op in ops[1:3] if op in _COPIES or op.startswith("upload")), None)
+        word = word or copies or ("new" if verb == "sentry-cli" and "new" in ops[1:2] else None)
     if word is None or verb in _LOCAL_PROGRAMS or "/" in word or "." in word:
         return None
-    if verb not in _CLOUD_PROGRAMS and not (word in _ONE_WORD_SENDS if word == ops[0] else word in _CLOUD_WRITES):
+    one_word = word in _ONE_WORD_SENDS or word.rpartition("-")[2] in _ONE_WORD_SENDS
+    if verb not in _CLOUD_PROGRAMS and not (one_word if word == ops[0] else word in _CLOUD_WRITES):
         return None
     return CommandSend(why=" ".join(ops[:3]))
 
@@ -571,7 +737,7 @@ def command_sends(
         return _gh(verb, args)
     if verb == "aws":
         endpoint = _value(args, "--endpoint-url") or env.get("AWS_ENDPOINT_URL")
-        return None if endpoint and names_this_computer(endpoint) else _aws(args)
+        return None if endpoint and names_this_computer(endpoint) else _aws(args, sql_reads=sql_reads)
     if verb in _SQL_FLAGS and (verb != "snow" or "sql" in args):
         return _sql(verb, args, stdin=stdin, sql_reads=sql_reads, read_file=read_file)
     if verb == "mongosh" or verb == "mongo":
@@ -598,14 +764,46 @@ def command_sends(
         a == "--push" or a.startswith("--output=type=registry") or a == "type=registry" for a in args
     ):
         return CommandSend(why="push")
+    if verb in _DUMPS:
+        return None
+    if verb in _LOADS:
+        address = _value(args, *_SQL_HOSTS, "-d", "--dbname", "--uri")
+        here = address is not None and names_this_computer(address)
+        return None if here or verb == "pg_restore" and address is None else CommandSend(why="loads a database")
+    if verb in ("kubectl", "helm"):
+        context = _value(args, "--context", "--kube-context")
+        if context is not None and _LOCAL_CLUSTER.fullmatch(context):
+            return None
+    if (verb, *ops[:1]) in _OPENS_A_WAY or (verb,) in _OPENS_A_WAY or "start-iap-tunnel" in ops[:3]:
+        return CommandSend(why="opens a way to another computer")
+    if verb == "kubectl" and ops[:1] == ["exec"] and "--" in args:
+        if _words_look_only(args[args.index("--") + 1:], sql_reads=sql_reads):
+            return None
+    if verb in ("fly", "flyctl") and ops[:1] == ["ssh"]:
+        text = _value(args, "-C", "--command")
+        if text is not None and looks_only(text, sql_reads=sql_reads):
+            return None
+    if verb == "kubectl" and ops[:1] == ["cp"] and len(ops) > 2 and ":" not in ops[-1]:
+        return None
+    if verb in _RELEASES and not _RELEASE_STAYS & set(args) and (not _RELEASES[verb] or set(ops[:1]) & _RELEASES[verb]):
+        return CommandSend(why="cuts a release")
     if verb in _WRITE_WORDS:
         return _write_word(verb, ops, args)
     if verb == "vercel":
-        return CommandSend(why="deploy") if not ops or ops[0] in ("deploy", "promote", "rollback", "rm", "remove") else None
+        if not ops or ops[0] in ("deploy", "redeploy", "promote", "rollback", "rm", "remove"):
+            return CommandSend(why=ops[0] if ops else "deploy")
+        word = None if ops[0] in ("dev", "build", "pull", "link", "logs", "inspect") else _decisive_word(ops[1:], args)
+        return None if word is None else CommandSend(why=" ".join(ops[:2]))
     if verb == "wrangler":
         return _wrangler(ops, args, sql_reads=sql_reads)
+    if verb == "ssh" and _only_looks(args, sql_reads=sql_reads):
+        return None
+    if verb in ("nc", "ncat") and any(re.fullmatch(r"-\w*z\w*", a) for a in args):
+        return None  # `nc -z` looks whether a port answers.
     if verb in _MAIL_AND_SHELLS:
         return CommandSend(why="opens a connection")
+    if verb == "rsync" and any(re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in args):
+        return None  # `-n` is its dry run.
     if verb in ("scp", "rsync"):
         return CommandSend(why="upload") if ops and re.match(r"[^/\\]+:", ops[-1]) and not re.match(r"[A-Za-z]:\\", ops[-1]) else None
     return _another_service(verb, ops, args)

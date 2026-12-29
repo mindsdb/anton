@@ -55,7 +55,9 @@ A step is held when the check reads that it:
 - runs a program that does one of these: `curl -X POST`, `gh pr comment`, `kubectl apply`, `npm publish`, a script or a `make` target that sends;
 - runs code the check can't read.
 
-`anton/core/utils/known_reads.py` lists the POST requests that only read, such as a Notion search or a GraphQL query, and `sender_programs.py` the programs that send. A request to an address the lists don't name asks. A project script or module is read where the step runs it, so a script that only computes doesn't ask.
+`anton/core/utils/known_reads.py` lists the POST requests that only read, such as a Notion search or a GraphQL query, and `sender_programs.py` the programs that send. A request to an address the lists don't name asks. A project script or module is read where the step runs it, so a script that only computes doesn't ask, and one whose send waits for `--send` asks only when the step gives it. A helper is read with what each call passes it: `ask("query { me { id } }")` doesn't ask, whatever `ask` posts, and one call of it with a mutation does.
+
+What a step runs on another computer, through `ssh`, `paramiko`, `fabric` or `kubectl exec`, asks unless every command of it only looks, such as `tail` or `psql -c "select ..."`. Opening a way to another computer's server, with `kubectl port-forward`, `ssh -L` or a database proxy, asks too, because what goes through it later is addressed to `localhost`.
 
 A server on this computer is local work whatever its kind: a client made with a `localhost` address, `aws --endpoint-url http://localhost:4566`, a dbt target on DuckDB. An address the check can't read, such as `os.getenv("DATABASE_URL", "postgresql://localhost/app")`, isn't one. In a command, a variable the script itself sets once is filled in, so `API=https://api.example.com; curl -X DELETE "$API/items/4"` is read whole.
 
@@ -79,4 +81,4 @@ An app's backend started with `launch_backend`, or by the page builder, asks fir
 - `git push`, which never asks.
 - Code written to get around the check.
 
-`tests/outside_send_cells.py` holds the cells both ways, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).
+`tests/outside_send_cells.py` holds the cells both ways by the shape of a step, `tests/outside_send_pairs.py` by client and program, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).

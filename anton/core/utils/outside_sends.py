@@ -23,24 +23,32 @@ import contextlib
 import copy
 import functools
 import glob
+import itertools
 import json
 import os
 import posixpath
 import re
 import shlex
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 from urllib.parse import urlsplit
 
 from anton.core.utils import write_check as wc
-from anton.core.utils.known_reads import HOLE, BodyFields, graphql_only_reads, is_this_computer, request_only_reads
+from anton.core.utils.known_reads import (
+    HOLE, BodyFields, graphql_only_reads, is_this_computer, request_only_reads, slack_method_reads,
+)
+from anton.core.utils.script_runs import (
+    ScriptRun, js_as_run, js_function, python_as_imported, python_as_run, runs_unnamed, shell_as_run,
+    without_comments, without_unnamed_functions,
+)
 from anton.core.utils.sender_programs import (
-    KNOWN_PROGRAMS, SQL_PROGRAMS, CommandPart, command_sends, json_fields, names_this_computer, says_it_reads,
+    KNOWN_PROGRAMS, SQL_PROGRAMS, CommandPart, command_sends, json_fields, looks_only, names_this_computer,
+    says_it_reads, starts_local_cluster,
 )
 from anton.core.utils.write_check import OutsideSend, SendRoute, SentPart
 from anton.utils.datasources import scrub_output
@@ -65,17 +73,41 @@ _SERVICE_LIBRARIES = frozenset({
     "vonage", "plivo", "messagebird", "mattermostdriver", "zulip", "facebook_business", "googleads", "square", "braintree",
     "paypalrestsdk", "docusign_esign", "hvac", "nats", "pulsar", "paho", "aiokafka", "aiosmtplib", "aioboto3",
     "opensearchpy", "chromadb", "pymilvus", "clickup", "todoist_api_python", "monday", "zendesk", "zdesk", "freshdesk",
-    "googlemaps", "google_auth_oauthlib", "pygsheets", "ezsheets", "ghapi", "bitbucket", "tableauserverclient",
+    "googlemaps", "google_auth_oauthlib", "pygsheets", "ezsheets", "ghapi", "bitbucket", "tableauserverclient", "zeep",
+    "suds", "plaid",
 })
+#: Clients that read by a name the words below take for a write, and what they read by.
+_LIBRARY_READS: dict[str, re.Pattern[str]] = {
+    "plaid": re.compile(r"\w+_(get|sync|search|refresh)"),
+    "wandb.Api": re.compile(r"runs?|artifacts?|sweeps?|projects?|history|scan_history|file|files|summary"),
+}
+#: Clients that write by a name that says nothing of it elsewhere, and what they write by.
+_LIBRARY_WRITES: dict[str, re.Pattern[str]] = {
+    "gspread": re.compile(
+        r"(batch_)?format|resize|freeze|sort|(un)?hide|duplicate\w*|\w*auto_resize|\w*protect\w*|\w*group\w*"),
+    "pygsheets": re.compile(r"apply_format|adjust_\w+|resize|frozen_\w+|sort_range"),
+    "boto3": re.compile(r"start|stop"), "azure": re.compile(r"start|stop|begin_\w+"),
+    "google.cloud": re.compile(r"start|stop"),
+}
+#: Libraries that carry a connection to another computer over an address on this one.
+_TUNNELS = frozenset({"sshtunnel"})
 #: The ones that open a connection of their own, whose calls the pad's guard can't tell apart.
 _OWN_TRANSPORT = frozenset({
     "paramiko", "pysftp", "fabric", "ftplib", "kafka", "confluent_kafka", "aiokafka", "pika", "nats", "pulsar", "paho",
     "smtplib", "aiosmtplib", "imaplib", "elasticsearch", "opensearchpy", "google.cloud", "googleads", "firebase_admin",
     "docker", "pinecone", "pymilvus", "neo4j",
 })
+#: Stand-ins for a service that run in this process or in a container here.
+_HERE_ALWAYS = frozenset({"fakeredis", "mongomock", "testcontainers", "pyfakefs", "aiosmtpd", "pytest_postgresql"})
+#: Vector stores a client can keep in memory or in a folder here, and what makes such a client.
+_FOLDER_STORES = frozenset({"qdrant_client", "pymilvus", "lancedb", "chromadb"})
+_HERE_MAKERS = frozenset({"PersistentClient", "EphemeralClient", "connect_to_local", "connect_to_embedded"})
+#: Libraries that keep what they log in a folder here until they are given a server's address.
+_HERE_UNTIL_TOLD = frozenset({"mlflow"})
 #: Libraries that answer a request in this process, in place of the service it names.
 _MOCKS = frozenset({
-    "responses", "requests_mock", "respx", "moto", "pytest_httpx", "aioresponses", "werkzeug.test",
+    "responses", "requests_mock", "respx", "moto", "pytest_httpx", "aioresponses", "werkzeug.test", "vcr", "betamax",
+    "httpretty", "pook", "mocket",
 })
 _MOCK_TRANSPORTS = frozenset({"MockTransport", "ASGITransport", "WSGITransport", "ASGIWebSocketTransport"})
 #: Browsers a cell drives, and what it does on a page that may change something there.
@@ -87,8 +119,19 @@ _BROWSER_ACTIONS = frozenset({
 _BROWSER_VISITS = frozenset({"goto", "get"})
 #: Model clients: an answer changes nothing the user owns, a stored file does.
 _MODEL_LIBRARIES = frozenset({
-    "openai", "anthropic", "google.genai", "google.generativeai", "groq", "mistralai", "cohere", "litellm",
+    "openai", "anthropic", "google.genai", "google.generativeai", "groq", "mistralai", "cohere", "litellm", "deepl",
+    "voyageai", "ollama", "together", "replicate", "elevenlabs", "assemblyai", "deepgram", "google.cloud.translate",
+    "google.cloud.translate_v2", "google.cloud.vision", "google.cloud.speech", "google.cloud.texttospeech",
+    "google.cloud.language", "vertexai", "tavily", "exa_py", "firecrawl", "jina",
 })
+#: Redis commands that write and `write_check` doesn't name.
+_REDIS_WRITES = frozenset(
+    "unlink hincrby hincrbyfloat incrby incrbyfloat decr decrby setex setnx psetex mset msetnx getset getdel hmset hsetnx "
+    "lpop rpop blpop brpop lrem ltrim lset linsert lpushx rpushx rpoplpush lmove spop smove sinterstore sunionstore "
+    "sdiffstore zincrby zpopmin zpopmax zremrangebyscore zremrangebyrank zrangestore zunionstore xadd xdel xtrim xack "
+    "xgroup_create xclaim publish rename renamenx persist pexpire expireat pexpireat append setrange setbit pfadd eval "
+    "evalsha copy move restore swapdb flushdb_async execute_command geoadd".split()
+)
 _MODEL_STORES = frozenset({"files", "uploads", "batches", "fine_tuning", "vector_stores", "containers"})
 #: Databases: `write_check` reads the SQL they run, so only text it can't read counts here.
 _DATABASE_LIBRARIES = frozenset({
@@ -130,7 +173,9 @@ _READ_WORDS = frozenset(
     "get list read search find fetch query describe retrieve count head info history replies lookup download scan "
     "select filter iter paginate show view status test check exists members export load items all first page pages "
     "profile permalink ls stat fetchall fetchone peek poll receive tail watch validate estimate preview diff compare "
-    "login connect authenticate auth whoami me uid noop listdir nlst mlsd retr retrbinary retrlines cwd pwd".split()
+    "login connect authenticate auth whoami me uid noop listdir nlst mlsd retr retrbinary retrlines cwd pwd translate "
+    "transcribe detect classify embed summarize recognize analyze extract parse geocode directions synthesize "
+    "cat health stats mget msearch knn aggregate".split()
 )
 _WRITE_WORDS = frozenset(
     "create add append insert update upsert put post send delete remove publish upload write patch replace merge "
@@ -138,15 +183,36 @@ _WRITE_WORDS = frozenset(
     "charge pay transfer approve reject assign comment reply forward react modify trash untrash clear register "
     "subscribe transition sync push deploy terminate reboot tag untag associate attach schedule restore purge drop "
     "truncate notify alert message email mail dm tweet broadcast bulk ingest log track emit produce enqueue book order "
-    "buy sell import stor storbinary storlines exec sendall set fire store expunge".split()
+    "buy sell import stor storbinary storlines exec sendall set fire store expunge pushadd invalidate unlink edit".split()
 )
 _READ_LEADS = frozenset({"get", "list", "search", "find", "fetch", "describe", "read", "download", "is", "has"})
 #: Methods that open, close or shape, and say nothing about a write.
 _NEUTRAL_METHODS = frozenset({
     "close", "connect", "login", "quit", "starttls", "ehlo", "commit", "rollback", "auth", "authenticate", "configure",
     "set_debuglevel", "disconnect", "strip", "split", "startswith", "endswith", "encode", "decode", "lower", "upper",
-    "format", "join", "keys", "values", "items", "setdefault",
+    "format", "join", "keys", "values", "items", "setdefault", "set_missing_host_key_policy", "load_host_keys",
+    "load_system_host_keys", "from_transport", "open_sftp", "invoke_shell",
 })
+#: Methods that turn a client's answer into data of the pad's own.
+_GIVES_DATA = frozenset({
+    "to_dataframe", "to_geodataframe", "to_pandas", "to_polars", "to_arrow", "to_dict", "to_list", "to_dicts", "to_json",
+    "to_numpy", "tolist", "json", "model_dump", "model_dump_json", "as_dict", "readlines",
+})
+#: Methods a record a client gave back is changed by, with nothing else said.
+_CHANGES_ITSELF = frozenset({
+    "save", "publish", "unpublish", "delete", "destroy", "archive", "unarchive", "trash", "restore", "remove", "cancel",
+    "close_issue", "merge", "submit", "send", "approve", "reject", "activate", "deactivate", "enable", "disable",
+})
+_TEST_CLIENTS = frozenset({"test_client", "TestClient", "test_request_context"})
+#: What a client is handed its connection's settings by, when another call makes them.
+_CONNECTION_ARGUMENTS = frozenset({"", "parameters", "connection", "config", "bind"})
+#: What a client's setting is called, as `set_token` sets: nothing leaves this computer by it.
+_SETTINGS = frozenset(
+    "token key config timeout header headers session credentials url uri host region endpoint logger level proxy "
+    "options option experiment log debug version default".split()
+)
+#: What gets a token to sign in with.
+_GETS_A_TOKEN = frozenset({"acquire", "refresh", "exchange", "request", "obtain", "generate"})
 
 Verdict = Literal["read", "write", "unknown"]
 
@@ -156,6 +222,10 @@ def _name_verdict(name: str) -> Verdict:
     if name[:1].isupper():
         return "unknown"
     words = [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name)]
+    if words[:1] and (
+        words[0] in _GETS_A_TOKEN and "token" in words or words[0] in ("set", "clear") and _SETTINGS & set(words[1:])
+    ):
+        return "read"
     if words and words[0] not in _READ_LEADS and any(w in _WRITE_WORDS for w in words):
         return "write"
     return "read" if words[:1] and (words[0] in _READ_LEADS or any(w in _READ_WORDS for w in words)) else "unknown"
@@ -226,7 +296,7 @@ _ADDRESS_ARGUMENTS = frozenset({
     "host", "hosts", "hostname", "server", "endpoint_url", "base_url", "url", "uri", "dsn", "bootstrap_servers",
     "bootstrap.servers", "conninfo", "address",
 })
-_HERE_BY_DEFAULT = frozenset({"redis.Redis", "redis.StrictRedis", "pymongo.MongoClient"})
+_HERE_BY_DEFAULT = frozenset({"redis.Redis", "redis.StrictRedis", "pymongo.MongoClient", "pika.ConnectionParameters"})
 
 
 def _plain(text: str) -> str:
@@ -354,20 +424,76 @@ class _Values:
         module = self.reader.import_of(root)
         if module:
             return ".".join([module, *names])
+        sources = [self.returned(node), self.set_on_self(node)]
         for binding in self.reader.bindings_of(root.id, node=root):
             if binding.how in ("value", "context"):
-                values = [binding.value]
+                sources.append([binding.value])
             elif binding.how == "param":
-                values = [a.node for a in self.reader.args_for(binding.value, root.id) if a is not None]
-            else:
-                values = []
-            for value in values:
-                found = self.library(value, depth=depth + 1)
-                if found:
-                    return found
-        return ""
+                sources.append([a.node for a in self.reader.args_for(binding.value, root.id) if a is not None])
+        return next((found for values in sources for value in values
+                     if (found := self.library(value, depth=depth + 1))), "")
+
+    @functools.cached_property
+    def _self_parts(self) -> dict[str, list[ast.expr]]:
+        """What the conversation's classes keep on themselves, by the part's name: `self.session = requests.Session()`."""
+        out: dict[str, list[ast.expr]] = {}
+        for cell in self.reader.cells:
+            for node in ast.walk(cell.tree):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
+                            out.setdefault(target.attr, []).append(node.value)
+        return out
+
+    def set_on_self(self, node: ast.AST) -> list[ast.expr]:
+        """What a class keeps under the part of itself `node` starts from, as `self.session` in `self.session.post`."""
+        root, names = _call_chain(node)
+        return self._self_parts.get(names[0], []) if isinstance(root, ast.Name) and root.id == "self" and names else []
+
+    def goes_through(self, node: ast.AST, names: AbstractSet[str], *, depth: int = 0) -> bool:
+        """Whether a value comes out of a call or a part that goes by one of
+        `names`: `df.pivot()` through `to_dataframe`, after `df = query.to_dataframe()`."""
+        root, chain = _call_chain(node)
+        if names & set(chain):
+            return True
+        if depth > 6 or not isinstance(root, ast.Name):
+            return False
+        held = [b.value for b in self.reader.bindings_of(root.id, node=root) if b.how in ("value", "context", "element")]
+        return any(self.goes_through(value, names, depth=depth + 1) for value in (*held, *self.set_on_self(node))
+                   if value is not node)
+
+    def signed_in(self, node: ast.AST, *, depth: int = 0) -> bool:
+        """Whether the library client a value was reached through was made
+        with a saved credential, whatever was read on the way:
+        `client.entries().find(id)` after `client = Client(token)`."""
+        root, _ = _call_chain(node)
+        if depth > 6 or not isinstance(root, ast.Name):
+            return False
+        if self.reader.import_of(root):
+            made = next((c for c in _chain_calls(node) if _call_chain(c.func)[0] is root), None)
+            return made is not None and any(
+                self.holds_credential(v) for v in (*made.args, *(k.value for k in made.keywords)))
+        held = [b.value for b in self.reader.bindings_of(root.id, node=root) if b.how in ("value", "context", "element")]
+        return any(self.signed_in(value, depth=depth + 1) for value in (*held, *self.set_on_self(node)) if value is not node)
+
+    def returned(self, node: ast.AST) -> list[ast.expr]:
+        """What the pad's own function returns, when it is what `node` first calls."""
+        first = next((n for n in _chain_calls(node) if isinstance(n.func, ast.Name)), None)
+        functions = [] if first is None else self.reader.pad_callables(node=first.func)
+        return [value for function in functions for value in self.reader.returns(func=function)]
 
     # This computer's own servers
+
+    def told_nowhere(self, library: str) -> bool:
+        """Whether a library that works in a folder here was never given a server's address."""
+        if not _comes_from(library, _HERE_UNTIL_TOLD):
+            return False
+        given = [value for cell in self.reader.cells for call in cell.calls
+                 if re.fullmatch(r"set_\w*(uri|url)", wc._last_name(call.func)) for value in call.args[:1]]
+        texts = [self.text(value) for value in given]
+        return all(text is not None and HOLE not in text and ("://" not in text or names_this_computer(text))
+                   for text in texts) and not any(
+            "MLFLOW_TRACKING_URI" in ast.unparse(cell.tree) for cell in self.reader.cells)
 
     def stays_here(self, call: ast.Call) -> bool:
         """Whether a call acts on a server on this computer: the client it
@@ -381,7 +507,14 @@ class _Values:
             return self.made_here(*(a for a in (*call.args, *(k.value for k in call.keywords)) if isinstance(a, ast.Name)))
         return isinstance(call.func, ast.Attribute) and self.made_here(call.func.value)
 
+    @functools.cached_property
+    def tunnels(self) -> bool:
+        """Whether the conversation's code opens a tunnel, so an address on this computer may lead to another."""
+        return any(_comes_from(name, _TUNNELS) for cell in self.reader.cells for name in cell.imports.values())
+
     def made_here(self, *sources: ast.AST) -> bool:
+        if self.tunnels:
+            return False
         found = [here for source in sources for here in self._addresses(source)]
         return bool(found) and all(found)
 
@@ -390,13 +523,23 @@ class _Values:
         if depth > 8:
             return
         root, _ = _call_chain(node)
-        if isinstance(root, ast.Name) and self.reader.import_of(root) is not None:
+        module = self.reader.import_of(root) if isinstance(root, ast.Name) else None
+        if module is not None:
             made = next((n for n in _chain_calls(node) if _call_chain(n.func)[0] is root), None)
-            if made is not None and self.reader.dotted(made.func).startswith("os."):
+            if _comes_from(module, _HERE_ALWAYS) or _HERE_MAKERS & set(_call_chain(node)[1]) or made is not None and (
+                self._keeps_a_folder(made)
+            ):
+                yield True
+            elif made is not None and self.reader.dotted(made.func).startswith("os."):
                 yield False  # `os.getenv("DATABASE_URL", "postgresql://localhost/app")`: the setting may name any server.
             elif made is not None:
                 yield from self._given_addresses(made, depth=depth)
         elif isinstance(root, ast.Name):
+            # `sqs = local("sqs")`: the pad's own function makes the client.
+            for value in self.returned(node):
+                yield from self._addresses(value, depth=depth + 1)
+            for value in self.set_on_self(node):
+                yield from self._addresses(value, depth=depth + 1)
             for binding in self.reader.bindings_of(root.id, node=root):
                 if binding.how in ("value", "context"):
                     yield from self._addresses(binding.value, depth=depth + 1)
@@ -415,6 +558,17 @@ class _Values:
             ):
                 yield from self._addresses(value, depth=depth + 1)
                 continue
+            if name in _CONNECTION_ARGUMENTS and (made_there := self._made_elsewhere(value, depth=depth)):
+                named = True
+                yield from made_there
+                continue
+            held = self.fields(value) if not name else None
+            if held is not None:
+                # `Producer({"bootstrap.servers": "localhost:9092"})`: the settings are one dict.
+                for key in _ADDRESS_ARGUMENTS & set(held):
+                    named, text = True, self.text(held[key])
+                    yield text is not None and names_this_computer(text)
+                continue
             text = self.text(value)
             # A positional argument may be the address. A named one that isn't, as a `redirect_uri`, says nothing.
             if name in _ADDRESS_ARGUMENTS or not name and (text is None or "://" in text or is_this_computer(text)):
@@ -422,6 +576,45 @@ class _Values:
                 yield text is not None and names_this_computer(text)
         if not named and self.reader.dotted(made.func) in _HERE_BY_DEFAULT and not given:
             yield True
+
+    def _keeps_a_folder(self, made: ast.Call) -> bool:
+        """Whether a client works in memory or in files here: `sqlite3.connect("a.db")`, `QdrantClient(":memory:")`."""
+        maker = self.reader.dotted(made.func)
+        if maker in ("sqlite3.connect", "duckdb.connect"):
+            return maker == "sqlite3.connect" or not self.reader.attaches and "md:" not in ast.unparse(made)
+        if not _comes_from(maker, _FOLDER_STORES):
+            return False
+        first = self.text(made.args[0]) if made.args else self.text(wc._keyword(made, "uri"))
+        return first is not None and (first == ":memory:" or "://" not in first and first.endswith(".db")) or any(
+            k.arg == "path" for k in made.keywords)
+
+    def _made_elsewhere(self, value: ast.AST, *, depth: int) -> list[bool]:
+        """The addresses behind a client's settings that another call makes,
+        `pika.ConnectionParameters("localhost")`, or a project module holds,
+        as the `engine` of `from app.db import engine` is."""
+        root, _ = _call_chain(value)
+        module = self.reader.import_of(root) if isinstance(root, ast.Name) else None
+        if module is None or _comes_from(module, _LOCAL_LIBRARIES):
+            return []
+        if isinstance(value, ast.Name):
+            return self._held_in_project(module)
+        return list(self._addresses(value, depth=depth + 1)) if isinstance(value, ast.Call) else []
+
+    def _held_in_project(self, dotted: str) -> list[bool]:
+        """For each address a project module writes out to make a value it holds, whether it is this computer's."""
+        module, _, name = dotted.rpartition(".")
+        folders = dict.fromkeys((str(self.reader.project_root or "."), "."))
+        env = (_reading.get() or _Reading()).env
+        for path in (Path(folder, file) for folder in folders for file in _module_paths(module)):
+            try:
+                tree = python_as_run(ast.parse(path.read_text(encoding="utf-8")), ScriptRun(env=env))
+            except (OSError, SyntaxError, ValueError):
+                continue
+            held = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+            made = held.get(name)
+            given = [held.get(a.id, a) if isinstance(a, ast.Name) else a for a in made.args[:1]] if isinstance(made, ast.Call) else []
+            return [isinstance(a, ast.Constant) and isinstance(a.value, str) and names_this_computer(a.value) for a in given]
+        return []
 
     def built_on_model_address(self, node: ast.AST | None, *, depth: int = 0) -> bool:
         """Whether an address starts from the model provider's own setting."""
@@ -463,8 +656,9 @@ class _Values:
             return self._name_holds_credential(node, depth=depth)
         if self.reads_a_credential(node):
             return True
-        if isinstance(node, ast.Attribute):
-            return self.holds_credential(node.value, depth=depth + 1)
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            kept = self.set_on_self(node) if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) else []
+            return any(self.holds_credential(value, depth=depth + 1) for value in (node.value, *kept))
         if isinstance(node, ast.Call):
             return self._call_holds_credential(node, depth=depth)
         return any(self.holds_credential(child, depth=depth + 1) for child in ast.iter_child_nodes(node)
@@ -581,12 +775,58 @@ _FILE_LIMIT = 400_000
 #: Other languages' code: what says it sends, since the check doesn't parse them.
 _OTHER_CODE_SENDS = re.compile(
     r"method\s*:\s*['\"](POST|PUT|PATCH|DELETE)|axios\.(post|put|patch|delete)|\bhttps?\.request\("
-    r"|Net::HTTP\.(post|put)|process\.env\.DS_|ENV\[.DS_"
+    r"|Net::HTTP\.(post|put)|ENV\[.DS_"
     r"|\btell application \"(Mail|Messages|Microsoft Outlook|Slack)\"[\s\S]*\bsend\b|sendMail\(", re.I,
 )
-#: How many files deep the check follows a script that runs or imports another.
-_FILE_DEPTH = 2
-_file_depth: ContextVar[int] = ContextVar("outside_sends_file_depth", default=0)
+#: A request another language's code makes, and what shows that a GraphQL one only reads.
+_OTHER_CODE_METHOD = re.compile(r"method\s*:\s*['\"](POST|PUT|PATCH|DELETE)", re.I)
+_OTHER_CODE_ADDRESS = re.compile(r"\bhttps?://[^\s'\"`]+")
+_INTROSPECTION = re.compile(r"getIntrospectionQuery|__schema\b|__type\b")
+_OTHER_CODE_QUERY = re.compile(r"[`'\"]\s*(query\b|\{)")
+#: A method a Node script calls and waits for: `await resend.emails.send(`, `client.push(x).then(`.
+_OTHER_CODE_CALL = re.compile(
+    r"\bawait\s+([\w$]+(?:\??\.[\w$]+)+)\s*\(|(?<![\w$.])([\w$]+(?:\.[\w$]+)+)\([^;\n]*\)\s*\.then\(")
+#: What shows that a Node script signs in somewhere: a setting that holds a key or a server's address, or Prisma's client.
+_OTHER_CODE_KEY = re.compile(
+    r"process\.env(?:\.|\[['\"])\w*(?:KEY|TOKEN|SECRET|PASSWORD|_URL|_URI|DSN)\w*|\bnew PrismaClient\(|process\.env(?:\.|\[['\"])DS_")
+#: The names a Node script gives the modules Node comes with.
+_OTHER_CODE_BUILT_IN = re.compile(
+    r"\bimport\s+(?:\*\s+as\s+)?(\w+)\s+from\s+['\"](?:node:|fs|path|os|util|crypto|readline)"
+    r"|\b(?:const|let|var)\s+(\w+)\s*=\s*require\(['\"](?:node:|fs|path|os|util|crypto|readline)")
+_OTHER_CODE_LOCAL = frozenset({"console", "JSON", "Object", "Array", "Math", "Promise", "process", "Buffer", "Bun", "Deno"})
+#: Methods of an answer or a connection that change nothing.
+_OTHER_CODE_QUIET = frozenset({
+    "json", "text", "blob", "arrayBuffer", "formData", "end", "release", "$connect", "$disconnect", "all",
+})
+_OTHER_CODE_STRING = re.compile(r"`((?:\\.|[^`\\])*)`|\"((?:\\.|[^\"\\\n])*)\"|'((?:\\.|[^'\\\n])*)'", re.S)
+#: The project's own files a Node script loads, with the names it takes from each.
+_OTHER_CODE_IMPORT = re.compile(
+    r"\bimport\s+([\w$\s{},*]+?)\s+from\s+['\"](\.{1,2}/[^'\"]+)['\"]|\b(?:const|let|var)\s+([\w$\s{},:]+?)\s*=\s*"
+    r"(?:await\s+)?(?:require|import)\(['\"](\.{1,2}/[^'\"]+)['\"]\)")
+#: The commands another language's code starts: `execSync("npm publish")`, `spawnSync("npm", ["publish"])`, `system("...")`.
+_OTHER_CODE_COMMAND = re.compile(
+    r"(?:\b(?:exec|execSync|spawn|spawnSync|execa|execaSync|execaCommand|execaCommandSync|execFile|execFileSync|system"
+    r"|shell_exec|run|sh)\s*\(\s*|\$)(['\"`])((?:(?!\1)[^\\\n]|\\.)+)\1"
+    r"(?:\s*,\s*\[([^\]]*)\]|((?:\s*,\s*['\"`][^'\"`\n]*['\"`])+))?"
+)
+#: How many files deep the check follows Python code that runs or imports more.
+_FILE_DEPTH = 3
+
+
+@dataclass(frozen=True)
+class _Reading:
+    """Where one check stands in the files it follows: how many deep, which
+    ones, the settings the script being read was handed, and the lines that
+    send in each piece of Python it has read. A file can change between two
+    checks, so none of it outlives one."""
+
+    depth: int = 0
+    paths: frozenset[str] = frozenset()
+    env: Mapping[str, str] = field(default_factory=dict)
+    lines: dict[tuple[str, frozenset[tuple[str, str]]], frozenset[int]] = field(default_factory=dict)
+
+
+_reading: ContextVar[_Reading | None] = ContextVar("outside_sends_reading", default=None)
 
 
 @dataclass(frozen=True)
@@ -598,51 +838,146 @@ class _FileSends:
     text: str
     at_top: bool
     functions: frozenset[str] = frozenset()
+    #: The saved connections' variables that the scripts it runs name.
+    credentials: frozenset[str] = frozenset()
 
 
-@functools.lru_cache(maxsize=256)
-def _sending_lines(text: str, depth: int) -> frozenset[int]:
+def _sending_lines(text: str, *, root: Path | None) -> frozenset[int]:
     """The lines of Python code that send, by the same check."""
-    if depth > _FILE_DEPTH:
-        return frozenset()
-    token = _file_depth.set(depth)
-    try:
-        writes = wc.find_cell_writes(code=text, earlier=(), snapshots=(), scope="outside")
-    finally:
-        _file_depth.reset(token)
-    return frozenset(w.line for w in (*writes.sql, *writes.calls, *writes.sends))
+    reading = _reading.get() or _Reading()
+    key = (text, frozenset(reading.env.items()))
+    if key not in reading.lines:
+        if reading.depth >= _FILE_DEPTH:
+            return frozenset()
+        token = _reading.set(replace(reading, depth=reading.depth + 1))
+        try:
+            writes = wc.find_cell_writes(code=text, earlier=(), snapshots=(), scope="outside", project_root=root)
+        finally:
+            _reading.reset(token)
+        reading.lines[key] = frozenset(w.line for w in (*writes.sql, *writes.calls, *writes.sends))
+    return reading.lines[key]
 
 
-def _read_script(path: str, text: str) -> _FileSends:
-    if not path.endswith(".py"):
-        shell = path.endswith((".sh", ".bash", ".zsh")) or re.match(r"#!.*\b(ba|z|da)?sh\b", text) is not None
-        sends = bool(_Shell(None, folders=()).script(text)) if shell else _OTHER_CODE_SENDS.search(text) is not None
+def _other_code_sends(text: str, *, files: _Files | None = None, path: str = "", credential: bool = False) -> bool:
+    """Whether code in a language the check doesn't parse says it sends,
+    itself, by a command it starts or by a project file it loads. With
+    `credential`, its command hands it a saved connection's."""
+    for found in _OTHER_CODE_COMMAND.finditer(text):
+        words = " ".join(re.findall(r"['\"`]([^'\"`]*)['\"`]", found.group(3) or found.group(4) or ""))
+        if _shell_for(files).script(re.sub(r"\$\{[^}]*\}", "x", f"{found.group(2)} {words}")):
+            return True
+    if files is not None and any(
+        _loaded_code_sends(text, m, files=files, path=path) for m in _OTHER_CODE_IMPORT.finditer(text)
+    ):
+        return True
+    addresses = _OTHER_CODE_ADDRESS.findall(text)
+    saved = credential or "DS_" in text
+    if addresses and all(names_this_computer(a) for a in addresses) and not saved:
+        return False
+    if (credential or _OTHER_CODE_KEY.search(text)) and _other_client_writes(text, saved=saved):
+        return True
+    if _OTHER_CODE_SENDS.search(text) is None:
+        return False
+    if {m.upper() for m in _OTHER_CODE_METHOD.findall(text)} != {"POST"} or re.search(r"\bmutation\b", text):
+        return True
+    queries = bool(addresses) and all("graphql" in a for a in addresses) and _OTHER_CODE_QUERY.search(text)
+    return not (queries or _INTROSPECTION.search(text))
+
+
+def _other_client_writes(text: str, *, saved: bool) -> bool:
+    """Whether a Node script that signs in calls a method that writes. One
+    whose name doesn't say counts when it has a saved connection's credential."""
+    built_in = {name for m in _OTHER_CODE_BUILT_IN.finditer(text) for name in m.groups() if name}
+    for found in _OTHER_CODE_CALL.finditer(text):
+        root, _, rest = (found.group(1) or found.group(2)).replace("?", "").partition(".")
+        last = rest.rpartition(".")[2]
+        if root in built_in | _OTHER_CODE_LOCAL or last in _OTHER_CODE_QUIET | _NEUTRAL_METHODS:
+            continue
+        verdict = _name_verdict(last)
+        if verdict == "write" or saved and verdict == "unknown":
+            return True
+    return any(wc.write_statements(text.strip(), prose=False) and re.match(r"\s*\w+\s", text)
+               for m in _OTHER_CODE_STRING.finditer(text) for text in m.groups() if text and " " in text.strip())
+
+
+def _loaded_code_sends(text: str, found: re.Match[str], *, files: _Files, path: str) -> bool:
+    """Whether what a Node script takes from a project file sends: the
+    functions it names, or, where the check can't find them in it, the file."""
+    listed = re.sub(r"[{}]", "", found.group(1) or found.group(3)).split(",")
+    names = [n.split(" as ")[0].split(":")[0].strip() for n in listed]
+    base = posixpath.normpath(posixpath.join(posixpath.dirname(path), found.group(2) or found.group(4)))
+    for name in (base, *(f"{base}{end}" for end in (".js", ".mjs", ".ts", ".cjs", "/index.js", "/index.ts"))):
+        for file in files.texts(name):
+            blocks = [js_function(file, n) for n in names if n]
+            taken = file if None in blocks else "\n".join(b for b in blocks if b)
+            reads_a_key = "" if taken is file or not _OTHER_CODE_KEY.search(file) else "\nprocess.env.API_KEY"
+            return files.sends(name, f"{taken}{reads_a_key}", ScriptRun()).at_top
+    return False
+
+
+def _shell_for(files: _Files | None) -> _Shell:
+    return _Shell(files, folders=files.folders if files is not None else ())
+
+
+def _read_script(
+    path: str, text: str, run: ScriptRun | None = None, *, files: _Files | None = None, credential: bool = False,
+) -> _FileSends:
+    """What a file's code sends when `run` runs it, or when code imports it."""
+    tree: ast.Module | None = None
+    if path.endswith(".py") or re.match(r"#!.*\bpython", text):
+        with contextlib.suppress(SyntaxError):
+            tree = ast.parse(text)
+    if tree is None:
+        started = run or ScriptRun()
+        if path.endswith((".sh", ".bash", ".zsh")) or re.match(r"#!.*\b(ba|z|da)?sh\b", text):
+            shell = _shell_for(files)
+            whole = shell.with_sourced(_from_its_folder(text, path))
+            sends = bool(shell.script(shell_as_run(whole, started), env=started.env))
+            return _FileSends(path=path, text=text, at_top=sends, credentials=frozenset(shell.credentials))
+        sends = _other_code_sends(js_as_run(text, started), files=files, path=path, credential=credential)
         return _FileSends(path=path, text=text, at_top=sends)
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return _FileSends(path=path, text=text, at_top=_OTHER_CODE_SENDS.search(text) is not None)
-    lines = _sending_lines(text, _file_depth.get() + 1)
+    # Written out again, so each line is the one the check of it names.
+    code = ast.unparse(python_as_imported(tree) if run is None else python_as_run(tree, run))
+    tree = ast.parse(code)
+    lines = _sending_lines(code, root=files.root if files is not None else None)
     functions = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
     owner = {line: name for name, f in functions.items() for line in range(f.lineno, (f.end_lineno or f.lineno) + 1)}
     sending = {owner[line] for line in lines if line in owner}
+    bound = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
+    bound |= {n.arg for n in ast.walk(tree) if isinstance(n, ast.arg)}
 
     def calls_one(node: ast.AST) -> bool:
         return any(isinstance(c, ast.Call) and wc._last_name(c.func) in sending for c in ast.walk(node))
 
-    while more := {name for name, f in functions.items() if name not in sending and calls_one(f)}:
+    def names_one(node: ast.AST) -> bool:
+        """Whether code calls one that sends, or hands it on: `pool.map(push, rows)`."""
+        return calls_one(node) or any(isinstance(n, ast.Name) and n.id in sending - bound for n in ast.walk(node))
+
+    while more := {name for name, f in functions.items() if name not in sending and names_one(f)}:
         sending |= more
-    at_top = any(line not in owner for line in lines) or any(
-        calls_one(s) for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    runs_one = calls_one if run is None else names_one
+    at_top = any(line not in owner for line in lines) or run is not None and runs_unnamed(tree, sending) or any(
+        runs_one(s) for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
     )
     if "__init__" in sending:
         sending |= {n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
     return _FileSends(path=path, text=text, at_top=at_top, functions=frozenset(sending))
 
 
+#: The ways a shell script names the folder it is in.
+_OWN_FOLDER = re.compile(
+    r"\$\(\s*cd\s+(?:--\s+)?\"?\$\(dirname\s+[^()]*\)\"?((?:/\.\.)*)\"?[^()]*pwd[^()]*\)|\$\(dirname\s+(?:--\s+)?[^()]*\)"
+    r"|\$\{(?:0|BASH_SOURCE(?:\[0\])?)%/\*\}")
+
+
+def _from_its_folder(text: str, path: str) -> str:
+    """A shell script with the folder it is in written out where it asks for it."""
+    return _OWN_FOLDER.sub(lambda m: (posixpath.dirname(path) or ".") + (m.group(1) or ""), text)
+
+
 def sends_when_run(source: str) -> bool:
-    """Whether running or importing Python code sends something, by the same check."""
-    return _read_script("module.py", source).at_top
+    """Whether running Python code sends something, by the same check."""
+    return _read_script("module.py", source, ScriptRun()).at_top
 
 
 def _module_paths(module: str) -> list[str]:
@@ -658,6 +993,7 @@ class _Files:
     def __init__(self, reader: wc._Reader, values: _Values, *, project_root: Path | None) -> None:
         self.reader = reader
         self.values = values
+        self.root = project_root
         self.folders = list(dict.fromkeys(
             [*([str(project_root)] if project_root is not None else []), ".", *self._added_folders()]
         ))
@@ -670,19 +1006,37 @@ class _Files:
                     if folder and HOLE not in folder:
                         yield folder
 
-    def read(self, path: str) -> list[_FileSends]:
-        """What `path` may hold when the checked cell runs it; empty when no file is found."""
+    def sends(self, path: str, text: str, run: ScriptRun | None, *, credential: bool = False) -> _FileSends:
+        """What a file's text sends. A file that leads back to itself adds nothing the second time."""
+        reading = _reading.get() or _Reading()
+        if path in reading.paths:
+            return _FileSends(path=path, text=text, at_top=False)
+        env = reading.env if run is None else run.env
+        token = _reading.set(replace(reading, paths=reading.paths | {path}, env=env))
+        try:
+            return _read_script(path, text, run, files=self, credential=credential)
+        finally:
+            _reading.reset(token)
+
+    def read(self, path: str, run: ScriptRun | None = None, *, credential: bool = False) -> list[_FileSends]:
+        """What `path` may hold when the checked cell imports it, or when
+        `run` runs it; empty when no file is found."""
+        return [self.sends(path, text, run, credential=credential) for text in self.texts(path)]
+
+    def texts(self, path: str) -> list[str]:
+        """What `path` may hold when the checked cell reaches it."""
         made = self._written_by(self.reader.checked, path)
         if made is not None:
-            return [_read_script(path, text) for text in made]
+            return made
+        path = posixpath.expanduser(re.sub(r"^\$(HOME\b|\{HOME\})", "~", path))
         for folder in self.folders:
             found = posixpath.normpath(posixpath.join(folder, path))
             try:
                 if os.path.isfile(found) and os.path.getsize(found) < _FILE_LIMIT:
-                    return [_read_script(path, Path(found).read_text(encoding="utf-8"))]
+                    return [Path(found).read_text(encoding="utf-8")]
             except (OSError, UnicodeDecodeError):
                 continue
-        return [_read_script(path, text) for text in self._written_by(reversed(self.reader.cells), path) or ()]
+        return self._written_by(reversed(self.reader.cells), path) or []
 
     def _written_by(self, cells: Iterable[wc._Cell], path: str) -> list[str] | None:
         """The texts the first of `cells` that writes `path` may write into
@@ -721,7 +1075,7 @@ class _Files:
 
     def credentials_in(self, file: _FileSends, *, depth: int = 0) -> set[str]:
         """The saved connections' variables a script names, with those the project modules it imports name."""
-        names = _credential_names(file.text)
+        names = _credential_names(file.text) | file.credentials
         if depth < _FILE_DEPTH and file.path.endswith(".py"):
             with contextlib.suppress(SyntaxError):
                 for node in ast.walk(ast.parse(file.text)):
@@ -751,7 +1105,8 @@ _WRITTEN_INTO = re.compile(r"(?:>|\btee\s)\s*['\"]?([^\s'\"|&;<>]+)")
 #: What a shell fills in as it runs: `$NAME`, `${NAME}`, `$(command)` and backticks.
 _FILLED_IN = re.compile(r"\$[\w{(]|`")
 _VARIABLE = re.compile(r"\$\{?(\w+)\}?")
-_SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
+#: What stands in a script for a command substituted into another (`_set_apart`).
+_SET_APART = re.compile(r"\$\{SUBSTITUTED_(\d+)\}")
 _ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
 #: A quoted stretch, kept as it is, or a line the shell goes on with in the next.
 _CONTINUED = re.compile(r"\"(?:\\.|[^\"\\])*\"|'[^']*'|\\\r?\n", re.S)
@@ -769,12 +1124,21 @@ _RUNNER_PAIRS = frozenset({
     ("pipx", "run"), ("hatch", "run"), ("pdm", "run"), ("bun", "x"), ("uv", "tool"),
 })
 _RUNNER_VALUE_FLAGS = frozenset({"--with", "--from", "-p", "--package", "--group", "--extra", "--python"})
-_TASK_PROGRAMS = frozenset({"make", "gmake"})
+_TASK_PROGRAMS = frozenset({"make", "gmake", "just"})
+#: Programs whose databases are files here, or in a container on this computer.
+_RUNS_SQL_HERE = frozenset({"docker", "docker-compose", "podman", "sqlite3", "duckdb"})
+#: Where a project's build puts the programs it makes.
+_BUILT_FOLDERS = frozenset({"dist", "build", "out", "target", ".next", ".output"})
 _PACKAGE_PROGRAMS = frozenset({"npm", "pnpm", "yarn", "bun"})
 _QUIET_PROGRAMS = frozenset({
     "env", "printenv", "echo", "printf", "export", "set", "test", "[", "cat", "grep", "true", "git", "head", "tail",
     "sort", "wc", "jq", "read",
 })
+#: A file a shell script reads into itself.
+_SOURCED = re.compile(
+    r"(^|[;&|\n][ \t]*)(?:source|\.)[ \t]+['\"]?([\w./~$-]+\.(?:sh|bash))['\"]?(?=[ \t]*(?:$|[;&|\n]))", re.M)
+#: Programs that read their code, or their SQL, from their input.
+_READS_CODE = frozenset({*wc._SCRIPT_RUNNERS, *SQL_PROGRAMS, *_OTHER_CODE_FLAGS})
 _SHELL_DEPTH = 4
 
 
@@ -804,20 +1168,26 @@ class _Shell:
         self.written: dict[str, str] = {}
         # The saved connections' variables that programs known to only read name.
         self.credentials: set[str] = set()
+        # Whether a command made a Kubernetes cluster on this computer, which later ones then act on.
+        self.cluster_here = False
 
     def script(
         self, text: str, *, depth: int = 0, folder: str = ".", env: Mapping[str, str] = MappingProxyType({}),
     ) -> list[_ProgramSend]:
+        """What a script sends, with the settings its shell is handed (`env`)."""
+        text = _RUNS_A_FILE.sub(_runs_file, self.with_sourced(text, folder=folder))
         text = _CONTINUED.sub(lambda m: m.group() if m.group()[0] in "\"'" else " ", text)
         out: list[_ProgramSend] = []
         for found in _HERE_DOCUMENT.finditer(text):
-            out += self._here_document(text, found, depth=depth)
+            out += self._here_document(text, found, depth=depth, folder=folder, env=env)
             into = _WRITTEN_INTO.search(self._line_of(text, found))
             if into is not None:
                 self.written[posixpath.basename(into.group(1))] = found.group(4)
         bare = _HERE_DOCUMENT.sub(lambda m: f"{_HERE_MARK}{m.group(3)}\n" if self._reads_input(text, m)
                                   else f"{m.group(3)}\n", text)
+        bare, inner = _set_apart(without_comments(bare))
         kept = dict(env)
+        exported = set(env)
         changes = _changing_names(bare)
         for command in wc._script_walk(bare):
             if command.cd is not None:
@@ -827,44 +1197,75 @@ class _Shell:
                 given = {name: value for name, value in given.items() if name not in changes}
                 if stays:
                     kept |= given
+                    exported |= _exported(command.words)
                     continue
-                out += self.words(_named_program(command.words, bare), folder=folder, depth=depth, env=kept | given)
+                handed = {name: value for name, value in kept.items() if name in exported} | given
+                out += self.words(_named_program(command.words, bare), folder=folder, depth=depth, env=kept | given,
+                                  handed=handed)
         if depth < _SHELL_DEPTH:
-            for found in _SUBSTITUTION.finditer(bare):
-                out += self.script(found.group(1) or found.group(2) or "", depth=depth + 1, folder=folder, env=kept)
-        return list(dict.fromkeys(out))
+            for command in inner:
+                out += self.script(command, depth=depth + 1, folder=folder, env=kept)
+
+        def whole(shown: str) -> str:
+            return _SET_APART.sub(lambda m: f"$({_shown(inner[int(m.group(1))])})", shown)
+
+        return list(dict.fromkeys(_ProgramSend(
+            line=whole(s.line), parts=tuple(CommandPart(p.name, whole(p.text), p.shown) for p in s.parts), note=s.note,
+        ) for s in out))
+
+    def with_sourced(self, text: str, *, folder: str = ".") -> str:
+        """A script with each project file it sources in its place, less the functions nothing then names."""
+        if self.files is None:
+            return text
+        files, inlined = self.files, False
+
+        def inline(found: re.Match[str]) -> str:
+            nonlocal inlined
+            held = files.texts(posixpath.normpath(posixpath.join(folder, found.group(2))))
+            inlined = inlined or bool(held)
+            return f"{found.group(1)}\n{held[0]}\n" if held else found.group()
+
+        whole = _SOURCED.sub(inline, text)
+        return without_unnamed_functions(whole) if inlined else text
 
     @staticmethod
     def _line_of(text: str, found: re.Match[str]) -> str:
         return f"{text[text.rfind(chr(10), 0, found.start()) + 1:found.start()]} {found.group(3)}"
 
     def _fed_command(self, text: str, found: re.Match[str]) -> list[list[str]]:
-        """The commands on a here-document's line, any of which may read it."""
-        return [_through_runners(wc._command_words(list(c.words))[0])
-                for c in wc._script_walk(self._line_of(text, found))]
+        """The commands on a here-document's line, any of which may read it, with the settings before each."""
+        return [list(c.words) for c in wc._script_walk(self._line_of(text, found))]
 
     def _reads_input(self, text: str, found: re.Match[str]) -> bool:
-        return any(words and (wc._program_name(words[0]) in (*wc._SCRIPT_RUNNERS, *SQL_PROGRAMS, *_OTHER_CODE_FLAGS)
-                              or _PYTHON.match(wc._program_name(words[0])))
-                   for words in self._fed_command(text, found))
+        verbs = [wc._program_name(words[0]) for given in self._fed_command(text, found)
+                 if (words := _through_runners(wc._command_words(given)[0]))]
+        return any(verb in _READS_CODE or _PYTHON.match(verb) for verb in verbs)
 
-    def _here_document(self, text: str, found: re.Match[str], *, depth: int) -> list[_ProgramSend]:
+    def _here_document(
+        self, text: str, found: re.Match[str], *, depth: int, folder: str, env: Mapping[str, str],
+    ) -> list[_ProgramSend]:
         out: list[_ProgramSend] = []
-        for words in self._fed_command(text, found):
+        for given in self._fed_command(text, found):
+            words = _through_runners(wc._command_words(list(given))[0])
             verb = wc._program_name(words[0]) if words else ""
+            handed = {**env, **_settings(given, env)[0]}
             if _PYTHON.match(verb):
-                if _sending_lines(found.group(4), _file_depth.get() + 1):
+                run = ScriptRun(tuple(a for a in words[1:] if a != "-"), handed)
+                if _read_script("its input.py", found.group(4), run, files=self.files).at_top:
                     code = CommandPart("its code", _shown(found.group(4))[:_PART_CHARS])
                     out.append(_ProgramSend(line=_command_line(words), parts=(code,), note=_RUNS_SENDING_CODE))
-            elif verb in (*wc._SCRIPT_RUNNERS, *SQL_PROGRAMS, *_OTHER_CODE_FLAGS):
-                out += self.words(words, stdin=found.group(4), depth=depth + 1)
+            elif verb in _READS_CODE:
+                out += self.words(given, stdin=found.group(4), folder=folder, depth=depth + 1, env=handed)
         return out
 
     def words(
         self, given: Sequence[str], *, stdin: str | None = None, folder: str = ".", depth: int = 0,
-        env: Mapping[str, str] = MappingProxyType({}),
+        env: Mapping[str, str] = MappingProxyType({}), handed: Mapping[str, str] | None = None,
     ) -> list[_ProgramSend]:
-        """What one command sends, given its words, the folder it runs in and what its shell sets (`env`)."""
+        """What one command sends, given its words, the folder it runs in,
+        what its shell sets (`env`) and which of that the command itself is
+        handed: all of it, unless `handed` says."""
+        handed = env if handed is None else handed
         words = _through_runners(wc._command_words(list(given))[0])
         if not words or depth > _SHELL_DEPTH:
             return []
@@ -872,17 +1273,35 @@ class _Shell:
         line = _command_line(words)
         if verb in _QUIET_PROGRAMS:
             return []
+        first_flags = itertools.takewhile(lambda a: a.startswith("-"), args)
+        if verb in wc._SHELLS and any(re.fullmatch(r"-[a-z]*n[a-z]*", a) for a in first_flags):
+            return []  # `bash -n` reads a script and runs none of it.
+        if _ONLY_CHECKS.get(verb, frozenset()) & set(args):
+            return []
+        words = [words[0], *(_with_values(w, env) for w in words[1:])] if verb not in SQL_PROGRAMS else words
+        args = words[1:]
+        if _picks_its_script(verb, words, given):
+            return [_ProgramSend(line=line, note="The check can't tell which script it runs.")]
         script = _script_run(verb, words)
         if script is not None:
-            return self._script_file(posixpath.normpath(posixpath.join(folder, script)), line=line)
-        if _VARIABLE.fullmatch(words[0]) or verb == "eval" and args[:1] and args[0].startswith("$"):
+            after = args[args.index(script) + 1:] if script in args else args if words[0] == script else args[2:]
+            run = ScriptRun(tuple(_with_values(a, env) for a in after), handed)
+            credential = bool(self._set_for(given))
+            return self._script_file(script, folder=folder, line=line, run=run, credential=credential)
+        self.cluster_here = self.cluster_here or starts_local_cluster(verb, args)
+        if self.cluster_here and verb in ("kubectl", "helm") and "KUBECONFIG" not in env and not any(
+            re.match(r"--(kube-?)?(context|config)\b", a) for a in args
+        ):
+            return []
+        named_as_it_runs = _VARIABLE.fullmatch(words[0]) and not _SET_APART.fullmatch(words[0])
+        if named_as_it_runs or verb == "eval" and args[:1] and args[0].startswith("$"):
             return [_ProgramSend(line=line, note="It makes the command it runs as it runs.")]
         if verb in wc._SCRIPT_RUNNERS:
             inner = wc._inner_script(verb, args, stdin)
-            return self.script(inner, depth=depth + 1, folder=folder, env=env) if isinstance(inner, str) else []
+            return self.script(inner, depth=depth + 1, folder=folder, env=handed) if isinstance(inner, str) else []
         if verb == "find":
             return [s for command in wc._find_exec_commands(args)
-                    for s in self.words(command.words, folder=folder, depth=depth + 1, env=env)]
+                    for s in self.words(command.words, folder=folder, depth=depth + 1, env=env, handed=handed)]
         sent = command_sends(verb, [_with_values(a, env) for a in args], stdin=stdin, sql_reads=_sql_reads, env=env,
                              read_file=functools.partial(self._text_of, folder=folder))
         if sent is not None and verb == "dbt" and self._local_dbt_target(args, folder=folder):
@@ -891,20 +1310,25 @@ class _Shell:
             parts = tuple(CommandPart(p.name, _shown(p.text), p.shown and not _FILLED_IN.search(p.text))
                           for p in sent.parts)
             return [_ProgramSend(line=line, parts=parts)]
+        if verb in _TASK_PROGRAMS and any(a in ("-n", "--dry-run", "--just-print", "--recon") for a in args):
+            return []
         if verb in _TASK_PROGRAMS or verb in _PACKAGE_PROGRAMS:
             at = next((i for i, a in enumerate(args[:-1]) if a in _FOLDER_FLAGS), None)
             if at is not None:
                 folder, args = posixpath.join(folder, args[at + 1]), [*args[:at], *args[at + 2:]]
             task = self._task_text(verb, args, folder=folder)
             return [_ProgramSend(line=f"{line}\n{s.line}", parts=s.parts, note=s.note or "The first line runs the second.")
-                    for s in (self.script(task, depth=depth + 1, folder=folder, env=env) if task else ())]
+                    for s in (self.script(task, depth=depth + 1, folder=folder, env=handed) if task else ())]
         if verb in _OTHER_CODE_FLAGS:
             code = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in _OTHER_CODE_FLAGS[verb]), stdin or "")
-            if _OTHER_CODE_SENDS.search(code):
+            saved = self._set_for(given)
+            if _other_code_sends(js_as_run(code, ScriptRun(env=handed)), files=self.files, credential=bool(saved)):
                 return [_ProgramSend(line=line, note=_RUNS_SENDING_CODE)]
+            if code and verb == "node":
+                self.credentials |= saved | _credential_names(code)
+                return []
         # A command substituted into this one is read on its own, with its own credentials.
-        own = _SUBSTITUTION.sub("", " ".join(words))
-        named = _credential_names(own) | self._set_for(given)
+        named = _credential_names(" ".join(words)) | self._set_for(given)
         reads = verb in KNOWN_PROGRAMS or says_it_reads(args)
         if named and not reads and not _PYTHON.match(verb):
             return [_ProgramSend(line=line, note=_GETS_CREDENTIAL)]
@@ -944,16 +1368,24 @@ class _Shell:
         blocks = [m.group(2) for m in re.finditer(named_so, text, re.M)]
         return bool(blocks) and all(_LOCAL_DBT.search(block) and "md:" not in block for block in blocks)
 
-    def _script_file(self, path: str, *, line: str) -> list[_ProgramSend]:
+    def _script_file(
+        self, script: str, *, folder: str, line: str, run: ScriptRun, credential: bool = False,
+    ) -> list[_ProgramSend]:
+        """What a script a command runs sends, found from the folder the command runs in or from the project's own."""
         if self.files is None:
             return []
+        path = posixpath.normpath(posixpath.join(folder, script))
         made = self.written.get(posixpath.basename(path))
-        found = [_read_script(path, made)] if made is not None else self.files.read(path)
+        found = [self.files.sends(path, made, run, credential=credential)] if made is not None else (
+            self.files.read(path, run, credential=credential)
+            or self.files.read(posixpath.normpath(script), run, credential=credential))
         for file in found:
             if not file.at_top:
                 self.credentials |= self.files.credentials_in(file)
         if not found:
-            return [_ProgramSend(line=line, note="The check can't find the script it runs.")]
+            # What a build made is the project's own program, as `go run .` is.
+            built = path.partition("/")[0] in _BUILT_FOLDERS and not _credential_names(line)
+            return [] if built else [_ProgramSend(line=line, note="The check can't find the script it runs.")]
         return [
             _ProgramSend(line=line, note="It runs a script that sends something outside this computer.",
                          parts=(CommandPart(path, _shown(f.text)[:_PART_CHARS], shown=len(f.text) <= _PART_CHARS),))
@@ -966,10 +1398,14 @@ class _Shell:
         for root in self.folders:
             place = Path(root, folder)
             try:
-                if verb in _TASK_PROGRAMS:
+                if verb == "just":
+                    path = next((p for n in ("justfile", "Justfile", ".justfile") if (p := place / n).is_file()), None)
+                    if path is not None:
+                        return _just_commands(path.read_text(encoding="utf-8"), names)
+                elif verb in _TASK_PROGRAMS:
                     path = next((p for n in ("GNUmakefile", "makefile", "Makefile") if (p := place / n).is_file()), None)
                     if path is not None:
-                        return _make_commands(path.read_text(encoding="utf-8"), names)
+                        return _make_commands(path.read_text(encoding="utf-8"), names, given=args)
                 elif (path := place / "package.json").is_file():
                     return _package_commands(json.loads(path.read_text(encoding="utf-8")), names)
             except (OSError, ValueError):
@@ -977,9 +1413,62 @@ class _Shell:
         return ""
 
 
+def _set_apart(text: str) -> tuple[str, list[str]]:
+    """A script with each command substituted into another taken out, as
+    `$(...)` and backticks write them, and those commands. What a double
+    quote holds then reads as one word, whatever quotes the command has."""
+    out: list[str] = []
+    inner: list[str] = []
+    at, quoted = 0, False
+    while at < len(text):
+        char = text[at]
+        if char == "\\":
+            out.append(text[at:at + 2])
+            at += 2
+            continue
+        if char == "'" and not quoted:
+            end = text.find("'", at + 1)
+            end = len(text) if end < 0 else end + 1
+            out.append(text[at:end])
+            at = end
+            continue
+        if char == '"':
+            quoted = not quoted
+        opens = text.startswith("$(", at) and not text.startswith("$((", at)
+        if opens or char == "`":
+            end = _closing_paren(text, at + 2) if opens else text.find("`", at + 1)
+            if end > 0:
+                out.append(f"${{SUBSTITUTED_{len(inner)}}}")
+                inner.append(text[at + (2 if opens else 1):end])
+                at = end + 1
+                continue
+        out.append(char)
+        at += 1
+    return "".join(out), inner
+
+
+def _closing_paren(text: str, at: int) -> int:
+    """Where the parenthesis opened before `at` closes, past the quotes and parentheses between; -1 when it doesn't."""
+    depth, quote = 1, ""
+    while at < len(text):
+        char = text[at]
+        if char == "\\" and quote != "'":
+            at += 1
+        elif quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char in "()":
+            depth += 1 if char == "(" else -1
+            if depth == 0:
+                return at
+        at += 1
+    return -1
+
+
 def _command_line(words: Sequence[str]) -> str:
     """A command as the card writes it: a word the shell fills in goes in the quotes that let it."""
-    quoted = ('"' + re.sub(r'(["\\])', r"\\\1", word) + '"' if _FILLED_IN.search(word) and re.search(r"[\s\"']", word)
+    quoted = ('"' + re.sub(r'(["\\])', r"\\\1", word) + '"' if _FILLED_IN.search(word) and (re.search(r"[\s\"']", word) or _SET_APART.search(word))
               else word if _FILLED_IN.search(word) else shlex.quote(word) for word in words)
     return _shown(" ".join(quoted))
 
@@ -995,6 +1484,11 @@ def _settings(words: Sequence[str], env: Mapping[str, str]) -> tuple[dict[str, s
             return out, bool(exports)
         out[found.group(1)] = _with_values(found.group(2), {**env, **out})
     return out, bool(out)
+
+
+def _exported(words: Sequence[str]) -> set[str]:
+    """The variables a line hands to the programs its script starts after it: `export NAME=value`, `export NAME`."""
+    return {word.partition("=")[0] for word in words[1:]} if words[:1] == ["export"] else set()
 
 
 def _changing_names(text: str) -> set[str]:
@@ -1039,6 +1533,8 @@ def _through_runners(words: list[str]) -> list[str]:
         while words and words[0].startswith("-"):
             flag = words[0]
             words = words[2:] if flag in _RUNNER_VALUE_FLAGS else words[1:]
+        if words and words[0].endswith(".py"):
+            return ["python", *words]
         if words and "@" in words[0][1:]:
             words = [words[0][:1] + words[0][1:].split("@")[0], *words[1:]]
     return words
@@ -1050,24 +1546,102 @@ _LOCAL_DBT = re.compile(r"^\s*(type:\s*['\"]?(duckdb|sqlite)\b|host:\s*['\"]?(lo
 _FOLDER_FLAGS = frozenset({"-C", "--directory", "--prefix", "--cwd", "--dir"})
 
 
+#: What runs a file's code as its input or its argument, written as the plain run of the file it is.
+_RUNS_A_FILE = re.compile(
+    r"\bcat\s+(?P<piped>[\w./-]+)\s*\|\s*(?P<by>python[\d.]*|bash|sh|zsh|node|ruby)\b(?:\s+-(?=\s|$))?(?=\s*(?:$|[;&|\n)]))"
+    r"|\b(?P<fed_to>python[\d.]*|bash|sh|zsh|node|ruby)\s*<\s*(?P<fed>[\w./-]+)"
+    r"|\b(?P<given_to>python[\d.]*|bash|sh|zsh)\s+-c\s+\"\$\((?:cat\s+|<\s*)(?P<given>[\w./-]+)\)\"")
+
+
+def _runs_file(found: re.Match[str]) -> str:
+    return f"{found['by'] or found['fed_to'] or found['given_to']} {found['piped'] or found['fed'] or found['given']}"
+
+
+#: The flags of an interpreter that take the next word, and those that only check a script.
+_INTERPRETER_VALUES = frozenset({
+    "-W", "-X", "-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "-o", "-O", "--rcfile",
+    "--init-file", "-I", "--tsconfig", "--config", "--inspect-port", "-C", "--conditions",
+})
+_ONLY_CHECKS: dict[str, frozenset[str]] = {
+    "node": frozenset({"--check", "-c"}), "ruby": frozenset({"-c"}), "perl": frozenset({"-c"}), "php": frozenset({"-l"}),
+}
+
+
 def _script_run(verb: str, words: Sequence[str]) -> str | None:
     """The script file a command runs: `python x.py`, `python -m pkg.tool`, `sh x.sh`, `./x.sh` or `node x.js`."""
     if _SCRIPT_FILE.search(words[0]) and "/" in words[0]:
         return words[0]
-    python = _PYTHON.match(verb) is not None
-    if python and words[1:2] == ["-m"] and words[2:]:
-        # A module of the project's own; an installed one has no file here, and is run without credentials.
-        local = [path for path in _module_paths(words[2]) if os.path.isfile(path)]
-        return local[0] if local else None
-    if not python and verb not in wc._SHELLS and verb not in _SCRIPT_PROGRAMS:
+    python, shell = _PYTHON.match(verb) is not None, verb in wc._SHELLS
+    if not python and not shell and verb not in _SCRIPT_PROGRAMS:
         return None
-    if any(word in ("-c", "-m", "-e", "--eval", "-p", "-r") for word in words[1:3]):
-        return None
-    first = next((word for word in words[1:] if not word.startswith("-")), None)
-    return first if first is not None and (_SCRIPT_FILE.search(first) or verb in wc._SHELLS) and "\n" not in first else None
+    code = ("-c",) if python else _OTHER_CODE_FLAGS.get(verb, ())
+    at = 1
+    while at < len(words):
+        word = words[at]
+        if python and word == "-m":
+            # A module of the project's own; an installed one has no file here, and is run without credentials.
+            local = [path for path in _module_paths(words[at + 1]) if os.path.isfile(path)] if at + 1 < len(words) else []
+            return local[0] if local else None
+        if word in code or shell and re.fullmatch(r"-[a-zA-Z]*c", word) or word in _ONLY_CHECKS.get(verb, ()):
+            return None
+        if word.startswith("-"):
+            at += 2 if word in _INTERPRETER_VALUES else 1
+        elif verb in ("deno", "bun", "tsx") and word in ("run", "watch"):
+            at += 1
+        else:
+            return word if (_SCRIPT_FILE.search(word) or shell) and "\n" not in word else None
+    return None
 
 
-def _make_commands(text: str, names: Sequence[str]) -> str:
+def _picks_its_script(verb: str, words: Sequence[str], given: Sequence[str]) -> bool:
+    """Whether an interpreter runs a script the check can't name: `python "$file"`,
+    `find ... -exec python {} ;`, `xargs python`."""
+    if not _PYTHON.match(verb) and verb not in wc._SHELLS and verb not in _OTHER_CODE_FLAGS:
+        return False
+    first = next((w for w in words[1:]), None)
+    if first is None:
+        return any(wc._program_name(w) == "xargs" for w in given[:-1])
+    return first == "{}" or _VARIABLE.fullmatch(first) is not None and not _SET_APART.fullmatch(first)
+
+
+_MAKE_SETTING = re.compile(r"^(?:export[ \t]+)?([A-Za-z_][\w.-]*)[ \t]*(?:\?|:{1,3}|\+)?=[ \t]*(.*)$", re.M)
+_MAKE_VALUE = re.compile(r"\$[({]([\w.-]+)[)}]")
+_MAKE_SUBST = re.compile(r"\$\(subst ([^,()]*),([^,()]*),([^()]*)\)")
+
+
+def _make_values(text: str, given: Sequence[str]) -> dict[str, str]:
+    """A makefile's variables, as its text sets them and the command that runs it does."""
+    set_there = {m.group(1): m.group(2).strip() for m in _MAKE_SETTING.finditer(text)}
+    return set_there | {m.group(1): m.group(2) for word in given if (m := _ASSIGNMENT.fullmatch(word))}
+
+
+def _make_line(line: str, values: Mapping[str, str]) -> str:
+    """A recipe's line as its shell gets it. A variable the makefile doesn't set comes from the environment."""
+    for _ in range(6):
+        filled = _MAKE_SUBST.sub(lambda m: m.group(3).replace(m.group(1), m.group(2)),
+                                 _MAKE_VALUE.sub(lambda m: values.get(m.group(1), f"${m.group(1)}"), line))
+        if filled == line:
+            break
+        line = filled
+    return line.replace("$$", "$")
+
+
+def _just_commands(text: str, names: Sequence[str]) -> str:
+    """The commands of the recipes `just` runs, with those they depend on first."""
+    values = dict(re.findall(r"^([\w-]+)[ \t]*:=[ \t]*['\"]?([^'\"\n]*)", text, re.M))
+    recipes = {m.group(1): (m.group(2), m.group(3)) for m in re.finditer(
+        r"^@?([\w-]+)(?:[ \t]+[^\n:]*)?:(?!=)([^\n]*)\n((?:[ \t]+[^\n]*\n?|[ \t]*\n)*)", text, re.M)}
+    todo = [n for n in names if n in recipes][:1] or list(recipes)[:1]
+    lines: list[str] = []
+    for name in todo:
+        needs, body = recipes[name]
+        todo += [n for n in re.findall(r"[\w-]+", needs) if n in recipes and n not in todo]
+        lines += [line.strip().lstrip("@-") for line in body.splitlines()]
+    return re.sub(r"\{\{\s*([\w-]+)\s*\}\}", lambda m: values.get(m.group(1), f"${m.group(1)}"), "\n".join(lines))
+
+
+def _make_commands(text: str, names: Sequence[str], *, given: Sequence[str] = ()) -> str:
+    values = _make_values(text, given)
     todo = list(names) or re.findall(r"^([\w.-]+)\s*:(?!=)", text, re.M)[:1]
     lines: list[str] = []
     for target in todo:
@@ -1076,7 +1650,7 @@ def _make_commands(text: str, names: Sequence[str]) -> str:
         rule = re.search(rf"^{re.escape(target)}\s*:(?!=)([^\n]*)\n((?:\t[^\n]*\n?|[ \t]*\n)*)", text, re.M)
         if rule is not None:
             todo += [name for name in rule.group(1).split() if name not in todo]
-            lines += [line.strip().lstrip("@-+") for line in rule.group(2).splitlines()]
+            lines += [_make_line(line.strip().lstrip("@-+"), values) for line in rule.group(2).splitlines()]
     return "\n".join(lines)
 
 
@@ -1094,11 +1668,22 @@ def _package_commands(package: object, names: Sequence[str]) -> str:
 _SENDING_VERBS = frozenset({"post", "put", "patch", "delete", "request"})
 _PREPARES = frozenset({"requests.Request", "requests.models.Request", "httpx.Request", "httpx2.Request"})
 _MAIL_METHODS = frozenset({"sendmail", "send_message"})
+#: How many calls up, and from how many places, a function's body is read with what its callers pass.
+_CALL_LEVELS = 3
+_CALL_SITES = 24
+#: The parameter a helper's dry run goes by.
+_DRY = re.compile(r"dry(_?run)?|noop|simulate|preview(_only)?")
+#: Names of functions that hand something to the server whose address they are given.
+_HANDS_OVER = re.compile(r"push|publish|send|post|upload|notify|submit|trigger|deploy|pushadd")
+_REMOTE_ADDRESS = re.compile(r"(https?|wss?|amqps?|mqtts?|nats|smtps?|s?ftp)://|[\w-]+(\.[\w-]+)+:\d+$", re.I)
 _REMOTE_FILE = re.compile(r"(s3|s3a|gs|gcs|abfss?|az|adl|hdfs|sftp|ftp|webhdfs|dbfs|oss)://", re.I)
 _FILE_WRITERS = frozenset({"open", "savefig", "write_text", "write_bytes", "put", "copy", "save"})
 _CYPHER_WRITES = re.compile(r"\b(CREATE|MERGE|SET|DELETE|REMOVE|CALL|LOAD|DROP)\b", re.I)
 _SOCKET_LIBRARIES = frozenset({"socket", "ssl", "websocket", "websockets"})
 _OPENS_CONNECTION = frozenset({"asyncio.open_connection", "socket.create_connection", "telnetlib.Telnet"})
+_WRITES_A_STREAM = frozenset({
+    "send", "sendall", "sendto", "sendfile", "sendmsg", "write", "writelines", "makefile", "fileno", "detach",
+})
 _LAUNCH_NAMES = frozenset({"Popen", "create_subprocess_exec", "create_subprocess_shell"})
 _RUN_NAMES = frozenset({"Popen", "run", "call", "check_call", "check_output", "system", "main"})
 #: Tools that run a project's own code to build or test it. They run without the saved credentials (`send_guard`).
@@ -1122,14 +1707,25 @@ class OutsideSends:
         self.project_root = project_root
         self.guarded = guarded
         self.program_credentials: set[str] = set()
+        self.reading = _reading.get() or _Reading()
 
     def sends(
         self, reader: wc._Reader, cell: wc._Cell, *, root: ast.AST | None, report: wc._Report | None,
     ) -> list[OutsideSend]:
         read = _CellSends(reader, cell, root=root, report=report, project_root=self.project_root, guarded=self.guarded)
-        found = list(read.all())
+        with self._reading_files():
+            found = list(read.all())
         self.program_credentials |= read.shell.credentials
         return found
+
+    @contextlib.contextmanager
+    def _reading_files(self) -> Iterator[None]:
+        """Shares what this check has read of the project's files between its calls."""
+        token = _reading.set(self.reading)
+        try:
+            yield
+        finally:
+            _reading.reset(token)
 
     def made_here(self, node: ast.AST, reader: wc._Reader) -> bool:
         """Whether a database handle is on a server on this computer."""
@@ -1138,7 +1734,9 @@ class OutsideSends:
     def stays_here(self, node: ast.Call, reader: wc._Reader) -> bool:
         """Whether a data change `write_check` found is made on this computer, or on a service a test library fakes."""
         values = _Values(reader)
-        faked = self.guarded and _comes_from(values.library(node.func), frozenset({"boto3"})) and _mocks(reader)
+        if reader.dotted(node.func) in wc._LAUNCHERS or wc._last_name(node.func) in _LAUNCH_NAMES:
+            return _names_only_sql_programs(node, reader)
+        faked = self.guarded and _comes_from(values.library(node.func), frozenset({"boto3"})) and bool(_faked(reader))
         return faked or values.stays_here(node)
 
     def holds_unread(self, node: ast.AST, reader: wc._Reader, cell: wc._Cell) -> bool:
@@ -1165,8 +1763,11 @@ class OutsideSends:
             paths = _module_paths(reader.import_of(node.args[0]) or node.args[0].id)
         else:
             paths = files.named_in(node)
-        found = [f for path in paths for f in files.read(path)]
-        return any(f.at_top for f in found) if found else True
+        run = ScriptRun() if last in ("run_path", "run_module") else None
+        with self._reading_files():
+            found = [f for path in paths for f in files.read(path, run)]
+        # A module loaded again is an import, which holds nothing where its file isn't the project's.
+        return any(f.at_top for f in found) if found else last != "reload"
 
     @staticmethod
     def _holds_program(node: ast.Call, reader: wc._Reader, cell: wc._Cell) -> bool:
@@ -1177,36 +1778,76 @@ class OutsideSends:
         return not words or any(wc._NOT_LITERAL in text or wc._HOLE in text for text in words)
 
 
-def _mocks(reader: wc._Reader) -> bool:
-    """Whether the checked cell answers its own requests in this process, with a test library or a mock transport."""
-    return any(
-        _comes_from(name, _MOCKS)
-        for cell in reader.checked for node in cell.signs.imports
-        for name in ([a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""])
-    ) or any(
-        wc._last_name(call.func) in _MOCK_TRANSPORTS or _patches_a_client(call)
-        for cell in reader.checked for call in cell.calls
-    )
+def _names_only_sql_programs(node: ast.Call, reader: wc._Reader) -> bool:
+    """Whether each program a call starts is one whose SQL `sends` judges by
+    its words, or one that keeps it on this computer: `docker compose exec db psql`."""
+    verbs: list[str] = []
+    for command in wc._shell_commands(node, reader.dotted(node.func), reader):
+        bare = _HERE_DOCUMENT.sub(lambda m: f"{m.group(3)}\n", command) if isinstance(command, str) else None
+        walked = [c.words for c in wc._script_walk(bare)] if bare is not None else [command]
+        for given in walked:
+            words = _through_runners(wc._command_words(list(given))[0]) if given else []
+            verbs += [wc._program_name(words[0])] if words else []
+    return bool(set(verbs) - _QUIET_PROGRAMS) and set(verbs) <= _QUIET_PROGRAMS | SQL_PROGRAMS | _RUNS_SQL_HERE
 
 
-def _patches_a_client(call: ast.Call) -> bool:
-    """`patch("requests.post")`, or `patch.object(requests, "post")`."""
-    if "patch" not in _call_chain(call.func)[1][-2:] and wc._last_name(call.func) != "patch" or not call.args:
-        return False
+def _faked(reader: wc._Reader) -> frozenset[str]:
+    """What the checked cell answers in this process in place of the service:
+    each test library it uses, and the dotted name of what it patches."""
+    out: set[str] = set()
+    for cell in reader.checked:
+        for node in cell.signs.imports:
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            out |= {name for name in names if _comes_from(name, _MOCKS)}
+        out |= {name for name in (wc._last_name(call.func) for call in cell.calls) if name in _MOCK_TRANSPORTS}
+        out |= {name for call in cell.calls if (name := _patched(call, reader))}
+        out |= {name for node in ast.walk(cell.tree) if isinstance(node, ast.Assign) for target in node.targets
+                if isinstance(target, ast.Attribute) and isinstance(node.value, (ast.Name, ast.Lambda, ast.Call))
+                and _comes_from(name := reader.dotted(target), _HTTP_LIBRARIES | _SERVICE_LIBRARIES)}
+    return frozenset(out)
+
+
+def _patched(call: ast.Call, reader: wc._Reader) -> str:
+    """What `patch("requests.post")`, `patch.object(stripe.Refund, "create")`
+    or `monkeypatch.setattr(httpx, "post", fake)` puts a stand-in for; "" for
+    a call that patches nothing, or something that sends nothing."""
+    # Never by the last name alone: `requests.patch(url)` sends.
+    if _PATCHES.fullmatch(reader.dotted(call.func)) is None or not call.args:
+        return ""
     first = call.args[0]
-    name = first.value if isinstance(first, ast.Constant) else first.id if isinstance(first, ast.Name) else ""
-    return isinstance(name, str) and _comes_from(name, _HTTP_LIBRARIES)
+    text = first.value if isinstance(first, ast.Constant) else reader.dotted(first)
+    named = isinstance(text, str) and re.fullmatch(r"[A-Za-z_][\w.]*", text) is not None
+    return text if named and not _comes_from(text, _LOCAL_LIBRARIES | _PLAIN_BUILTINS) else ""
+
+
+#: What puts a stand-in for something: `unittest.mock`'s `patch`, and pytest's `mocker` and `monkeypatch`.
+_PATCHES = re.compile(r"((unittest\.)?mock\.|mocker\.)patch(\.object)?|(monkeypatch|mp)\.setattr")
+
+#: Decorators that hand a function or class back as it is, and bases that call no method of it.
+_PLAIN_DECORATORS = frozenset({
+    "dataclass", "staticmethod", "classmethod", "property", "cached_property", "cache", "lru_cache", "wraps",
+    "contextmanager", "asynccontextmanager", "abstractmethod", "override", "retry", "dataclass_transform",
+})
+_PLAIN_BASES = frozenset({"object", "ABC", "Protocol", "BaseModel", "Exception", "NamedTuple", "TypedDict", "Generic"})
+
+
+def _is_plain(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether nothing but the cell's own calls runs a function, or a class's methods."""
+    decorators = [d.func if isinstance(d, ast.Call) else d for d in node.decorator_list]
+    bases = [b.value if isinstance(b, ast.Subscript) else b for b in node.bases] if isinstance(node, ast.ClassDef) else []
+    return (all(wc._last_name(d) in _PLAIN_DECORATORS for d in decorators)
+            and all(wc._last_name(b) in _PLAIN_BASES for b in bases))
 
 
 def _never_called(cell: wc._Cell) -> set[int]:
     """The code inside each function the cell defines at its top level, and
     each method of a plain class there, that the cell never names, by node id.
-    A decorated one is handed to its decorator, a class with a base may be
-    called by it, and Python itself calls a `__method__`."""
+    A decorator or a base may call what it is given (`_is_plain`), and Python
+    itself calls a `__method__`."""
     kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
-    plain = [n for n in cell.tree.body if isinstance(n, ast.ClassDef) and not (n.bases or n.keywords or n.decorator_list)]
+    plain = [n for n in cell.tree.body if isinstance(n, ast.ClassDef) and _is_plain(n)]
     functions = [n for holder in (cell.tree, *plain) for n in holder.body
-                 if isinstance(n, kinds) and not n.decorator_list and not n.name.startswith("__")]
+                 if isinstance(n, kinds) and _is_plain(n) and not n.name.startswith("__")]
 
     def names(nodes: Iterable[ast.AST]) -> set[str]:
         return {n.id if isinstance(n, ast.Name) else n.attr for n in nodes if isinstance(n, (ast.Name, ast.Attribute))}
@@ -1216,6 +1857,27 @@ def _never_called(cell: wc._Cell) -> set[int]:
     while more := {m for f in functions if f.name in reached for m in names(ast.walk(f))} - reached:
         reached |= more
     return {id(n) for f in functions if f.name not in reached for n in ast.walk(f)}
+
+
+def _dry_in(function: ast.FunctionDef | ast.AsyncFunctionDef, call: str) -> bool:
+    """Whether a call of a function, by its text, leaves the function's dry run on."""
+    given = function.args
+    pairs = [*zip(reversed(given.args), reversed(given.defaults), strict=False),
+             *zip(given.kwonlyargs, given.kw_defaults, strict=True)]
+    said = {a.arg: ast.unparse(d) for a, d in pairs if d is not None and _DRY.fullmatch(a.arg)}
+    said |= {m.group(1): m.group(2) for m in re.finditer(r"\b(\w+)\s*=\s*(\w+)", call) if m.group(1) in said}
+    return "True" in said.values()
+
+
+def _only_dry(cell: wc._Cell) -> set[int]:
+    """The code inside each function of the cell that the cell only calls with its dry run on, by node id."""
+    out: set[int] = set()
+    for function in (n for n in cell.tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        calls = [c for c in cell.calls if isinstance(c.func, ast.Name) and c.func.id == function.name]
+        named = [n for n in ast.walk(cell.tree) if isinstance(n, ast.Name) and n.id == function.name]
+        if calls and len(calls) == len(named) and all(_dry_in(function, ast.unparse(c)) for c in calls):
+            out |= {id(n) for n in ast.walk(function)}
+    return out
 
 
 class _CellSends:
@@ -1228,9 +1890,11 @@ class _CellSends:
         self.reader = reader
         self.cell = cell
         self.guarded = guarded
-        self.mocks = guarded and _mocks(reader)
+        self.faked = _faked(reader) if guarded else frozenset()
         self.top = cell.tree if root is None else root
         self.report = report
+        # A request a test library answers, or a helper told to run dry most likely never leaves.
+        self.stays = bool(self.faked) or guarded and self.runs_dry()
         self.values = _Values(reader)
         self.files = _Files(reader, self.values, project_root=project_root)
         self.shell = _Shell(self.files, folders=self.files.folders)
@@ -1239,7 +1903,7 @@ class _CellSends:
         decorators = {id(d) for n in ast.walk(self.top)
                       if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for d in n.decorator_list}
         loaded = list(self.files.loaded())
-        unused = _never_called(self.cell) if self.guarded and self.top is self.cell.tree else set()
+        unused = _never_called(self.cell) | _only_dry(self.cell) if self.guarded and self.top is self.cell.tree else set()
         for node in ast.walk(self.top):
             if id(node) in unused:
                 continue
@@ -1249,13 +1913,74 @@ class _CellSends:
                 yield from self.imported(node)
             if not isinstance(node, ast.Call) or id(node) in decorators:
                 continue
-            requests = self.requests(node)
-            if requests is not None:
-                if not self.mocks and not self.only_prepared(node):
-                    yield from requests
-                continue
-            yield from self.other_call(node)
-            yield from self.file_function(node, loaded)
+            yield from self.at_each_call(node, functools.partial(self.one_call, node, loaded))
+
+    def one_call(self, node: ast.Call, loaded: Sequence[tuple[_FileSends, bool]]) -> list[OutsideSend]:
+        """What one call sends."""
+        requests = self.requests(node)
+        if requests is not None:
+            return [] if self.stays or self.only_prepared(node) else requests
+        if self.stays:
+            return list(self.other_call(node))
+        handed = [a for a in (*node.args, *(k.value for k in node.keywords)) if isinstance(a, (ast.Name, ast.Attribute))]
+        return [*self.other_call(node), *self.file_function(node, node.func, loaded),
+                *(send for a in handed if loaded for send in self.file_function(node, a, loaded))]
+
+    def at_each_call(self, inside: ast.AST, read: Callable[[], list[OutsideSend]], *, depth: int = 0) -> list[OutsideSend]:
+        """What `read` finds in a function's body, read again with what each
+        call of that function passes when it finds something:
+        `ask("query { me { id } }")` only reads, whatever `ask` posts."""
+        found = read()
+        called = self.calls_into(inside) if found and depth < _CALL_LEVELS else None
+        if called is None:
+            return found
+        function, sites = called
+        out: list[OutsideSend] = []
+        for site, bound in sites:
+            with self.reader.calling(function, site, bound=bound):
+                out += self.at_each_call(site, read, depth=depth + 1)
+        return list(dict.fromkeys(out))
+
+    def calls_into(
+        self, inside: ast.AST,
+    ) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, list[tuple[ast.Call, ast.AST | None]]] | None:
+        """The function `inside` is in, with each call of it and the object a
+        method is called on. None when it is in none, when nothing calls it, or
+        when the code hands the function itself on, whose calls can't be seen."""
+        parents = self.reader.cell_of(inside).parents
+        function = parents.get(inside)
+        while function is not None and not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = parents.get(function)
+        if function is None or self.reader.given(function, next((a.arg for a in function.args.args), "")):
+            return None
+        method = isinstance(parents.get(function), ast.ClassDef)
+        static = any(isinstance(d, ast.Name) and d.id in ("staticmethod", "property") for d in function.decorator_list)
+        sites: list[tuple[ast.Call, ast.AST | None]] = []
+        for cell in self.reader.cells:
+            for name in ast.walk(cell.tree):
+                held = name.attr if method and isinstance(name, ast.Attribute) else (
+                    name.id if not method and isinstance(name, ast.Name) else None)
+                if held != function.name or not isinstance(getattr(name, "ctx", None), ast.Load):
+                    continue
+                site = cell.parents.get(name)
+                if not isinstance(site, ast.Call) or site.func is not name:
+                    return None
+                sites.append((site, name.value if isinstance(name, ast.Attribute) and not static else None))
+        return (function, sites) if 0 < len(sites) <= _CALL_SITES else None
+
+    def runs_dry(self) -> bool:
+        """Whether the pad's function being read was called with its dry run
+        on: `send(body, dry=True)`, or a `dry_run=True` default left as it is."""
+        return (self.report is not None and isinstance(self.top, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _dry_in(self.top, self.report.call))
+
+    def is_faked(self, library: str) -> bool:
+        """Whether a library's calls are answered here. One that opens its own
+        connection is only where the cell patches that library itself."""
+        root = library.split(".")[0]
+        if _comes_from(library, _OWN_TRANSPORT) and root != "smtplib":
+            return any(name.split(".")[0] == root or f".{root}." in f".{name}." for name in self.faked)
+        return self.stays
 
     def made(
         self, node: ast.AST, *, route: SendRoute, action: str, target: str = "", parts: Iterable[SentPart] = (),
@@ -1304,7 +2029,7 @@ class _CellSends:
         if request.base is not None and not (wc._URL_SCHEME.match(url) or wc._HOLE_MARK.match(url)):
             url = f"{wc._url_text(request.base, reader).rstrip('/')}/{url.lstrip('/')}"
         methods = [request.method] if isinstance(request.method, str) else wc._http_methods(request.method, reader)
-        if isinstance(methods, wc._Unknown):
+        if isinstance(methods, wc._Unknown) or not methods:
             methods = ["?"]
         named = {k.arg: k.value for k in call.keywords}
         method_first = wc._last_name(call.func) in wc._HTTP_ANY_VERB
@@ -1343,7 +2068,9 @@ class _CellSends:
             return None
         verb = node.func.attr
         library = self.values.library(node.func.value)
-        if _comes_from(library, _SERVER_LIBRARIES | _LOCAL_LIBRARIES) or "test_client" in library:
+        if _comes_from(library, _SERVER_LIBRARIES | _LOCAL_LIBRARIES) or (
+            self.values.goes_through(node.func.value, _TEST_CLIENTS)
+        ):
             return None
         method_first = verb in ("request", "urlopen")
         method = (node.args[0] if node.args else wc._keyword(node, "method")) if method_first else verb.upper()
@@ -1370,12 +2097,20 @@ class _CellSends:
             return
         if values.stays_here(node):
             return
-        if last in _MAIL_METHODS:
-            yield self.made(node, route="mail", action="email", parts=values.parts(node))
-            return
         head = _call_chain(node)[0]
         imported = isinstance(head, ast.Name) and reader.import_of(head) is not None
         library = full if full and imported else values.library(node.func)
+        if self.is_faked(library) or self.guarded and values.told_nowhere(library):
+            return
+        if last in _MAIL_METHODS:
+            yield self.made(node, route="mail", action="email", parts=values.parts(node))
+            return
+        if last in ("execute", "execute_async", "subscribe") and library.startswith("gql."):
+            document = values.one(node.args[0]) if node.args else None
+            text = values.text(document.args[0]) if isinstance(document, ast.Call) and document.args else None
+            if text is None or not graphql_only_reads(text):
+                yield self.made(node, route="http", action="GraphQL", parts=values.parts(node))
+            return
         if last in _SQL_RUNNERS and node.args and isinstance(node.func, ast.Attribute):
             handled = self.unread_sql(node, last)
             if handled is not None:
@@ -1389,21 +2124,20 @@ class _CellSends:
             if remote is not None:
                 yield self.made(node, route="remote_file", action=last, target=_shown(remote))
                 return
-        if last in ("execute", "execute_async", "subscribe") and library.startswith("gql."):
-            document = values.one(node.args[0]) if node.args else None
-            text = values.text(document.args[0]) if isinstance(document, ast.Call) and document.args else None
-            if text is None or not graphql_only_reads(text):
-                yield self.made(node, route="http", action="GraphQL", parts=values.parts(node))
+        # `write_check` finds the plain ones on a client a name holds, not on one a class keeps.
+        kept = bool(values.set_on_self(node.func))
+        if _comes_from(library, frozenset({"redis"})) and (last in _REDIS_WRITES or kept and last in wc._REDIS_WRITES):
+            yield self.made(node, route="database", action=last, target=library, parts=values.parts(node))
             return
-        if last == "run" and library.startswith("neo4j"):
+        if last in ("run", "execute_query") and library.startswith("neo4j"):
             text = values.text(node.args[0]) if node.args else None
             if text is None or _CYPHER_WRITES.search(text):
                 yield self.made(node, route="database", action="Cypher", parts=values.parts(node))
             return
         if library.split(".")[0] in _SOCKET_LIBRARIES or full in _OPENS_CONNECTION:
-            if last in ("send", "sendall", "sendto") or (
+            if last in ("send", "sendall", "sendto") and not self.only_connects_here or (
                 full in _OPENS_CONNECTION or last in ("connect", "connect_ex", "create_connection")
-            ) and not self.connects_here(node):
+            ) and self.writes_to_a_socket and not self.connects_here(node):
                 yield self.made(node, route="socket", action=last, parts=values.parts(node))
             return
         if _comes_from(library, _BROWSER_LIBRARIES):
@@ -1411,6 +2145,18 @@ class _CellSends:
                 yield self.made(node, route="library", action=f"browser {last}", parts=values.parts(node))
             return
         yield from self.library_call(node, last, library)
+
+    @functools.cached_property
+    def only_connects_here(self) -> bool:
+        """Whether every connection the conversation's code opens itself is to this computer."""
+        opened = [call for cell in self.reader.cells for call in cell.calls if call.args
+                  and wc._last_name(call.func) in ("connect", "connect_ex", "create_connection", "open_connection")]
+        return bool(opened) and all(self.connects_here(call) for call in opened)
+
+    @functools.cached_property
+    def writes_to_a_socket(self) -> bool:
+        """Whether the checked code may write to a connection it opens, as one that only looks at a certificate doesn't."""
+        return any(wc._last_name(call.func) in _WRITES_A_STREAM for cell in self.reader.checked for call in cell.calls)
 
     def connects_here(self, node: ast.Call) -> bool:
         """Whether a connection opens to this computer: a host and port, a URL, or a socket's file."""
@@ -1444,14 +2190,44 @@ class _CellSends:
             commands = [[values.text(a) or wc._NOT_LITERAL for a in node.args]]
         else:
             commands = wc._shell_commands(node, full if full in wc._LAUNCHERS else "subprocess.run", reader)
+        env = self.settings_for(node)
         found = [s for command in commands for s in (
-            self.shell.script(command) if isinstance(command, str) else self.shell.words(command, stdin=stdin)
+            self.shell.script(command, env=env) if isinstance(command, str)
+            else self.shell.words(command, stdin=stdin, env=env)
         )]
         if not found and values.holds_credential(wc._keyword(node, "env")):
             found = [_ProgramSend(line=scrub_output(self.cell.source(node)), note=_GETS_CREDENTIAL)]
         for sent in dict.fromkeys(found):
             yield self.made(node, route="program", action="run", target=sent.line, note=sent.note,
                             parts=(SentPart(name=p.name, text=p.text, shown=p.shown) for p in sent.parts))
+
+    def settings_for(self, node: ast.Call) -> dict[str, str]:
+        """The settings a program is started with that the code writes out: in
+        `env={**os.environ, "DATABASE_URL": url}`, or on `os.environ` before it."""
+        given: list[tuple[ast.AST | None, ast.AST]] = []
+        for cell in self.reader.cells:
+            for place in ast.walk(cell.tree):
+                if isinstance(place, ast.Assign) and isinstance(place.targets[0], ast.Subscript) and self.reader.dotted(
+                    place.targets[0].value
+                ) == "os.environ":
+                    given.append((place.targets[0].slice, place.value))
+        env = wc._keyword(node, "env")
+        held = self.values.unwrap(env) if env is not None else None
+        if isinstance(held, ast.Dict):
+            given += zip(held.keys, held.values, strict=True)
+        elif isinstance(held, ast.Call) and self.reader.dotted(held.func) == "dict":
+            given += [(ast.Constant(k.arg), k.value) for k in held.keywords if k.arg]
+        out: dict[str, str] = {}
+        for key, value in given:
+            name = self.values.text(key)
+            if name is None or HOLE in name:
+                continue
+            text = self.values.text(value)
+            if text is None or HOLE in text:
+                text = "localhost" if self.values.made_here(value) else None
+            if text is not None:
+                out[name] = text
+        return out
 
     def remote_file(self, node: ast.Call, last: str) -> str | None:
         """The remote address a file call writes to, as `df.to_csv("s3://...")` does."""
@@ -1470,6 +2246,8 @@ class _CellSends:
         if last.startswith("read_sql"):
             connection = node.args[1] if len(node.args) > 1 else wc._keyword(node, "con")
         library = values.library(connection) if connection is not None else ""
+        if _comes_from(library, _SERVICE_LIBRARIES | _HTTP_LIBRARIES) and not _comes_from(library, _DATABASE_LIBRARIES):
+            return None  # `mailbox.fetch(...)`: another server's own word, not SQL.
         if not (_comes_from(library, _DATABASE_LIBRARIES) or values.holds_credential(connection)):
             return None
         local = connection is not None and self.reader.is_local_handle(connection)
@@ -1575,6 +2353,12 @@ class _CellSends:
             return
         if _comes_from(library, _LOCAL_LIBRARIES | _HTTP_LIBRARIES | frozenset({"subprocess", "asyncio"})):
             return
+        if last == "aggregate" and library.startswith("pymongo") and any(
+            isinstance(n, ast.Constant) and n.value in ("$out", "$merge")
+            for given in (*node.args[:1], *(k.value for k in node.keywords)) for n in ast.walk(values.one(given))
+        ):
+            yield self.made(node, route="database", action=last, target=library, parts=values.parts(node))
+            return
         if _comes_from(library, _DATABASE_LIBRARIES):
             loads = isinstance(node.func, ast.Attribute) and last in _BULK_LOADS and library.split(".")[0] in _BULK_LOADERS
             helper = last in ("execute_values", "execute_batch") and not (
@@ -1586,28 +2370,84 @@ class _CellSends:
         if any(self.requests(inner) is not None for inner in _chain_calls(node.func)):
             return  # `session.post(...).json()`: the request is read on its own, and its answer sends nothing.
         root, names = _call_chain(node.func)
-        if _comes_from(library, _MODEL_LIBRARIES) and not _MODEL_STORES & set(names):
+        if isinstance(node.func, ast.Attribute) and (
+            values.goes_through(node.func.value, _GIVES_DATA) or last == "replace" and len(node.args) == 2
+            and not node.keywords and all(isinstance(a, ast.Constant) and isinstance(a.value, str) for a in node.args)
+        ):
+            return  # `query.to_dataframe().replace(...)`, `answer.text.replace("a", "b")`: data of the pad's own.
+        if _comes_from(library, _MODEL_LIBRARIES):
+            stores = _MODEL_STORES & set(names) and _name_verdict(names[-1]) == "write"
+            if stores and not self.goes_on(node):
+                yield self.made(node, route="library", action=names[-1], target=library, parts=values.parts(node))
             return
         if self.goes_on(node):
             return  # `svc.users().messages()`: the call that ends the chain is read.
         if isinstance(node.func, ast.Name):
             names = [node.func.id]
+        if any(_comes_from(library, frozenset({client})) and reads.fullmatch(names[-1])
+               for client, reads in _LIBRARY_READS.items()):
+            return
+        if last == "api_call" and library.startswith("slack"):
+            method = values.text(node.args[0] if node.args else wc._keyword(node, "api_method"))
+            if method is None or not slack_method_reads(method):
+                yield self.made(node, route="library", action=last, target=library, parts=values.parts(node))
+            return
+        if any(_comes_from(library, frozenset({client})) and writes.fullmatch(names[-1])
+               for client, writes in _LIBRARY_WRITES.items()):
+            yield self.made(node, route="library", action=names[-1], target=library, parts=values.parts(node))
+            return
+        if names[-2:-1] == ["Client"] and names[-1] == "create":
+            return  # `hubspot.Client.create(access_token=...)` makes the client.
+        if library.startswith("docker") and "push" not in names and not self.talks_to_another_docker():
+            return  # Like the `docker` program: it builds and runs on this computer.
+        if last in ("exec_command", "run", "sudo") and library.startswith(("paramiko", "fabric")):
+            text = values.text(node.args[0]) if node.args else None
+            if text is not None and HOLE not in text and looks_only(text, sql_reads=_sql_reads):
+                return
+        if last in ("execute_kw", "execute") and library.startswith("xmlrpc"):
+            # Odoo's calls name the model's method in an argument, `write` or `search_read`.
+            named = [a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)
+                     and a.value.isidentifier()]
+            if not named or _name_verdict(named[-1]) != "read":
+                yield self.made(node, route="library", action=last, target=library, parts=values.parts(node))
+            return
+        if "service" in names and library.startswith(("zeep", "suds")):
+            names = [f"{name[:1].lower()}{name[1:]}" for name in names]
         verdicts = {_name_verdict(name) for name in names if name not in _NEUTRAL_METHODS}
+        module = reader.import_of(root) if isinstance(root, ast.Name) else None
+        if module and _name_verdict(module.rpartition(".")[2]) == "write":
+            verdicts.add("write")  # `paho.mqtt.publish.single(...)`: the module says what its functions do.
         if not verdicts:
             return
         if _comes_from(library, _SERVICE_LIBRARIES):
-            if self.mocks and _comes_from(library, frozenset({"boto3"})) or "Consumer" in library:
+            if "Consumer" in library:
                 return
             # A method no word places counts too, on a client the code made and gave something.
             unplaced = "read" not in verdicts and isinstance(node.func, ast.Attribute) and (node.args or node.keywords)
             made = isinstance(root, ast.Name) and reader.import_of(root) is None
             seen = self.guarded and not _comes_from(library, _OWN_TRANSPORT)
             runs = "read" not in verdicts and any(re.match(r"run(_|$)", name) for name in names)
-            if "write" in verdicts or runs or unplaced and made and not seen:
+            changes = made and names[-1] in _CHANGES_ITSELF and not node.args
+            if "write" in verdicts or runs or changes or unplaced and made and not seen:
                 yield self.made(node, route="library", action=names[-1], target=library, parts=values.parts(node))
             return
         if self.unknown_call_sends(node, names[-1], verdicts):
             yield self.made(node, route="library", action=names[-1], target=library, parts=values.parts(node))
+
+    @functools.cached_property
+    def own_methods(self) -> frozenset[str]:
+        """The methods of the conversation's own classes, whose bodies are read themselves."""
+        return frozenset(
+            method.name for cell in self.reader.cells for held in ast.walk(cell.tree) if isinstance(held, ast.ClassDef)
+            for method in held.body if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+        )
+
+    def talks_to_another_docker(self) -> bool:
+        """Whether the conversation's code gives the Docker library a server's address that isn't this computer's."""
+        given = [k.value for cell in self.reader.cells for call in cell.calls for k in call.keywords
+                 if k.arg == "base_url" and self.values.library(call.func).startswith("docker")]
+        return any((text := self.values.text(value)) is None or not (
+            text.startswith(("unix:", "npipe:")) or names_this_computer(text)) for value in given)
 
     def goes_on(self, node: ast.Call) -> bool:
         """Whether a later call hangs off what `node` gives: `create(x).data.id` ends there, `users().list()` doesn't."""
@@ -1626,8 +2466,19 @@ class _CellSends:
             hasattr(builtins, name) or self.reader.pad_callables(node=node.func)
         ):
             return False  # a builtin, or a function of the pad, read where it is called
+        if name in self.own_methods and not self.values.library(node.func):
+            return False
         client = isinstance(node.func, ast.Attribute) and self.values.holds_credential(node.func.value)
-        given = any(self.values.holds_credential(v) for v in (*node.args, *(k.value for k in node.keywords)))
+        if name in _CHANGES_ITSELF and isinstance(node.func, ast.Attribute) and not node.args and (
+            self.values.signed_in(node.func.value)
+        ):
+            return True  # `entry.publish()`: the record came from a client that signs in.
+        handed = (*node.args, *(k.value for k in node.keywords))
+        if self.values.library(node.func) and _HANDS_OVER.match(name) and any(
+            (text := self.values.text(v)) and _REMOTE_ADDRESS.match(text) and not names_this_computer(text) for v in handed
+        ):
+            return True  # `push_to_gateway("metrics.example.com:9091", ...)`
+        given = any(self.values.holds_credential(v) for v in handed)
         if not (client or given):
             return False
         if "write" in verdicts:
@@ -1644,15 +2495,17 @@ class _CellSends:
             if not path.endswith("/__main__.py") and any(f.at_top for f in self.files.read(path)):
                 yield self.made(node, route="script", action="import", target=path)
 
-    def file_function(self, node: ast.Call, loaded: Sequence[tuple[_FileSends, bool]]) -> Iterator[OutsideSend]:
-        """A call of a project file's own function that sends."""
-        if not loaded or isinstance(node.func, ast.Name) and self.reader.pad_callables(node=node.func):
+    def file_function(
+        self, node: ast.Call, named: ast.expr, loaded: Sequence[tuple[_FileSends, bool]],
+    ) -> Iterator[OutsideSend]:
+        """A project file's own function that sends, which `node` calls or hands on as `pool.map(push, rows)` does."""
+        if not loaded or isinstance(named, ast.Name) and self.reader.pad_callables(node=named):
             return
-        function = self.values.one(node.func) if isinstance(node.func, ast.Name) else node.func
-        last = wc._last_name(function if isinstance(function, (ast.Attribute, ast.Name)) else node.func)
-        came_from = (self.reader.dotted(node.func) or self.values.library(node.func)).split(".")
+        function = self.values.one(named) if isinstance(named, ast.Name) else named
+        last = wc._last_name(function if isinstance(function, (ast.Attribute, ast.Name)) else named)
+        came_from = (self.reader.dotted(named) or self.values.library(named)).split(".")
         # `from lib.notify import mail_out as send` calls `mail_out`.
-        last = came_from[-1] if isinstance(node.func, ast.Name) and len(came_from) > 1 else last
+        last = came_from[-1] if isinstance(named, ast.Name) and len(came_from) > 1 else last
         for file, by_path in loaded:
             stem = posixpath.basename(file.path).removesuffix(".py")
             package = posixpath.basename(posixpath.dirname(file.path))

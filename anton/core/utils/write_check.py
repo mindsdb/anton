@@ -1033,10 +1033,13 @@ _SIDE_EFFECTS = frozenset({
     "DBLINK_EXEC", "PG_ADVISORY_LOCK", "PG_ADVISORY_LOCK_SHARED", "PG_ADVISORY_XACT_LOCK",
     "PG_ADVISORY_XACT_LOCK_SHARED", "PG_TRY_ADVISORY_LOCK", "PG_TRY_ADVISORY_LOCK_SHARED",
     "PG_TRY_ADVISORY_XACT_LOCK", "PG_TRY_ADVISORY_XACT_LOCK_SHARED", "PG_ADVISORY_UNLOCK",
-    "PG_ADVISORY_UNLOCK_SHARED", "PG_ADVISORY_UNLOCK_ALL",
+    "PG_ADVISORY_UNLOCK_SHARED", "PG_ADVISORY_UNLOCK_ALL", "PG_NOTIFY",
     # MySQL
     "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS",
 })
+# Schemas of extensions whose functions schedule a job, send a message or
+# reach another server when a SELECT calls them: `select cron.schedule(...)`.
+_ACTING_SCHEMAS = frozenset({"CRON", "NET", "PGMQ", "GRAPHILE_WORKER", "AWS_S3", "AWS_LAMBDA"})
 # Stands in for an f-string placeholder or a name in a `+` chain. The reader
 # numbers each one between two private-use characters, which source text
 # doesn't hold, so the card can show the code that fills it in and never
@@ -1509,6 +1512,8 @@ def _calls_side_effect(tokens: Sequence[_Token], *, prose: bool) -> bool:
             continue
         called = k + 1 < len(tokens) and tokens[k + 1].kind == "group"
         if called and t.text in _SIDE_EFFECTS or t.text == "NEXTVAL" and _punct(tokens, k - 1, "."):
+            return True
+        if called and _punct(tokens, k - 1, ".") and _word(tokens, k - 2) in _ACTING_SCHEMAS:
             return True
         if called and t.text == "DBLINK" and any(
             write_statements(_unquoted(s), prose=prose) for s in tokens[k + 1].texts
@@ -3079,6 +3084,12 @@ class _Cell:
             return
         if isinstance(target, ast.Name):
             names, kind = [target.id], how
+        elif (how == "value" and isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple)
+                and len(target.elts) == len(value.elts) and all(isinstance(v, ast.Call) for v in value.elts)):
+            # `s3, sqs = boto3.client("s3"), boto3.client("sqs")` is two assignments.
+            for part, held in zip(target.elts, value.elts, strict=True):
+                self._bind(part, held, at=at, how=how)
+            return
         elif isinstance(target, (ast.Tuple, ast.List)):
             # An unpacked tuple, nested ones included (`fig, (ax1, ax2) = ...`):
             # each name gets a part the check can't place.
@@ -8510,7 +8521,16 @@ def _sql_findings(
     top = cell.tree if root is None else root
     script = report.script if report else cell.script
 
+    def stays_here(node: ast.AST) -> bool:
+        """Whether the "outside" scope says that the call a statement is handed to runs it on this computer."""
+        taker = cell.parents.get(node)
+        while isinstance(taker, (ast.List, ast.Tuple, ast.keyword)):
+            taker = cell.parents.get(taker)
+        return reader.outside is not None and isinstance(taker, ast.Call) and reader.outside.stays_here(taker, reader)
+
     def add(statements: Sequence[str], node: ast.AST) -> None:
+        if stays_here(node):
+            return
         parent = cell.parents.get(node)
         if isinstance(parent, ast.keyword):
             parent = cell.parents.get(parent)
@@ -8534,10 +8554,6 @@ def _sql_findings(
         # decides how it reads: a SQL runner runs it whatever its case, and
         # anywhere else it may be English (`write_statements`).
         reach = _reaches_a_runner(node, reader)
-        if reader.outside is not None and isinstance(taker := cell.parents.get(node), ast.Call) and (
-            reader.outside.stays_here(taker, reader)
-        ):
-            continue
         if reach is _Reach.RUNNER or reach is _Reach.ELSEWHERE and write_statements(text):
             add(_quoted_statements(text), node)
     # A name an earlier cell bound to a statement, or one this cell builds up.

@@ -1398,13 +1398,6 @@ class Lines:
     def write_row(self, text):
         print(text)
 Config(); Report().build()"""),
-)
-
-MISSED: tuple[SendCell, ...] = (
-    SendCell('command: a program nobody has heard of', command='acme-sync --all'),
-)
-
-NEEDLESS: tuple[SendCell, ...] = (
     SendCell('mock the sender', code="""from unittest import mock
 import sys
 sys.path.insert(0, 'src')
@@ -1412,5 +1405,12 @@ import app
 with mock.patch('app.requests.post') as p:
     app.push({'a': 1})
     print(p.call_args)"""),
+)
+
+MISSED: tuple[SendCell, ...] = (
+    SendCell('command: a program nobody has heard of', command='acme-sync --all'),
+)
+
+NEEDLESS: tuple[SendCell, ...] = (
     SendCell('command: node build script', command='node scripts/build.mjs && node -e "console.log(require(\'./package.json\').version)"'),
 )

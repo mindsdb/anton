@@ -31,7 +31,7 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 BodyValue = Union[str, None, "Mapping[str, BodyValue]"]
 BodyFields = Mapping[str, BodyValue]
 
-BodyTest = Literal["any", "graphql", "sql", "query", "bigquery", "mcp"]
+BodyTest = Literal["any", "graphql", "sql", "query", "bigquery", "mcp", "unnamed", "signin"]
 
 
 @dataclass(frozen=True)
@@ -91,20 +91,46 @@ KNOWN_READS: tuple[KnownRead, ...] = (
     KnownRead(r"api\.notion\.com", r"/v1/oauth/token"),
     KnownRead(r"(login|test)\.salesforce\.com", rf"/services/(oauth2/token|Soap/[uc]/{_SEG}(/{_SEG})?)"),
     KnownRead(None, r"(/[^/]+)*/(oauth2?|connect)(/v\d(\.\d)?)?/(access_)?token"),
+    KnownRead(None, r"(/[^/]+)*/(sessions?|login|log-in|log_in|signin|sign-in|sign_in|token|authenticate|auth)", "signin"),
     KnownRead(r"(oauth2|accounts)\.googleapis\.com", r"/token"),
     KnownRead(r"oidc\.[\w-]+\.amazonaws\.com(\.cn)?", r"/token"),
     # Elasticsearch and OpenSearch, vector stores, and a last path segment that names a search.
-    KnownRead(None, r"(/[^/]+)*/(_search|_msearch|_count|_mget|_field_caps|_async_search|_validate/query)"),
-    KnownRead(None, r"(/[^/]+)*/points/(search|query|scroll|count)"),
+    KnownRead(None, r"(/[^/]+)*/(_search|_msearch|_count|_mget|_field_caps|_async_search|_validate/query|_analyze|_rank_eval"
+                    r"|_knn_search|_(m?search|render)/template|_search/scroll|_m?termvectors(/[^/]+)?|_explain/[^/]+"
+                    r"|_eql/search|_ingest/pipeline(/[^/]+)?/_simulate)"),
+    KnownRead(None, r"(/[^/]+)*/points/((search|query|scroll|count|recommend|discover|facet)(/(batch|groups))?)"),
+    KnownRead(None, r"(/[^/]+)*/collections/[^/]+/(get|query|count)"),
+    KnownRead(None, r"(/[^/]+)*/v2/vectordb/\w+/(list|describe|has|get\w*|query|search|hybrid_search)"),
     KnownRead(None, r"(/[^/]+)*/search"),
+    # What an answer is worked out from, and nothing is kept: models, translation, maps, a page's text.
+    KnownRead(None, r"(/[^/]+)*/(embeddings|embed|rerank|moderations|translate|detect-language|tokenize|transcriptions"
+                    r"|autocomplete|suggest|geocode|lookup|estimate|validate|scrape|batch_get|batchGet|bulk_get)"),
+    KnownRead(None, rf"(/{_SEG})*/openai/deployments/{_SEG}/(completions|responses|images/generations)"),
+    KnownRead(r"([\w-]+\.)*googleapis\.com",
+              r"/.+:(search\w*|query|getIamPolicy|testIamPermissions|lookup|compute\w+|batchGet\w*|annotate|recognize|translateText|detectLanguage|analyze\w+"
+              r"|synthesize|predict|rawPredict|streamRawPredict|generateContent|countTokens)"),
+    KnownRead(None, r"(/[^/]+)*/(list|filter|find|count|aggregate)", "unnamed"),
+    KnownRead(r"(overpass[\w-]*|[\w-]+\.overpass-api|overpass-api)(\.[\w-]+)+", r"/api/interpreter"),
+    KnownRead(None, r"(/[^/]+)*/sparql", "query"),
     KnownRead(None, r"(/[^/]+)*/(describe_index_stats|vectors/fetch|batch/read)"),
     KnownRead(None, r"/1/indexes/([^/]+/(query|queries)|\*/objects)"),
     # Prometheus and what speaks its API, Grafana's data sources, and Loki.
     KnownRead(None, r"(/[^/]+)*/api/v\d/(query|query_range|query_exemplars|series|labels|format_query)", "query"),
     KnownRead(None, r"(/[^/]+)*/api/ds/query", "query"),
+    # A saved question or chart that Metabase, Redash, Superset or Looker runs again, and a package's known flaws.
+    KnownRead(None, r"(/[^/]+)*/api/(card|dashboard/[^/]+/dashcard/[^/]+/card)/[^/]+/query(/(json|csv|xlsx))?"),
+    KnownRead(None, r"(/[^/]+)*/api/queries/\d+/results"),
+    KnownRead(None, r"(/[^/]+)*/api/v1/chart/data"),
+    KnownRead(None, r"(/[^/]+)*/api/\d\.\d/queries/(\d+/)?run(/\w+)?"),
+    KnownRead(r"api\.osv\.dev", r"/v1/query(batch)?"),
+    KnownRead(r"registry\.npmjs\.org", r"/-/npm/v1/security/(audits(/quick)?|advisories/bulk)"),
+    KnownRead(r"management\.azure\.com", r"(/[^/]+)*/Microsoft\.ResourceGraph/resources"),
+    KnownRead(r"graph\.microsoft\.com",
+              r"/[^/]+(/[^/]+)*/(getSchedule|findMeetingTimes|check\w+Groups|getMember\w+|getByIds|search/query)"),
     # SQL or GraphQL sent as text: a read only while the text is there and changes nothing.
     KnownRead(None, r"(/[^/]+)*/graphql(\.json)?", "graphql"),
-    KnownRead(None, r"(/[^/]+)*/(statements?|queries|sql|execute)", "sql"),
+    KnownRead(None, r"(/[^/]+)*/(statements?|queries|sql|execute|query_results)", "sql"),
+    KnownRead(None, r"(/[^/]+)*/api/dataset(/(csv|json|xlsx))?", "sql"),
     KnownRead(None, r"(/[^/]+)*/query", "query"),
     KnownRead(None, r"(/[^/]+)*/mcp", "mcp"),
 )
@@ -125,6 +151,14 @@ _MCP_READS = frozenset({
     "resources/templates/list", "prompts/list", "prompts/get", "completion/complete",
 })
 
+#: The methods of a JSON-RPC server that only look: a chain's node, and a name that starts or ends as a read does.
+#: Never `call` alone, which hands the server another method to run.
+_RPC_READS = re.compile(
+    r"(eth|net|web3|trace|debug|zks|bor)_(get\w+|call|blockNumber|chainId|estimateGas|gasPrice|feeHistory|syncing|version"
+    r"|clientVersion|maxPriorityFeePerGas|accounts)|get[A-Z]\w*|get(block|raw|tx|mempool|network|chain|balance)\w*"
+    r"|(\w+\.)+(get|list|search|query|describe)|system\.listMethods"
+)
+
 #: The operations of an AWS service that names one in the request: a read by its first word.
 _AWS_HOST = re.compile(r"([\w-]+\.)+amazonaws\.com(\.cn)?")
 _AWS_READS = re.compile(
@@ -138,9 +172,22 @@ _ACTS_ON_GET = re.compile(
     r"|forward|restart|stop|set|add|invite|revoke|leave)[A-Z]\w*|(send|delete|trigger|publish|unsubscribe|restart)"
 )
 
+#: Addresses that start something on a plain `GET`: a build, a deploy, an automation, or a job's own report that it ran.
+_STARTS_ON_GET: tuple[tuple[str | None, str], ...] = (
+    (None, r"(/[^/]+)*/job/.+/(build|buildWithParameters|polling|enable|disable|doDelete)"),
+    (r"api\.render\.com", r"/deploy/.+"),
+    (r"api\.vercel\.com", r"/v1/integrations/deploy/.+"),
+    (r"maker\.ifttt\.com", r"/trigger/.+"),
+    (r"hooks\.zapier\.com|hook(\.[\w-]+)?\.make\.com|hc-ping\.com|cronitor\.link", r"/.+"),
+    (None, r"(/[^/]+)*/webhook(-test)?/[^/]+"),
+    (None, r"/ping/[0-9a-f]{8}-[0-9a-f-]{27}(/\w+)?"),
+)
+
 #: What a request that creates a saved query, view or alert names it by. Running one has no name.
 _NAMES_A_RECORD = frozenset({"name", "title", "display_name", "displayName", "description"})
 _SQL_FIELDS = ("statement", "sql", "query", "sqlText", "q")
+#: What a sign-in's body holds and no record's does.
+_SIGNS_IN = frozenset({"password", "client_secret", "refresh_token", "grant_type"})
 #: The fields of a GraphQL request, whatever its address.
 _GRAPHQL_FIELDS = frozenset({"query", "variables", "operationName", "extensions"})
 _GRAPHQL_LEAD = re.compile(r"\s*(#[^\n]*\n\s*)*(query\b|fragment\b|\{)")
@@ -177,6 +224,10 @@ def _body_reads(test: BodyTest, body: BodyFields | None) -> bool:
         return True
     if body is None:
         return False
+    if test == "signin":
+        return bool(_SIGNS_IN & set(body))
+    if test == "unnamed":
+        return not _NAMES_A_RECORD & set(body)
     if test == "graphql":
         query = body.get("query")
         return isinstance(query, str) and graphql_only_reads(query)
@@ -189,7 +240,10 @@ def _body_reads(test: BodyTest, body: BodyFields | None) -> bool:
         return isinstance(job, Mapping) and _body_reads("sql", job)
     if _NAMES_A_RECORD & set(body):
         return False
-    said = [body[name] for name in _SQL_FIELDS if name in body]
+    # Metabase holds the statement one level down: `{"native": {"query": "select ..."}}`.
+    native = body.get("native")
+    held = native if isinstance(native, Mapping) else body
+    said = [held[name] for name in _SQL_FIELDS if name in held]
     if test == "query":
         # A metrics query or a vector is no SQL, so what counts is that no text in it writes.
         return all(isinstance(text, str) and _query_reads(text) for text in said)
@@ -200,6 +254,12 @@ def _query_reads(text: str) -> bool:
     """Whether a query in any language holds no word that writes, and starts with text the caller could read."""
     bare = _SQL_QUOTED.sub(" x ", text)
     return not bare.lstrip().startswith(HOLE) and not _SQL_WRITES.search(bare)
+
+
+def _is_rpc_read(body: BodyFields | None) -> bool:
+    """Whether a body is a JSON-RPC request whose method only looks, which a server takes at any address."""
+    method = body.get("method") if body and "jsonrpc" in body else None
+    return isinstance(method, str) and _RPC_READS.fullmatch(method) is not None
 
 
 def _is_graphql_read(body: BodyFields | None) -> bool:
@@ -229,6 +289,11 @@ def is_this_computer(host: str) -> bool:
 def aws_operation_reads(name: str) -> bool:
     """Whether an AWS operation (`DescribeJobs`) only reads, by its first word."""
     return _AWS_READS.fullmatch(name) is not None
+
+
+def slack_method_reads(name: str) -> bool:
+    """Whether a method of Slack's API (`conversations.history`) only reads."""
+    return _SLACK_READS.fullmatch(name) is not None
 
 
 def _aws_reads(host: str, operation: str | None, body: BodyFields | None) -> bool:
@@ -265,15 +330,18 @@ def request_only_reads(
         return True
     path = parts.path.rstrip("/") or "/"
     if host in _SLACK_HOSTS and path.startswith("/api/"):
-        return _SLACK_READS.fullmatch(path[len("/api/"):]) is not None
+        return slack_method_reads(path[len("/api/"):])
     if method.upper() in SAFE_METHODS:
-        return _ACTS_ON_GET.fullmatch(path.rpartition("/")[2]) is None
+        starts = any((of is None or re.fullmatch(of, host)) and re.fullmatch(where, path) for of, where in _STARTS_ON_GET)
+        return _ACTS_ON_GET.fullmatch(path.rpartition("/")[2]) is None and not starts
     if method.upper() != "POST":
         return False
     asked = dict(parse_qsl(parts.query))
     if any(name in asked and not sql_only_reads(asked[name]) for name in _SQL_FIELDS):
         return False
-    if _is_graphql_read(body) or text is not None and re.search(r"\bfrom\b", text, re.I) and sql_only_reads(text):
+    if _is_graphql_read(body) or _is_rpc_read(body):
+        return True
+    if text is not None and re.search(r"\bfrom\b", text, re.I) and sql_only_reads(text):
         return True
     if _aws_reads(host, operation, body) or model_provider and _MODEL_PATHS.fullmatch(path):
         return True

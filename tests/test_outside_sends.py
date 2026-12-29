@@ -16,6 +16,7 @@ from anton.core.tools.run_command import command_cell
 from anton.core.utils.outside_sends import _OWN_TRANSPORT, _SERVICE_LIBRARIES
 from anton.core.utils.write_check import CellWrites, EarlierCell, find_cell_writes, snapshot_project_files
 from tests.outside_send_cells import MISSED, NEEDLESS, PROJECT_FILES, QUIET, SENDS, SendCell
+from tests.outside_send_pairs import PAIR_FILES, QUIET_CODE, QUIET_COMMANDS, SENDING_CODE, SENDING_COMMANDS
 
 SLACK_POST = (
     "import os, requests\n"
@@ -25,14 +26,23 @@ SLACK_POST = (
 )
 
 
-@pytest.fixture
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    for name, text in PROJECT_FILES.items():
+def _project(files: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for name, text in files.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
     monkeypatch.chdir(tmp_path)
     return tmp_path
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    return _project(PROJECT_FILES, tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def pair_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    return _project(PAIR_FILES, tmp_path, monkeypatch)
 
 
 def _step(command: str) -> str:
@@ -67,6 +77,23 @@ def test_a_step_that_sends_is_held(cell: SendCell, project: Path):
 @_named(QUIET)
 def test_a_read_or_local_work_is_not_held(cell: SendCell, project: Path):
     writes = _check_cell(cell, project)
+    assert not writes.needs_approval(), (writes.kinds(), writes.sends, writes.causes)
+
+
+def _said(text: str) -> str:
+    return text.strip().splitlines()[-1][:80]
+
+
+@pytest.mark.parametrize("code", [*SENDING_CODE, *map(_step, SENDING_COMMANDS)],
+                         ids=[_said(text) for text in (*SENDING_CODE, *SENDING_COMMANDS)])
+def test_a_client_or_program_that_sends_is_held(code: str, pair_project: Path):
+    assert _check(code, project=pair_project).needs_approval()
+
+
+@pytest.mark.parametrize("code", [*QUIET_CODE, *map(_step, QUIET_COMMANDS)],
+                         ids=[_said(text) for text in (*QUIET_CODE, *QUIET_COMMANDS)])
+def test_a_client_or_program_that_reads_is_not_held(code: str, pair_project: Path):
+    writes = _check(code, project=pair_project)
     assert not writes.needs_approval(), (writes.kinds(), writes.sends, writes.causes)
 
 
