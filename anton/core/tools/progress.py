@@ -20,7 +20,9 @@ class ToolProgress:
     now and replaces the previous peek in the transient footer (relayed as
     the `tool_peek` phase); a `"message"` is markdown written for the user,
     shown as an agent message (relayed as `StreamToolResult(action="message")`
-    to a host that declared `tool_messages`). See `ToolRegistry.dispatch_tool`."""
+    to a host that declared `tool_messages`); a `"status"` is a code for what
+    the tool waits for now, empty to clear, never kept (relayed as the
+    `tool_status` phase). See `ToolRegistry.dispatch_tool`."""
 
     text: str
     kind: str = "step"

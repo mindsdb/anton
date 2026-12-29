@@ -25,8 +25,16 @@ Events written back on stdout (JSONL):
       `phase: "tool_progress"` is a streaming tool's step line, `id` the
       tool_use id it belongs to; lines with an id are never rate limited (the
       first creates the step a consumer renders, each one is a step the user
-      must see; a tool emits a handful per run), `phase: "tool_done"` closes
+      must see; a tool emits a handful per run, a browser `run` one per step
+      it took, at most `browser_max_steps`, and only when the request set
+      `browser_step_lines`), `phase: "tool_done"` closes
       that step and carries `ok` and `eta_seconds`.
+      `phase: "tool_status"` — what a browser call waits for now, `id` its
+      tool_use id, `message` a code: `opening`, `loading`, `reading`,
+      `choosing`, or empty to clear it. Each one replaces the last, the next
+      `tool_progress` line or `tool_done` clears it, and a consumer keeps
+      none. Never rate limited, and sent only when the request set
+      `browser_step_lines`.
       `phase: "tool_peek"` — the live tail of what a streaming tool is
       writing, each one replacing the last, an empty `message` clearing it —
       does NOT appear on this wire: `ToolRegistry.dispatch_tool` relays it
@@ -169,6 +177,8 @@ A `heartbeat` only resets the controller's stall timer.
 A `tool_result` with `action: "message"` is a tool's message to the user,
 rendered as an agent message; the pod sends it only when the request set
 `tool_messages`.
+The browser tool's step lines (`progress` with `phase: "tool_progress"`) are
+sent only when the request set `browser_step_lines`.
 A request with `inline_visuals` set to true teaches the agent chart blocks,
 inline artifacts and widgets, which the cowork UI draws in the reply.
 A request with `proactive_mode` set to true adds the PROACTIVE NEXT STEPS rules
@@ -1047,6 +1057,10 @@ class TurnRequestV1:
     #: messages and the tool hands the content to the agent instead. Anything
     #: but a JSON `true` reads as False.
     tool_messages: bool = False
+    #: Whether the client watching this turn draws the browser tool's step
+    #: lines and wait status inside its browser row. Without it the pod sends
+    #: neither. Anything but a JSON `true` reads as False.
+    browser_step_lines: bool = False
     #: Whether the client watching this turn draws in-reply visuals (ENG-4684):
     #: chart blocks, inline artifacts and widgets. The cowork UI does; without
     #: it the session teaches none of them. Anything but a JSON `true` reads
@@ -1170,6 +1184,7 @@ class TurnRequestV1:
             ),
             interactive=d.get("interactive") is True,
             tool_messages=d.get("tool_messages") is True,
+            browser_step_lines=d.get("browser_step_lines") is True,
             inline_visuals=d.get("inline_visuals") is True,
             proactive_mode=d.get("proactive_mode") is True,
             user_progress=d.get("user_progress") if isinstance(d.get("user_progress"), dict) else None,

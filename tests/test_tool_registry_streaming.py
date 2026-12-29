@@ -161,6 +161,26 @@ class TestPeekRelay:
             assert [(e.phase, e.message) for e in events] == [("tool_progress", "step 1")]
 
 
+async def _status_handler(_session, _input):
+    yield ToolProgress("loading", kind="status")
+    yield ToolProgress('click "Search"')
+    yield ToolProgress("", kind="status")
+    yield "final result"
+
+
+async def test_a_status_travels_as_the_tool_status_phase_with_the_call_id():
+    reg = ToolRegistry()
+    reg.register_tool(_make_tool("statusing", _status_handler))
+    session, events = TestPeekRelay._session()
+    outcome = await reg.dispatch_tool(session, "statusing", {}, tool_call_id="tc1")
+    assert outcome.content == "final result"
+    assert [(e.phase, e.message, e.id) for e in events] == [
+        ("tool_status", "loading", "tc1"),
+        ("tool_progress", 'click "Search"', "tc1"),
+        ("tool_status", "", "tc1"),
+    ]
+
+
 async def _messaging_handler(_session, _input):
     yield ToolProgress("step 1")
     yield ToolProgress("## Brief", kind="message")

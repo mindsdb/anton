@@ -358,6 +358,24 @@ def test_every_tool_progress_line_reaches_the_wire():
     assert phases.count("reasoning_start") >= 1
 
 
+def test_every_browser_wait_status_reaches_the_wire():
+    """A dropped status has no later send: the user would read "loading"
+    through the whole next decision. Two statuses inside one window both go."""
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamTaskProgress(phase="reasoning_start", message="Thinking...")
+            yield StreamTaskProgress(phase="tool_status", message="loading", id="t1")
+            yield StreamTaskProgress(phase="tool_status", message="choosing", id="t1")
+            yield StreamTaskProgress(phase="tool_status", message="", id="t1")
+
+    events = _drive(_S())
+    statuses = [
+        (e["message"], e["id"]) for e in events
+        if e.get("kind") == "progress" and e["phase"] == "tool_status"
+    ]
+    assert statuses == [("loading", "t1"), ("choosing", "t1"), ("", "t1")]
+
+
 def test_tool_progress_without_an_id_is_still_rate_limited():
     """Only step lines WITH an id are exempt (ENG-2981): an id-less line cannot
     open or advance a renderer step, so a flood of them must still collapse."""
