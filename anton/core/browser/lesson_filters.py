@@ -34,6 +34,7 @@ _LONG_DIGITS = re.compile(r"\d{3,}")
 #: An internal id or a long code: never literal in a template's query.
 _ID_DIGITS = re.compile(r"\d{5,}")
 _DIGITS = re.compile(r"\d+")
+_SHORT_NUMBER = re.compile(r"\d{1,2}")
 _DOMAIN = re.compile(r"(?<![\w@.-])(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,24})(?![\w-])", re.IGNORECASE)
 #: Endings of a file name, never a domain: "searchresults.html".
 _FILE_ENDINGS = frozenset({"html", "htm", "php", "asp", "aspx", "jsp", "js", "css", "json", "xml", "pdf", "png", "jpg", "jpeg", "gif", "svg"})
@@ -97,7 +98,8 @@ def _coded_path_segments(url: str) -> set[str]:
 def opened_values(records: Iterable[StepRecord], templates: Iterable[str] = ()) -> list[tuple[str, str]]:
     """(query key, value) of each address the agent opened itself: it wrote
     them from the task, as it types text. A literal of a stored shortcut it
-    opened is the site's own word."""
+    opened is the site's own word, and a one or two digit value is mostly a
+    site's default ("no_rooms=1"); a short number the user gave counts anyway."""
     known = {(k, v) for t in templates for k, v in parse_qsl(urlsplit(t).query) if not _PLACEHOLDER.search(v)}
     pairs = []
     for record in records:
@@ -107,7 +109,10 @@ def opened_values(records: Iterable[StepRecord], templates: Iterable[str] = ()) 
             query = parse_qsl(urlsplit(record.url_after).query)
         except ValueError:
             continue
-        pairs += [(k, v.strip()) for k, v in query if v.strip() and (k, v) not in known]
+        for key, value in query:
+            value = value.strip()
+            if value and (key, value) not in known and not _SHORT_NUMBER.fullmatch(value):
+                pairs.append((key, value))
     return pairs
 
 

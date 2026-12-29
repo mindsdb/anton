@@ -93,12 +93,12 @@ def test_plain_words_of_typed_text_are_not_task_values():
 def test_query_values_of_an_address_the_agent_opened_are_task_values():
     template = "https://www.kayak.com/flights/{route}/{date}?sort=price_a&fs={fs}"
     records = [
-        StepRecord(action="navigate", url_before="", url_after="https://www.booking.com/searchresults.html?ss=lisbon&lang=en"),
+        StepRecord(action="navigate", url_before="", url_after="https://www.booking.com/searchresults.html?ss=lisbon&lang=en&no_rooms=1"),
         StepRecord(action="navigate", url_before="", url_after="https://www.kayak.com/flights/LIS-BCN/2027-02-10?sort=price_a&fs=stops"),
         StepRecord(action="click", url_before="", url_after="https://www.booking.com/searchresults.html?ss=porto", role="link", name="Porto"),
     ]
     opened = opened_values(records, [template])
-    # A stored shortcut's own literal is the site's word; what filled it is the task's.
+    # A stored shortcut's own literal is the site's word, and so is a short default; what filled it is the task's.
     assert opened == [("ss", "lisbon"), ("lang", "en"), ("fs", "stops")]
     assert "lisbon" in task_values(records, [], opened=[v for _, v in opened])
 
