@@ -7,6 +7,10 @@ description: What a host such as cowork-server passes to an Anton session, and w
 
 This page is for developers of a program that runs Anton as a library or through `anton.cloud_turn`. The standalone CLI needs none of it.
 
+## Skills the host supplies
+
+Anton's prompts and tools name two skills it does not ship: `cowork-product` (facts about the product) and `inline-pages` (how to write a page shown inside a reply). A host puts them in a folder listed in the `skills_extra_roots` setting, or in the turn's skills block for a cloud turn. Where one is missing, Anton never names it. `inline-pages` also needs the host to set `inline_visuals`; without it, the skill stays hidden.
+
 ## Self-hosted product identity
 
 A host can supply `ChatSessionConfig.deployment_identity` using `DeploymentIdentity(kind="self-hosted", product_name="Acme Cowork")` from `anton.core.llm.identity`. Anton uses that name, identifies MindsHub as the maker, and explains that users access an operator-managed deployment in the browser. The prompt opens with a neutral identity, leaving the configured name in its authoritative PRODUCT block. These facts take precedence over the default product skill. When such a session recalls the `cowork-product` skill, the deployment's precedence rules come ahead of the skill's default facts; without a deployment identity, the skill is recalled unchanged. The product name is 1 to 64 characters, with no leading or trailing whitespace, control or format characters, unpaired surrogates, or line separators. The host must read it from trusted deployment configuration, never from a chat message or a user's preferences.
