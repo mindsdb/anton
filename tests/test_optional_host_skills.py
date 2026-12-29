@@ -1,4 +1,4 @@
-"""Prompts and tools name `cowork-product` and `inline-pages` only when they can be recalled."""
+"""`cowork-product` and `inline-pages` come from the host; prompts and tools name them only when they can be recalled."""
 
 import shutil
 from pathlib import Path
@@ -10,6 +10,7 @@ from anton.core.llm.identity import DeploymentIdentity, product_lines
 from anton.core.memory import skills as skills_module
 from anton.core.tools import tool_defs
 from anton.core.tools.tool_handlers import handle_create_artifact
+from tests.conftest import write_host_skill
 
 SHIPPED = Path(skills_module.__file__).parent / "builtin_skills"
 HOST_SKILLS = ("cowork-product", "inline-pages")
@@ -18,18 +19,16 @@ SELF_HOSTED = DeploymentIdentity(kind="self-hosted", product_name="Acme Cowork")
 
 @pytest.fixture()
 def host_session(make_session, tmp_path, monkeypatch):
-    """A Cowork session on an anton without the two skills; `host_labels` come from the host's folder."""
+    """A Cowork session on anton's own skills; `host_labels` come from the host's folder."""
     from anton.workspace import Workspace
 
-    builtin = tmp_path / "builtin"
-    shutil.copytree(SHIPPED, builtin, ignore=shutil.ignore_patterns(*HOST_SKILLS))
-    monkeypatch.setattr(skills_module, "_BUILTIN_SKILLS_ROOT", builtin)
+    monkeypatch.setattr(skills_module, "_BUILTIN_SKILLS_ROOT", SHIPPED)
 
     def make(*host_labels, **over):
         host = tmp_path / "host"
         host.mkdir()
         for label in host_labels:
-            shutil.copytree(SHIPPED / label, host / label)
+            write_host_skill(host, label)
         settings = AntonSettings(_env_file=None, skills_root=tmp_path / "user", skills_extra_roots=[host])
         config = {"workspace": Workspace(tmp_path / "ws"), "inline_visuals": True, "surface": "desktop", **over}
         return make_session(settings=settings, **config)
@@ -41,6 +40,10 @@ async def _taught(session) -> str:
     """The system prompt and every tool's text, as the model gets them."""
     tools = session._build_tools()
     return await session._build_system_prompt("hi") + str(tools)
+
+
+def test_anton_ships_neither():
+    assert not [label for label in HOST_SKILLS if (SHIPPED / label).exists()]
 
 
 @pytest.mark.parametrize("identity", [None, SELF_HOSTED])
@@ -126,8 +129,7 @@ def test_every_create_artifact_variant_can_drop_the_name(tool):
 @pytest.mark.parametrize("label", HOST_SKILLS)
 async def test_a_damaged_user_copy_does_not_stop_the_turn(host_session, tmp_path, label):
     session = host_session(*HOST_SKILLS)
-    shutil.copytree(SHIPPED / label, tmp_path / "user" / label)
-    (tmp_path / "user" / label / "stats.json").write_text("[]", encoding="utf-8")
+    (write_host_skill(tmp_path / "user", label) / "stats.json").write_text("[]", encoding="utf-8")
     try:
         assert "You are Cowork" in await _taught(session)
         assert session._skill_available(label) is False
