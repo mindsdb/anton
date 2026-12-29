@@ -66,6 +66,23 @@ def test_the_request_body_follows_the_contract():
     assert v.normalize_seconds("8") == 8
 
 
+def test_references_are_the_types_and_size_the_api_takes(tmp_path, monkeypatch):
+    for name in ("a.png", "b.mov", "c.m4a", "d.webm", "e.aac"):
+        (tmp_path / name).write_bytes(b"x" * 30)
+    assert v.data_uri(tmp_path / "b.mov", kind="video").startswith("data:video/mp4;base64,")
+    assert v.data_uri(tmp_path / "c.m4a", kind="audio").startswith("data:audio/mp4;base64,")
+    for name, kind in (("d.webm", "video"), ("e.aac", "audio"), ("a.png", "video")):
+        with pytest.raises(ValueError, match="only"):
+            v.data_uri(tmp_path / name, kind=kind)
+    # All references together stay under what a 64 MiB body can carry in base64.
+    monkeypatch.setattr(v, "MAX_REFERENCE_TOTAL_BYTES", 30)
+    big = v.data_uri(tmp_path / "a.png", kind="image")
+    _body(reference_images=[big])
+    with pytest.raises(ValueError, match="shorter or smaller"):
+        _body(reference_images=[big, big])
+    assert v.DEFAULT_SECONDS == 10
+
+
 def test_the_profile_comes_from_the_pads_names_then_the_hosts():
     env = {"ANTON_SCRATCHPAD_VIDEO_DURATION": "6", "ANTON_VIDEO_DURATION": "12", "ANTON_VIDEO_RATIO": "9:16",
            "ANTON_VIDEO_RESOLUTION": "720p", "ANTON_VIDEO_MODERATION": "low"}

@@ -29,7 +29,7 @@ Someone gives you a URL and asks for a promotional video. Get what you need from
 6. **Check.** Look at a contact sheet of the result with `read_image`. Captions must be inside the frame and readable, with nothing cut off, no blank or frozen scene, and cards where the storyboard put them. Measure loudness. Fix and re-render what is wrong.
 7. **Deliver.** Register an artifact with `create_artifact(type="mixed")`, primary the main MP4. In its folder put each variant's MP4 and its `-web.mp4`, a poster JPEG and a `.video.json` sidecar beside every MP4 ("Recipe: sidecar"), and the contact sheet. Keep `work/` (brief, edit list as JSON, captions, style, timeline) so later changes don't start over. In the reply: what you made (length, aspects, languages, style), where it is, the loudness numbers and that they should listen, and what you assumed.
 
-Variants (9:16, 1:1, other languages) reuse the same footage and images with another edit list and another caption folder. Never regenerate images for a variant. Localised versions swap only caption text and font.
+Variants (other aspects or languages) reuse the footage and images with another edit list and caption folder; never regenerate images for one.
 
 ## Style presets
 
@@ -433,8 +433,9 @@ Scene ids (s1, s2, ...) must stay the same across re-renders, so a preview's mar
 Read the video's `.video.json`, timeline.json and the saved edit list, captions and style first.
 
 - **Time anchor.** A request can carry one, `{"kind": "time", "start": 12.4, "end": 15.0}` (`end` optional), maybe with the `scenes` it covers, or it can start "At 0:12–0:15 (scene: Features)". It applies only there. A range covers every scene it overlaps (`s.start < end and s.end > start`); a single time covers the scene playing then. Change only those scenes' cuts, captions and music cues. Keep each changed scene's length on screen (the new cut's `end = start + old_length * speed`), so every other scene keeps its time. Re-render, then rewrite the sidecar with the same ids.
-- **No anchor** means the whole video (a restyle, a new length, another language). Change the style or edit list and re-render everything from the saved footage.
+- **No anchor** means the whole video: change the style or edit list and re-render from the saved footage.
 - **"Use this clip for 0:12–0:15"** replaces that range. Split the cuts around it at those times and trim the new clip to 3 s; nothing else moves.
+- **Finding the clip:** a message names it as `.anton/artifacts/<slug>/<file>`; open it at `Path(os.environ.get("ANTON_SCRATCHPAD_ARTIFACTS_ROOT", ".anton/artifacts")) / "<slug>/<file>"` (in the cloud, artifacts live outside the working folder).
 - **"Insert this clip at 0:12"** splits the scene playing at 0:12 around the clip. Everything after moves later by the clip's length: shift those captions and music cues too, and say what moved.
 - **Conform before cutting in.** A generated clip is 24 fps 720p, so first run `ff("-i", src, "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},setsar=1", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-an", out)`.
 
@@ -442,7 +443,7 @@ Read the video's `.video.json`, timeline.json and the saved edit list, captions 
 
 `generate_image()` uses the person's image model and shares the turn's image allowance. `generate_video()` uses their video model and the turn's video allowance (clips and seconds). Each exists only when configured.
 
-- Plan the count in the storyboard: which shots need an image (title and end cards, backgrounds, things the site can't show, stickers, the thumbnail, fill behind a 9:16 crop), and which, if any, need a clip. Generate those once and reuse them across variants and languages. Put text in captions, not in generated pixels.
+- Plan the count in the storyboard: which shots need an image (title and end cards, backgrounds, things the site can't show, stickers, the thumbnail, fill behind a 9:16 crop), and which, if any, need a clip. Generate those once and reuse them across variants and languages. Text goes in captions.
 - Use one style line for everything: the preset's image style line plus the brand colours and tone, word for word in every prompt, so the shots match. Ask for the target shape (`size="1536x1024"` for 16:9, `"1024x1536"` for 9:16) and save into the work folder (`path=str(work / "img" / "title-bg.png")`).
-- Clips: `generate_video(prompt, seconds=6, ratio="16:9", reference_images=[...], path=str(work / "gen" / "hero.mp4"))`. Length, ratio and moderation left out take the person's video settings. They are for shots no filming or still can make. They cost by the second: plan few and short, and tell the person first. Tag references in the prompt as @Image1, @Video1, @Audio1. Continue a clip with `mode="continue", previous_video=...`, then join the parts with ffmpeg's concat. References go as given. If the provider rejects one for its frame rate, size or length, conform it (24 fps at the clip's size, 4 s or more) and call again.
+- Clips: `generate_video(prompt, seconds=6, ratio="16:9", reference_images=[...], path=str(work / "gen" / "hero.mp4"))`. Length, ratio and moderation left out take the person's video settings. They are for shots no filming or still can make. They cost by the second: plan few and short, and tell the person first. Tag references in the prompt as @Image1, @Video1, @Audio1. Continue a clip with `mode="continue", previous_video=...`, then join the parts with ffmpeg's concat. References are sent as given: conform videos first (recipe below) to 24 fps at the clip's size, each ≥4 s and ≤30 s in all; mp4 and png/jpg/webp only.
 - If either helper is missing, says no model is set, or the allowance runs out, say so in one line and fall back to drawn cards, gradients, filmed footage and site assets. Don't retry past a refusal.

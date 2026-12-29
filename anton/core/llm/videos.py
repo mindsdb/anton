@@ -18,7 +18,6 @@ and seconds (`TurnVideoBudget`), as it does for images.
 from __future__ import annotations
 
 import base64
-import mimetypes
 import time
 from collections.abc import Callable
 from contextvars import ContextVar, Token
@@ -41,11 +40,20 @@ MAX_REFERENCE_IMAGES = 20
 MAX_REFERENCE_VIDEOS = 5
 MAX_REFERENCE_AUDIOS = 5
 MAX_REFERENCE_BYTES = 50 * 1024 * 1024
+#: All references of one request together, raw: base64 adds a third and the API takes 64 MiB bodies.
+MAX_REFERENCE_TOTAL_BYTES = 45 * 1024 * 1024
+#: The files a reference may be, and the type each is sent as. MOV and M4V are MP4-family
+#: containers, which the API reads by their contents.
+REFERENCE_TYPES = {
+    "image": {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"},
+    "video": {".mp4": "video/mp4", ".mov": "video/mp4", ".m4v": "video/mp4"},
+    "audio": {".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg"},
+}
 MODES = ("new", "continue", "edit")
 MODERATION = ("auto", "low")
 RESOLUTIONS = ("720p",)
 #: A clip's length when neither the call nor the profile names one.
-DEFAULT_SECONDS = 8
+DEFAULT_SECONDS = 10
 #: The person's video profile. The pad reads ANTON_SCRATCHPAD_VIDEO_<KEY> (a sandbox
 #: passes only ANTON_SCRATCHPAD_*), then the ANTON_VIDEO_<KEY> a host lays in itself.
 PROFILE_KEYS = ("duration", "ratio", "resolution", "moderation")
@@ -180,11 +188,11 @@ def data_uri(path: str | Path, *, kind: str) -> str:
     if size > MAX_REFERENCE_BYTES:
         raise ValueError(f"reference {kind} {p.name} is {size // (1024 * 1024)} MiB; the limit is "
                          f"{MAX_REFERENCE_BYTES // (1024 * 1024)} MiB")
-    mime = mimetypes.guess_type(p.name)[0] or ""
-    if p.suffix.lower() in (".m4a",):
-        mime = "audio/mp4"
-    if not mime.startswith(kind + "/"):
-        raise ValueError(f"{p.name} is not a {kind} file ({mime or 'unknown type'})")
+    mime = REFERENCE_TYPES[kind].get(p.suffix.lower())
+    if mime is None:
+        raise ValueError(f"reference {kind} {p.name}: send {', '.join(REFERENCE_TYPES[kind])} only"
+                         + (" (convert it to an H.264 .mp4 with ffmpeg first)" if kind == "video" else
+                            " (convert it first)"))
     return f"data:{mime};base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
 
 
@@ -212,6 +220,12 @@ def build_request(
     if mode not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}, not {mode!r}")
     images, videos, audios = list(reference_images or []), list(reference_videos or []), list(reference_audios or [])
+    raw = sum(len(r.split(",", 1)[-1]) * 3 // 4 for r in [*images, *videos, *audios, previous_video or ""]
+              if r.startswith("data:"))
+    if raw > MAX_REFERENCE_TOTAL_BYTES:
+        raise ValueError(f"the references come to {raw / 2**20:.1f} MiB; at most "
+                         f"{MAX_REFERENCE_TOTAL_BYTES // 2**20} MiB go in one request. Use shorter or smaller "
+                         "references (trim or downscale the videos, compress the images), or pass https URLs.")
     for kind, refs, most in (("images", images, MAX_REFERENCE_IMAGES), ("videos", videos, MAX_REFERENCE_VIDEOS),
                              ("audios", audios, MAX_REFERENCE_AUDIOS)):
         if len(refs) > most:
