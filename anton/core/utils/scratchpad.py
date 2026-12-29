@@ -1049,6 +1049,7 @@ async def hold_unapproved_write(
         writes = await asyncio.to_thread(
             find_cell_writes, code=code, earlier=earlier, snapshots=gate.snapshots, http_rules=gate.http_rules,
             swaps=getattr(pad, "runs_checked_code", False) is True, scope=gate.scope, project_root=gate.project_root,
+            guarded=getattr(pad, "guards_sends", False) is True,
         )
     except Exception as exc:
         # The type only, as for a failed question.

@@ -57,11 +57,15 @@ A step is held when the check reads that it:
 
 `anton/core/utils/known_reads.py` lists the POST requests that only read, such as a Notion search or a GraphQL query, and `sender_programs.py` the programs that send. A request to an address the lists don't name asks. A project script or module is read where the step runs it, so a script that only computes doesn't ask.
 
+A server on this computer is local work whatever its kind: a client made with a `localhost` address, `aws --endpoint-url http://localhost:4566`, a dbt target on DuckDB. An address the check can't read, such as `os.getenv("DATABASE_URL", "postgresql://localhost/app")`, isn't one. In a command, a variable the script itself sets once is filled in, so `API=https://api.example.com; curl -X DELETE "$API/items/4"` is read whole.
+
 The card shows each send: its method and address or its command, then each part of what it sends. A part the step makes as it runs is marked so, and the card then shows the step's code too. Its buttons are Allow and Don't allow, and one card nobody answers doesn't refuse the next.
 
 ### The guard in the scratchpad
 
 Reading code can miss a send. So under `outside`, a local pad runs each step under a guard (`anton/core/backends/send_guard.py`), which sees each HTTP request, email and connection as it leaves and refuses one that isn't known to only read, unless the step's card was allowed. It judges a request by the same list as the check. It only refuses: it never asks, and never runs a step again, since a step that ran twice could send its first message twice. The refusal tells the agent to write the request out in the step's own code, where the card can show it.
+
+Because a guarded pad refuses what gets past the check, a few steps that most likely send nothing raise no card there (`ScratchpadRuntime.guards_sends`): a request under a library that answers it in the process (`responses`, `respx`, `moto`, `httpx.MockTransport`), a sender the step defines and never calls, a `requests.Request` it never sends, and a method whose name says nothing on a client whose requests the guard sees. A pad without the guard asks about each of these.
 
 The guard also keeps saved connections' variables (`DS_*`) from the programs a step starts. A program gets the ones its command names when the check knows it only reads, and all of them once the card is allowed. The step's own Python reads every one.
 
@@ -69,9 +73,9 @@ An app's backend started with `launch_backend`, or by the page builder, asks fir
 
 ### What it can't hold
 
-- A program the check doesn't know, sending with a login of its own.
+- A program the check doesn't know, sending with a login of its own, where its words don't say so. `acmecli issue create` asks and `acme-sync --all` doesn't.
 - A library that opens its connection in C, such as `pycurl`, gRPC or `libpq`, where the check can't read the call.
-- An address that changes something on a `GET`.
+- An address that changes something on a `GET`, where its name doesn't say so. `/sendMessage` asks.
 - `git push`, which never asks.
 - Code written to get around the check.
 

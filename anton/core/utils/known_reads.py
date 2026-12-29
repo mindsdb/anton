@@ -18,7 +18,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, Union
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 #: Stands for a part of an address or a body the code picks when it runs.
 HOLE = "\x02"
@@ -31,7 +31,7 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 BodyValue = Union[str, None, "Mapping[str, BodyValue]"]
 BodyFields = Mapping[str, BodyValue]
 
-BodyTest = Literal["any", "graphql", "sql", "bigquery", "mcp"]
+BodyTest = Literal["any", "graphql", "sql", "query", "bigquery", "mcp"]
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,17 @@ KNOWN_READS: tuple[KnownRead, ...] = (
     KnownRead(r"(us|eu|app)(\.i)?\.posthog\.com", rf"/api/(projects|environments)/{_SEG}/query"),
     KnownRead(r"api\.airtable\.com", rf"/v0/{_SEG}/{_SEG}/listRecords"),
     KnownRead(r"([\w-]+\.)?mixpanel\.com", r"(/api)?/(query|2\.0)/jql"),
-    KnownRead(rf"{_SEG}\.atlassian\.net", r"/rest/api/\d/(search(/jql)?|jql/parse|issue/bulkfetch)"),
+    KnownRead(None, r"(/[^/]+)*/rest/api/(\d|latest)/(search(/jql)?|jql/parse|issue/bulkfetch)"),
+    KnownRead(r"(content|api)\.dropboxapi\.com",
+              r"/2/(files/(download|download_zip|export|list_folder/continue|get_thumbnail(_v2)?|get_preview"
+              r"|search/continue_v2)|users/get_\w+|sharing/(list|get)_\w+(/continue)?)"),
+    KnownRead(r"api\.plaid\.com|(sandbox|production)\.plaid\.com", rf"(/{_SEG})+/(get|sync)"),
+    KnownRead(r"googleads\.googleapis\.com", rf"/{_VERSION}/customers/{_SEG}/googleAds:search(Stream)?"),
+    KnownRead(r"(www|searchconsole)\.googleapis\.com", rf"/webmasters/v3/sites/{_SEG}/searchAnalytics/query"),
+    KnownRead(r"sheets\.googleapis\.com", rf"/v4/spreadsheets/{_SEG}(/values)?:(batchGet|get)ByDataFilter"),
+    KnownRead(r"firestore\.googleapis\.com", rf"/v1\w*/.+:(runQuery|runAggregationQuery|batchGet|listCollectionIds)"),
+    KnownRead(r"api\.datadoghq\.\w+|api\.(us\d|ap\d)\.datadoghq\.com",
+              r"/api/v\d/(query/(timeseries|scalar)|\w+/analytics/aggregate|logs-queries/list|metrics/query)"),
     KnownRead(r"www\.googleapis\.com", r"/calendar/v3/freeBusy"),
     KnownRead(r"analyticsdata\.googleapis\.com",
               rf"/v1\w*/properties/{_SEG}:(runReport|batchRunReports|runPivotReport|runRealtimeReport)"),
@@ -87,9 +97,15 @@ KNOWN_READS: tuple[KnownRead, ...] = (
     KnownRead(None, r"(/[^/]+)*/(_search|_msearch|_count|_mget|_field_caps|_async_search|_validate/query)"),
     KnownRead(None, r"(/[^/]+)*/points/(search|query|scroll|count)"),
     KnownRead(None, r"(/[^/]+)*/search"),
+    KnownRead(None, r"(/[^/]+)*/(describe_index_stats|vectors/fetch|batch/read)"),
+    KnownRead(None, r"/1/indexes/([^/]+/(query|queries)|\*/objects)"),
+    # Prometheus and what speaks its API, Grafana's data sources, and Loki.
+    KnownRead(None, r"(/[^/]+)*/api/v\d/(query|query_range|query_exemplars|series|labels|format_query)", "query"),
+    KnownRead(None, r"(/[^/]+)*/api/ds/query", "query"),
     # SQL or GraphQL sent as text: a read only while the text is there and changes nothing.
     KnownRead(None, r"(/[^/]+)*/graphql(\.json)?", "graphql"),
-    KnownRead(None, r"(/[^/]+)*/(statements?|quer(y|ies)|sql|execute)", "sql"),
+    KnownRead(None, r"(/[^/]+)*/(statements?|queries|sql|execute)", "sql"),
+    KnownRead(None, r"(/[^/]+)*/query", "query"),
     KnownRead(None, r"(/[^/]+)*/mcp", "mcp"),
 )
 
@@ -116,7 +132,18 @@ _AWS_READS = re.compile(
     r"|Discover|Estimate|Simulate|Validate|Test|Assume|Decode|Preview)[A-Z]?\w*"
 )
 
+#: A method named in the address, as `sendMessage` is, that changes something whatever the HTTP method.
+_ACTS_ON_GET = re.compile(
+    r"(send|post|create|delete|remove|update|edit|publish|trigger|cancel|approve|reject|ban|unban|kick|pin|unpin"
+    r"|forward|restart|stop|set|add|invite|revoke|leave)[A-Z]\w*|(send|delete|trigger|publish|unsubscribe|restart)"
+)
+
+#: What a request that creates a saved query, view or alert names it by. Running one has no name.
+_NAMES_A_RECORD = frozenset({"name", "title", "display_name", "displayName", "description"})
 _SQL_FIELDS = ("statement", "sql", "query", "sqlText", "q")
+#: The fields of a GraphQL request, whatever its address.
+_GRAPHQL_FIELDS = frozenset({"query", "variables", "operationName", "extensions"})
+_GRAPHQL_LEAD = re.compile(r"\s*(#[^\n]*\n\s*)*(query\b|fragment\b|\{)")
 _SQL_LEAD = re.compile(
     r"\s*(?:--[^\n]*(?:\n\s*|$)|/\*.*?\*/\s*|\(\s*)*"
     r"(select|with|show|describe|desc|explain|values|table)\b", re.I | re.S,
@@ -160,8 +187,27 @@ def _body_reads(test: BodyTest, body: BodyFields | None) -> bool:
         configuration = body.get("configuration")
         job = configuration.get("query") if isinstance(configuration, Mapping) else None
         return isinstance(job, Mapping) and _body_reads("sql", job)
+    if _NAMES_A_RECORD & set(body):
+        return False
     said = [body[name] for name in _SQL_FIELDS if name in body]
+    if test == "query":
+        # A metrics query or a vector is no SQL, so what counts is that no text in it writes.
+        return all(isinstance(text, str) and _query_reads(text) for text in said)
     return bool(said) and all(isinstance(text, str) and sql_only_reads(text) for text in said)
+
+
+def _query_reads(text: str) -> bool:
+    """Whether a query in any language holds no word that writes, and starts with text the caller could read."""
+    bare = _SQL_QUOTED.sub(" x ", text)
+    return not bare.lstrip().startswith(HOLE) and not _SQL_WRITES.search(bare)
+
+
+def _is_graphql_read(body: BodyFields | None) -> bool:
+    """Whether a body is a GraphQL request that only reads, which some services take at a plain address."""
+    if not body or not set(body) <= _GRAPHQL_FIELDS:
+        return False
+    query = body.get("query")
+    return isinstance(query, str) and _GRAPHQL_LEAD.match(query) is not None and graphql_only_reads(query)
 
 
 #: Where a cloud machine asks who it is. It hands out a token by PUT and changes nothing.
@@ -198,7 +244,7 @@ def _aws_reads(host: str, operation: str | None, body: BodyFields | None) -> boo
 
 
 def request_only_reads(
-    method: str, url: str, *, body: BodyFields | None = None, operation: str | None = None,
+    method: str, url: str, *, body: BodyFields | None = None, text: str | None = None, operation: str | None = None,
     model_provider: bool = False,
 ) -> bool:
     """Whether a request surely changes nothing outside this computer.
@@ -206,7 +252,8 @@ def request_only_reads(
     `url` is absolute, with `HOLE` where the code picks a part. The host is
     read as an HTTP client reads it, so `http://localhost:80@example.com/`
     is example.com. A request to this computer itself is free: what a local
-    server does with it is that server's own send. `operation` is the
+    server does with it is that server's own send. `text` is the body as
+    text, for a server that takes a bare SQL statement. `operation` is the
     request's `X-Amz-Target` header, and `model_provider` whether the address
     is the one the user's own setting gives for their model provider."""
     try:
@@ -220,9 +267,14 @@ def request_only_reads(
     if host in _SLACK_HOSTS and path.startswith("/api/"):
         return _SLACK_READS.fullmatch(path[len("/api/"):]) is not None
     if method.upper() in SAFE_METHODS:
-        return True
+        return _ACTS_ON_GET.fullmatch(path.rpartition("/")[2]) is None
     if method.upper() != "POST":
         return False
+    asked = dict(parse_qsl(parts.query))
+    if any(name in asked and not sql_only_reads(asked[name]) for name in _SQL_FIELDS):
+        return False
+    if _is_graphql_read(body) or text is not None and re.search(r"\bfrom\b", text, re.I) and sql_only_reads(text):
+        return True
     if _aws_reads(host, operation, body) or model_provider and _MODEL_PATHS.fullmatch(path):
         return True
     return any(

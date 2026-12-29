@@ -4578,6 +4578,12 @@ class OutsideRule(Protocol):
         """What `cell`, or the function `root` in it, sends outside this
         computer, reported at `report` as `_http_findings` reports."""
 
+    def made_here(self, node: ast.AST, reader: _Reader) -> bool:
+        """Whether a database handle is on a server on this computer."""
+
+    def stays_here(self, node: ast.Call, reader: _Reader) -> bool:
+        """Whether a data change with no SQL text is made on this computer."""
+
     def holds_unread(self, node: ast.AST, reader: _Reader, cell: _Cell) -> bool:
         """Whether a place that runs code the check can't read holds the cell."""
 
@@ -7314,6 +7320,8 @@ class _Reader:
                 for b in found
             )
         if isinstance(node, ast.Call):
+            if self.outside is not None and self.outside.made_here(node, self):
+                return True
             name = self.dotted(node.func)
             if name in ("duckdb.connect", "sqlite3.connect"):
                 target = node.args[0] if node.args else next(
@@ -8526,6 +8534,10 @@ def _sql_findings(
         # decides how it reads: a SQL runner runs it whatever its case, and
         # anywhere else it may be English (`write_statements`).
         reach = _reaches_a_runner(node, reader)
+        if reader.outside is not None and isinstance(taker := cell.parents.get(node), ast.Call) and (
+            reader.outside.stays_here(taker, reader)
+        ):
+            continue
         if reach is _Reach.RUNNER or reach is _Reach.ELSEWHERE and write_statements(text):
             add(_quoted_statements(text), node)
     # A name an earlier cell bound to a statement, or one this cell builds up.
@@ -8978,7 +8990,8 @@ def _call_findings(
             continue
         via = _call_write_kind(node, reader, commits=commits)
         if via is not None:
-            add(via, node)
+            if reader.outside is None or not reader.outside.stays_here(node, reader):
+                add(via, node)
         elif isinstance(node.func, ast.Attribute) and node.func.attr in _FILE_READERS:
             path = _sql_file_path(node, reader)
             if path is not None and reader.oversized_sql_file(path) and _reaches_a_runner(node, reader):
@@ -20569,6 +20582,7 @@ def find_cell_writes(
     swaps: bool = False,
     scope: WriteScope = "all",
     project_root: Path | None = None,
+    guarded: bool = False,
 ) -> CellWrites:
     """What `code` would change, read against the conversation's `earlier` cells.
 
@@ -20580,6 +20594,9 @@ def find_cell_writes(
     it may send (`OutsideRule.holds_unread`). `http_rules` aren't read: that
     scope holds every request that isn't known to only read. It needs no
     snapshot, so `project_root` names the folder its scripts are found in.
+    `guarded` says the pad refuses a send the check let through
+    (`ScratchpadRuntime.guards_sends`), which frees a few that likely never
+    leave (`OutsideSends`).
 
     A function or lambda an earlier cell defined is read again at each place
     this cell calls it or passes it on, with its parameters read from that
@@ -20646,7 +20663,7 @@ def find_cell_writes(
         if earlier and earlier[-1].ended_process:
             return find_cell_writes(
                 code="", earlier=earlier, snapshots=snapshots, http_rules=http_rules, swaps=swaps, scope=scope,
-                project_root=project_root,
+                project_root=project_root, guarded=guarded,
             )
         return CellWrites()
     except (RecursionError, MemoryError):
@@ -20680,7 +20697,7 @@ def find_cell_writes(
         # Imported here: that module reads code with this one's reader.
         from anton.core.utils.outside_sends import OutsideSends
 
-        outside = OutsideSends(project_root=project_root)
+        outside = OutsideSends(project_root=project_root, guarded=guarded)
     reader = _Reader(cells, current=current, project_root=project_root, stopped_early=frozenset(errored),
                      stopped_at=stopped_at, swaps=swaps, outside=outside)
     # A literal exec in an earlier cell is read as more cells, placed right

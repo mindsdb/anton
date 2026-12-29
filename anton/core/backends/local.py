@@ -619,6 +619,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
     # The payload sends `code_to_run`, so a script a cell writes and runs
     # runs as the text the write check read.
     runs_checked_code = True
+    guards_sends = True
 
     _MAX_VENV_RETRIES = 3
     # ENG-1273: how many times in a row execute_streaming() will silently

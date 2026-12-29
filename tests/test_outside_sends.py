@@ -11,7 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from anton.core.backends.send_guard import _JUDGED_BY_THE_CHECK
 from anton.core.tools.run_command import command_cell
+from anton.core.utils.outside_sends import _OWN_TRANSPORT, _SERVICE_LIBRARIES
 from anton.core.utils.write_check import CellWrites, EarlierCell, find_cell_writes, snapshot_project_files
 from tests.outside_send_cells import MISSED, NEEDLESS, PROJECT_FILES, QUIET, SENDS, SendCell
 
@@ -37,10 +39,13 @@ def _step(command: str) -> str:
     return command_cell(command=command, cwd=None, timeout_s=60)
 
 
-def _check(code: str, *, earlier: tuple[str, ...] = (), project: Path | None = None) -> CellWrites:
+def _check(
+    code: str, *, earlier: tuple[str, ...] = (), project: Path | None = None, guarded: bool = True,
+) -> CellWrites:
+    """The check as a local pad gets it, whose guard refuses what the check misses."""
     return find_cell_writes(
         code=code, earlier=[EarlierCell(code=text) for text in earlier], snapshots=(), swaps=True,
-        scope="outside", project_root=project,
+        scope="outside", project_root=project, guarded=guarded,
     )
 
 
@@ -136,6 +141,32 @@ def test_the_saved_token_never_reaches_the_card(monkeypatch: pytest.MonkeyPatch)
     assert "a" * 40 not in send.model_dump_json()
 
 
+# ── A pad with no guard ───────────────────────────────────────────────────
+
+@pytest.mark.parametrize("name", [
+    "a sender the step only defines", "requests under responses", "a request prepared and never sent",
+    "boto3 resource under moto",
+])
+def test_a_send_that_likely_stays_here_is_free_only_where_the_pad_refuses_what_gets_past(name: str):
+    (cell,) = (cell for cell in QUIET if cell.name == name)
+    assert not _check(cell.code).needs_approval()
+    assert _check(cell.code, guarded=False).needs_approval()
+
+
+def test_a_method_no_word_places_is_free_only_on_a_client_the_guard_sees():
+    slack = ("import os\nfrom slack_sdk import WebClient\n"
+             "client = WebClient(token=os.environ['DS_SLACK_MAIN__ACCESS_TOKEN'])\nclient.frobnicate(channel='C1')\n")
+    assert not _check(slack).needs_approval() and _check(slack, guarded=False).needs_approval()
+    ssh = ("import os, paramiko\nclient = paramiko.SSHClient()\n"
+           "client.connect(os.environ['DS_SFTP__HOST'])\nclient.frobnicate('x')\n")
+    assert _check(ssh).needs_approval()
+
+
+def test_every_client_the_guard_lets_through_has_its_unknown_methods_held():
+    let_through = {name for name in _JUDGED_BY_THE_CHECK if name in _SERVICE_LIBRARIES}
+    assert let_through <= _OWN_TRANSPORT
+
+
 # ── Files the step runs ───────────────────────────────────────────────────
 
 def test_a_file_the_step_writes_is_read_as_the_step_writes_it(project: Path):
@@ -159,6 +190,11 @@ def test_a_program_known_to_only_read_keeps_the_credential_its_command_names():
     writes = _check(step)
     assert not writes.needs_approval()
     assert writes.program_credentials == ("DS_ACME__TOKEN",)
+
+
+def test_a_credential_a_variable_hands_a_reading_program_is_kept():
+    step = _step('TOKEN=$DS_ACME__TOKEN\ncurl -sS -H "Authorization: Bearer $TOKEN" https://api.example.com/v1/orders')
+    assert _check(step).program_credentials == ("DS_ACME__TOKEN",)
 
 
 def test_a_program_the_check_does_not_know_is_held_for_the_credential_it_names():

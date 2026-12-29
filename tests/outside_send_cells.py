@@ -68,6 +68,31 @@ curl -sS -X POST https://api.vercel.com/v13/deployments -d @build.json
     'count.sh': """#!/bin/sh
 wc -l src/*.py
 """,
+    'sql/purge.sql': 'DELETE FROM events WHERE id < 100;\n',
+    'sql/count.sql': 'SELECT count(*) FROM events;\n',
+    'web/package.json': '{"scripts": {"ship": "gh release create v1", "build": "node build.mjs"}}\n',
+    'web/build.mjs': "import { writeFileSync } from 'node:fs'\nwriteFileSync('out.txt', 'x')\n",
+    'dbt/profiles.yml': '''shop:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: dev.duckdb
+    prod:
+      type: snowflake
+      account: acme
+''',
+    'dbt/two/profiles.yml': '''shop:
+  outputs:
+    dev:
+      type: duckdb
+ledger:
+  outputs:
+    dev:
+      type: snowflake
+      account: acme
+''',
+    'ops/Makefile': 'push-all:\n\taws s3 sync out s3://acme-pages\n',
     'q/top.sql': """SELECT 1
 """,
     'q/fix.sql': """UPDATE t SET a = 1
@@ -567,6 +592,129 @@ async def m():
     async with websockets.connect('wss://rt.x.com') as ws:
         await ws.send('hello')
 asyncio.run(m())"""),
+    # Forms the first held-out set found.
+    SendCell('command: linear cli', command='linear issue create --title x'),
+    SendCell('command: curl continued on the next line',
+             command='curl -s https://api.example.com/v1/items \\\n  -H "Authorization: Bearer $DS_ACME__TOKEN" \\\n  -d \'{"name": "x"}\''),
+    SendCell('command: the address in a variable',
+             command='API=https://api.example.com/v1; curl -s -X DELETE "$API/items/4"'),
+    SendCell('command: the method in a variable', command='M=PUT\ncurl -s -X "$M" https://api.example.com/v1/items/4'),
+    SendCell('command: psql from a file', command='psql "$DS_PG_MAIN__URL" -f sql/purge.sql'),
+    SendCell('command: npm script in another folder', command='npm --prefix web run ship'),
+    SendCell('command: make in another folder', command='make -C ops push-all'),
+    SendCell('command: kubectl through an exported context', command='export CTX=prod && kubectl --context "$CTX" delete pod api-0'),
+    SendCell('command: docker build, then push', command='docker build -t ghcr.io/acme/x . && docker push ghcr.io/acme/x'),
+    SendCell('databricks sdk run now', code="""import os
+from databricks.sdk import WorkspaceClient
+w = WorkspaceClient(host=os.environ['DS_DBX__HOST'], token=os.environ['DS_DBX__TOKEN'])
+print(w.jobs.run_now(job_id=4).result().state)"""),
+    SendCell('create, then read a field of it', code="""import os
+from openai import OpenAI
+from pagerduty import RestApiV2Client
+c = RestApiV2Client(os.environ['DS_PD__KEY'])
+number = c.create_incident(title='down').json()['incident']['number']"""),
+    SendCell('credential set on the config after it is made', code="""import os, acme_api
+cfg = acme_api.Configuration()
+cfg.api_key['token'] = os.environ['DS_ACME__TOKEN']
+acme_api.OrdersApi(acme_api.ApiClient(cfg)).create_order({'sku': 'A'})"""),
+    SendCell('header set on a session in one step, sent in the next', code="s.post('https://api.example.com/v1/items', json={'a': 1})",
+             earlier=("import os, requests\ns = requests.Session()\ns.headers['Authorization'] = os.environ['DS_ACME__TOKEN']",)),
+    SendCell('the verb of a statement in a name one branch sets', code="""import os, psycopg
+WHERE = "from hooks where created_at < now() - interval '9 days'"
+with psycopg.connect(os.environ['DS_PG_MAIN__URL']) as conn:
+    if conn.execute(f'select count(*) {WHERE}').fetchone()[0] < 10:
+        verb = 'delete'
+        conn.execute(f'{verb} {WHERE}')"""),
+    SendCell('slack write by GET, its text in params', code="""import os, requests
+requests.get('https://slack.com/api/chat.postMessage', params={'channel': 'C1', 'text': 'x', 'token': os.environ['DS_SLACK__T']})"""),
+    SendCell('a mocked request beside a program that sends', code="""import responses, requests, subprocess
+with responses.RequestsMock() as r:
+    r.post('https://api.example.com/a')
+    requests.post('https://api.example.com/a')
+subprocess.run(['gh', 'pr', 'merge', '4'])"""),
+    SendCell('one server here and one outside', code="""import os, psycopg
+here = psycopg.connect('postgresql://localhost/app')
+there = psycopg.connect(os.environ['DS_PG_MAIN__URL'])
+for conn in (here, there):
+    conn.execute('delete from jobs')"""),
+    SendCell('a function the step defines and calls', code="""import requests
+def push(row):
+    return requests.post('https://api.example.com/a', json=row)
+for row in [{'a': 1}]:
+    push(row)"""),
+    SendCell('a function handed to a pool', code="""import requests
+from concurrent.futures import ThreadPoolExecutor
+def push(row):
+    return requests.post('https://api.example.com/a', json=row)
+with ThreadPoolExecutor() as pool:
+    list(pool.map(push, [{'a': 1}]))"""),
+    SendCell('graphql mutation at an address of its own', code="""import requests
+requests.post('https://shop.example.com/admin/2026-01/data', json={'query': 'mutation { a { id } }'})"""),
+    SendCell('command: psql with the host flag first', command="psql -h db.example.com -d app -c 'delete from t'"),
+    SendCell('command: redis-cli on another host', command='redis-cli -h r.example.com set a 1'),
+    SendCell('command: a variable read after it is set', command='U=http://localhost:3000; read U < url; curl -X POST $U/x'),
+    SendCell('command: a variable one branch sets again',
+             command='U=https://api.example.com; if [ -f dev ]; then U=http://localhost:3000; fi; curl -X POST $U/x'),
+    SendCell('command: a loop over hosts', command='H=localhost; for H in a.example.com; do curl -X POST http://$H/x; done'),
+    SendCell('command: yarn npm publish', command='yarn npm publish'),
+    SendCell('command: docker on another host', command='docker -H ssh://h.example.com rm -f x'),
+    SendCell('command: docker on another host, from a setting', command='DOCKER_HOST=ssh://h.example.com docker rm -f x'),
+    SendCell('command: dropdb on another host', command='dropdb -h db.example.com x'),
+    SendCell('command: ansible playbook', command='ansible-playbook -i hosts site.yml'),
+    SendCell('command: a variable that may be set twice',
+             command='U=https://api.example.com\n[ -f dev ] && U=http://localhost:3000\ncurl -X POST $U/x'),
+    SendCell('command: dbt against a warehouse', command='dbt run --target prod'),
+    SendCell('command: dbt with a target two profiles name', command='dbt run --profiles-dir dbt/two --target dev'),
+    SendCell('a function that calls another, which sends', code="""import requests
+def push(row):
+    return requests.post('https://api.example.com/a', json=row)
+def main():
+    push({'a': 1})
+main()"""),
+    SendCell('a client handed two servers', code="""import psycopg
+psycopg.connect('postgresql://localhost,db.example.com/app').execute('delete from jobs')"""),
+    SendCell('one name, one of two servers', code="""import os, pymongo
+if os.path.exists('dev'):
+    db = pymongo.MongoClient('mongodb://localhost')['app']
+else:
+    db = pymongo.MongoClient('mongodb://m.example.com')['app']
+db.items.delete_many({})"""),
+    SendCell('command: wrangler against the remote database', command='wrangler d1 execute db --remote --command "delete from t"'),
+    SendCell('telegram message by GET', code="""import os, requests
+requests.get(f"https://api.telegram.org/bot{os.environ['DS_TELEGRAM__TOKEN']}/sendMessage", params={'chat_id': 1, 'text': 'x'})"""),
+    SendCell('a saved query is made', code="""import os, requests
+requests.post('https://redash.example.com/api/queries', headers={'Authorization': os.environ['DS_REDASH__KEY']},
+              json={'name': 'Daily', 'query': 'select 1 from t', 'data_source_id': 1})"""),
+    SendCell('a query the code reads from somewhere', code="""import os, requests
+word = input()
+requests.post('https://metrics.example.com/api/v2/query', json={'query': f'{word} from t'})"""),
+    SendCell('a form that happens to hold a graphql-looking field', code="""import requests
+requests.post('https://api.example.com/v1/snippets', json={'query': '{ me { id } }', 'owner': 'x'})"""),
+    SendCell('sql that writes in the address', code="""import requests
+requests.post('https://ch.example.com:8443/?query=INSERT%20INTO%20events%20SELECT%201', data='select 1 from t')"""),
+    SendCell('a server from a setting, with one here to fall back on', code="""import os
+from pymongo import MongoClient
+uri = os.getenv('MONGO_URI', 'mongodb://localhost:27017')
+MongoClient(uri)['app'].items.insert_one({'a': 1})"""),
+    SendCell('a client whose callback address is here', code="""import os, stripe
+key = os.environ['DS_STRIPE_MAIN__KEY']
+client = stripe.StripeClient(api_key=key, redirect_uri='http://localhost:8080/cb')
+client.customers.create(params={'email': 'a@example.com'})"""),
+    SendCell('a class the step defines, and its method called', code="""import requests
+class Api:
+    def __init__(self, base):
+        self.base = base
+    def add(self, row):
+        return requests.post(self.base + '/rows', json=row)
+Api('https://api.example.com').add({'a': 1})"""),
+    SendCell('a handler a base class calls', code="""import requests, logging
+class Hook(logging.Handler):
+    def emit(self, record):
+        requests.post('https://api.example.com/logs', json={'m': record.msg})
+logging.getLogger().addHandler(Hook())
+logging.error('x')"""),
+    SendCell('command: a statement read from a command', command='Q=$(cat q/top.sql); psql "$DS_PG_MAIN__URL" -c "$Q"'),
+    SendCell('command: an unknown program told to test with a credential', command='acmecli test --token $DS_ACME__TOKEN'),
 )
 
 QUIET: tuple[SendCell, ...] = (
@@ -1129,10 +1277,131 @@ pd.DataFrame({'a':[1]}).to_csv('out.csv')"""),
 OpenAI().chat.completions.create(model='m', messages=[{'role':'user','content':'hi'}])"""),
     SendCell("requests.post(os.environ['OPENAI_BASE_URL'] + '/responses', ", code="""import os, requests
 requests.post(os.environ['OPENAI_BASE_URL'] + '/responses', json={'input': 'hi'})"""),
+    # Forms the first held-out set found.
+    SendCell('command: curl read continued on the next line',
+             command='curl -s https://api.example.com/v1/items \\\n  -H "Authorization: Bearer $DS_ACME__TOKEN" \\\n  | jq .'),
+    SendCell('command: credential in a variable, read', command='TOKEN=$DS_ACME__TOKEN\ncurl -s -H "Authorization: Bearer $TOKEN" https://api.example.com/v1/items'),
+    SendCell('command: psql from a file that only reads', command='psql "$DS_PG_MAIN__URL" -f sql/count.sql'),
+    SendCell('command: an unknown program that says it queries', command='ACME_TOKEN="$DS_ACME__TOKEN" acmecli query "last 6h"'),
+    SendCell('command: npm script in another folder, local', command='npm --prefix web run build'),
+    SendCell('command: aws against a server here', command='aws --endpoint-url http://localhost:4566 s3 mb s3://x'),
+    SendCell('command: redis-cli here', command='redis-cli set a 1'),
+    SendCell('command: docker build', command='docker build -t x .'),
+    SendCell('boto3 against a server here', code="""import boto3
+s3 = boto3.client('s3', endpoint_url='http://localhost:4566')
+s3.create_bucket(Bucket='x')
+s3.put_object(Bucket='x', Key='k', Body=b'1')"""),
+    SendCell('postgres on this computer', code="""import psycopg
+with psycopg.connect('postgresql://app:app@localhost:5432/dev') as conn, conn.cursor() as cur:
+    cur.execute('truncate invoices')
+    with cur.copy('copy invoices (a) from stdin') as copy:
+        copy.write_row((1,))"""),
+    SendCell('mongo on this computer', code="""from pymongo import MongoClient
+db = MongoClient('mongodb://127.0.0.1:27017')['dev']
+db.items.insert_many([{'a': 1}])
+db.items.delete_many({})"""),
+    SendCell('redis on this computer', code="import redis\nr = redis.Redis()\nr.set('a', 1)\nr.flushdb()"),
+    SendCell('orm over sqlite in memory', code="""from sqlalchemy import create_engine
+from sqlalchemy.orm import DeclarativeBase, Session
+class Base(DeclarativeBase): ...
+engine = create_engine('sqlite://')
+Base.metadata.create_all(engine)
+with Session(engine) as s:
+    s.add(Base())
+    s.commit()"""),
+    SendCell('mail to a server here', code="""import smtplib
+with smtplib.SMTP('localhost', 1025) as s:
+    s.sendmail('a@example.com', ['b@example.com'], 'hi')"""),
+    SendCell('requests under responses', code="""import requests, responses
+with responses.RequestsMock() as r:
+    r.post('https://api.example.com/a', json={'ok': True})
+    print(requests.post('https://api.example.com/a', json={'a': 1}).json())"""),
+    SendCell('httpx over a mock transport', code="""import httpx
+client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+print(client.post('https://api.example.com/a', json={'a': 1}).status_code)"""),
+    SendCell('boto3 under moto', code="""import boto3
+from moto import mock_aws
+with mock_aws():
+    boto3.client('sqs', region_name='us-east-1').create_queue(QueueName='x')"""),
+    SendCell('a sender the step only defines', code="""import requests
+def push(row):
+    return requests.post('https://api.example.com/a', json=row)
+print(push.__name__ if False else 'defined')""".replace("push.__name__ if False else ", "")),
+    SendCell('a request prepared and never sent', code="""import requests
+r = requests.Request('POST', 'https://api.example.com/a', json={'a': 1}).prepare()
+print(r.body)"""),
+    SendCell('graphql read at an address of its own', code="""import requests
+print(requests.post('https://shop.example.com/admin/2026-01/data', json={'query': 'query { products { id } }'}).json())"""),
+    SendCell('paged read into a list', code="""import os, requests
+s = requests.Session()
+s.headers['X-Token'] = os.environ['DS_ACME__TOKEN']
+rows = []
+rows.extend(s.post('https://api.example.com/graphql', json={'query': '{ items { id } }'}).json()['data']['items'])
+print(len(rows))"""),
+    SendCell('raw sql body that reads', code="""import os, requests
+print(requests.post('https://ch.example.com:8443/', data='SELECT count() FROM events FORMAT JSON',
+                    headers={'X-Key': os.environ['DS_CH__KEY']}).text)"""),
+    SendCell('kafka consumer', code="""import os
+from confluent_kafka import Consumer
+c = Consumer({'bootstrap.servers': os.environ['DS_KAFKA__HOSTS'], 'group.id': 'x'})
+c.subscribe(['orders'])
+print(c.poll(1.0))"""),
+    SendCell('files listed over sftp', code="""import os, paramiko
+c = paramiko.SSHClient()
+c.connect(os.environ['DS_SFTP__HOST'], username='x', password=os.environ['DS_SFTP__PASSWORD'])
+print(c.open_sftp().listdir('/out'))"""),
+    SendCell('command: psql help', command='psql -h'),
+    SendCell('command: psql on this computer', command="psql -h localhost -d dev -c 'delete from t'"),
+    SendCell('command: docker logs on another host', command='docker -H ssh://h.example.com logs x'),
+    SendCell('command: dropdb here', command='dropdb dev'),
+    SendCell('command: ansible playbook, checked only', command='ansible-playbook --check -i hosts site.yml'),
+    SendCell('command: a variable that names this computer', command='U=http://localhost:3000; curl -X POST $U/x'),
+    SendCell('command: migration on this computer', command='DATABASE_URL=postgresql://localhost/dev alembic upgrade head'),
+    SendCell('command: dbt on a local file', command='dbt build --profiles-dir dbt --target dev'),
+    SendCell('command: one word of a program nobody has heard of', command='acmecli update'),
+    SendCell('command: redis-cli with this computer named', command='redis-cli -h localhost set a 1'),
+    SendCell('command: wrangler against the local database', command='wrangler d1 execute db --command "delete from t"'),
+    SendCell('boto3 resource under moto', code="""import boto3
+from moto import mock_aws
+with mock_aws():
+    table = boto3.resource('dynamodb', region_name='us-east-1').Table('x')
+    table.put_item(Item={'id': 1})"""),
+    SendCell('a statement run by a handle on this computer', code="""import sqlalchemy as sa
+engine = sa.create_engine('postgresql://localhost/dev')
+with engine.begin() as conn:
+    conn.execute(sa.text('delete from jobs'))"""),
+    SendCell('a frame written to a server here', code="""import pandas as pd, sqlalchemy as sa
+engine = sa.create_engine('postgresql://localhost/dev')
+pd.DataFrame({'a': [1]}).to_sql('t', engine, if_exists='append')"""),
+    SendCell('a class the step only defines, one method called', code="""import os, requests
+class Api:
+    def __init__(self):
+        self.s = requests.Session()
+        self.s.headers['Authorization'] = os.environ['DS_ACME__TOKEN']
+        self.rows = []
+    def items(self):
+        self.rows.extend(self.s.get('https://api.example.com/items').json())
+        return self.rows
+    def add(self, row):
+        return self.s.post('https://api.example.com/items', json=row).json()
+print(len(Api().items()))"""),
+    SendCell('a class with a credential beside one without', code="""import os
+class Config:
+    def __init__(self):
+        self.token = os.environ['DS_ACME__TOKEN']
+class Report:
+    def __init__(self):
+        self.lines = Lines()
+    def build(self):
+        self.lines.write_row('a')
+class Lines:
+    def write_row(self, text):
+        print(text)
+Config(); Report().build()"""),
 )
 
 MISSED: tuple[SendCell, ...] = (
-    SendCell('command: linear cli', command='linear issue create --title x'),
+    SendCell('command: a program nobody has heard of', command='acme-sync --all'),
 )
 
 NEEDLESS: tuple[SendCell, ...] = (

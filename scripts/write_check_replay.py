@@ -255,6 +255,8 @@ class WriteCheck:
         # own, so a tree that can read a script a cell writes and runs that
         # way does.
         self.swaps = "swaps" in params
+        # A local pad also refuses a send the check missed.
+        self.guarded = scope != "all" and "guarded" in params
         self.earlier_fields = set(getattr(wc, "EarlierCell").model_fields) if self.signature == "earlier" else set()
 
     def check(self, *, code: str, earlier: list[dict], snapshot, rules, root: Path):
@@ -270,6 +272,8 @@ class WriteCheck:
             kwargs["swaps"] = True
         if self.scope != "all":
             kwargs |= {"scope": self.scope, "project_root": root}
+        if self.guarded:
+            kwargs["guarded"] = True
         return self.wc.find_cell_writes(**kwargs)
 
 

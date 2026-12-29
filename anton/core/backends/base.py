@@ -108,6 +108,9 @@ class ScratchpadRuntime(ABC):
     # cell's own (`code_to_run`), so the write check may read a script a cell
     # writes and runs as the text that runs (`find_cell_writes`, `swaps`).
     runs_checked_code: bool = False
+    # Whether this runtime hands each cell its guard (`expect_guard`), so its
+    # process refuses a send the write check missed (`send_guard`).
+    guards_sends: bool = False
     _pending_run: tuple[str, str | None] | None = None
     _pending_guard: tuple[str, CellGuard | None] | None = None
     # The code of the cell `code_to_run` last ran the checked code of, until
