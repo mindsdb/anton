@@ -1218,7 +1218,9 @@ def observe_scratchpad_cell(session, name: str, cell) -> None:
         )
 
 
-async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat"):
+async def prepare_scratchpad_exec(
+    session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat", agent_cell: bool = True
+):
     """Validate and prepare a scratchpad exec call.
 
     Returns (pad, code, description, estimated_time, estimated_seconds) or
@@ -1234,7 +1236,9 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     events live here, not in `handle_scratchpad` (which the streaming path
     bypasses). `origin` says whose step it is: the page builder's loops
     pass "page_builder" through `handle_scratchpad`; every other path,
-    the streaming one included, is the chat's.
+    the streaming one included, is the chat's. `agent_cell` is False for a
+    cell the host wrote (`run_command`): it leaves none of the agent's
+    variables, so it doesn't make the pad one the agent works in.
     """
     name = tc_input.get("name", "")
     code = tc_input.get("code")
@@ -1290,9 +1294,15 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
                 known |= persisted
         except Exception:
             pass
+    # Pads `run_command` used this turn. Its result names the pad and cut output stays
+    # there in `last_output`, so the agent may go to it from its own pad.
+    command_pads = getattr(session, "_command_scratchpad_names", None)
+    if not isinstance(command_pads, set):
+        command_pads = set()
+        session._command_scratchpad_names = command_pads
     confirm_new = bool(tc_input.get("confirm_new_scratchpad", False))
     challenged_before = getattr(session, "_scratchpad_challenged", False) is True
-    if name not in known and known and not confirm_new and not challenged_before:
+    if name not in known | command_pads and known and not confirm_new and not challenged_before:
         session._scratchpad_challenged = True
         existing = "', '".join(sorted(known))
         # ok=True: the challenge is guidance, not a tool failure — it must
@@ -1316,12 +1326,15 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
             # guidance from a cell that ran (`discovery.engine`).
             reason="new_scratchpad_challenged",
         )
-    seen.add(name)
-    if manager is not None and hasattr(manager, "record_agent_pad"):
-        try:
-            manager.record_agent_pad(name)
-        except Exception:
-            pass
+    if agent_cell:
+        seen.add(name)
+        if manager is not None and hasattr(manager, "record_agent_pad"):
+            try:
+                manager.record_agent_pad(name)
+            except Exception:
+                pass
+    else:
+        command_pads.add(name)
 
     pad = await session._scratchpads.get_or_create(name)
 
