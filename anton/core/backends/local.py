@@ -38,12 +38,14 @@ from anton.core.backends.sandbox import (
     parent_value_passes,
     validate_pad_name,
 )
+from anton.core.backends.user_text import UserText, UserTextReader
 from anton.core.backends.uv_config import routed_uv_config
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CELL_USER_TEXT_MARKER,
     ARTIFACTS_ROOT_ENV,
     ARTIFACTS_STAGING_ENV,
     HEARTBEAT_MARKER,
@@ -67,6 +69,7 @@ from anton.core.backends.wire import (
     STDOUT_SCRUB_MARGIN,
     USAGE_MARKER,
     USAGE_MARKER_ENV,
+    USER_TEXT_MARKER,
     result_markers,
 )
 from anton.core.llm.endpoints import mindshub_url_over_https
@@ -1946,8 +1949,14 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         description: str = "",
         estimated_time: str = "",
         estimated_seconds: int = 0,
+        user_text: bool = False,
     ):
-        """Async generator: yields progress strings then a final Cell."""
+        """Async generator: yields progress strings then a final Cell.
+
+        `user_text` says the caller shows the user what the cell passes to
+        print_to_user(): each call then comes as a `UserText`. Without it the
+        helper prints the text to the cell's output.
+        """
         recovery_note: str | None = None
         if self._proc is None or self._proc.returncode is not None:
             # ENG-1273: a dead process (watchdog kill, crash, or anything
@@ -2008,6 +2017,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # A child process the cell starts shares the pad's stdout, so only the
         # result block under this cell's own token is its result (`CELL_TOKEN_MARKER`).
         token = secrets.token_hex(16)
+        shown = None
+        if user_text:
+            payload = f'{CELL_USER_TEXT_MARKER} {{"allowed": true}}\n' + payload
+            shown = UserTextReader(token)
         payload = f"{CELL_TOKEN_MARKER} {token}\n" + payload
         try:
             self._proc.stdin.write(_encode_cell_payload(payload))  # type: ignore[union-attr]
@@ -2040,8 +2053,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 token=token,
                 total_timeout=total_timeout,
                 inactivity_timeout=inactivity_timeout,
+                user_text=shown,
             ):
-                if isinstance(item, str):
+                if isinstance(item, (str, UserText)):
                     yield item
                 else:
                     result_data = item
@@ -2208,9 +2222,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         token: str,
         total_timeout: float | None = None,
         inactivity_timeout: float | None = None,
+        user_text: UserTextReader | None = None,
     ):
         """Read stdout until the result block under the cell's `token`; yield
-        progress strings then dict. A result block under another token or
+        progress strings, and what `user_text` reads, then dict. A result block under another token or
         none, which a child process the cell started printed, or which the
         pad wrote for an earlier cell, is not this cell's result."""
         import time as _time
@@ -2401,6 +2416,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 )
                 message = line[len(PROGRESS_MARKER) :].strip()
                 yield message
+                continue
+
+            if line.startswith(USER_TEXT_MARKER):
+                last_output = elapsed
+                shown = user_text.read(line) if user_text is not None else None
+                if shown is not None:
+                    yield shown
                 continue
 
             if line.startswith(INSTALL_START_MARKER):

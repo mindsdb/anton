@@ -605,8 +605,11 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   items = await todos.list()
   n = await Collection(get_store(), "counters").increment("visits", field="n")
   ```
-  `Collection` stores its items under ITS OWN keys: `pk="_"` (unless you
-  pass `pk=`) and `sk="<name>#<key>"`. Data written through a `Collection`
+  `Collection` stores its items under ITS OWN keys: `pk="_"` and
+  `sk="<name>#<key>"`. For another partition pass `pk=` to EVERY method
+  call, NEVER to the constructor (`TypeError`):
+  `await votes.put("ann", {"option": "pizza"}, pk="poll1")`,
+  `await votes.list(pk="poll1")`. Data written through a `Collection`
   is read back ONLY through the same `Collection` (`get`/`list`) — never
   with raw `store.get(...)`/`store.query(...)` on your own pk/sk, which
   finds nothing. Pick one style per piece of data and stick to it.
@@ -615,8 +618,9 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   put raises `ConditionalCheckFailed` and writes nothing, instead of
   silently overwriting that write; answer 409. Handle a missing document
   first, and make sure some endpoint creates it, e.g. a "new game" route
-  calling `await games.put("current", new_game(), if_not_exists=True)`;
-  until then this route answers 404:
+  calling `await games.put("current", new_game(), if_not_exists=True)`
+  (it raises `ConditionalCheckFailed` when a game already exists: catch it
+  and answer 409); until then this route answers 404:
   ```python
   from fastapi import HTTPException
   from anton_state import ConditionalCheckFailed
@@ -631,7 +635,33 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   except ConditionalCheckFailed:
       raise HTTPException(status_code=409, detail="state changed, reload")
   ```
-  Low-level `store` methods (all async; there is NO `scan()` and NO secondary
+- SEED DATA (defaults, a fixed set of items): read first, and `put` with
+  `if_not_exists=True` only what is missing. That `put` RAISES
+  `ConditionalCheckFailed` when the item exists (it does NOT skip), so catch
+  it too:
+  ```python
+  from anton_state import ConditionalCheckFailed
+
+  async def load_slots():  # call it from every route that needs the slots
+      slots = Collection(get_store(), "slots")
+      items = await slots.list()
+      have = {item.get("_key") for item in items}
+      missing = [t for t in SLOT_TIMES if t not in have]
+      for t in missing:
+          try:
+              await slots.put(t, {"time": t, "team": None}, if_not_exists=True)
+          except ConditionalCheckFailed:
+              pass  # another request created it first
+      return await slots.list() if missing else items
+  ```
+  For one document use `get` instead of `list`. If users can delete seeded
+  items, record in a separate document that seeding was done and check that
+  instead, or the deleted items come back.
+  `pass` is right ONLY for seeding. When creating the item IS a user's claim
+  (a new booking, a taken name), answer 409 instead:
+  `raise HTTPException(status_code=409, detail="already taken")`. An already
+  seeded slot is booked by changing it with `if_version`, as above.
+- Low-level `store` methods (all async; there is NO `scan()` and NO secondary
   indexes — `query` has no `index=` argument):
   * `await store.get(pk, sk=None)` → one item or `None`
   * `await store.put(item)` — the dict MUST include `pk` (and `sk` if the

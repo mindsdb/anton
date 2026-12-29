@@ -14,6 +14,7 @@ from anton.core.llm.provider import StreamToolResult
     ("scratchpad", None, False),
     ("generate_artifact", "message", True),
     ("generate_artifact", None, False),
+    ("print_to_user", "message", True),
 ])
 def test_which_tool_results_the_cli_prints(name, action, shown):
     from anton.chat_ui import is_displayed_tool_result
