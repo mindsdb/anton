@@ -53,6 +53,14 @@ MIN_REFERENCE_VIDEO_SECONDS = 4
 MAX_REFERENCE_BYTES = 50 * 1024 * 1024
 MODES = ("new", "continue", "edit")
 MODERATION = ("auto", "low")
+RESOLUTIONS = ("720p",)
+#: A clip's length when neither the call nor the profile names one.
+DEFAULT_SECONDS = 8
+#: The person's video profile (the host's settings: duration, ratio,
+#: resolution, moderation) as the pad's environment carries it. The pad reads
+#: its own ANTON_SCRATCHPAD_VIDEO_* names first (a sandbox policy passes only
+#: ANTON_SCRATCHPAD_*), then the ANTON_VIDEO_* names a host lays in itself.
+PROFILE_KEYS = ("duration", "ratio", "resolution", "moderation")
 
 POLL_SECONDS = 15.0
 DEFAULT_TIMEOUT_SECONDS = 600.0
@@ -148,6 +156,33 @@ def normalize_seconds(value: object) -> int:
     return seconds
 
 
+def profile_env_name(key: str, *, pad: bool = True) -> str:
+    """``ANTON_SCRATCHPAD_VIDEO_RATIO`` (pad) or ``ANTON_VIDEO_RATIO`` for a profile key."""
+    return ("ANTON_SCRATCHPAD_VIDEO_" if pad else "ANTON_VIDEO_") + key.upper()
+
+
+def profile_from_env(env) -> dict[str, Any]:
+    """The video profile an environment names: ``{duration, ratio, resolution,
+    moderation}``, each left out when unset or not one the API takes."""
+    profile: dict[str, Any] = {}
+    for key in PROFILE_KEYS:
+        raw = str(env.get(profile_env_name(key)) or env.get(profile_env_name(key, pad=False)) or "").strip()
+        if not raw:
+            continue
+        try:
+            if key == "duration":
+                profile[key] = normalize_seconds(raw)
+            elif key == "ratio":
+                profile[key] = normalize_ratio(raw)
+            elif key == "resolution" and raw in RESOLUTIONS:
+                profile[key] = raw
+            elif key == "moderation" and raw in MODERATION:
+                profile[key] = raw
+        except ValueError:
+            continue
+    return profile
+
+
 def data_uri(path: str | Path, *, kind: str) -> str:
     """A file as a base64 data URI, refusing what is too large or not of `kind` (image/video/audio)."""
     p = Path(path)
@@ -177,8 +212,11 @@ def build_request(
     reference_audios: list[str] | None = None,
     previous_video: str | None = None,
     moderation: str | None = None,
+    resolution: str | None = None,
 ) -> dict[str, Any]:
     """The JSON body of ``POST /v1/videos``. References are data URIs (`data_uri`) or URLs.
+
+    The length goes as both ``seconds`` and ``duration``: the API takes either.
 
     `mode` checks the inputs fit: "continue" needs `previous_video` (the
     output is only the new clip), "edit" needs at least one reference video
@@ -204,7 +242,12 @@ def build_request(
         raise ValueError("mode='edit' needs a reference video (refer to it as @Video1 in the prompt)")
     if mode == "new" and previous_video:
         raise ValueError("previous_video is for mode='continue'")
-    body: dict[str, Any] = {"model": model.strip(), "prompt": prompt, "seconds": seconds, "ratio": ratio}
+    body: dict[str, Any] = {"model": model.strip(), "prompt": prompt, "seconds": seconds, "duration": seconds,
+                            "ratio": ratio}
+    if resolution is not None:
+        if resolution not in RESOLUTIONS:
+            raise ValueError(f"resolution must be one of {', '.join(RESOLUTIONS)}, not {resolution!r}")
+        body["resolution"] = resolution
     if images:
         body["reference_images"] = images
     if videos:
@@ -346,7 +389,8 @@ def video_offer_note(model: str, clips: int, seconds: int) -> str:
 
 __all__ = [
     "VIDEO_ROLE", "DEFAULT_MAX_VIDEO_CLIPS", "DEFAULT_MAX_VIDEO_SECONDS", "RATIOS", "SIZES", "MIN_SECONDS",
-    "MAX_SECONDS", "OUTPUT_FPS", "MODES", "MODERATION", "PRICES_PER_SECOND", "cost_note", "VideoGenerationError", "GeneratedVideo",
+    "MAX_SECONDS", "OUTPUT_FPS", "MODES", "MODERATION", "RESOLUTIONS", "DEFAULT_SECONDS", "PROFILE_KEYS",
+    "profile_env_name", "profile_from_env", "PRICES_PER_SECOND", "cost_note", "VideoGenerationError", "GeneratedVideo",
     "TurnVideoBudget", "arm_turn_videos", "disarm_turn_videos", "current_turn_videos", "normalize_ratio",
     "normalize_seconds", "data_uri", "build_request", "generate_video", "video_offer_note",
 ]

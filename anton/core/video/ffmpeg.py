@@ -442,10 +442,46 @@ def web_encode_args(master: str | Path, out: str | Path, *, max_side: int = 1280
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
 
 
+def poster_path(video: str | Path) -> Path:
+    """`promo.mp4` -> `promo.poster.jpg`, beside it."""
+    v = Path(video)
+    return v.with_name(v.stem + ".poster.jpg")
+
+
+def poster_frame(video: str | Path, out: str | Path | None = None, *, at: float | None = None,
+                 max_side: int = 1280, timeout: float | None = None) -> Path:
+    """Write one JPEG frame of `video` as its poster (the still a player shows
+    before it plays) and return its path: `<stem>.poster.jpg` beside it unless
+    `out` says otherwise. `at` (seconds) picks the frame; by default a third of
+    the way in, past a fade-in from black. The sidecar names it (`poster`)."""
+    out = poster_path(video) if out is None else Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    duration = probe(video).duration
+    if at is None:
+        at = duration / 3 if duration > 0 else 0.0
+    if duration > 0:
+        at = min(at, max(0.0, duration - 0.1))  # a seek past the last frame gives none
+    # JPEG wants full-range YUV.
+    vf = (f"scale='if(gt(iw,ih),min(iw,{max_side}),-2)':'if(gt(iw,ih),-2,min(ih,{max_side}))',"
+          "format=yuvj420p")
+    args = ["-frames:v", "1", "-vf", vf, "-q:v", "3", "-update", "1", str(out)]
+    out.unlink(missing_ok=True)
+    try:
+        run_ffmpeg(["-ss", f"{max(0.0, at):.3f}", "-i", str(video), *args], timeout=timeout)
+    except RuntimeError:
+        if out.exists():
+            raise
+    if not out.exists():
+        run_ffmpeg(["-i", str(video), *args], timeout=timeout)  # the first frame
+    return out
+
+
 def compose(base: str | Path, out: str | Path, *, overlay_dir: str | Path | None = None,
             overlay_pattern: str = "frame_%05d.png", audio: str | Path | None = None, fps: int = FPS,
-            crf: int = 20, web_copy: bool = True, timeout: float | None = None) -> dict[str, Path]:
-    """Overlay + soundtrack + encode. Returns {"master": path} and {"web": path} when `web_copy`."""
+            crf: int = 20, web_copy: bool = True, poster: bool = True,
+            timeout: float | None = None) -> dict[str, Path]:
+    """Overlay + soundtrack + encode. Returns {"master": path}, {"web": path} when
+    `web_copy`, and {"poster": path} (`<stem>.poster.jpg`, see `poster_frame`) when `poster`."""
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     run_ffmpeg(compose_args(base, out, overlay_dir=overlay_dir, overlay_pattern=overlay_pattern,
@@ -455,6 +491,8 @@ def compose(base: str | Path, out: str | Path, *, overlay_dir: str | Path | None
         web = out.with_name(out.stem + "-web.mp4")
         run_ffmpeg(web_encode_args(out, web), timeout=timeout)
         result["web"] = web
+    if poster:
+        result["poster"] = poster_frame(out, timeout=timeout)
     return result
 
 
@@ -576,6 +614,7 @@ def review(video: str | Path, out_dir: str | Path, *, frames: int = 12) -> dict:
 __all__ = [
     "FPS", "ASPECTS", "PLATFORM_ASPECTS", "TRANSITIONS", "FfmpegMissing", "size_for", "ffmpeg_exe",
     "run_ffmpeg", "Probe", "probe", "Cut", "as_cut", "edit_list_args", "timeline", "render_edit_list",
-    "frames_to_clip", "ClipWriter", "conform_clip", "join_clips_args", "join_clips", "compose_args", "web_encode_args", "compose", "contact_sheet",
+    "frames_to_clip", "ClipWriter", "conform_clip", "join_clips_args", "join_clips", "compose_args", "web_encode_args",
+    "poster_path", "poster_frame", "compose", "contact_sheet",
     "loudness", "review",
 ]

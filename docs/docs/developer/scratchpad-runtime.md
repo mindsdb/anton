@@ -546,11 +546,17 @@ from the session's image model or `ANTON_IMAGE_MODEL`; local runtime only,
 bound only while the turn offers it, and held to the turn's remaining `ANTON_MAX_IMAGES_PER_TURN`,
 which the host sends with each cell),
 `generate_video(prompt, *, seconds, ratio, mode, reference_images, reference_videos,
-reference_audios, previous_video, moderation, path)` (ENG-6075: one clip from the
+reference_audios, previous_video, moderation, resolution, path)` (ENG-6075: one clip from the
 MindsHub videos API on the coding endpoint and key, `anton.core.llm.videos`:
 `POST /v1/videos`, polled at `GET /v1/videos/{id}`, downloaded from
 `GET /v1/videos/{id}/content`; saved to `path` or as a `mixed` artifact of its
-own, with a `.video.json` beside it, returning the MP4's absolute path; video
+own, with a `<stem>.poster.jpg` and a `.video.json` beside it, returning the MP4's absolute path;
+the request names the length as both `seconds` and `duration`; `seconds`,
+`ratio`, `resolution` and `moderation` left out take the person's video
+profile, `ANTON_SCRATCHPAD_VIDEO_DURATION` / `_RATIO` / `_RESOLUTION` /
+`_MODERATION`, which the host sets from the session's profile or
+`ANTON_VIDEO_DURATION` / `_RATIO` / `_RESOLUTION` / `_MODERATION` (a host may
+lay the latter into the pad itself, read second); video
 references and `previous_video` are conformed to 24 fps at the output size
 first; its model is `ANTON_SCRATCHPAD_VIDEO_MODEL`, which the host sets from
 the session's video model or `ANTON_VIDEO_MODEL`, with no default; local
@@ -584,8 +590,12 @@ as generated images), `render_edit_list` (clips, in/out, speed, transitions →
 one ffmpeg command and timeline.json), `render_captions` /
 `render_html_overlay` (transparent PNG frames), `score` / `music_bed` / `Synth`
 (a NumPy soundtrack written as WAV), `compose`, `review` (contact sheets and
-loudness), `write_video_json` (the `.video.json` sidecar a preview reads), and
-`scenes_for_anchor` / `splice_clip` for edits scoped to a time range. Styles
+loudness), `poster_frame` (a JPEG still, `<stem>.poster.jpg`; `compose` writes
+one), `write_video_json` (the `.video.json` sidecar a preview reads, naming the
+poster as `poster`), and `scenes_for_anchor` / `splice_clip` for edits scoped
+to a time range. A quick edit scoped to a time range reaches
+`run_quick_edit` / `route_request` as `anchor={"kind": "time", "start", "end",
+"scenes": [{id, start, end, label}]}`. Styles
 (`vt.PRESETS`) parameterise captions, transitions, pacing and music.
 
 What they need, and where it comes from: ffmpeg from PATH, else the

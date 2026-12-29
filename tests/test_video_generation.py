@@ -46,12 +46,15 @@ def _body(**kw):
 
 def test_the_request_body_follows_the_contract():
     body = _body(reference_images=["data:image/png;base64,AAAA"], moderation="low")
-    assert body == {"model": "muse-video-2.0", "prompt": "a paper plane over a city", "seconds": 6,
+    # The length goes as both `seconds` and `duration`: the API takes either.
+    assert body == {"model": "muse-video-2.0", "prompt": "a paper plane over a city", "seconds": 6, "duration": 6,
                     "ratio": "16:9", "reference_images": ["data:image/png;base64,AAAA"], "moderation": "low"}
+    assert _body(resolution="720p")["resolution"] == "720p"
     cont = _body(mode="continue", previous_video="data:video/mp4;base64,AAAA")
     assert cont["previous_video"].startswith("data:video/mp4")
     for bad in (dict(mode="continue"), dict(mode="edit"), dict(model=""), dict(prompt=" "),
-                dict(reference_images=["x"] * 21), dict(reference_videos=["x"] * 6), dict(moderation="none")):
+                dict(reference_images=["x"] * 21), dict(reference_videos=["x"] * 6), dict(moderation="none"),
+                dict(resolution="4k")):
         with pytest.raises(ValueError):
             _body(**bad)
     assert v.normalize_ratio("9/16") == "9:16"
@@ -60,6 +63,37 @@ def test_the_request_body_follows_the_contract():
     with pytest.raises(ValueError):
         v.normalize_seconds(31)
     assert v.normalize_seconds("8") == 8
+
+
+def test_the_profile_comes_from_the_pads_names_then_the_hosts():
+    env = {"ANTON_SCRATCHPAD_VIDEO_DURATION": "6", "ANTON_VIDEO_DURATION": "12", "ANTON_VIDEO_RATIO": "9:16",
+           "ANTON_VIDEO_RESOLUTION": "720p", "ANTON_VIDEO_MODERATION": "low"}
+    assert v.profile_from_env(env) == {"duration": 6, "ratio": "9:16", "resolution": "720p", "moderation": "low"}
+    # What the API would refuse is left out, so the pad's own default applies.
+    bad = {"ANTON_VIDEO_DURATION": "90", "ANTON_VIDEO_RATIO": "2:1", "ANTON_VIDEO_RESOLUTION": "4k",
+           "ANTON_VIDEO_MODERATION": "off"}
+    assert v.profile_from_env(bad) == {} and v.profile_from_env({}) == {}
+
+
+async def test_the_manager_hands_the_profile_to_the_pad(tmp_path):
+    from anton.core.backends.manager import ScratchpadManager
+
+    seen: dict = {}
+
+    async def start():
+        return None
+
+    def factory(**kw):
+        seen.update(kw)
+        return SimpleNamespace(name=kw["name"], start=start)
+
+    manager = ScratchpadManager(
+        factory, coding_provider="openai-compatible", coding_model="m", coding_api_key="k",
+        coding_base_url="https://llm.example.com/v1", workspace_path=tmp_path, video_model="muse-video-2.0",
+        video_profile={"duration": 6, "ratio": "1:1"},
+    )
+    await manager.get_or_create("main")
+    assert seen["video_model"] == "muse-video-2.0" and seen["video_profile"] == {"duration": 6, "ratio": "1:1"}
 
 
 def test_references_become_data_uris_of_their_kind(tmp_path):
@@ -234,12 +268,14 @@ def _turn(clips: int = 3, seconds: int = 30) -> Iterator[_Turn]:
 @pytest.fixture
 def host_env(monkeypatch):
     for name in ("ANTON_MINDS_API_KEY", "ANTON_MINDS_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTON_VIDEO_MODEL",
-                 "ANTON_SCRATCHPAD_VIDEO_MODEL", "ANTON_CLOUD_ARTIFACTS_ROOT", "ANTON_CLOUD_WORKSPACE_PATH"):
+                 "ANTON_SCRATCHPAD_VIDEO_MODEL", "ANTON_CLOUD_ARTIFACTS_ROOT", "ANTON_CLOUD_WORKSPACE_PATH",
+                 *(f"ANTON_{pad}VIDEO_{key.upper()}" for pad in ("", "SCRATCHPAD_") for key in v.PROFILE_KEYS)):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
 
 
-def _pad(gateway: _Gateway, workspace: Path, *, video_model: str | None, zdr: bool = False):
+def _pad(gateway: _Gateway, workspace: Path, *, video_model: str | None, zdr: bool = False,
+         video_profile: dict | None = None):
     from anton.core.backends.local import LocalScratchpadRuntime
 
     return LocalScratchpadRuntime(
@@ -251,6 +287,7 @@ def _pad(gateway: _Gateway, workspace: Path, *, video_model: str | None, zdr: bo
         coding_flavor="minds-passthrough",  # the stub stands in for MindsHub
         workspace_path=workspace,
         video_model=video_model,
+        video_profile=video_profile,
         scratchpad_web_search_enabled=not zdr,
     )
 
@@ -331,3 +368,27 @@ async def test_the_helper_is_not_bound_outside_an_armed_turn(tmp_path, host_env)
         finally:
             await pad.close()
     assert cell.stdout.strip() == "False"
+
+
+@pytest.mark.slow
+async def test_a_call_that_leaves_the_clip_open_takes_the_profile(tmp_path, host_env):
+    # The session's profile, and the host's ANTON_VIDEO_* for a key it leaves out.
+    host_env.setenv("ANTON_VIDEO_MODERATION", "low")
+    with _serving() as gateway, _turn() as turn:
+        pad = _pad(gateway, tmp_path, video_model="muse-video-2.0",
+                   video_profile={"duration": 5, "ratio": "1:1", "resolution": "720p"})
+        await pad.start()
+        try:
+            cell = await pad.execute("print(generate_video('a paper plane', path='plane.mp4'))\n"
+                                     "print(generate_video('a paper boat', seconds=4, ratio='16:9', "
+                                     "path='boat.mp4'))\n")
+        finally:
+            await pad.close()
+    assert cell.error is None, cell.error
+    first, second = (r[2] for r in gateway.requests if r[0] == "POST")
+    assert {k: first[k] for k in ("seconds", "duration", "ratio", "resolution", "moderation")} == {
+        "seconds": 5, "duration": 5, "ratio": "1:1", "resolution": "720p", "moderation": "low"}
+    assert (second["seconds"], second["duration"], second["ratio"]) == (4, 4, "16:9")
+    assert turn.taken == [5, 4]
+    side = json.loads((tmp_path / "plane.video.json").read_text())
+    assert side["size"] == [720, 720]

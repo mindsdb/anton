@@ -1111,13 +1111,14 @@ if _scratchpad_model:
                 _real_stdout.write(VIDEO_MARKER + " " + json.dumps(record) + "\n")
                 _real_stdout.flush()
 
-        def generate_video(prompt, *, seconds=8, ratio="16:9", mode="new", reference_images=None,
+        def generate_video(prompt, *, seconds=None, ratio=None, mode="new", reference_images=None,
                            reference_videos=None, reference_audios=None, previous_video=None,
-                           moderation=None, path=None, timeout=900):
+                           moderation=None, resolution=None, path=None, timeout=900):
             """Generate one video clip with the configured video model, save it, return its path.
 
             ``seconds`` 4-30; ``ratio`` 16:9, 9:16, 4:3, 3:4, 1:1 or 21:9 (720p,
-            24 fps, H.264 with audio). ``mode``: "new"; "continue" with
+            24 fps, H.264 with audio). Left out, ``seconds``, ``ratio``,
+            ``resolution`` and ``moderation`` take the person's video settings. ``mode``: "new"; "continue" with
             ``previous_video`` (the clip returned is only the new part: join them
             with anton.core.video.join_clips); "edit" with ``reference_videos``.
             References are files (project-relative, absolute or in an artifact
@@ -1150,8 +1151,15 @@ if _scratchpad_model:
                 raise RuntimeError(
                     "generate_video() is not available in this conversation: no video model is set in Settings."
                 )
-            seconds = _videos.normalize_seconds(seconds)
-            ratio = _videos.normalize_ratio(ratio)
+            # The person's video profile fills what the call leaves open.
+            profile = _videos.profile_from_env(os.environ)
+            seconds = _videos.normalize_seconds(profile.get("duration", _videos.DEFAULT_SECONDS)
+                                                if seconds is None else seconds)
+            ratio = _videos.normalize_ratio(profile.get("ratio", "16:9") if ratio is None else ratio)
+            if moderation is None:
+                moderation = profile.get("moderation")
+            if resolution is None:
+                resolution = profile.get("resolution")
 
             def _ref(value, kind, conform=False):
                 text = os.fspath(value) if isinstance(value, os.PathLike) else str(value)
@@ -1203,6 +1211,7 @@ if _scratchpad_model:
                 reference_audios=[_ref(v, "audio") for v in _many(reference_audios)],
                 previous_video=_ref(previous_video, "video", conform=True) if previous_video else None,
                 moderation=moderation,
+                resolution=resolution,
             )
             target = None
             if path:
@@ -1301,9 +1310,17 @@ if _scratchpad_model:
             final.write_bytes(result.data)
             from anton.core.video.sidecar import write_video_json
 
+            poster = None
+            try:
+                from anton.core.video.ffmpeg import poster_frame
+
+                poster = poster_frame(final)
+            except Exception:  # noqa: BLE001 — the clip is saved; a poster is a nicety
+                poster = None
             w, h = _videos.SIZES[ratio]
             write_video_json(
                 final,
+                poster=poster,
                 scenes=[{"id": "s1", "start": 0, "end": meta["seconds"], "label": prompt[:60], "source": "generated"}],
                 fps=_videos.OUTPUT_FPS,
                 width=w,

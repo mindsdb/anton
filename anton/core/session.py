@@ -76,6 +76,7 @@ from anton.core.llm.images import (
 from anton.core.llm.videos import (
     DEFAULT_MAX_VIDEO_CLIPS,
     DEFAULT_MAX_VIDEO_SECONDS,
+    PROFILE_KEYS as VIDEO_PROFILE_KEYS,
     TurnVideoBudget,
     arm_turn_videos,
     disarm_turn_videos,
@@ -2463,6 +2464,12 @@ class ChatSession:
         self._max_video_seconds_per_turn = _int_setting(
             getattr(s, "max_video_seconds_per_turn", DEFAULT_MAX_VIDEO_SECONDS), DEFAULT_MAX_VIDEO_SECONDS)
         self._video_clips_this_turn = 0
+        # Its profile (duration, ratio, resolution, moderation): the pad's
+        # defaults for a clip the call leaves open.
+        self._video_profile = {
+            key: value for key in VIDEO_PROFILE_KEYS
+            if (value := getattr(s, f"video_{key}", None)) not in (None, "")
+        }
         self._video_seconds_this_turn = 0
         # Whether `generate_image` is offered, and the pad's helper with it:
         # None until `_settle_image_offer` decides, at each turn's start.
@@ -2702,6 +2709,7 @@ class ChatSession:
             scratchpad_web_search_enabled=self._scratchpad_web_search_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
             video_model=self._video_model,
+            video_profile=self._video_profile,
             artifact_staging_root=config.artifact_staging_root,
             preview_policy=self.preview_policy,
         )

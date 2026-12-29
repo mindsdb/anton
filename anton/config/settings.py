@@ -104,6 +104,13 @@ class AntonSettings(CoreSettings):
     # asks for (ANTON_VIDEO_MODEL), on the MindsHub videos API of the coding
     # endpoint. No default: unset, the helper is not offered.
     video_model: str | None = None
+    # The video profile (ENG-6075): generate_video()'s defaults when a call
+    # names none (ANTON_VIDEO_DURATION, _RATIO, _RESOLUTION, _MODERATION). The
+    # host's settings fill them; unset, the pad's own defaults apply.
+    video_duration: int | None = None
+    video_ratio: str | None = None
+    video_resolution: str | None = None
+    video_moderation: str | None = None
 
     max_tokens: int = 8192  # max output tokens per LLM call
 

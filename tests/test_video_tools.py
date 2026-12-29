@@ -137,6 +137,20 @@ def test_the_sidecar_holds_the_contract(tmp_path):
         vt.write_video_json(mp4, scenes=[{"start": 0, "end": 1, "source": "stock"}], fps=30, width=2, height=2)
 
 
+def test_the_sidecar_names_the_poster_beside_the_video(tmp_path):
+    mp4 = tmp_path / "promo.mp4"
+    rows = [{"start": 0.0, "end": 2.0, "label": "Title"}]
+    explicit = vt.write_video_json(mp4, scenes=rows, fps=30, width=16, height=9, poster=tmp_path / "cover.jpg")
+    assert json.loads(explicit.read_text())["poster"] == "cover.jpg"
+    # Left out, the `<stem>.poster.jpg` beside the video is named when it exists.
+    vt.poster_path(mp4).write_bytes(b"\xff\xd8\xff")
+    assert vt.poster_path(mp4).name == "promo.poster.jpg"
+    assert json.loads(vt.write_video_json(mp4, scenes=rows, fps=30, width=16, height=9).read_text())["poster"] == (
+        "promo.poster.jpg")
+    vt.poster_path(mp4).unlink()
+    assert "poster" not in json.loads(vt.write_video_json(mp4, scenes=rows, fps=30, width=16, height=9).read_text())
+
+
 def test_time_anchors_map_to_the_scenes_they_cover():
     side = {"scenes": [dict(r, id=f"s{i + 1}") for i, r in enumerate(_rows())]}
     ids = lambda anchor: [s["id"] for s in vt.scenes_for_anchor(side, anchor)]  # noqa: E731
@@ -145,6 +159,15 @@ def test_time_anchors_map_to_the_scenes_they_cover():
     assert ids({"kind": "time", "start": 12.4}) == ["s3"]
     assert ids("At 0:04–0:09 (scene: Features)") == ["s2"]
     assert ids(None) == ["s1", "s2", "s3"]  # no anchor: the whole video
+    # A host's anchor carries the scenes it matched: those ids are taken.
+    hosted = {"kind": "time", "start": 4.5, "end": 11.0,
+              "scenes": [{"id": "s2", "start": 4.0, "end": 10.0, "label": "Features"}]}
+    assert ids(hosted) == ["s2"]
+    assert [s["id"] for s in vt.scenes_for_anchor(None, hosted)] == ["s2"]  # no sidecar: the anchor's own
+    assert ids({**hosted, "scenes": [{"id": "gone"}]}) == ["s2", "s3"]  # stale ids: by time
+    assert vt.anchor_line(hosted) == "At 0:04–0:11 (scene: Features)"
+    assert vt.anchor_line({"kind": "time", "start": 3}) == "At 0:03"
+    assert vt.anchor_line(None) == "" and vt.format_time(3723) == "1:02:03"
     assert vt.parse_time("1:02.5") == 62.5 and vt.parse_time("00:01:02") == 62.0
 
 
@@ -305,7 +328,10 @@ def test_two_second_promo_end_to_end(tmp_path):
     assert (master.width, master.height, master.has_audio) == (w, h, True)
     assert abs(master.duration - 2.0) < 0.1
     assert out["web"].exists()
-    vt.write_video_json(out["master"], scenes=scenes, fps=fps, width=w, height=h)
+    # A poster frame with each video, named by its sidecar.
+    assert out["poster"] == tmp_path / "acme.poster.jpg" and out["poster"].read_bytes()[:3] == b"\xff\xd8\xff"
+    assert json.loads(vt.write_video_json(out["master"], scenes=scenes, fps=fps, width=w,
+                                          height=h).read_text())["poster"] == "acme.poster.jpg"
     report = vt.review(out["master"], tmp_path, frames=4)
     assert Path(report["sheets"][0]).exists()
     assert report["loudness"]["integrated_lufs"] is not None
@@ -323,6 +349,21 @@ def test_conform_and_join_bring_clips_to_one_rate_and_size(tmp_path):
     out = vt.probe(joined)
     assert (out.width, out.height, out.has_audio) == (96, 54, True)
     assert abs(out.duration - 2.0) < 0.1
+
+
+@needs_ffmpeg
+def test_a_poster_frame_is_a_jpeg_of_the_video_at_a_bounded_size(tmp_path):
+    _need("PIL")
+    from PIL import Image
+
+    clip = vt.still_to_clip(vt.gradient(320, 180, ["#000", "#fff"]), tmp_path / "c.mp4", duration=1.0, width=320,
+                            height=180)
+    poster = vt.poster_frame(clip, max_side=160)
+    assert poster == tmp_path / "c.poster.jpg"
+    with Image.open(poster) as im:
+        assert (im.format, im.size) == ("JPEG", (160, 90))
+    # A time past the end still gives a frame.
+    assert vt.poster_frame(clip, tmp_path / "late.jpg", at=30.0).exists()
 
 
 @needs_ffmpeg

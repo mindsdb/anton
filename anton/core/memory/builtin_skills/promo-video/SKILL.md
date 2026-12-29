@@ -92,7 +92,7 @@ Compose, one ffmpeg run per variant:
 
 ```python
 out = vt.compose(work / "base.mp4", work / "acme-16x9-en.mp4", overlay_dir=work / "overlay-en",
-                 audio=work / "music.wav", fps=fps)   # master + a smaller "-web" copy
+                 audio=work / "music.wav", fps=fps)   # master, a smaller "-web" copy, <stem>.poster.jpg
 ```
 
 Variants (9:16, 1:1, other languages) are another edit list (or the same one at another size) and another overlay folder, from the same footage and images: never regenerate images for a variant.
@@ -107,7 +107,7 @@ Look at the contact sheet with `read_image`: captions inside the frame and reada
 
 ## 6. Deliver
 
-Register an artifact with `create_artifact(type="mixed")`, primary the main MP4, and write into its folder: each variant's MP4 and `-web.mp4`, its `.video.json` sidecar, the contact sheet, and a thumbnail PNG. Write the sidecar beside every MP4:
+Register an artifact with `create_artifact(type="mixed")`, primary the main MP4, and write into its folder: each variant's MP4 and `-web.mp4`, its `.video.json` sidecar, its poster frame (`<stem>.poster.jpg`: `compose` writes it; for any other MP4 call `vt.poster_frame(mp4)`, `at=` seconds to pick a better frame), and the contact sheet. Write the sidecar beside every MP4 (it names the poster beside it as `poster`):
 
 ```python
 vt.write_video_json(mp4, scenes=[{**s, "id": f"s{i+1}", "source": src} for i, (s, src) in enumerate(zip(scenes, sources))],
@@ -121,7 +121,7 @@ vt.write_video_json(mp4, scenes=[{**s, "id": f"s{i+1}", "source": src} for i, (s
 
 Read the video's `.video.json`, its timeline.json and the saved edit list, captions and style first.
 
-- A request with a time anchor (`{"kind": "time", "start": 12.4, "end": 15.0}`, `end` optional, or a line such as "At 0:12–0:15 (scene: Features)") applies only there: `vt.scenes_for_anchor(sidecar, anchor)` gives the scenes it covers. Change only those scenes' cuts, captions and music cues. Keep each changed scene's length (`vt.replace_cut(cuts, i, new_cut)` keeps it) so every other scene keeps its time, re-render, and rewrite the sidecar with the same scene ids.
+- A request with a time anchor (`{"kind": "time", "start": 12.4, "end": 15.0}`, `end` optional, maybe with the `scenes` it covers, or a line such as "At 0:12–0:15 (scene: Features)") applies only there: `vt.scenes_for_anchor(sidecar, anchor)` gives the scenes it covers. Change only those scenes' cuts, captions and music cues. Keep each changed scene's length (`vt.replace_cut(cuts, i, new_cut)` keeps it) so every other scene keeps its time, re-render, and rewrite the sidecar with the same scene ids.
 - A request with no anchor is for the whole video (a restyle, a new length, another language): change the style or edit list and re-render everything from the saved footage.
 - "Insert this clip at 0:12" or "use this clip for 0:12–0:15": `cuts, shift = vt.splice_clip(cuts, scenes, clip, start=12.0, end=15.0)` replaces the range (shift 0, nothing else moves); without `end` it inserts (pass `clip_length`) and later scenes move by `shift`: move their captions and cues with `vt.shift_after(caps, 12.0, shift)`. A generated clip is 24 fps: conform it first with `vt.conform_clip(src, out, fps=fps, width=w, height=h)`. Re-render, rewrite the sidecar (the inserted scene gets a new id; the others keep theirs), and say what moved.
 
@@ -132,5 +132,5 @@ Read the video's `.video.json`, its timeline.json and the saved edit list, capti
 - Plan the count in the storyboard: which shots need an image (title and end cards, backgrounds, scene illustrations for things the site can't show, stickers and characters, the thumbnail, backgrounds behind a 9:16 crop) and which, if any, need a generated clip. Generate only those, once, and reuse them across variants and languages (put text in captions, not in generated pixels).
 - One style line for everything: `style.image_prompt` plus the brand colours (and the brief's tone), reused word for word in every prompt, so the shots match. Ask for the target aspect: `size=vt.image_size_for("9:16")`. Save into the work folder: `generate_image(prompt, size=..., path=str(work / "img" / "title-bg.png"))`.
 - Stickers: ask for the subject "on a plain solid white background", then `vt.knock_out_background(png, out_png)` makes a cut-out for `Sticker` or a parallax layer.
-- Clips (`generate_video(prompt, seconds=6, ratio="16:9", reference_images=[...])`) are for shots no filming or still can make; they take 1 to 4 minutes each and cost by the second, so plan few and short, tell the person before making them, and keep to the allowance. Continue a clip with `mode="continue", previous_video=...` and join the parts with `vt.join_clips`. Tag references in the prompt as @Image1, @Video1, @Audio1.
+- Clips (`generate_video(prompt, seconds=6, ratio="16:9", reference_images=[...])`; length, ratio and moderation left out take the person's video settings) are for shots no filming or still can make; they take 1 to 4 minutes each and cost by the second, so plan few and short, tell the person before making them, and keep to the allowance. Continue a clip with `mode="continue", previous_video=...` and join the parts with `vt.join_clips`. Tag references in the prompt as @Image1, @Video1, @Audio1.
 - If `generate_image` or `generate_video` is not defined, raises that no model is set, or the allowance runs out: say so in one line, and fall back to drawn graphics (`vt.title_card`, `vt.gradient`, filmed footage and site assets). Don't retry past a refusal.

@@ -31,13 +31,14 @@ from pathlib import Path
 from anton.core.video.audio import BEDS, Synth, music_bed, note_freq, score
 from anton.core.video.ffmpeg import (
     ASPECTS, FPS, PLATFORM_ASPECTS, TRANSITIONS, ClipWriter, Cut, FfmpegMissing, compose, compose_args,
-    conform_clip, contact_sheet, edit_list_args, join_clips, ffmpeg_exe, frames_to_clip, loudness, probe, render_edit_list, review,
-    run_ffmpeg, size_for, timeline, web_encode_args,
+    conform_clip, contact_sheet, edit_list_args, join_clips, ffmpeg_exe, frames_to_clip, loudness, poster_frame,
+    poster_path, probe, render_edit_list, review, run_ffmpeg, size_for, timeline, web_encode_args,
 )
 from anton.core.video.fonts import fetch_font, font_face_css, font_for_language, install_browser_font, load_font
 from anton.core.video.overlay import Caption, Sticker, render_captions, render_html_overlay, render_overlay_frames
 from anton.core.video.sidecar import (
-    parse_anchor, parse_time, read_video_json, replace_cut, scenes_for_anchor, shift_after, sidecar_path,
+    anchor_line, format_time, parse_anchor, parse_time, read_video_json, replace_cut, scenes_for_anchor,
+    shift_after, sidecar_path,
     splice_clip, write_video_json,
 )
 from anton.core.video.site import (
@@ -117,7 +118,7 @@ __all__ = [
     "PACKAGES", "check_environment",
     # ffmpeg
     "ASPECTS", "FPS", "PLATFORM_ASPECTS", "TRANSITIONS", "ClipWriter", "Cut", "FfmpegMissing", "compose",
-    "compose_args", "conform_clip", "contact_sheet", "join_clips", "edit_list_args", "ffmpeg_exe", "frames_to_clip", "loudness", "probe",
+    "compose_args", "conform_clip", "contact_sheet", "join_clips", "edit_list_args", "ffmpeg_exe", "frames_to_clip", "loudness", "poster_frame", "poster_path", "probe",
     "render_edit_list", "review", "run_ffmpeg", "size_for", "timeline", "web_encode_args",
     # stills
     "MOTIONS", "ease", "gradient", "image_size_for", "knock_out_background", "parallax_clip", "still_frames",
@@ -131,6 +132,6 @@ __all__ = [
     "BrowserMissing", "ensure_chromium", "film_clip", "launch_chromium", "open_site", "research_site",
     "scroll_act", "sequence",
     # styles, sidecar
-    "PRESETS", "Style", "preset", "style_for", "parse_anchor", "parse_time", "read_video_json", "replace_cut",
+    "PRESETS", "Style", "preset", "style_for", "anchor_line", "format_time", "parse_anchor", "parse_time", "read_video_json", "replace_cut",
     "scenes_for_anchor", "shift_after", "sidecar_path", "splice_clip", "write_video_json",
 ]

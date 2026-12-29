@@ -77,7 +77,9 @@ from anton.core.backends.wire import (
 )
 from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.llm.images import current_turn_images
+from anton.core.llm.videos import PROFILE_KEYS as VIDEO_PROFILE_KEYS
 from anton.core.llm.videos import current_turn_videos
+from anton.core.llm.videos import profile_env_name as video_profile_env_name
 from anton.core.llm.provider import (
     USAGE_LOG_ENV,
     Usage,
@@ -666,6 +668,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
         video_model: str | None = None,
+        video_profile: dict | None = None,
         inherit_server_env: bool = False,
         seatbelt_sandbox: SeatbeltSandbox | None = None,
         artifact_staging_root: Path | None = None,
@@ -720,6 +723,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # The model the pad's generate_video() asks for; None (and no
         # ANTON_VIDEO_MODEL) leaves the helper withheld.
         self._video_model: str | None = video_model
+        # Its profile ({duration, ratio, resolution, moderation}): the helper's
+        # defaults; a key left out falls back to the host's ANTON_VIDEO_*.
+        self._video_profile: dict = dict(video_profile or {})
         # The session's staging folder; None reads it from this process's environment.
         self._artifact_staging_root: Path | None = artifact_staging_root
         # The hosts the pad's report_tools.check() allows; None is the default policy.
@@ -1543,6 +1549,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env[VIDEO_MODEL_ENV] = video_model
         else:
             env.pop(VIDEO_MODEL_ENV, None)
+        # The profile under the pad's own names, the same way.
+        for key in VIDEO_PROFILE_KEYS:
+            value = str(self._video_profile.get(key) or env.get(video_profile_env_name(key, pad=False)) or "").strip()
+            if value:
+                env[video_profile_env_name(key)] = value
+            else:
+                env.pop(video_profile_env_name(key), None)
         # A cloud pod mounts the project's artifacts folder outside the
         # workspace (anton.cloud_turn.session._ARTIFACTS_ROOT_ENV); elsewhere
         # the pad finds it under the workspace.
@@ -2834,6 +2847,7 @@ def local_scratchpad_runtime_factory(
     scratchpad_web_search_enabled: bool = True,
     image_model: str | None = None,
     video_model: str | None = None,
+    video_profile: dict | None = None,
     inherit_server_env: bool = False,
     seatbelt_sandbox: SeatbeltSandbox | None = None,
     artifact_staging_root: Path | None = None,
@@ -2860,6 +2874,7 @@ def local_scratchpad_runtime_factory(
         scratchpad_web_search_enabled=scratchpad_web_search_enabled,
         image_model=image_model,
         video_model=video_model,
+        video_profile=video_profile,
         inherit_server_env=inherit_server_env,
         seatbelt_sandbox=seatbelt_sandbox,
         artifact_staging_root=artifact_staging_root,

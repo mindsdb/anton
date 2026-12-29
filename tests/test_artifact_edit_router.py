@@ -524,3 +524,16 @@ async def test_no_decisions_model_means_no_http_call(settings_env):
     decision = await route(jev, model=getattr(settings, "decisions_model", None))
     assert (decision.route, decision.reason, decision.confidence) == ("agent", "no_decisions_model", 0.0)
     assert jev.requests == []
+
+
+async def test_a_time_anchor_reaches_jev_with_its_scenes():
+    # ENG-6072: the host passes `anchor` where route_request takes it.
+    jev = FakeJev(answer("agent", 0.9))
+    anchor = {"kind": "time", "start": 12.4, "end": 15.0,
+              "scenes": [{"id": "s3", "start": 12.0, "end": 16.0, "label": "Features"}]}
+    await route(jev, "At 0:12–0:15 (scene: Features)\nbrighter", anchor=anchor)
+    assert jev.body()["state"]["time_scope"] == {
+        "start": 12.4, "end": 15.0, "scenes": [{"id": "s3", "start": 12.0, "end": 16.0, "label": "Features"}]}
+    plain = FakeJev(answer("edit", 0.97))
+    await route(plain)
+    assert "time_scope" not in plain.body()["state"]
