@@ -28,6 +28,7 @@ Each file is one JSON object:
 | `tabs.json` | Tab list, open, activate and close |
 | `sites.json` | Signed-in sites the browser records |
 | `saved_tabs.json` | A project's saved tabs, and the most a project keeps |
+| `inspect.json` | The cleaned HTML fragment of one place on the page, by element or by point, its numbered elements and its size limits |
 | `commit_steps.json` | The commit list: which steps wait for the person's approval, by commit or by position |
 | `error.json` | Every error body, named by its code; status and code are the contract, the messages are examples |
 | `session_event.json` | The cloud turn's `{"kind": "browser", "session_id"}` line |
@@ -36,3 +37,29 @@ Each file is one JSON object:
 ## Screenshot close-up
 
 `GET /sessions/{id}/screenshot?element=N` asks for a close-up of element N from the latest page: its `box` plus a margin, enlarged, with no labels, and with secret fields masked as in a full screenshot. The host answers the image with the header `x-image-element: N`. The host scrolls the page to an element that is not wholly on the screen first, as a step on it does. An element still not on the screen after that (hidden, or cut off by a panel) answers 400 `bad_request`. A host that does not know the query answers a normal screenshot without the header, and Anton labels it as one. No file pins this request, because the request harnesses compare JSON bodies and a screenshot has none.
+
+## Inspect
+
+`POST /sessions/{id}/inspect` takes one target: `element`, or `x` and `y` with `coords: "screenshot"`. Both hosts build the fragment by the same rules:
+
+- Root: the element itself, or the deepest node under the point, crossing open shadow roots. The host then climbs parents while the fragment stays under `fragment_chars`, at most `fragment_levels` levels. A root larger than the limit is cut at node boundaries: whole child nodes are kept in order until the next would pass the limit, and `truncated` is true.
+- Shown: the host's own page list visibility rule. `visibility:hidden`, `display:none`, `hidden`, `aria-hidden="true"` and `inert` drop a node. `opacity:0` drops it too, except a range input, as in the page list.
+- Kept, on shown nodes only: the tag, `role`, `aria-*`, `type`, `min`, `max`, `step`, `name`, the node's own text (each text node cut to 80 characters), an image's `alt`, `href` as its path only (no query, no fragment), and `value` only on a field that is not secret. A secret field (a password, a one-time code, a card number, a field ever seen as a password) gets no `value`, and its element carries `value_hidden`.
+- Dropped: every node not shown, `<input type="hidden">`, `<script>`, `<style>`, `<noscript>`, `<template>`, comments, `data-*`, `on*` handlers, every other attribute (`class`, `id`, `style`, `src`), and the children of an `svg`.
+- Numbered: a shown node the page list would list (by the role rule or the hand cursor rule), and, by point, the node under the point when nothing around it is listed, with role `clickable`. A numbered node carries `n="<number>"`, and `elements` holds its page list element. Numbers come from the host's page list counter, so the next step resolves them like any number.
+
+An old host answers 404 `not_found`. Anton reads that from the code only: the pod's 404 `session_not_found` is another case.
+
+## Hand cursor elements
+
+The page list also lists, with role `clickable`, blocks the page reacts to that no tag or role names, found by the hand cursor the page shows over them. The host adds a node after its role pass when all of these hold:
+
+1. The role rule doesn't list it, and no listed element is around it.
+2. Its computed cursor is `pointer` and its parent's is not, so only the outermost node of a hand area counts.
+3. The host's visibility rule shows it.
+4. It is not a `label`, not inside one, and holds no checkbox, radio or switch.
+5. It holds no listed link.
+6. It is no duplicate by position. On screen: the host's hit test at its center finds no listed element. Off screen: its center lies inside the box of no listed element outside it.
+7. Listed elements inside it cover less than half its area.
+
+The pass walks at most 20,000 elements. The name is the host's usual name of a generic clickable. Hand cursor nodes take only the places left under the page list's element limit after the role pass, so no element the role rule lists drops out.
