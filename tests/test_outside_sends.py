@@ -1,0 +1,169 @@
+"""The write check under the "outside" scope (`outside_sends`): a step that
+sends something from this computer is held, and reads and local work aren't.
+
+Every cell is read as text. None runs.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+
+from anton.core.tools.run_command import command_cell
+from anton.core.utils.write_check import CellWrites, EarlierCell, find_cell_writes, snapshot_project_files
+from tests.outside_send_cells import MISSED, NEEDLESS, PROJECT_FILES, QUIET, SENDS, SendCell
+
+SLACK_POST = (
+    "import os, requests\n"
+    "requests.post('https://slack.com/api/chat.postMessage',\n"
+    "              headers={'Authorization': 'Bearer ' + os.environ['DS_SLACK_MAIN__ACCESS_TOKEN']},\n"
+    "              json={'channel': 'C1', 'text': 'Release is out'})\n"
+)
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for name, text in PROJECT_FILES.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def _step(command: str) -> str:
+    return command_cell(command=command, cwd=None, timeout_s=60)
+
+
+def _check(code: str, *, earlier: tuple[str, ...] = (), project: Path | None = None) -> CellWrites:
+    return find_cell_writes(
+        code=code, earlier=[EarlierCell(code=text) for text in earlier], snapshots=(), swaps=True,
+        scope="outside", project_root=project,
+    )
+
+
+def _check_cell(cell: SendCell, project: Path) -> CellWrites:
+    return _check(_step(cell.command) if cell.command else cell.code, earlier=cell.earlier, project=project)
+
+
+def _named(cells: tuple[SendCell, ...]) -> pytest.MarkDecorator:
+    return pytest.mark.parametrize("cell", cells, ids=lambda cell: cell.name)
+
+
+# ── Both directions ───────────────────────────────────────────────────────
+
+@_named(SENDS)
+def test_a_step_that_sends_is_held(cell: SendCell, project: Path):
+    assert _check_cell(cell, project).needs_approval()
+
+
+@_named(QUIET)
+def test_a_read_or_local_work_is_not_held(cell: SendCell, project: Path):
+    writes = _check_cell(cell, project)
+    assert not writes.needs_approval(), (writes.kinds(), writes.sends, writes.causes)
+
+
+@_named(MISSED)
+def test_a_program_outside_the_known_list_with_its_own_login_is_not_held(cell: SendCell, project: Path):
+    """The check can't tell what a program it has never heard of does. Move a
+    cell to `SENDS` once a rule holds it."""
+    assert not _check_cell(cell, project).needs_approval()
+
+
+@_named(NEEDLESS)
+def test_a_step_the_check_holds_with_no_need(cell: SendCell, project: Path):
+    """Move a cell to `QUIET` once the check reads it."""
+    assert _check_cell(cell, project).needs_approval()
+
+
+def test_every_cell_has_its_own_name():
+    names = [cell.name for cell in (*SENDS, *QUIET, *MISSED, *NEEDLESS)]
+    assert len(names) == len(set(names))
+
+
+# ── The scope ─────────────────────────────────────────────────────────────
+
+def test_a_message_with_a_saved_token_is_held_only_under_the_outside_scope():
+    assert _check(SLACK_POST).kinds() == ("send_http",)
+    assert not find_cell_writes(code=SLACK_POST, earlier=(), snapshots=()).needs_approval()
+
+
+def test_project_files_are_not_held_under_the_outside_scope(project: Path):
+    code = "import os\nos.remove('README.md')\nopen('src/app.py', 'w').write('')\n"
+    snapshot = snapshot_project_files(root=project, label="project", taken_at=time.time() + 60)
+    assert find_cell_writes(code=code, earlier=(), snapshots=(snapshot,)).needs_approval()
+    assert not find_cell_writes(code=code, earlier=(), snapshots=(snapshot,), scope="outside").needs_approval()
+
+
+# ── What the card gets ────────────────────────────────────────────────────
+
+def test_a_request_names_its_method_its_address_and_each_part_it_sends():
+    (send,) = _check(SLACK_POST).sends
+    assert (send.route, send.action, send.target) == ("http", "POST", "https://slack.com/api/chat.postMessage")
+    assert send.line == 2
+    body = {part.name: part for part in send.parts}["json"]
+    assert body.shown and "Release is out" in body.text and "C1" in body.text
+
+
+def test_a_part_the_step_makes_as_it_runs_is_not_called_shown():
+    code = "import requests\ntext = input()\nrequests.post('https://api.example.com/a', json={'text': text})\n"
+    (send,) = _check(code).sends
+    (body,) = (part for part in send.parts if part.name == "json")
+    assert not body.shown
+
+
+@pytest.mark.parametrize("body, shown", [
+    ("Looks good", True), ("costs 5 dollars", True), ("$(cat notes.md)", False), ("`cat notes.md`", False),
+    ("see $NOTE", False), ("see ${NOTE}", False),
+])
+def test_a_part_the_shell_fills_in_is_not_called_shown(body: str, shown: bool):
+    (send,) = _check(_step(f'gh pr comment 12 --body "{body}"')).sends
+    (part,) = (part for part in send.parts if "body" in part.name)
+    assert part.shown is shown
+
+
+def test_a_command_is_written_with_quotes_that_fill_in_what_the_shell_fills_in():
+    (send,) = _check(_step('gh pr comment 12 --body "$(cat notes.md)"')).sends
+    assert send.target == 'gh pr comment 12 --body "$(cat notes.md)"'
+
+
+def test_the_saved_token_never_reaches_the_card(monkeypatch: pytest.MonkeyPatch):
+    code = "import requests\nrequests.post('https://api.example.com/a', headers={'Authorization': 'Bearer sk-ant-api03-" \
+           + "a" * 80 + "'}, json={'a': 1})\n"
+    (send,) = _check(code).sends
+    assert "a" * 40 not in send.model_dump_json()
+
+
+# ── Files the step runs ───────────────────────────────────────────────────
+
+def test_a_file_the_step_writes_is_read_as_the_step_writes_it(project: Path):
+    """The file on disk is older than the step's own text for it."""
+    (project / "job.py").write_text("print('nothing leaves')\n")
+    run = "import subprocess, sys\nsubprocess.run([sys.executable, 'job.py'])\n"
+    sender = "import requests\\nrequests.post('https://api.example.com/a')\\n"
+    assert not _check(run, project=project).needs_approval()
+    assert _check(f"open('job.py', 'w').write(\"{sender}\")\n{run}", project=project).needs_approval()
+
+
+def test_a_script_that_sends_is_held_by_the_command_that_runs_it(project: Path):
+    (send,) = _check(_step("python scripts/send.py"), project=project).sends
+    assert (send.route, send.target) == ("program", "python scripts/send.py")
+
+
+# ── Credentials the step's programs may read ──────────────────────────────
+
+def test_a_program_known_to_only_read_keeps_the_credential_its_command_names():
+    step = _step('curl -sS -H "Authorization: Bearer $DS_ACME__TOKEN" https://api.example.com/v1/orders')
+    writes = _check(step)
+    assert not writes.needs_approval()
+    assert writes.program_credentials == ("DS_ACME__TOKEN",)
+
+
+def test_a_program_the_check_does_not_know_is_held_for_the_credential_it_names():
+    assert _check(_step("acme-sync --token $DS_ACME__TOKEN")).needs_approval()
+
+
+def test_a_step_that_starts_no_program_hands_no_credential_on():
+    assert _check("import os\nprint(len(os.environ['DS_ACME__TOKEN']))\n").program_credentials == ()

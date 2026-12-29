@@ -22,6 +22,7 @@ from anton.core.tools.run_command import (
     MAX_TIMEOUT_S,
     RUN_COMMAND_TOOL,
     command_cell,
+    command_of,
     handle_run_command,
 )
 from anton.core.utils.scratchpad import prepare_scratchpad_exec
@@ -493,3 +494,17 @@ async def test_a_turn_runs_the_command_then_the_agents_cell_in_another_scratchpa
     ]
     assert len(results) == 2 and "42" in str(results[1])
     assert all(part in str(results[0]) for part in ("On branch main", "[exit code: 0]", f"[scratchpad: {DEFAULT_PAD}]"))
+
+
+@pytest.mark.parametrize("cwd", [None, "/tmp/x y"])
+@pytest.mark.parametrize("command", ["git status", "echo 'a' \"b\" $C", "cat <<'E'\nproc.wait(timeout=1)\nE", "echo é\\n"])
+def test_a_command_reads_back_from_its_cell(command: str, cwd: str | None):
+    assert command_of(command_cell(command=command, cwd=cwd, timeout_s=7)) == command
+
+
+def test_a_cell_changed_from_the_one_the_tool_makes_has_no_command():
+    """The approval card shows a command only for a cell that runs it and nothing else."""
+    cell = command_cell(command="git status", cwd=None, timeout_s=7)
+    assert command_of(cell + "\nimport os\nos.remove('a')") is None
+    assert command_of(cell.replace("stdin=subprocess.DEVNULL", "stdin=open('a')")) is None
+    assert command_of("print('git status')") is None and command_of("def _anton_run_command():\n  (") is None

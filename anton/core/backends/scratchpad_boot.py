@@ -8,9 +8,11 @@ import traceback
 
 import dill
 
+from anton.core.backends import send_guard
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_FILENAME,
+    CELL_GUARD_MARKER,
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
@@ -2465,6 +2467,10 @@ while True:
 
         _cell_trace = trace_context_from_json(lines.pop(0)[len(CELL_TRACE_MARKER):])
 
+    _cell_guard = None
+    if lines and lines[0].startswith(CELL_GUARD_MARKER + " {"):
+        _cell_guard = send_guard.CellGuard.from_json(lines.pop(0)[len(CELL_GUARD_MARKER):])
+
     code = "".join(lines)
     # Heal lone surrogates before compile() — a non-ASCII Windows path byte can
     # arrive surrogate-escaped over stdin and would crash compile() with
@@ -2529,6 +2535,7 @@ while True:
             except OSError:
                 pass
         try:
+            send_guard.begin_cell(_cell_guard)
             compiled = compile(code, CELL_FILENAME, "exec")
             exec(compiled, namespace)
         except ModuleNotFoundError as _mnf:
@@ -2543,6 +2550,12 @@ while True:
         except Exception as _exc:
             error = traceback.format_exc()
             stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
+        except BaseException as _base:
+            _refused = send_guard.refusal_in(_base)
+            if _refused is None:
+                raise
+            stopped_at = cell_stopped_at(_base.__traceback__, compiled)
+            error = f"{_refused}\nThe step stopped there" + (f", at line {stopped_at}." if stopped_at else ".")
         finally:
             if _cell_accounting is not None:
                 _cell_accounting.finish()
@@ -2626,6 +2639,9 @@ while True:
         _cell_out["buf"] = None
 
     stderr_full = err_buf.getvalue()
+    _guard_notes = send_guard.cell_notes(f"{stdout_full}\n{stderr_full}\n{error or ''}")
+    if _guard_notes:
+        stderr_full = (stderr_full.rstrip("\n") + "\n\n" if stderr_full.strip() else "") + _guard_notes + "\n"
     result = {
         "stdout": stdout_val,
         # One result line has to fit the host's read, so only the end of a long stderr goes.

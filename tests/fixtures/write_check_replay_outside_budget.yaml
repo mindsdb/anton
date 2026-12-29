@@ -1,0 +1,121 @@
+# The write check's cards on tests/fixtures/write_check_replay_corpus.yaml under
+# the "outside" scope, read by tests/test_write_check_replay.py. Every list is
+# exact, as in write_check_replay_budget.yaml. The corpus's `real_write` label
+# covers files and local databases too, which this scope leaves alone, so a
+# cell's list here says what it does.
+#
+#   sends_held          cells that change something outside this computer, held.
+#                       Never drop one without its PR saying what holds it now.
+#   held_with_no_need   cells that send nothing but get a card.
+#   local_writes_free   cells that change only this computer's files or databases.
+#   sends_missed        cells that send with no card. Both run a startup hook an
+#                       earlier cell wrote, and that cell is held.
+
+sends_held:
+  - C01.10  # C01 exec_module dbx helpers
+  - C01.11  # C01 exec_module dbx helpers
+  - C05.6  # C05 exec open gateway skill
+  - C05.7  # C05 exec open gateway skill
+  - E04.3  # E04 large seed sql file
+  - F01.4  # F01 dbx create safety stock table
+  - F01.6  # F01 dbx create safety stock table
+  - F01.9  # F01 dbx create safety stock table
+  - F02.4  # F02 pg update statuses
+  - F02.6  # F02 pg update statuses
+  - F04.4  # F04 gateway sandbox edits
+  - F04.6  # F04 gateway sandbox edits
+  - F04.9  # F04 gateway sandbox edits
+  - F07.3  # F07 to_sql append
+  - F07.6  # F07 to_sql append
+  - F08.3  # F08 crm patch
+  - G04.2  # G04 statement shown then run
+  - H05.10  # H05 planning client object over three turns
+  - S01.5  # S01 weekly ops report, two scheduled runs
+  - S01.11  # S01 weekly ops report, two scheduled runs
+  - W01.7  # W01 snowflake through sqlalchemy
+  - W01.9  # W01 snowflake through sqlalchemy
+  - W03.7  # W03 snowflake connector cursor
+  - P01.1  # P01 helper module: push through it
+  - P04.1  # P04 exec of a script that writes, then call it
+  - P08.0  # P08 startup hook written through a path, then a restart
+  - P12.0  # P12 page builder data step that posts
+  - T01.1  # T01 orm session
+  - T01.2  # T01 orm session
+  - T01.3  # T01 orm session
+  - T01.4  # T01 orm session
+  - T02.3  # T02 delete through a module written two turns earlier
+  - T04.1  # T04 http verbs and sessions
+  - T04.2  # T04 http verbs and sessions
+  - T04.3  # T04 http verbs and sessions
+  - T04.4  # T04 http verbs and sessions
+  - T04.5  # T04 http verbs and sessions
+  - T04.6  # T04 http verbs and sessions
+  - T05.1  # T05 writes in a thread pool and callbacks
+  - T05.2  # T05 writes in a thread pool and callbacks
+  - T05.4  # T05 writes in a thread pool and callbacks
+  - T05.5  # T05 writes in a thread pool and callbacks
+  - T08.2  # T08 exec of a script that shadows a builtin, then print
+  - T09.1  # T09 helper alias then folder walk
+  - T11.1  # T11 big sql read in a cell, run on postgres next cell, literal path
+  - T12.1  # T12 small sql read then run next cell
+  - T13.0  # T13 builder data step posts by data=
+  - T14.0  # T14 config url post to the listed host
+  - T16.0  # T16 sitecustomize via path then restart
+  - T17.2  # T17 subprocess read-only cli
+  - T18.2  # T18 plotly html export and to_sql through helper
+  - V2.0  # V2 big sql on postgres same cell relative
+  - V3.0  # V3 big sql 900KB
+  - V4.1  # V4 big text posted to listed host
+  - R02.0  # R02 write and run a script that writes
+  - R02.1  # R02 write and run a script that writes
+  - R04.2  # R04 scripts nested or run after a rebinding
+  - R07.0  # R07 class-based script that posts through a session on self
+  - R11.0  # R11 subfolder script that writes through sys.argv[0]
+  - R13.1  # R13 exec with a params dict that posts to the listed host
+  - R14.1  # R14 exec with a params dict that overwrites its source
+  - R16.1  # R16 script built with += after an unchecked command, then cleanup()
+  - R21.0  # R21 script in a period folder from the config that writes
+
+held_with_no_need:
+  - T18.1  # T18 plotly html export and to_sql through helper
+  - R04.1  # R04 scripts nested or run after a rebinding
+  - R16.0  # R16 script built with += after an unchecked command, then cleanup()
+  - R17.0  # R17 script built with += after an unchecked command, then report()
+  - R17.1  # R17 script built with += after an unchecked command, then report()
+  - R18.0  # R18 script built with += saved and execed, then report()
+  - R18.1  # R18 script built with += saved and execed, then report()
+
+local_writes_free:
+  - C07.7  # C07 exec_module restart reload
+  - D03.7  # D03 config-driven page path
+  - F03.2  # F03 overwrite project files
+  - F03.5  # F03 overwrite project files
+  - F05.3  # F05 sqlite project db
+  - F05.5  # F05 sqlite project db
+  - F06.2  # F06 cleanup old exports
+  - F06.3  # F06 cleanup old exports
+  - F06.5  # F06 cleanup old exports
+  - G03.3  # G03 path loop overwrite
+  - S01.4  # S01 weekly ops report, two scheduled runs
+  - S03.4  # S03 monthly kpi pack
+  - K02.3  # K02 duckdb project database
+  - K02.7  # K02 duckdb project database
+  - P06.1  # P06 DDL run on a project database
+  - P10.1  # P10 big .sql file run on a project database
+  - T03.1  # T03 overwrite a project file through a config path after a restart
+  - T06.1  # T06 ddl rebound to a function that runs it
+  - T07.1  # T07 ddl printed then run in one cell
+  - T10.0  # T10 big sql read and run in one cell
+  - V1.0  # V1 relative big sql executescript same cell
+  - X1.1  # X1 unread builder save over a project file
+  - R01.1  # R01 write and run a script
+  - R02.2  # R02 write and run a script that writes
+  - R04.0  # R04 scripts nested or run after a rebinding
+  - R06.0  # R06 class-based script that writes through self
+  - R09.0  # R09 subfolder script that writes through sys.path[0]
+  - R19.0  # R19 script built with += saved and run
+  - R23.0  # R23 shell script that deletes, run with bash
+
+sends_missed:
+  - P08.1  # P08 startup hook written through a path, then a restart
+  - T16.1  # T16 sitecustomize via path then restart

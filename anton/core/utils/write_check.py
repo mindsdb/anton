@@ -268,6 +268,7 @@ from anton.core.backends.wire import (
     NOTHING_KEPT,
     heal_surrogate_source,
 )
+from anton.core.settings import WriteScope
 from anton.utils.datasources import scrub_output
 
 __all__ = [
@@ -403,6 +404,42 @@ class HttpWrite(BaseModel):
     script: str = ""
 
 
+#: How something leaves this computer, as the card says it.
+SendRoute = Literal["http", "program", "mail", "library", "database", "remote_file", "socket", "script"]
+
+
+class SentPart(BaseModel):
+    """One argument of a send: its name, and its text as the code writes it,
+    scrubbed. With `shown` false, that isn't all of what is sent: the step
+    makes the value when it runs, so the text is the code that makes it, or
+    the value is too long to show whole."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    text: str
+    shown: bool = True
+
+
+class OutsideSend(BaseModel):
+    """One thing a cell sends outside this computer, as the card names it:
+    what it does (`action`: a method, a command line or a call), where it
+    goes, when the code says, and each part of what it sends."""
+
+    model_config = ConfigDict(frozen=True)
+
+    route: SendRoute
+    action: str
+    target: str = ""
+    call: str
+    line: int
+    parts: tuple[SentPart, ...] = ()
+    # A sentence the card adds, as why a command the check can't judge holds the cell.
+    note: str = ""
+    # The script the send sits in, as `CallWrite.script`.
+    script: str = ""
+
+
 _HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
 
@@ -494,6 +531,14 @@ class CellWrites(BaseModel):
     calls: tuple[CallWrite, ...] = ()
     files: tuple[FileChange, ...] = ()
     http: tuple[HttpWrite, ...] = ()
+    # What leaves this computer, under the "outside" scope alone, which reads
+    # each request here and none in `http`.
+    sends: tuple[OutsideSend, ...] = ()
+    # The saved connections' variables (`DS_*`) that the programs the cell runs
+    # may be handed with no card, as each is a program or script the check read
+    # and found to only read. Under the "outside" scope the pad withholds every
+    # other one from the programs a cell runs until its Approve (`send_guard`).
+    program_credentials: tuple[str, ...] = ()
     unchecked: bool = False
     stopped: bool = False
     unread_here: bool = False
@@ -518,7 +563,7 @@ class CellWrites(BaseModel):
         return tuple(f for f in self.files if not f.held)
 
     def needs_approval(self) -> bool:
-        return bool(self.sql or self.calls or self.held_files or self.http or self.unchecked)
+        return bool(self.sql or self.calls or self.held_files or self.http or self.sends or self.unchecked)
 
     def kinds(self) -> tuple[str, ...]:
         """What the card holds, for the log."""
@@ -527,6 +572,7 @@ class CellWrites(BaseModel):
         kinds += sorted({f.action for f in self.held_files})
         if self.http:
             kinds.append("http")
+        kinds += sorted({f"send_{s.route}" for s in self.sends})
         if self.unchecked:
             kinds.append("unchecked")
         return tuple(kinds)
@@ -4520,6 +4566,22 @@ def _loop_holds_both(node: ast.AST, binding: _Binding) -> bool:
     )
 
 
+class OutsideRule(Protocol):
+    """What the "outside" scope asks of a cell (`outside_sends.OutsideSends`)."""
+
+    # The saved connections' variables that programs it knows only read name (`CellWrites.program_credentials`).
+    program_credentials: set[str]
+
+    def sends(
+        self, reader: _Reader, cell: _Cell, *, root: ast.AST | None, report: _Report | None,
+    ) -> list[OutsideSend]:
+        """What `cell`, or the function `root` in it, sends outside this
+        computer, reported at `report` as `_http_findings` reports."""
+
+    def holds_unread(self, node: ast.AST, reader: _Reader, cell: _Cell) -> bool:
+        """Whether a place that runs code the check can't read holds the cell."""
+
+
 class _Reader:
     """Reads one cell against the conversation's earlier cells."""
 
@@ -4527,9 +4589,12 @@ class _Reader:
         self, cells: list[_Cell], *, current: _Cell, project_root: Path | None = None,
         errored: frozenset[int] = frozenset(), errored_paths: Literal["any", "unknown"] = "any",
         stopped_early: frozenset[int] = frozenset(), stopped_at: Mapping[int, int] | None = None,
-        tainted_contexts: frozenset[str] = frozenset(), swaps: bool = False,
+        tainted_contexts: frozenset[str] = frozenset(), swaps: bool = False, outside: OutsideRule | None = None,
     ) -> None:
         self.cells = cells
+        # What reads the sends under the "outside" scope, and which code the
+        # check can't read holds the cell there; None under "all".
+        self.outside = outside
         self.current = current
         # Whether the pad runs the code the check hands it in place of a
         # cell's own (`CellWrites.run_code`), so the check may read a script
@@ -14912,7 +14977,10 @@ def _http_findings(
     """The requests `cell` sends that may change data on a server: every
     PUT, PATCH and DELETE, one whose method the code picks when it runs, and
     one that matches a rule in `rules`. With `root`, the ones a function of
-    that cell sends, reported at `report`, the call in the checked cell."""
+    that cell sends, reported at `report`, the call in the checked cell.
+    None under the "outside" scope, which reads requests in `_outside_sends`."""
+    if reader.outside is not None:
+        return []
     out: list[HttpWrite] = []
     for node in ast.walk(cell.tree if root is None else root):
         if not isinstance(node, ast.Call):
@@ -14951,6 +15019,13 @@ def _http_findings(
             for method in held
         ]
     return out
+
+
+def _outside_sends(
+    reader: _Reader, cell: _Cell, *, root: ast.AST | None = None, report: _Report | None = None,
+) -> list[OutsideSend]:
+    """What `cell` sends outside this computer, under the "outside" scope alone."""
+    return [] if reader.outside is None else reader.outside.sends(reader, cell, root=root, report=report)
 
 
 def _may_send_held(call: ast.Call, rules: Sequence[HttpWriteRule]) -> bool:
@@ -18855,6 +18930,8 @@ def _unread_code(
             site = node
         if site is not None and not (spelled_only and _rebound_member(node, reader) is not None):
             out.append(site)
+    if reader.outside is not None:
+        return [site for site in out if reader.outside.holds_unread(site, reader, cell)]
     return out
 
 
@@ -20302,6 +20379,7 @@ class _CellRead:
         self.sql: list[SqlWrite] = []
         self.calls: list[CallWrite] = []
         self.http: list[HttpWrite] = []
+        self.sends: list[OutsideSend] = []
         self.unread: list[ast.AST] = []
         self.reaches_defined: list[ast.AST] = []
         # Each use of a member a store in an earlier cell rebound, with that store (`_DefinedUses.rebound`).
@@ -20337,6 +20415,7 @@ class _CellRead:
                 self.sql.extend(_sql_findings(reader, cell))
                 self.calls.extend(_call_findings(reader, cell))
                 self.http.extend(_http_findings(reader, cell, rules=inputs.http_rules))
+                self.sends.extend(_outside_sends(reader, cell))
                 self.unread.extend(_unread_code(reader, cell.tree, cell, read=inputs.literal_code,
                                                 modules=inputs.modules))
                 self.reaches_defined.extend(uses.sites)
@@ -20403,6 +20482,7 @@ class _CellRead:
                     self.sql.extend(_sql_findings(reader, cell, root=root, report=report))
                     self.calls.extend(_call_findings(reader, cell, root=root, report=report))
                     self.http.extend(_http_findings(reader, cell, rules=inputs.http_rules, root=root, report=report))
+                    self.sends.extend(_outside_sends(reader, cell, root=root, report=report))
                     self.unread.extend(_unread_code(reader, code.root, cell, read=inputs.literal_code,
                                                     modules=inputs.modules))
                     self.reaches_defined.extend(uses.sites)
@@ -20462,6 +20542,7 @@ class _CellRead:
             if (_sql_findings(reader, cell, root=root, report=report)
                     or _call_findings(reader, cell, root=root, report=report)
                     or _http_findings(reader, cell, rules=inputs.http_rules, root=root, report=report)
+                    or _outside_sends(reader, cell, root=root, report=report)
                     or _unread_code(reader, code.root, cell, read=inputs.literal_code, modules=inputs.modules)):
                 return _Scan(writes=True, calls=())
             uses = _defined_uses(reader, code.root, cell, inputs.defined, inputs.modules)
@@ -20486,8 +20567,19 @@ def find_cell_writes(
     snapshots: Sequence[ProjectSnapshot],
     http_rules: Sequence[HttpWriteRule] = (),
     swaps: bool = False,
+    scope: WriteScope = "all",
+    project_root: Path | None = None,
 ) -> CellWrites:
     """What `code` would change, read against the conversation's `earlier` cells.
+
+    With `scope` "outside", only what leaves this computer counts: data
+    changes on a server (`sql`, `calls`), and every other send, a POST
+    included, in `sends` (`outside_sends.OutsideSends`). No file change is
+    read, so neither a link nor a restart of the pad leaves the cell
+    unchecked, and code the check can't read does only where that rule says
+    it may send (`OutsideRule.holds_unread`). `http_rules` aren't read: that
+    scope holds every request that isn't known to only read. It needs no
+    snapshot, so `project_root` names the folder its scripts are found in.
 
     A function or lambda an earlier cell defined is read again at each place
     this cell calls it or passes it on, with its parameters read from that
@@ -20552,7 +20644,10 @@ def find_cell_writes(
         tree = _parse(code)
     except (SyntaxError, ValueError):
         if earlier and earlier[-1].ended_process:
-            return find_cell_writes(code="", earlier=earlier, snapshots=snapshots, http_rules=http_rules, swaps=swaps)
+            return find_cell_writes(
+                code="", earlier=earlier, snapshots=snapshots, http_rules=http_rules, swaps=swaps, scope=scope,
+                project_root=project_root,
+            )
         return CellWrites()
     except (RecursionError, MemoryError):
         # Too deep for this Python's parser, and the pad may run another Python (remote backend): hold it.
@@ -20579,9 +20674,15 @@ def find_cell_writes(
     current = _Cell(tree, code, len(cells))
     cells.append(current)
     project = next((s for s in snapshots if s.label == "project"), None)
-    project_root = project.root if project is not None else None
+    project_root = project.root if project is not None else project_root
+    outside: OutsideRule | None = None
+    if scope == "outside":
+        # Imported here: that module reads code with this one's reader.
+        from anton.core.utils.outside_sends import OutsideSends
+
+        outside = OutsideSends(project_root=project_root)
     reader = _Reader(cells, current=current, project_root=project_root, stopped_early=frozenset(errored),
-                     stopped_at=stopped_at, swaps=swaps)
+                     stopped_at=stopped_at, swaps=swaps, outside=outside)
     # A literal exec in an earlier cell is read as more cells, placed right
     # after the cell that ran it, so a later call to what it defined is read.
     # Then the literal code the cell runs through exec() and its kin is read
@@ -20607,7 +20708,7 @@ def find_cell_writes(
             return old
         new = _Reader([*old.cells, *read.cells], current=current, project_root=project_root,
                       stopped_early=frozenset(errored), stopped_at=stopped_at,
-                      tainted_contexts=old.tainted_contexts | tainted, swaps=swaps)
+                      tainted_contexts=old.tainted_contexts | tainted, swaps=swaps, outside=outside)
         new.stopped = old.stopped
         new.made = old.made
         return new
@@ -20679,7 +20780,8 @@ def find_cell_writes(
         # read whole does on its Approve. Such a step may still have run the
         # text the check reads, so a card the reading of that text raises
         # stands when the reading without it raises none.
-        plain = find_cell_writes(code=code, earlier=earlier, snapshots=snapshots, http_rules=http_rules)
+        plain = find_cell_writes(code=code, earlier=earlier, snapshots=snapshots, http_rules=http_rules, scope=scope,
+                                 project_root=project_root)
         if here or plain.needs_approval():
             return plain
     inputs = _ReadInputs(
@@ -20690,7 +20792,7 @@ def find_cell_writes(
     read.run()
 
     unsafe_script_write = reader.unsafe_script_write
-    link = _write_through_link(reader)
+    link = _write_through_link(reader) if outside is None else None
     if link is not None:
         # A change of the step may pass, through a link it makes, to a file
         # the turn began with, which the check doesn't follow: the step is
@@ -20698,14 +20800,15 @@ def find_cell_writes(
         read.unread.append(link)
     # A write to a path the check can't place in code exec() runs in a dict
     # that gives names, whose values it doesn't read, may reach any file.
-    read.unread.extend(reader.unplaced_given_writes)
-    files = read.files
+    if outside is None:
+        read.unread.extend(reader.unplaced_given_writes)
+    files = read.files if outside is None else []
     # Where the cell runs code the check can't read (`_unread_code`).
     unread = read.unread
     # A function the read stopped at for depth is its own reason, not code the check can't read.
     runs = [node for node in read.unread if node not in read.past_depth]
     stops = list(read.past_depth)
-    if _errored_names_read(reader.cells, errored=frozenset(errored)):
+    if outside is None and _errored_names_read(reader.cells, errored=frozenset(errored)):
         # Read again with each errored cell as maybe stopped anywhere, for
         # the files only that reading holds. Nothing else is taken from it:
         # a wider set of paths may hold less somewhere, never more. Past
@@ -20729,7 +20832,7 @@ def find_cell_writes(
         unread += read.reaches_defined
     # A use of a member a store in an earlier cell rebound reaches what the store put there.
     unread += [use for use, _ in read.rebound]
-    restarts = bool(earlier) and earlier[-1].ended_process and modules.hooks_may_run
+    restarts = outside is None and bool(earlier) and earlier[-1].ended_process and modules.hooks_may_run
     if restarts:
         # The pad starts a new process before this cell runs, and that start
         # runs the startup hooks a cell wrote, which the check doesn't read.
@@ -20739,6 +20842,8 @@ def find_cell_writes(
         calls=tuple(sorted(read.calls, key=lambda c: c.line)),
         files=tuple(files),
         http=tuple(sorted(read.http, key=lambda w: w.line)),
+        sends=tuple(dict.fromkeys(sorted(read.sends, key=lambda s: s.line))),
+        program_credentials=() if outside is None else tuple(sorted(outside.program_credentials)),
         # A depth limit that may have stopped a read short of a write
         # (`_Reader.stopped`) leaves the cell unchecked too.
         unchecked=bool(unread) or reader.stopped,
@@ -20754,13 +20859,15 @@ def find_cell_writes(
     if unsafe_script_write:
         # Approval covers the original step. A policy that waives unread-only
         # cards must still hold the operations the saved-source analysis found.
-        plain = find_cell_writes(code=code, earlier=earlier, snapshots=snapshots, http_rules=http_rules)
+        plain = find_cell_writes(code=code, earlier=earlier, snapshots=snapshots, http_rules=http_rules, scope=scope,
+                                 project_root=project_root)
         return plain.model_copy(update={
             "unchecked": True,
             "files": (*plain.files, *_added_holds(found=list(plain.files), maybe=files)),
             "sql": tuple(dict.fromkeys((*plain.sql, *writes.sql))),
             "calls": tuple(dict.fromkeys((*plain.calls, *writes.calls))),
             "http": tuple(dict.fromkeys((*plain.http, *writes.http))),
+            "sends": tuple(dict.fromkeys((*plain.sends, *writes.sends))),
             "stopped": plain.stopped or writes.stopped,
             "writes_startup_hook": plain.writes_startup_hook or writes.writes_startup_hook,
         })

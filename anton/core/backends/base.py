@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from anton.core.backends.send_guard import CellGuard
 from anton.utils.datasources import scrub_output
 
 if TYPE_CHECKING:
@@ -108,6 +109,7 @@ class ScratchpadRuntime(ABC):
     # writes and runs as the text that runs (`find_cell_writes`, `swaps`).
     runs_checked_code: bool = False
     _pending_run: tuple[str, str | None] | None = None
+    _pending_guard: tuple[str, CellGuard | None] | None = None
     # The code of the cell `code_to_run` last ran the checked code of, until
     # `_record_cell` records that cell (`Cell.ran_checked`).
     _ran_checked_code: str | None = None
@@ -116,6 +118,19 @@ class ScratchpadRuntime(ABC):
         """The code to run in place of the next cell's `code`, as its write
         check read it (`CellWrites.run_code`); None runs `code` as written."""
         self._pending_run = (code, run_code)
+
+    def expect_guard(self, code: str, guard: CellGuard | None) -> None:
+        """What the next cell, `code`, may send, as its check and its card
+        decided (`send_guard.CellGuard`); None runs it with no guard."""
+        self._pending_guard = (code, guard)
+
+    def guard_for(self, code: str) -> CellGuard | None:
+        """The guard `expect_guard` gave for this same code, once. Other code
+        than the one it was given for may send nothing."""
+        pending, self._pending_guard = self._pending_guard, None
+        if pending is None or pending[1] is None:
+            return None
+        return pending[1] if pending[0] == code else CellGuard()
 
     def code_to_run(self, code: str) -> str:
         """`code` as this runtime runs it: what `expect_run` gave for this

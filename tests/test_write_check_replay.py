@@ -16,6 +16,7 @@ from pydantic import ValidationError
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "write_check_replay.py"
 BUDGET = ROOT / "tests" / "fixtures" / "write_check_replay_budget.yaml"
+OUTSIDE_BUDGET = ROOT / "tests" / "fixtures" / "write_check_replay_outside_budget.yaml"
 
 _spec = importlib.util.spec_from_file_location("write_check_replay_under_test", SCRIPT)
 replay_tool = importlib.util.module_from_spec(_spec)
@@ -57,6 +58,17 @@ def test_the_write_check_keeps_its_card_budget(own_scorecard):
         if listed - now:
             differences.append(f"{name} lost {sorted(listed - now)}")
     assert not differences, "the scorecard no longer matches the budget; see its header for what each list allows:\n" + "\n".join(differences)
+
+
+def test_the_outside_scope_keeps_its_card_budget():
+    """What the "outside" scope holds, and what it leaves alone, cell by cell."""
+    card = replay_tool.replay(ROOT, replay_tool.DEFAULT_CORPUS, commit="this tree", scope="outside")
+    budget = {name: set(ids) for name, ids in yaml.safe_load(OUTSIDE_BUDGET.read_text()).items()}
+    assert card.crashes == 0
+    assert {r.key for r in card.results if r.card} == budget["sends_held"] | budget["held_with_no_need"]
+    assert {r.key for r in card.results if r.real_write and not r.card} == (
+        budget["local_writes_free"] | budget["sends_missed"]
+    )
 
 
 def test_the_replay_never_crashes_the_check(own_scorecard):

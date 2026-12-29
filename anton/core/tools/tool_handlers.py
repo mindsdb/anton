@@ -41,7 +41,9 @@ from anton.core.utils.scratchpad import (
     format_cell_result,
     observe_scratchpad_cell,
     cell_failure_reason,
+    hold_backend_launch,
     install_call_installed_something,
+    refusal_why,
     refuse_pad_name,
     reject_invalid_packages,
     send_package_install_event,
@@ -1880,6 +1882,16 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
     # (generate_artifact/orchestrator.py), which never reaches this handler.
     from anton.core.artifacts.backend_launcher import backend_owner_of, build_datasource_env
 
+    cause = await hold_backend_launch(
+        session, app=artifact.name or slug, file=store.folder_for(slug) / rel_path,
+        connections=[ref.slug for ref in artifact.datasources],
+    )
+    if cause is not None:
+        return SideEffectResult.failed(
+            f"Not started: this app would get the user's saved connections, and {refusal_why(cause)}. Tell the user "
+            "it needs their approval. Don't start it another way.",
+            reason="launch_not_approved",
+        )
     ds_env = build_datasource_env(
         getattr(session, "_data_vault", None), artifact.datasources, slug=slug
     )

@@ -30,7 +30,8 @@ from anton.core.llm.client import asked_model
 from anton.core.llm.tracing import in_subpipeline
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
 from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, CellSandbox, cell_sandbox_of, read_policy_of
-from anton.core.utils.scratchpad import WriteGate
+from anton.core.utils.outside_sends import sends_when_run
+from anton.core.utils.scratchpad import WriteGate, hold_backend_launch, refusal_why
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
@@ -633,6 +634,10 @@ def _verify_datasource_env(state: GenState) -> dict[str, str]:
     try:
         source = (state.artifact_path / "backend.py").read_text(encoding="utf-8")
     except OSError:
+        return {}
+    gate = getattr(state.session, "_write_gate", None)
+    if isinstance(gate, WriteGate) and gate.scope == "outside" and sends_when_run(source):
+        # No card was asked yet: the launch asks, and this import runs before it.
         return {}
     refs, _ = _map_datasources(state.session, verifiers._ds_keys(source))
     return build_datasource_env(
@@ -1467,10 +1472,28 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
         tracked = {}
         state.session._tracked_backends = tracked
     from anton.core.artifacts.backend_launcher import backend_owner_of
+    from anton.core.tools.tool_handlers import resolve_artifact_store
 
     problem = ""
+    # The connections the person allowed this run's app to start with: a
+    # rewritten backend asks again only when it reads another one.
+    allowed: set[str] = set()
     for attempt in range(RUNAPP_MAX_RETRIES + 1):
         state.step_started("run_app", attempt=attempt)
+        store = resolve_artifact_store(state.session)
+        artifact = store.open(state.slug) if store is not None else None
+        connections = [ref.slug for ref in getattr(artifact, "datasources", None) or ()]
+        if not allowed.issuperset(connections):
+            cause = await hold_backend_launch(
+                state.session, app=getattr(artifact, "name", None) or state.slug,
+                file=state.artifact_path / "backend.py", connections=connections,
+            )
+            if cause is not None:
+                refused = f"Not started: the app would get the user's saved connections, and {refusal_why(cause)}."
+                state.record("run_app", "fail", refused)
+                state.launch_failure = live_app_slots.LiveAppLaunchError(refused, cause="launch_not_approved")
+                return NOT_LAUNCHED
+            allowed.update(connections)
         # Rebuilt on every attempt, not once before the loop: the retry below
         # regenerates `backend.py`, and `_gen_verify_backend` writes the
         # datasources the new code reads into metadata via
@@ -1495,10 +1518,8 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
             state.app_port = port
             state.app_url = launch.get("url") or f"http://127.0.0.1:{port}"
             from anton.core.artifacts.backend_launcher import app_backends_reachable
-            from anton.core.tools.tool_handlers import resolve_artifact_store
 
             reachable = app_backends_reachable(state.session)
-            store = resolve_artifact_store(state.session)
             # A pod-local port in metadata makes org-mode cowork-server refuse the preview.
             if store is not None and reachable:
                 store.update(state.slug, port=port)

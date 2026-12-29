@@ -62,6 +62,12 @@ _GETATTR_MODULES = {"os", "subprocess", "asyncio"}
 ALLOWLIST = (
     ("core/backends/index_proxy.py", "_keyring_cli_password", "subprocess.run", HOST,
      "the server's own keyring command for an index password; runs no agent code and gets no agent input"),
+    ("core/backends/send_guard.py", "_guard_programs", "subprocess.Popen", HOST,
+     "wraps the pad's own Popen, inside the pad, to leave saved credentials out of a child's environment; starts nothing"),
+    ("core/backends/send_guard.py", "_guard_programs", "subprocess.Popen", HOST,
+     "puts that wrapper in place"),
+    ("core/backends/send_guard.py", "_guard_programs", "getattr(os)", HOST,
+     "wraps the pad's own os.posix_spawn and os.posix_spawnp the same way; starts nothing"),
     ("core/backends/local.py", "LocalScratchpadRuntime._installer_pip_settings", "subprocess.run", HOST,
      "Runs Anton's standard-library config reader with isolated host Python and the installer's filtered environment."),
     ("core/backends/local.py", "LocalScratchpadRuntime._create_venv", "subprocess.run", HOST,

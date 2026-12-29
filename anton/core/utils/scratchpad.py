@@ -6,6 +6,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -14,10 +15,11 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
+from anton.core.backends.send_guard import CellGuard
 from anton.core.backends.user_text import SHOWN_LABEL
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.llm.provider import usable_call_id
-from anton.core.settings import UncheckedMode
+from anton.core.settings import UncheckedMode, WriteScope
 from anton.core.tools.registry import ToolOutcome
 from anton.core.utils.write_check import (
     PACKAGE_FILE_SUFFIXES,
@@ -26,6 +28,7 @@ from anton.core.utils.write_check import (
     FileChange,
     HttpWrite,
     HttpWriteRule,
+    OutsideSend,
     ProjectSnapshot,
     SnapshotLabel,
     SqlWrite,
@@ -239,8 +242,14 @@ class WriteGate:
     `http_rules` are the endpoints the operator lists as writes
     (`write_approval_http`). `relayed_hosts` are the `host:port`s the write
     relay holds writes for (`write_relay_hosts`).
+
+    With `scope` "outside" (`write_approval_scope`) it holds only what leaves
+    this computer, so a turn records no folder's files, only the project's
+    folder (`project_root`), and each card waits on its own.
     """
 
+    scope: WriteScope = "all"
+    project_root: Path | None = None
     snapshots: tuple[ProjectSnapshot, ...] = ()
     # After one card goes unanswered, later flagged cells in the same turn are
     # refused without a new card, so an unattended turn doesn't wait out the
@@ -253,6 +262,9 @@ class WriteGate:
 
     async def begin_turn(self, *, manager: ScratchpadManager) -> None:
         self.unanswered = False
+        if self.scope == "outside":
+            self.project_root = manager.cell_working_directory or manager.workspace_path
+            return
         taken_at = time.time()
         roots: list[tuple[SnapshotLabel, Path]] = []
         if manager.cell_working_directory is not None:
@@ -439,9 +451,36 @@ def _summary(writes: CellWrites) -> str:
     parts += _describe_calls(writes)
     parts += _describe_files(writes)
     parts += _describe_requests(writes)
+    parts += _describe_sends(writes)
     if writes.unchecked:
         parts.append("run code the check couldn't read")
     return "; ".join(parts)
+
+
+def _describe_sends(writes: CellWrites) -> list[str]:
+    """The first held sends, for the refusal: each as the card leads with it."""
+    out = [_send_summary(send) for send in writes.sends[:_REFUSAL_PATHS]]
+    more = len(writes.sends) - _REFUSAL_PATHS
+    return out + ([f"send {more} more such things"] if more > 0 else [])
+
+
+def _send_summary(send: OutsideSend) -> str:
+    """One send in a few words, for the refusal. Its content isn't in it."""
+    if send.route == "http":
+        method = send.action if send.action.isalpha() else "a request"
+        return f"send {method}" + (f" to {_code_span(_shown_path(send.target))}" if send.target else "")
+    if send.route == "program":
+        return f"run {_code_span(_inert(send.target))}"
+    if send.route == "mail":
+        return "send an email"
+    if send.route == "remote_file":
+        return f"write a file to {_code_span(_shown_path(send.target))}"
+    if send.route == "socket":
+        return "send data over a network connection"
+    if send.route == "database":
+        return f"change data in a connected source in {_code_span(_inert(send.call))}"
+    where = f" from {_code_span(_inert(send.target))}" if send.target else ""
+    return f"call {_code_span(_inert(send.action))}{where}"
 
 
 def _report_request(write: HttpWrite) -> str:
@@ -465,6 +504,17 @@ def _report_request(write: HttpWrite) -> str:
     return f"{action} to {_code_span(_shown_path(target))}"
 
 
+def _report_send(send: OutsideSend) -> str:
+    """One send for the run record: a host or a program's name, never what it sends."""
+    if send.route == "http":
+        url = urlsplit(send.target) if "@" not in send.target else urlsplit("")
+        method = send.action if send.action.isalpha() else "a request"
+        return f"send {method}" + (f" to {_code_span(_shown_path(url.netloc))}" if url.netloc else "")
+    if send.route == "program":
+        return f"run {_code_span(_inert(send.target.split(None, 1)[0]))}" if send.target.strip() else "run a program"
+    return _send_summary(send.model_copy(update={"target": "", "call": send.action}))
+
+
 def _report_summary(writes: CellWrites) -> str:
     """Name operations and known targets for the run record. Source code can contain row values."""
     parts = ["change data in a connected source"] if writes.sql else []
@@ -473,6 +523,7 @@ def _report_summary(writes: CellWrites) -> str:
     parts.extend(_report_request(write) for write in writes.http[:_REFUSAL_PATHS])
     if len(writes.http) > _REFUSAL_PATHS:
         parts.append(f"send {len(writes.http) - _REFUSAL_PATHS} more such requests")
+    parts.extend(dict.fromkeys(_report_send(send) for send in writes.sends[:_REFUSAL_PATHS]))
     if writes.unchecked:
         parts.append("run code the check couldn't read")
     summary = "; ".join(parts)
@@ -535,6 +586,82 @@ def _request_lines(request: HttpWrite) -> list[str]:
     if request.method_code is not None:
         lines += [f"The code decides the request's method when it runs{_run_time_from(request.method_code)}.", ""]
     return lines + _script_in(request.script)
+
+
+# The most a card's text holds under the "outside" scope: a host may refuse an
+# answer to a longer one, so what doesn't fit is named, never dropped.
+_SEND_CARD_CHARS = 7000
+
+
+class _CardRoom:
+    """Quotes texts on one card until its room runs out, saying what it left off."""
+
+    def __init__(self, chars: int) -> None:
+        self.left = chars
+
+    def quote(self, text: str) -> list[str]:
+        kept = text[:max(self.left, 0)]
+        self.left -= len(kept)
+        lines = [_fence(kept), ""] if kept else []
+        cut = len(text) - len(kept)
+        return lines + ([f"{cut:,} more characters aren't shown here.", ""] if cut else [])
+
+
+_SEND_LEADS = {
+    "program": "This step would run:",
+    "mail": "This step would send an email:",
+    "database": "This step would change data in a connected source:",
+    "remote_file": "This step would write a file to:",
+    "socket": "This step would send data over a network connection:",
+}
+
+
+def _send_lines(send: OutsideSend, *, room: _CardRoom) -> list[str]:
+    """One send on the card: where it goes, then each part of what it sends."""
+    if send.route == "http":
+        method = _http_method(send.action) if send.action != "a request" else "a request"
+        lines = [f"This step would send {method} to:", "", *room.quote(_shown_path(send.target or "an address the code picks"))]
+    elif send.route in ("library", "script"):
+        source = f" from {_code_span(_inert(send.target))}" if send.target else ""
+        lines = [f"This step would call {_code_span(_inert(send.action))}{source}:", "", *room.quote(send.call)]
+    else:
+        lines = [_SEND_LEADS[send.route], "", *room.quote(send.target or send.call)]
+    if send.note:
+        lines += [send.note, ""]
+    for part in send.parts:
+        name = _code_span(_inert(part.name))
+        lines += [f"{name}:" if part.shown else f"{name}, which the step makes or reads as it runs:", "",
+                  *room.quote(part.text)]
+    return lines + _script_in(send.script)
+
+
+def _send_card_prompt(writes: CellWrites, code: str) -> str:
+    """The card under the "outside" scope: each thing the step would send,
+    with what it sends, and the step's code when any of that is made as the
+    step runs. A command the `run_command` tool runs shows as the command."""
+    from anton.core.tools.run_command import command_of
+
+    room = _CardRoom(_SEND_CARD_CHARS)
+    lines = ["**Allow this step to change something outside this computer?**", ""]
+    if writes.sql:
+        lines += ["This step would change data in a connected source:", ""]
+        for write in writes.sql:
+            lines += [*room.quote(_statement_text(write)), *_script_in(write.script)]
+    for call in writes.calls:
+        lines += [f"This step would {_CALL_VIA[call.via]}:", "", *room.quote(call.runs or call.call), *_script_in(call.script)]
+    for send in writes.sends:
+        lines += _send_lines(send, room=room)
+    if writes.unchecked:
+        lines += ["This step can't be checked before it runs.", "", *_cause_lines(writes)]
+    whole = all(part.shown for send in writes.sends for part in send.parts) and not writes.unchecked
+    unseen = any(send.route in ("mail", "socket", "database") or not (send.parts or send.route in ("program", "http"))
+                 for send in writes.sends)
+    if not whole or unseen or any(w.run_time_parts for w in writes.sql):
+        command = command_of(code)
+        lead = "The step's code, which makes the rest of what it sends:" if command is None else "The whole command:"
+        lines += [lead, "", *room.quote(scrub_output(code if command is None else command))]
+    lines.append("It runs only if you allow it. Don't allow, Skip or no answer stops it.")
+    return "\n".join(lines)
 
 
 def _card_prompt(writes: CellWrites, code: str = "") -> str:
@@ -710,6 +837,14 @@ def _read_only_refusal(*, writes: CellWrites) -> ReadOnlyRefusal:
 
 async def _ask_approval(session: ChatSession, writes: CellWrites, code: str) -> RefusalCause | None:
     """Ask Approve or Cancel for a held cell. None when the user picks Approve, else why not."""
+    gate = getattr(session, "_write_gate", None)
+    if isinstance(gate, WriteGate) and gate.scope == "outside":
+        return await ask_approval_card(
+            session, _send_card_prompt(writes, code),
+            approve_label="Allow", cancel_label="Don't allow",
+            approve_detail="Run this step once", cancel_detail="Send nothing and change nothing",
+            summary=_report_summary(writes),
+        )
     return await ask_approval_card(
         session, _card_prompt(writes, code),
         approve_detail="Run this step once", cancel_detail="Leave the data and files as they are",
@@ -723,11 +858,15 @@ async def ask_approval_card(
     *,
     approve_detail: str,
     cancel_detail: str,
+    approve_label: str = "Approve",
+    cancel_label: str = "Cancel",
     log_label: str = "write approval",
     summary: str = "",
 ) -> RefusalCause | None:
     """Ask the gate's Approve or Cancel card with `prompt`. None when the user
     picks Approve, else why not. The live-app launch card asks through it too.
+    The labels are the words on the two buttons; the values they answer with
+    stay `approve` and `cancel`.
 
     One unanswered card per turn: after a card times out, every later card in
     the turn is refused without asking, so an unattended turn doesn't wait
@@ -737,8 +876,8 @@ async def ask_approval_card(
 
     choice = await ask_approval_choice(
         session, prompt,
-        options=(AskOption(value="approve", label="Approve", detail=approve_detail),),
-        cancel_detail=cancel_detail, log_label=log_label, summary=summary,
+        options=(AskOption(value="approve", label=approve_label, detail=approve_detail),),
+        cancel_detail=cancel_detail, cancel_label=cancel_label, log_label=log_label, summary=summary,
     )
     return choice.cause
 
@@ -757,6 +896,7 @@ async def ask_approval_choice(
     *,
     options: tuple[AskOption, ...],
     cancel_detail: str = "Leave things as they are",
+    cancel_label: str = "Cancel",
     log_label: str = "write approval",
     question_id: str | None = None,
     summary: str = "",
@@ -776,7 +916,7 @@ async def ask_approval_choice(
         return ApprovalChoice(None, "unanswered_earlier")
     request = ApprovalRequest(
         prompt=prompt,
-        options=(*options, AskOption(value="cancel", label="Cancel", detail=cancel_detail)),
+        options=(*options, AskOption(value="cancel", label=cancel_label, detail=cancel_detail)),
         timeout_s=getattr(session.elicitor, "timeout_s", None),
         summary=summary,
     )
@@ -792,7 +932,7 @@ async def ask_approval_choice(
             return ApprovalChoice(value, None)
     if answer.status in ("answered", "cancelled"):
         return ApprovalChoice(None, "cancelled")
-    if answer.status == "timeout" and isinstance(gate, WriteGate):
+    if answer.status == "timeout" and isinstance(gate, WriteGate) and gate.scope == "all":
         gate.unanswered = True
     if answer.status in ("timeout", "unavailable"):
         return ApprovalChoice(None, answer.status)
@@ -813,6 +953,7 @@ def _log_decision(
         count = len(writes.not_held_files)
     else:
         kinds, count = writes.kinds(), len(writes.sql) + len(writes.calls) + len(writes.held_files) + len(writes.http)
+        count += len(writes.sends)
     causes = tuple(dict.fromkeys(c.kind for c in writes.causes)) if mode is not None else ()
     _write_decision_line(decision=WriteApprovalDecision(
         kinds=kinds, count=count, status=status, origin=origin, mode=mode, causes=causes,
@@ -872,6 +1013,9 @@ async def hold_unapproved_write(
     expect = getattr(pad, "expect_run", None)
     if callable(expect):
         expect(code, None)
+    guard = getattr(pad, "expect_guard", None)
+    if callable(guard):
+        guard(code, None)
     gate = getattr(session, "_write_gate", None)
     if not isinstance(gate, WriteGate):
         return None
@@ -904,7 +1048,7 @@ async def hold_unapproved_write(
             earlier = (*earlier[:-1], earlier[-1].model_copy(update={"ended_process": True}))
         writes = await asyncio.to_thread(
             find_cell_writes, code=code, earlier=earlier, snapshots=gate.snapshots, http_rules=gate.http_rules,
-            swaps=getattr(pad, "runs_checked_code", False) is True,
+            swaps=getattr(pad, "runs_checked_code", False) is True, scope=gate.scope, project_root=gate.project_root,
         )
     except Exception as exc:
         # The type only, as for a failed question.
@@ -915,6 +1059,9 @@ async def hold_unapproved_write(
     # runs with no card or on an Approve.
     if callable(expect):
         expect(code, writes.run_code)
+    if callable(guard) and gate.scope == "outside":
+        # In the pad too, a send the check missed is refused until the card is allowed.
+        guard(code, CellGuard(credentials=writes.program_credentials))
     if gate.relayed_hosts and writes.http:
         # The write relay holds a request to a host it relays and raises its
         # own card through approve_held_write, so a second card here would
@@ -947,8 +1094,61 @@ async def hold_unapproved_write(
         raise
     _log_decision(writes=writes, status=cause or "approved", origin=origin)
     if cause is None:
+        if callable(guard) and gate.scope == "outside":
+            guard(code, CellGuard(allowed=True))
         return None
     return _refusal(writes, cause)
+
+
+def _backend_card_prompt(*, app: str, file: str, source: str, connections: Sequence[str]) -> str:
+    """The card for a page's own server that starts with saved credentials."""
+    lines = [
+        "**Allow this app to start with your saved connections?**", "",
+        f"This step would start {_script_span(file)} for {_code_span(_inert(app))}, with the credentials of:", "",
+        _fence("\n".join(connections)), "",
+        "While it runs it can read from them and write to them, and no card asks about each request.", "",
+    ]
+    try:
+        writes = find_cell_writes(code=source, earlier=(), snapshots=(), scope="outside")
+        found = _summary(writes) if writes.needs_approval() else ""
+    except Exception as exc:
+        logger.warning("write approval: the check failed on an app's backend (%s)", type(exc).__name__)
+        found = "run code the check couldn't read"
+    if found:
+        lines += [f"Its code would {found[:_BACKEND_SENDS_CHARS]}{'…' if len(found) > _BACKEND_SENDS_CHARS else ''}.", ""]
+    else:
+        lines += ["The check read its code and found nothing that changes anything outside this computer.", ""]
+    lines.append("It starts only if you allow it. Don't allow, Skip or no answer stops it.")
+    return "\n".join(lines)
+
+
+# How much of what a backend's code sends its card names.
+_BACKEND_SENDS_CHARS = 2000
+
+
+async def hold_backend_launch(
+    session: ChatSession, *, app: str, file: Path, connections: Sequence[str],
+) -> RefusalCause | None:
+    """Ask before a page's own server starts with saved connections'
+    credentials, which it may send with for as long as it runs. None when it
+    may start: allowed, no connection of its own, or a session whose gate
+    isn't on the "outside" scope."""
+    gate = getattr(session, "_write_gate", None)
+    if not isinstance(gate, WriteGate) or gate.scope != "outside" or not connections:
+        return None
+    try:
+        source = await asyncio.to_thread(file.read_text, encoding="utf-8", errors="replace")
+    except OSError:
+        source = ""
+    prompt = await asyncio.to_thread(
+        _backend_card_prompt, app=app, file=file.name, source=source, connections=connections,
+    )
+    return await ask_approval_card(
+        session, prompt,
+        approve_label="Allow", cancel_label="Don't allow",
+        approve_detail="Start the app with these connections", cancel_detail="Leave the app stopped",
+        log_label="app start", summary="start an app with saved connections",
+    )
 
 
 def _acc_observe(session, kind: str, detail: dict, *, severity: int = 1) -> None:

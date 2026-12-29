@@ -238,7 +238,7 @@ class _TurnSeen:
 
 def _session(
     project: Path, *cells: str, write_approval: bool = True, packages: tuple[str, ...] = (), http: str = "",
-    relay_hosts: str = "", unchecked: str = "all",
+    relay_hosts: str = "", unchecked: str = "all", scope: str = "all",
 ) -> _Harness:
     workspace = MagicMock(base=project)
     workspace.artifacts_dir = project / "artifacts"
@@ -248,7 +248,7 @@ def _session(
         settings=CoreSettings(
             write_approval=write_approval, write_approval_http=http, write_relay_hosts=relay_hosts,
             write_relay_url=RELAY_URL if relay_hosts else None,
-            write_approval_unchecked=unchecked,
+            write_approval_unchecked=unchecked, write_approval_scope=scope,
         ),
     ))
     pad = _Pad()

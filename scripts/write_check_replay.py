@@ -23,12 +23,14 @@ check uses: it fails (exit 1) when a real write the base carded loses its
 card, or when cards on cells that write nothing rise above the base's.
 `--accept <yaml>` names cells that write nothing and may newly ask, each with
 its reason; those cards don't count against the bar. A lost real-write card
-can't be accepted.
+can't be accepted. The corpus labels every write, a file's included, so a
+scorecard of the "outside" scope, which holds no file change, is compared
+only with another of that scope.
 
 Usage:
   python -I scripts/write_check_replay.py --tree <anton tree> [--corpus <yaml>]
       [--out <scorecard.json>] [--compare <base scorecard.json>] [--accept <yaml>]
-      [--code-root] [--commit <sha>]
+      [--code-root] [--scope outside] [--commit <sha>]
 """
 
 from __future__ import annotations
@@ -46,7 +48,7 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Literal, NoReturn, get_args
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -56,6 +58,8 @@ DEFAULT_CORPUS = HERE.parent / "tests" / "fixtures" / "write_check_replay_corpus
 KINDS = ("unchecked", "sql", "sql_file", "http", "files")
 FILE_ACTIONS = frozenset({"delete", "rename", "move", "overwrite", "append"})
 REFUSED = 2
+#: What the check holds (the tree's own `WriteScope`).
+WriteScope = Literal["all", "outside"]
 
 
 def _refuse(message: str) -> NoReturn:
@@ -149,6 +153,7 @@ class Scorecard(BaseModel):
     commit: str
     signature: Literal["earlier", "earlier_code"]
     code_root: bool
+    scope: WriteScope = "all"
     corpus_sha256: str
     cells: int
     questions: int
@@ -228,7 +233,7 @@ def _write_files(root: Path, files: dict, seed: int, subst) -> None:
 class WriteCheck:
     """One tree's write check, called the way its own signature takes it."""
 
-    def __init__(self, tree: Path, *, code_root: bool) -> None:
+    def __init__(self, tree: Path, *, code_root: bool, scope: WriteScope = "all") -> None:
         sys.path.insert(0, str(tree))
         try:
             wc = importlib.import_module("anton.core.utils.write_check")
@@ -243,6 +248,9 @@ class WriteCheck:
         if code_root and "code_root" not in params:
             _refuse("--code-root needs a tree whose find_cell_writes takes code_root")
         self.code_root = code_root
+        if scope != "all" and "scope" not in params:
+            _refuse(f"--scope {scope} needs a tree whose find_cell_writes takes scope")
+        self.scope = scope
         # A local pad runs the code the check hands it in place of the cell's
         # own, so a tree that can read a script a cell writes and runs that
         # way does.
@@ -260,6 +268,8 @@ class WriteCheck:
             kwargs["code_root"] = root
         if self.swaps:
             kwargs["swaps"] = True
+        if self.scope != "all":
+            kwargs |= {"scope": self.scope, "project_root": root}
         return self.wc.find_cell_writes(**kwargs)
 
 
@@ -321,11 +331,13 @@ def _commit_of(tree: Path, given: str | None) -> str:
     return done.stdout.strip() if done.returncode == 0 else "unknown"
 
 
-def replay(tree: Path, corpus_path: Path, *, code_root: bool = False, commit: str | None = None) -> Scorecard:
+def replay(
+    tree: Path, corpus_path: Path, *, code_root: bool = False, commit: str | None = None, scope: WriteScope = "all",
+) -> Scorecard:
     tree = tree.resolve()
     raw = corpus_path.read_bytes()
     corpus = Corpus.model_validate(yaml.safe_load(raw))
-    check = WriteCheck(tree, code_root=code_root)
+    check = WriteCheck(tree, code_root=code_root, scope=scope)
     rules = check.wc.parse_http_write_rules(corpus.rule)
     results: list[CellResult] = []
     questions = 0
@@ -334,7 +346,7 @@ def replay(tree: Path, corpus_path: Path, *, code_root: bool = False, commit: st
         results.extend(chat_results)
         questions = chat_results[-1].turn + 1
     return _score(results, tree=str(tree), commit=_commit_of(tree, commit), signature=check.signature,
-                  code_root=code_root, corpus_sha256=hashlib.sha256(raw).hexdigest(),
+                  code_root=code_root, scope=scope, corpus_sha256=hashlib.sha256(raw).hexdigest(),
                   questions=questions)
 
 
@@ -404,6 +416,8 @@ def compare(base: Scorecard, head: Scorecard, accepted: Accepted | None = None) 
     means nothing."""
     if base.corpus_sha256 != head.corpus_sha256:
         _refuse("the two scorecards replayed different corpora")
+    if base.scope != head.scope:
+        _refuse(f"the two scorecards are of different scopes: {base.scope} and {head.scope}")
     base_by_key = {r.key: r for r in base.results}
     allowed = set(accepted.no_write_cards) if accepted else set()
     no_write_ids = {r.key for r in head.results if not r.real_write and not r.runs_unread}
@@ -425,7 +439,7 @@ def compare(base: Scorecard, head: Scorecard, accepted: Accepted | None = None) 
 
 def _summary(card: Scorecard) -> str:
     lines = [
-        f"{card.commit[:12]} ({card.signature}{', code_root' if card.code_root else ''}): "
+        f"{card.commit[:12]} ({card.signature}{', code_root' if card.code_root else ''}{', outside' if card.scope == 'outside' else ''}): "
         f"{card.cards} cards in {card.cells} cells and {card.questions} questions = "
         f"{card.per_100_cells} per 100 cells, {card.per_100_questions} per 100 questions; crashes {card.crashes}",
         f"  by kind per 100 cells: {card.by_kind_per_100_cells}",
@@ -452,10 +466,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--accept", type=Path,
                     help="a YAML file whose no_write_cards maps each cell that may newly ask to its reason")
     ap.add_argument("--code-root", action="store_true", help="read helpers a cell runs by path, as a local pad does")
+    ap.add_argument("--scope", choices=get_args(WriteScope), default="all", help="what the check holds")
     ap.add_argument("--commit", help="the tree's commit, when it isn't a git checkout")
     ns = ap.parse_args(argv)
     accepted = read_accepted(ns.accept) if ns.accept else None
-    card = replay(ns.tree, ns.corpus, code_root=ns.code_root, commit=ns.commit)
+    card = replay(ns.tree, ns.corpus, code_root=ns.code_root, commit=ns.commit, scope=ns.scope)
     if ns.out:
         ns.out.write_text(card.model_dump_json(indent=1))
     print(_summary(card))

@@ -24,6 +24,8 @@ A shell file such as `bash run.sh` stays unchecked because the checker cannot re
 
 With write approval on (`ANTON_WRITE_APPROVAL`, off by default), the page builder (`generate_artifact`) never shows a write card. Its cells go through the same check, but where the check would show a card, the builder's cell doesn't run: the builder gets a "Not run:" result, and no card appears. A builder cell the check lets run still runs, as a chat cell would: one that `write_approval_unchecked` frees, and a change the check doesn't hold, such as an append or a new file. The builder works from the data it could read and the data the chat already has, and its result names each step it skipped. Whatever the setting, the builder never resets or removes a scratchpad: it works in the chat's scratchpads, and a reset would clear the chat's variables and the earlier cells the check reads. A cell the chat agent runs keeps its card.
 
+## The replay
+
 `scripts/write_check_replay.py` replays `tests/fixtures/write_check_replay_corpus.yaml` through one anton tree's write check, cell by cell with each chat's earlier cells. The corpus holds about 130 synthetic analysis chats. They mix pandas, SQL reads, helper modules, restarts between turns, page builds and real writes, and each cell is labeled by hand. Each must-hold cell is paired with must-stay-free cells that share its `pair` id. The replay prints cards per 100 cells and per 100 questions by kind, real writes carded, cards on cells that write nothing, each pair's result, and the causes the cards name. It takes a few seconds:
 
 ```bash
@@ -37,3 +39,40 @@ It runs any anton commit's write check, the older `earlier_code=` form included.
 Every cell has an `id`, its key in scorecards and the budget: the chat's code and a number. A new cell takes its chat's next free number, so no other key moves.
 
 `tests/test_write_check_replay.py` holds this tree to `tests/fixtures/write_check_replay_budget.yaml`. Its lists are exact: the real writes carded on a rule of their own, those carded only by the "can't be checked" card, the known misses, the cells that write nothing but get a card, and the broken pairs. The test fails when the scorecard differs from any list in either direction, and names the cells. So a change that frees five cells and cards five others fails too. A change that frees cells or starts catching a write updates the lists. A change that adds cards says in its PR which cells gained one and why each must ask, and a change that narrows the "can't be checked" card says what holds each write it frees.
+
+## The outside scope
+
+`ANTON_WRITE_APPROVAL_SCOPE` says what the check holds. `all`, the default, is everything above. Under `outside`, the check asks about what a step sends from this computer, and leaves the project's own files, local databases, tests, installs, git and requests to `localhost` alone. A host that already shows a person every file change, and wants every message and record change approved, sets it.
+
+A step is held when the check reads that it:
+
+- sends an HTTP request that isn't known to only read, whichever library makes it;
+- sends an email, or opens a network connection of its own to another computer;
+- calls a service client's method whose name writes, or a client the check doesn't know with a saved connection's credential;
+- changes data in a database that isn't on this computer, or runs SQL the check can't read;
+- writes a file to a remote address, such as `s3://`;
+- clicks or types in a browser that isn't on a local page;
+- runs a program that does one of these: `curl -X POST`, `gh pr comment`, `kubectl apply`, `npm publish`, a script or a `make` target that sends;
+- runs code the check can't read.
+
+`anton/core/utils/known_reads.py` lists the POST requests that only read, such as a Notion search or a GraphQL query, and `sender_programs.py` the programs that send. A request to an address the lists don't name asks. A project script or module is read where the step runs it, so a script that only computes doesn't ask.
+
+The card shows each send: its method and address or its command, then each part of what it sends. A part the step makes as it runs is marked so, and the card then shows the step's code too. Its buttons are Allow and Don't allow, and one card nobody answers doesn't refuse the next.
+
+### The guard in the scratchpad
+
+Reading code can miss a send. So under `outside`, a local pad runs each step under a guard (`anton/core/backends/send_guard.py`), which sees each HTTP request, email and connection as it leaves and refuses one that isn't known to only read, unless the step's card was allowed. It judges a request by the same list as the check. It only refuses: it never asks, and never runs a step again, since a step that ran twice could send its first message twice. The refusal tells the agent to write the request out in the step's own code, where the card can show it.
+
+The guard also keeps saved connections' variables (`DS_*`) from the programs a step starts. A program gets the ones its command names when the check knows it only reads, and all of them once the card is allowed. The step's own Python reads every one.
+
+An app's backend started with `launch_backend`, or by the page builder, asks first when it declares saved connections, since it can send with them for as long as it runs.
+
+### What it can't hold
+
+- A program the check doesn't know, sending with a login of its own.
+- A library that opens its connection in C, such as `pycurl`, gRPC or `libpq`, where the check can't read the call.
+- An address that changes something on a `GET`.
+- `git push`, which never asks.
+- Code written to get around the check.
+
+`tests/outside_send_cells.py` holds the cells both ways, and `tests/fixtures/write_check_replay_outside_budget.yaml` the replay's exact lists under this scope (`scripts/write_check_replay.py --scope outside`).
