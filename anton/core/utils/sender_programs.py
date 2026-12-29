@@ -196,7 +196,7 @@ def _form_fields(data: Sequence[tuple[str, str]]) -> BodyFields | None:
         encodes = flag == "--data-urlencode"  # It encodes the text itself; the others send it as it is written.
         for part in [value] if encodes else value.split("&"):
             name, given, held = part.partition("=")
-            if not given or name in out or not re.fullmatch(r"[\w.\[\]-]+", name) or held.startswith("@"):
+            if not given or name in out or not re.fullmatch(r"[\w.\[\]-]+", name):
                 return None
             out[name] = held if encodes else unquote_plus(held)
     return out

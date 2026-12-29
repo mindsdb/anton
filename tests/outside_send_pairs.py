@@ -932,6 +932,8 @@ exec(compile(code, 'gen.py', 'exec'))
     "import os\nfrom supabase import create_client\ncreate_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY']).rpc('close_month').execute()\n",
     "import os\nfrom supabase import create_client\ndb = create_client(os.environ['DS_S__URL'], os.environ['DS_S__KEY'])\nr = db.rpc('close_month', {'month': 1}).execute()\n",
     "import os, acme\nc = acme.Client(os.environ['DS_ACME_MAIN__TOKEN'])\nc.items.get('a').rename('b')\n",
+    "import os, acme\nacme.Client(os.environ['DS_ACME_MAIN__TOKEN']).items.delete_by(id=1)\n",
+    "import httpx\nwith httpx.Client(transport=httpx.HTTPTransport(retries=2)) as c:\n    c.post('https://api.example.com/x', json={'a': 1})\n",
 )
 
 QUIET_CODE: tuple[str, ...] = (
@@ -2308,6 +2310,13 @@ curl https://api.example.com/graphql --data @b/q.json""",
     "curl https://splunk.example.com:8089/services/search/jobs -d 'search=search index=web | delete'",
     "curl https://splunk.example.com:8089/services/search/jobs -d 'search=search+index%3Dweb+%7C+delete'",
     'curl https://splunk.example.com:8089/services/search/jobs --data-urlencode "search=$QUERY"',
+    # A field given twice, one with no value, one whose name is encoded, and one a file holds.
+    "curl https://splunk.example.com:8089/services/search/jobs -d 'search=search index=web | delete' -d 'search=search index=web'",
+    "curl https://splunk.example.com:8089/services/search/jobs -d search",
+    "curl https://splunk.example.com:8089/services/search/jobs -d 'se%61rch=| delete&search=search index=web'",
+    "curl https://splunk.example.com:8089/services/search/jobs --data-urlencode search@query.spl",
+    "printf 'search=search index=web' > q.txt\ncurl https://splunk.example.com:8089/services/search/jobs --data-raw @q.txt",
+    'mongosh "$MONGO_URL" seed.js',
 )
 
 QUIET_COMMANDS: tuple[str, ...] = (
@@ -2717,4 +2726,6 @@ PY""",
 EOF
 curl -s https://api.example.com/graphql --data @tmp/q.json | jq .""",
     "curl https://splunk.example.com:8089/services/search/jobs --data-urlencode 'search=search index=web | stats count' -d output_mode=json",
+    """curl https://splunk.example.com:8089/services/search/jobs --data-urlencode 'search=search index=web uri="/a?b=1&c=2" | stats count'""",
+    """curl https://splunk.example.com:8089/services/search/jobs --data-urlencode 'search=search index=web note="50%7C+delete"'""",
 )

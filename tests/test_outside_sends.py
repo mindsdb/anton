@@ -109,6 +109,8 @@ APP_FILES = {
     "app/routes.py": f"import requests\nfrom fastapi import APIRouter\nrouter = APIRouter()\n@router.post('/pay')\ndef pay():\n{_SENDS}",
     "app/main.py": "from fastapi import FastAPI\nfrom app.routes import router\napp = FastAPI()\napp.include_router(router)\n"
                    "@app.get('/a')\ndef a():\n    return {}\n",
+    "app/legacy.py": "from fastapi import FastAPI\napp = FastAPI()\n@app.post('/old')\ndef old():\n    from app import python2\n    return python2.run()\n",
+    "app/python2.py": "print 'x'\n",
 }
 _ASGI = "async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as c:\n    r = await c."
 
@@ -127,6 +129,8 @@ _ASGI = "async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), ba
     ("main", "print(TestClient(app).get('/a').json())\n", False),
     ("quiet", "print(TestClient(app).post('/sum').json())\n", False),
     ("quiet", f"{_ASGI}post('/sum')\n", False),
+    ("legacy", "print(TestClient(app).post('/old').json())\n", True),
+    ("legacy", "print(TestClient(app).get('/old').json())\n", False),
     ("site", "print(app.test_client().post('/notify').status_code)\n", True),
     ("site", "print(app.test_client().open('/notify', method='POST'))\n", True),
     ("site", "print(app.test_client().get('/a').status_code)\n", False),

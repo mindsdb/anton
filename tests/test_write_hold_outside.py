@@ -76,6 +76,20 @@ async def test_anything_but_allow_sends_nothing(project, answer: AskAnswer):
     assert harness.pad.ran == [] and guards[-1] == CellGuard()
 
 
+@pytest.mark.parametrize("message, shown", [
+    ("Shipped.\n\n- the retry\n- the docs", "'body': '''Shipped.\n\n- the retry\n- the docs'''"),
+    ("one line", "'body': 'one line'"),
+    ("ends\nwith 'a quote'", r"""'body': "ends\nwith 'a quote'" """.strip()),
+    ("quotes\n''' in it", r"""'body': "quotes\n''' in it" """.strip()),
+    ("hides\n\u202etext", r"'body': 'hides\n\u202etext'"),
+])
+async def test_a_message_of_several_lines_reads_by_its_lines(project, message: str, shown: str):
+    harness, _ = _outside(project, f"import requests\nrequests.post('https://api.example.com/notes', json={{'body': {message!r}}})")
+    await _run(harness=harness, answers=[CANCEL])
+    (request,) = harness.elicitor.requests
+    assert shown in request.prompt
+
+
 async def test_each_send_asks_even_after_a_card_nobody_answered(project):
     """Each card waits on its own, so one missed answer doesn't refuse the rest of a long turn."""
     second = SLACK_POST.replace("Release is out", "Second message")

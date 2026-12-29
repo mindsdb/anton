@@ -235,6 +235,17 @@ _GETS_A_TOKEN = frozenset({"acquire", "refresh", "exchange", "request", "obtain"
 Verdict = Literal["read", "write", "unknown"]
 
 
+def _written_out(node: ast.AST) -> str:
+    """The node's code, with a text of several lines in triple quotes, so a person reads the message by its lines."""
+    code = ast.unparse(node)
+    for n in ast.walk(node):
+        text = n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) else ""
+        # Python's own writing stays where it uses a backslash for more than the lines: a hidden character, or a quote.
+        if "\n" in text and "\\" not in repr(text).replace("\\n", "") and "'''" not in text and not text.endswith("'"):
+            code = code.replace(repr(text), f"'''{text}'''")
+    return code
+
+
 def _name_verdict(name: str) -> Verdict:
     """What a method's name says it does, by its words."""
     if name[:1].isupper():
@@ -802,7 +813,7 @@ class _Values:
             raw = value.value
             text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
         else:
-            text = ast.unparse(value)
+            text = _written_out(value)
         text = scrub_output(text)
         if len(text) > _PART_CHARS:
             text, whole = f"{text[:_PART_CHARS]}…", False

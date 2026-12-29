@@ -110,6 +110,9 @@ CASES: tuple[tuple[str, tuple[str, ...], dict[str, bool], bool], ...] = (
     ("sql in a request to this computer", ("const k = process.env.API_KEY;\nawait fetch('http://localhost:3000/sql', { method: 'POST', body: 'DELETE FROM t WHERE a = 1' });",), {}, False),
     ("aws read with a saved credential", ("import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';\nconst k = process.env.DS_X;\nawait s3.send(new GetObjectCommand({}));",), {}, False),
     ("aws read beside a client that writes", ("import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';\nawait s3.send(new GetObjectCommand({}));\nawait c.items.create({});",), {}, True),
+    ("a database function that reads, beside a write", ("const db = createClient(url, process.env.DS_X);\nawait db.rpc('get_totals');\nawait db.items.insert({});",), {}, True),
+    ("a lone exec", ("const c = new Client(process.env.DS_X);\nawait c.exec(text);",), {"credential": True}, True),
+    ("a query's exec", ("const c = new Client(process.env.DS_X);\nawait c.items.find({}).exec();",), {"credential": True}, False),
     ("a method that only connects", ("const c = new Client(process.env.DS_X);\nawait c.connect();",), {}, False),
 )
 
