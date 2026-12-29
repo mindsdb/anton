@@ -94,11 +94,30 @@ def _coded_path_segments(url: str) -> set[str]:
     return {seg for seg in path.split("/") if any(c.isdigit() for c in seg) or sum(c.isupper() for c in seg) >= 2}
 
 
+def opened_values(records: Iterable[StepRecord], templates: Iterable[str] = ()) -> list[tuple[str, str]]:
+    """(query key, value) of each address the agent opened itself: it wrote
+    them from the task, as it types text. A literal of a stored shortcut it
+    opened is the site's own word."""
+    known = {(k, v) for t in templates for k, v in parse_qsl(urlsplit(t).query) if not _PLACEHOLDER.search(v)}
+    pairs = []
+    for record in records:
+        if record.action != "navigate" or not record.url_after:
+            continue
+        try:
+            query = parse_qsl(urlsplit(record.url_after).query)
+        except ValueError:
+            continue
+        pairs += [(k, v.strip()) for k, v in query if v.strip() and (k, v) not in known]
+    return pairs
+
+
 def task_values(
     records: Iterable[StepRecord], user_texts: Iterable[str], inputs: Iterable[str] = (), *, coded_paths: bool = True,
+    opened: Iterable[str] = (),
 ) -> set[str]:
-    """The values of a task: what the agent typed or picked (whole), the coded
-    sections of the addresses it passed, and from every user message, typed
+    """The values of a task: what the agent typed or picked and the query
+    values of addresses it opened (whole), the coded sections of the
+    addresses it passed, and from every user message, typed
     text and automatic run's input the words that read as names or codes and
     every run of digits. Typed text and run inputs are often the agent's
     wording ("used under $150", "sort": "price"), so their plain words are not
@@ -111,6 +130,7 @@ def task_values(
             values |= _coded_path_segments(record.url_before) | _coded_path_segments(record.url_after)
     typed = [r.value.strip() for r in records if r.value and r.value.strip()]
     values.update(typed)
+    values.update(opened)
     for value in typed + [str(v).strip() for v in inputs if v]:
         if any(c.isupper() or c.isdigit() for c in value):
             values.add(value)

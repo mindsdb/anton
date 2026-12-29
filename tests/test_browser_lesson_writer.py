@@ -95,7 +95,7 @@ async def test_a_flagged_booking_stretch_writes_a_pitfall_with_its_place():
     llm = FakeLLM(SiteLessonsDraft(pitfalls=[{"text": 'Set 9+ under "Review score", not the 8+ chip', "step": 2}]))
     await write_site_lessons(job(booking_8_then_9()), storage, llm, today=TODAY)
     prompt = llm.prompts[0]
-    assert "undone_choice" in prompt and "Rome" not in prompt and "ss={value1}" in prompt
+    assert "undone_choice" in prompt and "Rome" not in prompt and "ss={ss}" in prompt
     saved = parse(BOOKING, storage.texts[BOOKING])
     assert [p.text for p in saved.pitfalls] == ['Set 9+ under "Review score", not the 8+ chip']
     assert saved.pitfalls[0].place == "/searchresults.html checkbox Very good: 8+"
@@ -246,6 +246,21 @@ async def test_a_visit_that_ended_badly_without_flags_needs_no_model_call():
     llm = FakeLLM()
     await write_site_lessons(job(search_then_card("https://www.booking.com/hotel/pt/x.html", "browser_page_blocked")), MemoryStorage(), llm, today=TODAY)
     assert llm.prompts == []
+
+
+async def test_a_value_the_agent_put_in_an_address_itself_stays_out_of_a_shortcut():
+    opened = "https://www.booking.com/searchresults.html?ss=lisbon"
+    steps = [
+        StepRecord(action="navigate", url_before="", url_after=opened),
+        StepRecord(action="click", url_before=opened, url_after=opened + "&nflt=9", role="checkbox", name="9+", checked_before=False),
+    ]
+    template = "https://www.booking.com/searchresults.html?ss=lisbon&nflt={nflt}"
+    llm = FakeLLM(SiteLessonsDraft(shortcuts=[shortcut(template, 2)]))
+    storage = MemoryStorage()
+    await write_site_lessons(job(steps, ["find me a hotel in lisbon for two"]), storage, llm, today=TODAY)
+    assert "lisbon" not in llm.prompts[0] and "ss={ss}" in llm.prompts[0]
+    assert "lisbon" not in storage.texts[BOOKING]
+    assert [t.text for t in parse(BOOKING, storage.texts[BOOKING]).templates] == ["https://www.booking.com/searchresults.html?nflt={nflt}"]
 
 
 async def test_the_same_template_again_keeps_its_failure_count():

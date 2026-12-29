@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from anton.core.browser.lesson_filters import (
     Placeholders,
     drop_reason,
+    opened_values,
     strip_language,
     task_roles,
     task_values,
@@ -353,11 +354,14 @@ async def write_site_lessons(job: LessonJob, storage: LessonStorage, llm: LLMCli
         templates = {site: [t.text for t in parse(site, snapshots[site]).templates] for site in sites}
         visits = host_visits(job.steps, stretches, templates)
         inputs = [value for _, value in job.run_inputs]
-        values = task_values(job.steps, job.user_texts, inputs)
+        opened = opened_values(job.steps, [t for site_templates in templates.values() for t in site_templates])
+        opened_texts = [value for _, value in opened]
+        values = task_values(job.steps, job.user_texts, inputs, opened=opened_texts)
         # The model sees coded address sections as they are, so it learns their
         # form; the filters still treat them as task values.
         ph = Placeholders(
-            task_values(job.steps, job.user_texts, inputs, coded_paths=False), task_roles(job.steps, job.run_inputs),
+            task_values(job.steps, job.user_texts, inputs, coded_paths=False, opened=opened_texts),
+            task_roles(job.steps, [*job.run_inputs, *opened]),
         )
     except Exception as exc:  # background work: never break the turn
         logger.warning("site lessons skipped: %s\n%s", type(exc).__name__, _frames(exc))
