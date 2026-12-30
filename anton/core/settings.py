@@ -3,6 +3,8 @@ from typing import Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
+from anton.core.llm.jev import JEV_MODEL
+
 # The values of `write_approval_unchecked`.
 UncheckedMode = Literal["all", "own", "off"]
 
@@ -64,7 +66,7 @@ class CoreSettings(BaseSettings):
     multi_file_artifacts: bool = False
     # The decisions model (MindsHub's /v1/decisions) that routes a message typed
     # in the artifact viewer's quick-edit bar (ENG-4227): ANTON_DECISIONS_MODEL.
-    # Unset (None) means automatic: "jev-1.13.0" when the LLM is MindsHub
+    # Unset (None) means automatic: JEV_MODEL when the LLM is MindsHub
     # (api.mindshub.ai), otherwise none. An explicit empty value turns it off.
     # With none, the bar never edits directly: every message goes to the agent
     # (whose edit_artifact tool does not need it).
@@ -78,7 +80,7 @@ class CoreSettings(BaseSettings):
     # Jev settles confident COMPLETE/WAITING verdicts on MindsHub; everything else,
     # and every BYOK setup, uses the LLM verifier as before. "off" is the kill switch.
     verifier_jev: Literal["on", "off"] = "on"
-    verifier_jev_model: str = "jev-1.13.0"
+    verifier_jev_model: str = JEV_MODEL
     # "off": the scratchpad's classify() and classify_yes_no() are not offered,
     # and the prompt leaves them out. They also need the coding model on MindsHub.
     classify_jev: Literal["on", "off"] = "on"

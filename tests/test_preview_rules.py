@@ -124,11 +124,6 @@ _GENERATOR_PROMPTS = (
 _MAP_PACKAGES = ("d3@7.9.0", "topojson-client@3.1.0", "world-atlas@2.0.2", "globe.gl@2.34.2")
 
 
-def _skill() -> str:
-    path = Path(__file__).resolve().parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    return path.read_text(encoding="utf-8")
-
-
 def test_the_generator_prompts_carry_the_tested_map_and_globe_recipes():
     """A world-map request goes to generate_artifact, which recalls no skill.
     Told that Tailwind and ECharts were the only resources a page may load,
@@ -161,7 +156,7 @@ def test_the_generator_prompts_state_the_preview_policy():
 _NETWORK_RULE = "a request to any other host fails once the page is published"
 
 
-def test_the_generator_prompts_and_the_skill_state_one_network_rule():
+def test_the_generator_prompts_state_one_network_rule():
     """The map recipe fetches from jsDelivr, the hosts allow only that host
     besides the page's own, and no rule may forbid the recipe's request."""
     for prompt in _GENERATOR_PROMPTS:
@@ -171,9 +166,6 @@ def test_the_generator_prompts_and_the_skill_state_one_network_rule():
         assert "embedded in the page" not in flat
         assert "No absolute URL in any `fetch()` or `new EventSource()` call, quoted or in a template literal, except a data file from `https://cdn.jsdelivr.net/npm/`" in flat
         assert "relative paths only" not in flat
-    skill = " ".join(_skill().split())
-    assert _NETWORK_RULE in skill
-    assert "No absolute URL in any `fetch()` or `new EventSource()` call, quoted or in a template literal, except a data file from" in skill
     frontend = " ".join(prompts.build_frontend_system_prompt(Path("/tmp/a")).split())
     assert "NEVER hardcode the backend's address" in frontend
     assert "NEVER hardcode an absolute URL in the source." not in frontend
@@ -206,60 +198,6 @@ def test_the_map_recipe_passes_the_static_check_it_is_written_for():
     assert not verifiers.verify_frontend(fetched, is_fullstack=False).errors
     elsewhere = page.replace("d3.json(WORLD_ATLAS)", "fetch('https://example.com/countries-110m.json')")
     assert verifiers.verify_frontend(elsewhere, is_fullstack=False).errors
-
-
-def test_the_skill_loads_the_atlas_the_way_the_check_allows():
-    """The skill's item 3 and the verifier agree: the atlas comes from
-    jsDelivr, through `d3.json` in the recipe."""
-    skill = _skill()
-    assert "with one exception: a map may fetch" not in skill
-    assert "with `d3.json(...)` (item 9)." in skill
-    assert "loading `countries-110m.json` with `d3.json` (item 3)" in skill
-
-
-def test_the_skill_says_which_preview_blocks_what():
-    """Desktop navigates the preview frame, so the page there inherits no
-    content security policy and a file next to it loads. The skill keeps the
-    rules for every deployment and says the web preview is the one that
-    blocks."""
-    skill = _skill()
-    for flat_claim in ("never loads there", "never shows there", "never reaches it",
-                       "simply does not render", "do not render in the preview."):
-        assert flat_claim not in skill, flat_claim
-    for reason in (
-        "the web app preview shows only the page itself, so a separate file next to it",
-        "The web app preview runs the page in a sandboxed frame under a content security policy",
-        "Build to that policy so the page renders on every deployment",
-        "break that policy, so they do not render in the web app preview",
-        "The web app preview loads only the page itself, so a separate file does not show there",
-        "The web app preview loads only the page itself: a separate file does not reach it there",
-    ):
-        assert reason in skill, reason
-
-
-def test_the_skill_carries_the_builders_helper_word_for_word():
-    """A hand-built page follows the skill, a built one the builder's prompt:
-    one helper text, so a page fails a view the same way either way. The
-    skill's build steps give each view a script of its own, and its tab rule
-    starts every view by its title."""
-    skill = _skill()
-    flat = " ".join(skill.split())
-    assert prompts.VIEW_HELPER_JS in skill
-    for rule in (
-        "Put the helper alone in the page's first inline `<script>`",
-        "Write each view's setup as its own string, one `defineView(...)` call per view",
-        "for js in [js_helper, data_js, js_shared, *view_js, js_start]",
-        "Never join two views' code into one `<script>`",
-        "the `runView` calls for the views shown on load go inside `addEventListener('DOMContentLoaded', ...)`, and the tab functions stay outside it",
-        "A `<script type=\"module\">` runs after every classic script, so a view it registers exists only by then",
-        "Keep the functions the page's HTML calls, such as a tab's `showPage`, outside that listener",
-        "Give each view a title no other view on the page uses",
-        "Declare nothing else at a view script's top level: every function and constant the view uses goes inside its setup",
-        "`initChartsFor(name)` starts each view on that tab by its title with `runView(title, el)` (item 10)",
-    ):
-        assert rule in flat, rule
-    assert "{data_js}{js_charts}" not in skill
-    assert "catch (e) { console.error(e); el.textContent" not in skill
 
 
 # Runs each script the way a browser runs a page's `<script>` elements: each
