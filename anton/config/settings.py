@@ -123,6 +123,9 @@ class AntonSettings(CoreSettings):
     # search and the user is on a generic OpenAI-compatible endpoint.
     external_search_provider: str | None = None  # "exa" | "brave" | None
     exa_api_key: str | None = None
+    # An Exa-compatible server to search instead of Exa (ENG-6076); its
+    # `/search` endpoint takes Exa's request. Env ANTON_EXA_BASE_URL.
+    exa_base_url: str = "https://api.exa.ai"
     brave_api_key: str | None = None
 
     skills_root: Path | None = None
@@ -232,6 +235,25 @@ class AntonSettings(CoreSettings):
         if v == "remote" and (not info.data.get("minds_url") or not info.data.get("minds_api_key")):
             raise ValueError("Minds URL and API key are required for remote backend")
         return v
+
+    @field_validator("exa_base_url", mode="before")
+    @classmethod
+    def _exa_base_url_is_http(cls, v):
+        """Exa's own URL for an unset, blank or non-http(s) value: a bad setting
+        must not break startup, and searches then go where they went before."""
+        from urllib.parse import urlparse
+
+        default = "https://api.exa.ai"
+        if not isinstance(v, str) or not v.strip():
+            return default
+        try:
+            parsed = urlparse(v.strip())
+            ok = parsed.scheme in ("http", "https") and bool(parsed.hostname)
+        except ValueError:
+            ok = False
+        if not ok:
+            return default
+        return v.strip().rstrip("/")
 
     @field_validator("minds_ssl_verify", mode="before")
     @classmethod

@@ -18,7 +18,7 @@ import threading
 import venv
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TextIO, TypeVar
+from typing import TYPE_CHECKING, TextIO, TypeVar
 
 from anton.core.artifacts.preview_policy import PreviewPolicy, preview_policy_json
 from anton.core.artifacts.staging import cloud_staging_root
@@ -57,6 +57,9 @@ from anton.core.backends.wire import (
     INTERNET_RESEARCH_ENV,
     PREVIEW_POLICY_ENV,
     WEB_SEARCH_ENV,
+    SEARCH_API_KEY_ENV,
+    SEARCH_BASE_URL_ENV,
+    SEARCH_PROVIDER_ENV,
     LAST_OUTPUT_NAME,
     MAX_OUTPUT,
     SAVED_WHOLE_NOTE,
@@ -85,6 +88,9 @@ from anton.core.llm.provider import (
 )
 from anton.core.llm.tracing import get_trace_context, trace_context_to_json
 from anton.core.llm.web_sources import MAX_CITED_URLS, MAX_WEB_SOURCES, web_sources_event
+
+if TYPE_CHECKING:
+    from anton.core.tools.web_tools import ExternalSearch
 from anton.core.settings import CoreSettings
 from anton.utils.datasources import (
     exact_secret_prefix_at_end,
@@ -689,6 +695,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         seatbelt_sandbox: SeatbeltSandbox | None = None,
         artifact_staging_root: Path | None = None,
         preview_policy: PreviewPolicy | None = None,
+        external_search: ExternalSearch | None = None,
         _venvs_base: Path | None = None,
     ) -> None:
         # The name becomes a folder the host deletes and recreates, so one that
@@ -733,6 +740,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._classify_enabled = classify_enabled
         # False: the boot script injects a web_search() that raises for zero data retention.
         self._scratchpad_web_search_enabled = scratchpad_web_search_enabled
+        # The host's search provider, for web_search() on a model without
+        # native search (ENG-6076). Not passed with research or search off.
+        self._external_search: ExternalSearch | None = (
+            external_search if internet_research_enabled and scratchpad_web_search_enabled else None
+        )
         # The model the pad's generate_image() asks for; None lets the boot
         # script resolve it (`anton.core.llm.images.resolve_image_model`).
         self._image_model: str | None = image_model
@@ -1587,6 +1599,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env.pop(WEB_SEARCH_ENV, None)
         else:
             env[WEB_SEARCH_ENV] = "off"
+        # Set or cleared like the switches above, so only the host decides it.
+        search = self._external_search
+        for name, value in (
+            (SEARCH_PROVIDER_ENV, search.provider if search else None),
+            (SEARCH_API_KEY_ENV, search.api_key if search else None),
+            (SEARCH_BASE_URL_ENV, search.base_url if search else None),
+        ):
+            if value:
+                env[name] = value
+            else:
+                env.pop(name, None)
         # Propagate provider credentials from the ANTON_* names into the SDK
         # names the scratchpad's nested get_llm() expects.
         if "ANTHROPIC_API_KEY" not in env and "ANTON_ANTHROPIC_API_KEY" in env:
@@ -2846,6 +2869,7 @@ def local_scratchpad_runtime_factory(
     seatbelt_sandbox: SeatbeltSandbox | None = None,
     artifact_staging_root: Path | None = None,
     preview_policy: PreviewPolicy | None = None,
+    external_search: ExternalSearch | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2871,4 +2895,5 @@ def local_scratchpad_runtime_factory(
         seatbelt_sandbox=seatbelt_sandbox,
         artifact_staging_root=artifact_staging_root,
         preview_policy=preview_policy,
+        external_search=external_search,
     )

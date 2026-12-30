@@ -205,7 +205,21 @@ _PROVIDER_SECRET_VARS: tuple[str, ...] = (
     "ANTON_ANTHROPIC_API_KEY",
     "ANTON_GEMINI_API_KEY",
     "ANTON_MINDS_API_KEY",
+    "ANTON_EXA_API_KEY",
+    "ANTON_BRAVE_API_KEY",
 )
+
+# Provider keys a host passed as settings rather than in this process's
+# environment (a key read from a .env file, or set by the host), labeled by
+# their setting's env name. The search key reaches the scratchpad's env
+# (ENG-6076), so cell output could print it.
+_registered_provider_secrets: dict[str, str] = {}
+
+
+def register_provider_secret(label: str, value: str | None) -> None:
+    """Hide ``value`` from all scrubbed output from now on, shown as ``[label]``."""
+    if value and len(value) > _SHORT_SECRET_MAX:
+        _registered_provider_secrets[value] = label
 
 # Well-known provider key formats — scrubbed by shape so a key is redacted even
 # when it didn't come from one of our env vars (e.g. the model already emitted
@@ -761,6 +775,7 @@ def _exact_secrets() -> list[_ExactSecret]:
         value = os.environ.get(key, "")
         if len(value) > _SHORT_SECRET_MAX:
             secrets.append(_ExactSecret(key, value))
+    secrets += [_ExactSecret(label, value) for value, label in _registered_provider_secrets.items()]
     live = {secret.value for secret in secrets}
     secrets += [
         secret for value, secret in (_held_exact_secrets.get() or {}).items()

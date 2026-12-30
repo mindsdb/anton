@@ -34,7 +34,7 @@ import re
 import socket
 import ssl
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -55,7 +55,8 @@ logger = logging.getLogger(__name__)
 # External search provider adapters
 # ─────────────────────────────────────────────────────────────────────────────
 
-EXA_SEARCH_ENDPOINT = "https://api.exa.ai/search"
+EXA_DEFAULT_BASE_URL = "https://api.exa.ai"
+EXA_SEARCH_ENDPOINT = f"{EXA_DEFAULT_BASE_URL}/search"
 BRAVE_SEARCH_ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
 
 _HTTP_TIMEOUT = 30.0
@@ -237,8 +238,31 @@ def _check_url_ssrf(url: str) -> str | None:
     return None
 
 
-async def _search_exa(query: str, api_key: str, max_results: int) -> _SearchResult:
-    """Hit Exa's ``/search`` endpoint and format hits as markdown."""
+def exa_search_endpoint(base_url: object) -> str:
+    """The ``/search`` endpoint under an Exa-compatible ``base_url`` (ENG-6076).
+
+    Exa's own endpoint when ``base_url`` is unset or is not an http(s) URL with
+    a host, so an unset or bad setting behaves exactly as before.
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        return EXA_SEARCH_ENDPOINT
+    base = base_url.strip().rstrip("/")
+    try:
+        parsed = urlparse(base)
+        ok = parsed.scheme in ("http", "https") and bool(parsed.hostname)
+    except ValueError:
+        ok = False
+    if not ok:
+        logger.warning("exa_base_url is not an http(s) URL; using Exa's own endpoint")
+        return EXA_SEARCH_ENDPOINT
+    return f"{base}/search"
+
+
+async def _search_exa(
+    query: str, api_key: str, max_results: int, base_url: str | None = None
+) -> _SearchResult:
+    """Hit the ``/search`` endpoint of Exa, or of an Exa-compatible server at
+    ``base_url``, and format hits as markdown."""
     payload: dict[str, Any] = {
         "query": query,
         "num_results": max_results,
@@ -248,7 +272,7 @@ async def _search_exa(query: str, api_key: str, max_results: int) -> _SearchResu
     }
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-        resp = await client.post(EXA_SEARCH_ENDPOINT, json=payload, headers=headers)
+        resp = await client.post(exa_search_endpoint(base_url), json=payload, headers=headers)
         if resp.status_code != 200:
             return _SearchResult(
                 f"Exa search failed ({resp.status_code}): {resp.text[:500]}", served=False
@@ -545,6 +569,40 @@ def has_search_credential(settings: object) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class ExternalSearch:
+    """The search provider a host configured for endpoints without native web
+    search (ENG-6076): ``"exa"`` (Exa or an Exa-compatible server at
+    ``base_url``) or ``"brave"``. ``api_key`` is a secret: never logged, and
+    scrubbed from what the model reads."""
+
+    provider: str
+    api_key: str = field(repr=False)
+    base_url: str | None = None
+
+
+def external_search_config(settings: object) -> ExternalSearch | None:
+    """The configured provider in ``settings``, or None (as ``has_search_credential``)."""
+    if not has_search_credential(settings):
+        return None
+    provider = (getattr(settings, "external_search_provider", None) or "").lower()
+    if provider == "exa":
+        base_url = getattr(settings, "exa_base_url", None)
+        return ExternalSearch("exa", settings.exa_api_key, base_url if isinstance(base_url, str) else None)
+    return ExternalSearch("brave", settings.brave_api_key)
+
+
+async def external_search(config: ExternalSearch | None, query: str, max_results: int) -> _SearchResult | None:
+    """Run ``query`` on ``config``'s provider; None when there is none."""
+    if config is None:
+        return None
+    if config.provider == "exa":
+        return await _search_exa(query, config.api_key, max_results, config.base_url)
+    if config.provider == "brave":
+        return await _search_brave(query, config.api_key, max_results)
+    return None
+
+
 async def handle_web_search_fallback(
     session: "ChatSession", tc_input: dict
 ) -> "str | ToolOutcome":
@@ -576,12 +634,8 @@ async def handle_web_search_fallback(
     if not has_search_credential(settings):
         return _NO_PROVIDER_MSG
 
-    provider = (getattr(settings, "external_search_provider", None) or "").lower()
-    if provider == "exa":
-        found = await _search_exa(query, settings.exa_api_key, max_results)
-    elif provider == "brave":
-        found = await _search_brave(query, settings.brave_api_key, max_results)
-    else:
+    found = await external_search(external_search_config(settings), query, max_results)
+    if found is None:
         return _NO_PROVIDER_MSG
     return ToolOutcome(
         content=found.text,

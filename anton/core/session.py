@@ -2044,6 +2044,15 @@ def _validated_account_id(value: str | None) -> str | None:
         return None
 
 
+def _has_native_web_search(provider: object) -> bool:
+    """Whether ``provider`` searches the web itself; True when it can't be told,
+    so a provider's key is never handed out on a guess."""
+    try:
+        return "web_search" in set(provider.native_web_tools())
+    except Exception:
+        return True
+
+
 @dataclass
 class ChatSessionConfig:
     """All construction parameters for a ChatSession.
@@ -2663,6 +2672,22 @@ class ChatSession:
             and classify_base_url(coding_conn.base_url or "") == ENDPOINT_MINDSHUB
         )
         self._scratchpad_web_search_enabled = getattr(s, "scratchpad_web_search", "on") == "on"
+        # The host's own search provider (Exa, an Exa-compatible server, or
+        # Brave), for the fallback tool and the pad's web_search() on a model
+        # without native search (ENG-6076). Its key is scrubbed from all output.
+        from anton.core.tools.web_tools import external_search_config
+        from anton.utils.datasources import register_provider_secret
+
+        external_search = external_search_config(self._settings)
+        pad_search = None
+        if external_search is not None:
+            # The fallback tool reads the settings; only a pad whose model
+            # has no native search gets the provider, and with it the key.
+            pad_search = external_search if not _has_native_web_search(coding_provider) else None
+            register_provider_secret(
+                "ANTON_EXA_API_KEY" if external_search.provider == "exa" else "ANTON_BRAVE_API_KEY",
+                external_search.api_key,
+            )
         self._scratchpads = ScratchpadManager(
             runtime_factory=config.runtime_factory,
             coding_provider=coding_conn.provider,
@@ -2684,6 +2709,7 @@ class ChatSession:
             image_model=_named_model(getattr(self._llm, "image_model", None)),
             artifact_staging_root=config.artifact_staging_root,
             preview_policy=self.preview_policy,
+            external_search=pad_search,
         )
         # Sandboxed without live apps, nothing starts an app backend, so the
         # artifact tools and the prompt offer html-apps only.
