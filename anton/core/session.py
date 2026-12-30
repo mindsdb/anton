@@ -74,6 +74,20 @@ from anton.core.llm.images import (
     arm_turn_images,
     disarm_turn_images,
 )
+from anton.core.llm.audio import (
+    DEFAULT_MAX_AUDIO_CALLS,
+    SETTINGS_FIELDS as AUDIO_SETTINGS_FIELDS,
+    TurnAudioBudget,
+    arm_turn_audio,
+    disarm_turn_audio,
+)
+from anton.core.llm.videos import (
+    DEFAULT_MAX_VIDEO_CLIPS,
+    DEFAULT_MAX_VIDEO_SECONDS,
+    TurnVideoBudget,
+    arm_turn_videos,
+    disarm_turn_videos,
+)
 from anton.core.llm.liveness import (
     MODEL_WAIT_PHASE,
     ModelCallTracker,
@@ -1860,6 +1874,11 @@ def _named_model(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+def _int_setting(value: object, default: int) -> int:
+    """``value`` when it is a non-negative int (not a bool), else ``default``."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
+
+
 def _role_model(tc: TurnCost, role: str) -> str:
     """Model that ran ``role`` this turn ("" if the role never ran)."""
     slice_ = tc.by_role.get(role)
@@ -2467,6 +2486,29 @@ class ChatSession:
             else DEFAULT_MAX_IMAGES
         )
         self._images_this_turn = 0
+        # The pad's generate_video() (ENG-6075): the configured model (no
+        # default; a clip is billed by the second) and this turn's clips and
+        # seconds, held to the two settings. Reset at each turn's start.
+        self._video_model = _named_model(getattr(s, "video_model", None))
+        self._max_video_clips_per_turn = _int_setting(
+            getattr(s, "max_video_clips_per_turn", DEFAULT_MAX_VIDEO_CLIPS), DEFAULT_MAX_VIDEO_CLIPS)
+        self._max_video_seconds_per_turn = _int_setting(
+            getattr(s, "max_video_seconds_per_turn", DEFAULT_MAX_VIDEO_SECONDS), DEFAULT_MAX_VIDEO_SECONDS)
+        self._video_clips_this_turn = 0
+        self._video_seconds_this_turn = 0
+        # The pad's generate_music(), generate_sfx() and speak() (ENG-6108): each
+        # kind's configured model (no defaults) and the remembered voice, and this
+        # turn's calls, held to one setting. Reset at each turn's start. A key the
+        # settings leave out may come from the host's ANTON_AUDIO_* / ANTON_VOICEOVER_*.
+        from anton.core.llm.audio import profile_from_env as audio_profile_from_env
+
+        self._audio_profile = {
+            **audio_profile_from_env(os.environ),
+            **{key: v for key, field in AUDIO_SETTINGS_FIELDS.items() if (v := _named_model(getattr(s, field, None)))},
+        }
+        self._max_audio_calls_per_turn = _int_setting(
+            getattr(s, "max_audio_calls_per_turn", DEFAULT_MAX_AUDIO_CALLS), DEFAULT_MAX_AUDIO_CALLS)
+        self._audio_calls_this_turn = 0
         # Whether `generate_image` is offered, and the pad's helper with it:
         # None until `_settle_image_offer` decides, at each turn's start.
         self._image_offer: bool | None = None
@@ -2743,6 +2785,8 @@ class ChatSession:
             classify_enabled=self._classify_enabled,
             scratchpad_web_search_enabled=self._scratchpad_web_search_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
+            video_model=self._video_model,
+            audio_profile=self._audio_profile,
             artifact_staging_root=config.artifact_staging_root,
             preview_policy=self.preview_policy,
             external_search=pad_search,
@@ -4007,6 +4051,19 @@ class ChatSession:
                 web_search=getattr(self, "_scratchpad_web_search_enabled", True),
                 print_to_user=self.offers_user_text,
             )
+        # The pad's generate_video() (ENG-6075), named with its model, cost and limits
+        # wherever it can be offered. Fixed for the session, so the description stays
+        # cache-stable; the per-turn allowance is enforced in the pad.
+        if self._pad_video_offered():
+            from anton.core.llm.videos import video_offer_note
+
+            scratchpad_tool.description += "\n" + video_offer_note(
+                self._video_model, self._max_video_clips_per_turn, self._max_video_seconds_per_turn,
+            )
+        if self._pad_audio_offered():
+            from anton.core.llm.audio import audio_offer_note
+
+            scratchpad_tool.description += "\n" + audio_offer_note(self._audio_profile, self._max_audio_calls_per_turn)
         pkg_list = self._scratchpads.available_packages
         if pkg_list:
             notable = sorted(p for p in pkg_list if p.lower() in self._NOTABLE_PACKAGES)
@@ -4300,6 +4357,76 @@ class ChatSession:
 
     def _take_pad_image(self) -> None:
         self._images_this_turn += 1
+
+    def _pad_video_allowance(self) -> tuple[int, int] | None:
+        """(clips, seconds) the pad's generate_video() may still make this turn, or None
+        when it is not offered: no video model configured, zero data retention (video is
+        not covered by it), a coding provider off MindsHub, or a runtime without the protocol."""
+        if not self._video_model:
+            return None
+        if not getattr(self, "_scratchpad_web_search_enabled", True):
+            return None  # zero data retention
+        if not getattr(getattr(self, "_scratchpads", None), "pads_offer_videos", False):
+            return None
+        if not self._coding_on_mindshub():
+            return None
+        if self.spend_ceiling_reached():
+            return (0, 0)
+        return (
+            max(0, self._max_video_clips_per_turn - self._video_clips_this_turn),
+            max(0, self._max_video_seconds_per_turn - self._video_seconds_this_turn),
+        )
+
+    def _pad_video_offered(self) -> bool:
+        """Whether this session's pads can offer generate_video() at all (before the turn's allowance)."""
+        try:
+            return self._pad_video_allowance() is not None and self._max_video_clips_per_turn > 0
+        except Exception:  # noqa: BLE001 - a session built without the usual parts offers no video
+            return False
+
+    def _take_pad_video(self, seconds: int) -> None:
+        self._video_clips_this_turn += 1
+        self._video_seconds_this_turn += max(0, int(seconds))
+
+    def _pad_audio_allowance(self) -> int | None:
+        """Audio calls the pad may still make this turn, or None when not offered: no audio
+        model configured, zero data retention, a coding provider off MindsHub, or a runtime
+        without the protocol."""
+        if not any(key.endswith("_model") for key in self._audio_profile):
+            return None
+        if not getattr(self, "_scratchpad_web_search_enabled", True):
+            return None  # zero data retention
+        if not getattr(getattr(self, "_scratchpads", None), "pads_offer_audio", False):
+            return None
+        if not self._coding_on_mindshub():
+            return None
+        if self.spend_ceiling_reached():
+            return 0
+        return max(0, self._max_audio_calls_per_turn - self._audio_calls_this_turn)
+
+    def _pad_audio_offered(self) -> bool:
+        """Whether this session's pads can offer the audio helpers at all (before the turn's allowance)."""
+        try:
+            return self._pad_audio_allowance() is not None and self._max_audio_calls_per_turn > 0
+        except Exception:  # noqa: BLE001 - a session built without the usual parts offers no audio
+            return False
+
+    def _take_pad_audio(self) -> None:
+        self._audio_calls_this_turn += 1
+
+    def _coding_on_mindshub(self) -> bool:
+        """Whether the coding provider (whose endpoint and key the pad calls) is on MindsHub."""
+        from anton.core.llm.images import is_mindshub_endpoint
+        from anton.core.llm.openai import OpenAIProvider
+
+        provider = getattr(self._llm, "coding_provider", None)
+        if not isinstance(provider, OpenAIProvider):
+            return False
+        try:
+            conn = provider.export_connection_info()
+        except Exception:  # noqa: BLE001 - an odd provider simply doesn't offer video
+            return False
+        return is_mindshub_endpoint(conn.flavor, conn.base_url)
 
     async def close(self) -> None:
         """Clean up scratchpads and other resources.
@@ -7041,6 +7168,9 @@ class ChatSession:
         # session per turn get the same result either way.
         self._artifacts_touched = set()
         self._images_this_turn = 0
+        self._video_clips_this_turn = 0
+        self._video_seconds_this_turn = 0
+        self._audio_calls_this_turn = 0
         # Asked again each turn: search may be back.
         self._web_search_dropped = False
         # Re-decided at this turn's start (`_settle_image_offer`).
@@ -7280,6 +7410,18 @@ class ChatSession:
             allowance=self._pad_image_allowance,
             take=self._take_pad_image,
             record_usage=functools.partial(_turn_cost_books.add, IMAGE_ROLE),
+            spend_limited=self.spend_ceiling_reached,
+        ))
+        # The pad's generate_video() shares the turn's video allowance the same way.
+        _videos_token = arm_turn_videos(TurnVideoBudget(
+            allowance=self._pad_video_allowance,
+            take=self._take_pad_video,
+            spend_limited=self.spend_ceiling_reached,
+        ))
+        # And its audio helpers share the turn's audio calls.
+        _audio_token = arm_turn_audio(TurnAudioBudget(
+            allowance=self._pad_audio_allowance,
+            take=self._take_pad_audio,
             spend_limited=self.spend_ceiling_reached,
         ))
 
@@ -7841,6 +7983,10 @@ class ChatSession:
                 pass
             with contextlib.suppress(ValueError):
                 disarm_turn_images(_images_token)
+            with contextlib.suppress(ValueError):
+                disarm_turn_videos(_videos_token)
+            with contextlib.suppress(ValueError):
+                disarm_turn_audio(_audio_token)
             if self._active_explainability is not None:
                 self._active_explainability.finalize(
                     "".join(assistant_text_parts)[:2000]

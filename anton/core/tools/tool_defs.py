@@ -830,7 +830,9 @@ _IMAGES_PROMPT_HEAD = (
 # GENERATE_IMAGE_TOOL_NO_PAD_HELPER).
 _IMAGES_PROMPT_PAD_HELPER = (
     "- For multiple images (e.g. deck), call global `generate_image(prompt, size=None, "
-    "quality=None, reference_images=None, path=None)` in the scratchpad instead.\n"
+    "quality=None, reference_images=None, path=None)` in the scratchpad instead. It uses the "
+    "user's configured image model, shares this turn's image allowance, and returns the saved "
+    "file's path for later cells (e.g. video title cards, backgrounds, stickers, thumbnails).\n"
 )
 _IMAGES_PROMPT_TAIL = (
     "- Images cost money: generate only what was requested."
@@ -993,7 +995,7 @@ SELECT_PATH_TOOL_PICK_ONLY = replace(
 ASK_USER_TOOL = ToolDef(
     name="ask_user",
     description=(
-        "Ask one question with 2-10 options (`select='many'` for multi-select) and get "
+        "Ask one question with 2-20 options (`select='many'` for multi-select) and get "
         "the answer in the same turn. Returns `answered` (`values`/`text`), `cancelled`, "
         "`timeout`, or `error`. On cancelled/timeout, do not re-ask or assume: end your "
         "turn and note it is open. On error, ask in text and end your turn."
@@ -1010,7 +1012,7 @@ ASK_USER_TOOL = ToolDef(
             "options": {
                 "type": "array",
                 "minItems": 2,
-                "maxItems": 10,
+                "maxItems": 20,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -1020,7 +1022,7 @@ ASK_USER_TOOL = ToolDef(
                     },
                     "required": ["value"],
                 },
-                "description": "2-10 choices.",
+                "description": "2-20 choices.",
             },
             "select": {
                 "type": "string",
