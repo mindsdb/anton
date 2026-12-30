@@ -1,7 +1,6 @@
 """The DIRECT REPORTS guidance stays consistent with the code it documents."""
 import inspect
 import re
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -96,15 +95,6 @@ def test_builder_follows_the_flag(proactive):
 def test_skill_list_drops_the_direct_reports_note_when_off():
     """The build-html-dashboard skill's description points at DIRECT REPORTS;
     with the path off, the skill list must not send the agent there."""
-    import anton
-    from anton.core.llm.prompt_builder import DIRECT_REPORTS_SKILL_NOTE
-
-    skill_md = (
-        Path(anton.__file__).parent / "core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    ).read_text(encoding="utf-8")
-    # The note is matched in the skill's real text, so a reworded skill fails here.
-    assert DIRECT_REPORTS_SKILL_NOTE.search(" ".join(skill_md.split()))
-
     description = (
         "ONLY for writing dashboard HTML BY HAND. NOT needed to change the content of a report "
         "or add sections (report_tools does that; see DIRECT REPORTS). Recall this before rewriting."

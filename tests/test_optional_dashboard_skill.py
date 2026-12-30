@@ -1,7 +1,6 @@
 """Prompts and tools name `build-html-dashboard` only when it can be recalled."""
 
 import itertools
-import shutil
 from pathlib import Path
 
 import pytest
@@ -19,12 +18,11 @@ WIDGET = {"name": "Pick", "description": "d", "type": "html-app", "primary": "in
 
 @pytest.fixture()
 def page_session(make_session, tmp_path, monkeypatch):
-    """A Cowork session whose skills are anton's own without the dashboard one, plus `host` from the host's folder."""
+    """A Cowork session on anton's own skills, plus `host` from the host's folder."""
     from anton.workspace import Workspace
 
     def make(*, host=(), settings=None, **over):
-        monkeypatch.setattr(skills_module, "_BUILTIN_SKILLS_ROOT", tmp_path / "builtin")
-        shutil.copytree(SHIPPED, tmp_path / "builtin", ignore=shutil.ignore_patterns(LABEL))
+        monkeypatch.setattr(skills_module, "_BUILTIN_SKILLS_ROOT", SHIPPED)
         (tmp_path / "host").mkdir()
         for label in host:
             folder = tmp_path / "host" / label

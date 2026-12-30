@@ -395,15 +395,7 @@ def test_the_markdown_variant_speaks_of_the_chat_only_where_it_is_one():
 # ── skill ───────────────────────────────────────────────────────
 
 
-_DASHBOARD_SKILL_MD = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-
-
-def test_the_dashboard_skill_no_longer_mentions_inline_pages():
-    """ENG-4904: inline charts and widgets live in their own skill, so the
-    dashboard skill is the same for every session and needs no trimming."""
-    text = _DASHBOARD_SKILL_MD.read_text(encoding="utf-8")
-    for gone in ("INLINE AND WIDGET", 'display="inline"', 'display="widget"', "widget", "window.anton", "setState"):
-        assert gone not in text, gone
+_SHIPPED_SKILLS = Path(__file__).parents[1] / "anton/core/memory/builtin_skills"
 
 
 # ── widget (ENG-4684) ───────────────────────────────────────────
@@ -543,7 +535,7 @@ def _host_store(tmp_path):
     if not (tmp_path / "host").exists():
         write_host_skill(tmp_path / "host", "inline-pages", "INLINE AND WIDGET")
     return SkillStore(
-        root=tmp_path / "skills", builtin_root=_DASHBOARD_SKILL_MD.parents[1], extra_roots=[tmp_path / "host"],
+        root=tmp_path / "skills", builtin_root=_SHIPPED_SKILLS, extra_roots=[tmp_path / "host"],
     )
 
 
@@ -557,7 +549,7 @@ def test_the_skill_list_offers_inline_pages_only_with_the_flag(tmp_path, chart_b
     )
     assert ("`inline-pages`" in prompt) is chart_blocks
     assert ('display="widget"' in prompt) is chart_blocks
-    assert "`build-html-dashboard`" in prompt
+    assert "`build-fullstack-backend`" in prompt
 
 
 @pytest.mark.parametrize("inline_visuals", [True, False])
@@ -572,18 +564,6 @@ async def test_recall_skill_serves_inline_pages_only_with_the_flag(tmp_path, inl
         # Hidden like an unoffered skill: no match, and not offered as the closest one.
         text = outcome if isinstance(outcome, str) else outcome.content
         assert "INLINE AND WIDGET" not in text and "inline-pages" not in text.split("Available skills:")[-1]
-
-
-async def test_the_dashboard_skill_is_the_same_with_or_without_the_flag(tmp_path):
-    from anton.core.tools.recall_skill import handle_recall_skill
-
-    def recall(flag):
-        session = SimpleNamespace(_skill_store=_host_store(tmp_path), history=[], inline_visuals=flag)
-        return handle_recall_skill(session, {"label": "build-html-dashboard"})
-
-    on, off = await recall(True), await recall(False)
-    assert on.content == off.content
-    assert "widget" not in off.content
 
 
 @pytest.mark.parametrize("proactive", [True, False])

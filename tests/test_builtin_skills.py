@@ -13,7 +13,6 @@ REAL_BUILTIN_ROOT = (
 )
 SHIPPED_LABELS = {
     "build-fullstack-backend",
-    "build-html-dashboard",
     "public-data-sources",
     "reading-files",
 }
@@ -38,11 +37,6 @@ class TestShippedSkills:
         assert "Mangum(app, lifespan=\"off\")" in backend.declarative_md
         assert "/api/" in backend.declarative_md
         assert "requirements.txt" in backend.declarative_md
-
-        dashboard = store.load("build-html-dashboard")
-        assert dashboard is not None
-        assert dashboard.provenance == "builtin"
-        assert len(dashboard.declarative_md) > 5_000
 
         data_sources = store.load("public-data-sources")
         assert data_sources is not None
@@ -99,7 +93,11 @@ class TestStoreIntegration:
 
 class TestHintLabelDrift:
     """The prompts/tool descriptions reference skills by label; those labels
-    must exist as shipped built-ins or the recall hint dead-ends."""
+    must exist as shipped built-ins or the recall hint dead-ends. A host's
+    skill is the exception: its label is cut when the host supplies none
+    (test_optional_dashboard_skill.py)."""
+
+    FROM_THE_HOST = {"build-html-dashboard"}
 
     def _referenced_labels(self, *texts: str) -> set[str]:
         import re
@@ -124,7 +122,7 @@ class TestHintLabelDrift:
             VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
         )
         assert referenced  # hints actually exist
-        for label in referenced:
+        for label in referenced - self.FROM_THE_HOST:
             assert store.load(label) is not None, f"hinted skill missing: {label}"
 
     def test_tool_descriptions_reference_shipped_skills(self, store):
@@ -134,7 +132,7 @@ class TestHintLabelDrift:
             CREATE_ARTIFACT_TOOL.description, LAUNCH_BACKEND_TOOL.description
         )
         assert referenced
-        for label in referenced:
+        for label in referenced - self.FROM_THE_HOST:
             assert store.load(label) is not None, f"hinted skill missing: {label}"
 
 
@@ -189,7 +187,7 @@ class TestRecallIdempotence:
 
         history: list = []
         session = self._session(store, history)
-        first = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        first = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         # ENG-2248: both paths are successes — the stub is a success with a
         # deliberately short body, not a failure.
         assert first.ok is True
@@ -201,7 +199,7 @@ class TestRecallIdempotence:
             {"role": "user",
              "content": [{"type": "tool_result", "content": first.content}]}
         )
-        second = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        second = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         assert second.ok is True
         assert "already recalled" in second.content
         assert "## Procedure" not in second.content
@@ -211,9 +209,9 @@ class TestRecallIdempotence:
         from anton.core.tools.recall_skill import handle_recall_skill
 
         # a summary that mentions the skill but lacks the recall marker
-        history = [{"role": "user", "content": "[compacted] recalled build-html-dashboard earlier"}]
+        history = [{"role": "user", "content": "[compacted] recalled build-fullstack-backend earlier"}]
         session = self._session(store, history)
-        result = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        result = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         assert result.ok is True
         assert "## Procedure" in result.content
 
@@ -226,12 +224,12 @@ class TestRecallIdempotence:
 
         history: list = []
         session = self._session(store, history)
-        full = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        full = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         history.append(
             {"role": "user",
              "content": [{"type": "tool_result", "content": full.content}]}
         )
-        stub = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        stub = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         assert "already recalled" in stub.content
         # simulate compaction: full body evicted, stub survives
         history.clear()
@@ -239,7 +237,7 @@ class TestRecallIdempotence:
             {"role": "user",
              "content": [{"type": "tool_result", "content": stub.content}]}
         )
-        result = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        result = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         assert result.ok is True
         assert "## Procedure" in result.content
 
@@ -249,9 +247,9 @@ class TestRecallIdempotence:
         procedure) must not count as the contract being present."""
         from anton.core.tools.recall_skill import _recall_marker, handle_recall_skill
 
-        history = [{"role": "user", "content": f"[compacted] earlier: {_recall_marker('build-html-dashboard')}"}]
+        history = [{"role": "user", "content": f"[compacted] earlier: {_recall_marker('build-fullstack-backend')}"}]
         session = self._session(store, history)
-        result = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        result = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         assert result.ok is True
         assert "## Procedure" in result.content
 
@@ -452,7 +450,7 @@ class TestSkillDescriptionsSteerAway:
     descriptions — the gate is gone, the steering still matters.)
     """
 
-    LABELS = ("build-html-dashboard", "build-fullstack-backend")
+    LABELS = ("build-fullstack-backend",)
 
     def test_no_mandatory_trigger_words(self, store):
         for label in self.LABELS:
@@ -482,7 +480,6 @@ class TestSkillDescriptionsSteerAway:
         disclaimer in the tail.
         """
         markers = {
-            "build-html-dashboard": "ECharts",
             "build-fullstack-backend": "FastAPI",
         }
         for label, content_marker in markers.items():
@@ -495,8 +492,6 @@ class TestSkillDescriptionsSteerAway:
 
     def test_description_stays_findable_for_the_fallback(self, store):
         """Steering away is not hiding: the contents must stay recognisable."""
-        html = store.load("build-html-dashboard").description
-        assert "dashboard" in html.lower() and "chart" in html.lower()
         backend = store.load("build-fullstack-backend").description
         assert "backend" in backend.lower() and "fastapi" in backend.lower()
 
@@ -506,11 +501,6 @@ class TestSkillDescriptionsSteerAway:
 
     def test_skill_bodies_are_untouched(self, store):
         """Design decision 1: bodies are not rewritten, the manual path still needs them."""
-        from anton.core.artifacts.preview_policy import DEFAULT, fill_hosts
-
-        html = fill_hosts(store.load("build-html-dashboard").declarative_md, DEFAULT)
-        assert "REROUND DISCIPLINE" in html
-        assert "cdn.jsdelivr.net/npm/echarts" in html
         backend = store.load("build-fullstack-backend").declarative_md
         assert "handler = Mangum(app, lifespan=\"off\")" in backend
         assert "DS_<ENGINE>_<NAME>__<FIELD>" in backend
@@ -600,11 +590,6 @@ class TestPipelineContractMirrored:
             assert "cors" not in template.lower()
             assert "access-control" not in template.lower()
             assert "Do NOT add `CORSMiddleware`" in text
-
-    def test_dashboard_skill_states_the_verifier_contract(self, store):
-        body = store.load("build-html-dashboard").declarative_md
-        missing = [m for m in self.FRONTEND_MARKERS if m not in body]
-        assert not missing, missing
 
     def test_the_pipeline_contract_states_what_the_skills_mirror(self):
         """The markers are the pipeline's own phrases; a skill that states them
