@@ -691,7 +691,6 @@ def _promo_audio_recipes() -> dict:
     if not ffmpeg:
         imageio_ffmpeg = pytest.importorskip("imageio_ffmpeg")
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    pytest.importorskip("numpy")
     md = (Path(skills_mod.__file__).parent / "builtin_skills" / "promo-video" / "SKILL.md").read_text()
     wanted = {"ff", "tone", "noise", "lowpass", "put", "hz", "bed", "impact", "write_wav", "lay", "mix"}
     ns: dict = {"FF": ffmpeg}
@@ -708,8 +707,7 @@ def _promo_audio_recipes() -> dict:
 def test_the_promo_mix_keeps_the_voice_over_audible_over_music(tmp_path):
     # Owner report (ENG-6108): voice-over inaudible with music on. Speech arrives about 8 dB under
     # the synth bed, and the end card's impact lands on the last line; the mix must still carry it.
-    import numpy as np
-
+    np = pytest.importorskip("numpy")
     ns = _promo_audio_recipes()
     sr, duration = ns["SR"], 9.0
     music = ns["bed"](duration, bpm=96)
