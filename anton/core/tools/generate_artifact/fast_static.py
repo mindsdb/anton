@@ -531,7 +531,7 @@ async def run(state):
     if bound_data:
         contract = page.contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
         # What this run itself read, when the bound data lacks it.
-        observed = source_evidence(None, state.messages) if page.earlier or page.missing else ""
+        observed = source_evidence(None, state.messages) if page.may_be_older else ""
         evidence = f"{contract}\n\n{observed}" if observed else contract
     # The component program reads window.ARTIFACT_DATA, so it needs bound data.
     # A deck is never a component page: it goes straight to the HTML writer
@@ -552,7 +552,7 @@ async def run(state):
     if components and (program := component_page.existing_program(existing)):
         existing = "Existing presentation program (preserve correct views and interactions):\n" + program
     known_data_for_writer = state.known_data or ""
-    if bound_data and not page.earlier and not from_known_data and len(known_data_for_writer) > MAX_BOUND_KNOWN_DATA_CHARS:
+    if bound_data and not page.may_be_older and not from_known_data and len(known_data_for_writer) > MAX_BOUND_KNOWN_DATA_CHARS:
         known_data_for_writer = _compact_head_tail(
             known_data_for_writer,
             MAX_BOUND_KNOWN_DATA_CHARS,
@@ -762,7 +762,7 @@ async def run(state):
             state.error = "frontend: browser check failed: " + "; ".join(live.verdict.errors)
             return BrowserCheckFailed(page=primary, findings=tuple(live.verdict.errors), views=live.views,
                                       screenshot=live.screenshot, error=state.error, comparison=live.comparison,
-                                      warnings=page_data.not_saved_warnings(state))
+                                      warnings=page_data.data_warnings(state.verify_warnings))
         if live.status == "unverified":
             state.checks_skipped.append(live.reason)
         # Compared with the site it should look like; one repair at most (ENG-5524).

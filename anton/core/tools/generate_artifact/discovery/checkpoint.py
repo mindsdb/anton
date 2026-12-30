@@ -140,10 +140,12 @@ class DiscoveryCheckpoint:
     # that continues the same run builds on the notes these steps left gaps
     # in, so its result names them too. A new iteration does not inherit them.
     skipped_steps: list[dict] = field(default_factory=list)
-    # `page_data.handoff_id` and `GenState.unsaved_sources`: which data file a
-    # call that continues the same run may put into the page, and which
-    # sources have none. A new iteration does not inherit them.
+    # `page_data.handoff_id`, `GenState.saved_known_data` and
+    # `GenState.unsaved_sources`: which data file a call that continues the
+    # same run may put into the page, what the caller had said by then, and
+    # which sources have no file. A new iteration does not inherit them.
     data_handoff: str = ""
+    data_handoff_known_data: str = ""
     unsaved_sources: list[str] = field(default_factory=list)
 
 

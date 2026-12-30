@@ -2080,9 +2080,10 @@ _OUT_OF_REPAIRS_REFUSED = (
     "left ({pages}). Do not edit it again this turn: tell the user what its last browser check found."
 )
 # Joins the instruction of a `browser_check_failed` result that carries
-# `warnings`: the steps the page builder skipped.
+# `warnings`: the steps the page builder skipped, or data it had no saved rows for.
 _SKIPPED_STEPS_INSTRUCTION = (
-    "`warnings` names the steps the page builder skipped: tell the user in one sentence which ones."
+    "`warnings` names the steps the page builder skipped, or data to check against its source: tell the user "
+    "in one sentence which ones."
 )
 _CHANGES_INSTRUCTION = (
     "`changes_from_previous` names the views this build broke (`broke`), left without a graphic (`blank`), "

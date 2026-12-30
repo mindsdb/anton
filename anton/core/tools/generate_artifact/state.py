@@ -251,7 +251,7 @@ class BrowserCheckFailed:
     fields on `GenState` can name a page a later build deleted.
     `comparison` is that check's comparison with the page as the turn found
     it, when there was one. `warnings` says which data was not saved for the
-    page (`page_data.not_saved_warnings`) and names the steps the page
+    page (`page_data.data_warnings`) and names the steps the page
     builder skipped (`orchestrator.with_skipped_steps`), when there are any.
     """
 
@@ -556,8 +556,9 @@ class GenState:
     # `page_data.handoff_id` from the checkpoint of the run this call
     # continues: that run's hand-off may be bound too.
     saved_handoff: str = ""
-    # This call continues a run and brought other `known_data` than it had.
-    known_data_changed: bool = False
+    # The fingerprint of the `known_data` that hand-off was saved beside:
+    # other text in this call came later than the file.
+    saved_known_data: str = ""
     # Gathering was already sent back once to save its data. Not persisted.
     data_save_requested: bool = False
     # Sources gathering or the data loop read without saving. Persisted: when

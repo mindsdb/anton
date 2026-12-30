@@ -1325,6 +1325,11 @@ async def _gen_verify_frontend(
             # A full-stack app's too: one registered as a page keeps the
             # page's "index.html", which names nothing beside static/.
             _adopt_entry_as_primary(state, entry_file)
+            if page.replaced and not page.data:
+                # Not published with the page. Only now: a failed build puts the old page back.
+                for rel in data_paths(observed_data.DATA_FILE_NAME):
+                    if (old := sub_tools._sandboxed_path(state.artifact_path, rel)) is not None:
+                        old.unlink(missing_ok=True)
             state.record("verify_frontend", "ok", "; ".join(verdict.warnings))
             state.verify_warnings.extend(f"frontend: {w}" for w in verdict.warnings)
             # Compared with the site it should look like, and repaired once
@@ -1353,7 +1358,7 @@ async def _gen_verify_frontend(
             screenshot=live.screenshot,
             error=state.error,
             comparison=live.comparison,
-            warnings=page_data.not_saved_warnings(state),
+            warnings=page_data.data_warnings([*state.verify_warnings, *verdict.warnings]),
         )
     return state.error
 
@@ -1858,11 +1863,6 @@ def _bind_page_data(state: GenState, entry_file: Path, data: dict) -> str:
                 if done["written"] not in state.files_written:
                     state.files_written.append(done["written"])
             write_text_nofollow(root, target, bound)
-            if not data:
-                # The replaced data must not be published with the page.
-                for rel in data_paths(observed_data.DATA_FILE_NAME):
-                    if (old := sub_tools._sandboxed_path(state.artifact_path, rel)) is not None:
-                        old.unlink(missing_ok=True)
     except (OSError, ValueError) as exc:
         return str(exc)
     return ""
@@ -2087,6 +2087,9 @@ def _save_checkpoint(state: GenState, stage: str) -> None:
             known_data_verified=list(state.known_data_verified),
             skipped_steps=[step.model_dump() for step in state.skipped_steps],
             data_handoff=page_data.handoff_id(state),
+            data_handoff_known_data=(
+                cp.fingerprint(state.known_data) if page_data.saved_now(state) else state.saved_known_data
+            ),
             unsaved_sources=list(state.unsaved_sources),
         ),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),

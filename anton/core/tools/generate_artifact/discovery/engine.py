@@ -456,7 +456,9 @@ async def run_gathering_loop(state: "PrdState") -> None:
         state, max_rounds=MAX_ROUNDS, first_role="planning", handoff_before=handoff_before,
         execs_before=execs_before,
     )
-    if (not finished and settled_artifact_type(state) == "html-app" and len(state.scratchpad_execs) > execs_before
-            and page_data.save_problem(state, handoff_before)):
+    if not finished and settled_artifact_type(state) == "html-app" and len(state.scratchpad_execs) > execs_before:
         # Recorded before any checkpoint: a call that continues the run has no cells to tell it from.
-        state.unsaved_sources = list(state.declared_sources) or [page_data.UNNAMED_SOURCE]
+        state.unsaved_sources = (
+            (list(state.declared_sources) or [page_data.UNNAMED_SOURCE])
+            if page_data.save_problem(state, handoff_before) else []
+        )

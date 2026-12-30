@@ -533,6 +533,7 @@ async def generate(
     entry = cp.decide_entry(
         stored, request_fp=cp.request_fingerprint(user_request)
     )
+    state.entry = entry
     state.record("entry", entry, "" if stored is None else stored.pipeline_stage)
     if entry != cp.ENTRY_FULL and stored is not None:
         _restore(state, stored, entry=entry)
@@ -704,8 +705,7 @@ def _restore(state, stored, *, entry: str = "") -> None:
         state.skipped_steps = _saved_skipped_steps(records=stored.skipped_steps)
         state.saved_handoff = stored.data_handoff
         state.unsaved_sources = list(stored.unsaved_sources)
-        brought = (state.known_data or "").strip()
-        state.known_data_changed = bool(brought) and brought != (stored.known_data or "").strip()
+        state.saved_known_data = stored.data_handoff_known_data
 
     state.brief = stored.brief_markdown
     state.data_notes = stored.data_notes

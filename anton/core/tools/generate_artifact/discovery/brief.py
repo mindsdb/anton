@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from anton.core.llm.client import asked_model
 
+from .. import page_data
 from . import sub_tools
 from ..state import known_data_usable
 from .notes import known_data_sources, source_key, string_list
@@ -328,6 +329,12 @@ async def redraw_brief(state: PrdState) -> None:
             if s not in state.unverified_sources
             and (source_key(s) in covered or s in by_known_data)
         ]
+        if not page_data.known_data_holds_values(state):
+            # Marked by a text that only says where the rows are: the build
+            # goes on, and the result says it had no rows for them.
+            state.unsaved_sources += [
+                s for s in state.known_data_verified if s not in previous and s not in state.unsaved_sources
+            ]
     else:
         state.trace_log.node(
             "redraw_brief", "no_finish_gathering",

@@ -1225,7 +1225,8 @@ async def test_a_page_left_for_a_browser_repair_names_the_steps_the_builder_skip
     assert body["warnings"] == [warning]
     assert body["instruction"].endswith(" " + tool_handlers._SKIPPED_STEPS_INSTRUCTION)
     assert tool_handlers._SKIPPED_STEPS_INSTRUCTION == (
-        "`warnings` names the steps the page builder skipped: tell the user in one sentence which ones.")
+        "`warnings` names the steps the page builder skipped, or data to check against its source: tell the user "
+        "in one sentence which ones.")
 
 
 async def test_a_page_left_for_a_browser_repair_with_no_skipped_step_carries_no_warnings(tmp_path: Path, monkeypatch):

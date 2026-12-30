@@ -18,6 +18,7 @@ from anton.core.backends.sandbox import read_policy_of
 from anton.utils.nofollow import read_bytes_nofollow
 
 from . import observed_data, static_gathering
+from .discovery import checkpoint as cp
 from .discovery.notes import known_data_sources, source_key, web_verified_sources
 from .state import known_data_usable
 
@@ -41,13 +42,10 @@ REPLACED_RULES = (
     "replaces that data with the caller-provided data, and the host inserts no "
     "window.ARTIFACT_DATA: embed the caller-provided data in the page and build every view from it."
 )
-EARLIER_RULES = (
-    "\nThis is the data the page already had. Where the caller-provided data or this run's observed output "
-    "holds newer values, build the views from those instead and write them into the page."
-)
-UNSAVED_RULES = (
-    "\nThis data does not hold what this run read from: {sources}. Take that from the observed output and "
-    "write it into the page."
+OLDER_RULES = (
+    "\nThis data may be older than what this run read or was given, or lack a part of it{sources}. Where the "
+    "caller-provided data or the observed output shown to you holds newer or missing values, use those and "
+    "write them into the page. Take everything else from this data."
 )
 NOT_SAVED_WARNING = (
     "The page builder did not get these sources as saved data, so the page's figures for them are only as "
@@ -56,24 +54,24 @@ NOT_SAVED_WARNING = (
 
 _SCRATCHPAD_NAMED = re.compile(r"\bscratchpad\b|\bpad\s+`", re.IGNORECASE)
 _JSON_RECORD = re.compile(r"\{\s*[\"']|\[\s*\[")
-_NUMBER_CELL = re.compile(r"[^\w]*\d[\d.,:/%-]*\s*\w{0,3}[^\w]*")
+# A bullet, or a name with a list behind it: "orders: id, date" or "orders (id, date)".
+_LISTING = re.compile(r"\s*(?:[-*\u2022]\s|[\w ./`]*(?::\s|\())")
 _MIN_ROWS = 3
 UNNAMED_SOURCE = "the data read in scratchpad cells"
 _LOST_FILE = "the data file an earlier call saved"
+_UNREAD_WARNING = "The page does not read the data saved for it"
 
 
 @dataclass(frozen=True)
 class PageData:
     """What the host binds into one page. `replaced` is true when the page
-    being edited binds data this build must not keep. `earlier` is true when
-    `data` is from before and this run has other data that may be newer.
-    `missing` names the sources this run read that no file holds."""
+    being edited binds data this build must not keep. `may_be_older` is true
+    when this run read or was given something `data` may not hold."""
 
     data: dict[str, Any] = field(default_factory=dict)
     contract: str = ""
     replaced: bool = False
-    earlier: bool = False
-    missing: tuple[str, ...] = ()
+    may_be_older: bool = False
 
     @property
     def rules(self) -> str:
@@ -86,7 +84,7 @@ class PageData:
     def must_be_read(self) -> bool:
         """Whether a page that never reads the data must show made-up values:
         the writer saw only a part of it, and has no other data to show."""
-        return not self.earlier and not self.missing and _shown_in_part(self.data, self.contract)
+        return not self.may_be_older and _shown_in_part(self.data, self.contract)
 
 
 def _shown_in_part(data: dict, contract: str) -> bool:
@@ -136,24 +134,18 @@ def _names_a_scratchpad(state) -> bool:
 
 def _holds_rows(text: str) -> bool:
     """Whether `text` contains a table: JSON records, or lines in a row that
-    split into the same number of cells and hold numbers. A list of column
-    names is no table."""
+    split into the same number of cells. A list of column names is no table."""
     if len(_JSON_RECORD.findall(text)) >= _MIN_ROWS:
         return True
-    lines = [line for line in text.splitlines() if not line.lstrip().startswith(("- ", "* ", "\u2022"))]
+    lines = [line for line in text.splitlines() if not _LISTING.match(line)]
     for mark in ",|\t;":
-        rows = [line.split(mark) for line in lines]
-        for i in range(len(rows) - _MIN_ROWS + 1):
-            block = rows[i:i + _MIN_ROWS]
-            # The first line may be the header.
-            if len(block[0]) > 1 and len({len(row) for row in block}) == 1 and all(
-                any(_NUMBER_CELL.fullmatch(cell) for cell in row) for row in block[1:]
-            ):
-                return True
+        cells = [line.count(mark) for line in lines]
+        if any(cells[i] and len(set(cells[i:i + _MIN_ROWS])) == 1 for i in range(len(cells) - _MIN_ROWS + 1)):
+            return True
     return False
 
 
-def _known_data_holds_values(state, *, final: bool) -> bool:
+def known_data_holds_values(state, *, final: bool = True) -> bool:
     """Whether a source marked `known_data` needs no file. A text that also
     names a scratchpad may hold only the first rows, so it counts only on the
     `final` finish, and only when it holds a table at all."""
@@ -174,7 +166,7 @@ def unsaved_sources(state, inp: dict, *, ran: bool, final: bool) -> list[str]:
     if not state.declared_sources:
         # Asked, and still no source named: the page shows nothing the cells read.
         return [] if state.data_save_requested else [UNNAMED_SOURCE]
-    elsewhere = known_data_sources(inp, usable=_known_data_holds_values(state, final=final))
+    elsewhere = known_data_sources(inp, usable=known_data_holds_values(state, final=final))
     if state.web_calls:
         elsewhere |= web_verified_sources(inp)
     return [s for s in state.declared_sources if source_key(s) not in elsewhere]
@@ -209,14 +201,15 @@ def collect(state, existing: str) -> PageData:
     folder, handoff = state.artifact_path, None
     saved = saved_now(state)
     restored = not saved and bool(handoff_id(state))
-    # Rows the caller brought for a source: the page's earlier data does not
-    # hold them, and neither does a file saved before they came.
-    from_known_data = bool(state.known_data_verified) and _known_data_holds_values(state, final=True)
-    superseded = (
-        from_known_data and state.known_data_changed
+    has_values = known_data_holds_values(state)
+    # The caller's rows stand for every source. Rows beside a scratchpad's
+    # name may be only the first ones, so they replace nothing.
+    replaces = (
+        bool(state.known_data_verified) and has_values and not _names_a_scratchpad(state)
         and set(state.declared_sources) <= set(state.known_data_verified)
     )
-    if saved or (restored and not superseded):
+    came_later = has_values and cp.fingerprint(state.known_data) != state.saved_known_data
+    if saved or (restored and not (replaces and came_later)):
         try:
             handoff = observed_data.read_handoff(folder)
             if OBSERVED_DATA_FILENAME not in state.internal_files:
@@ -248,26 +241,26 @@ def collect(state, existing: str) -> PageData:
     file_data = observed_data.read_bound_file(
         folder, existing, policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )
-    replaced = from_known_data and bool(observed_data.previous_data(existing, trusted, file_data=file_data))
+    replaced = replaces and bool(observed_data.previous_data(existing, trusted, file_data=file_data))
     data, contract = observed_data.collect(
-        handoff, "" if from_known_data else existing, trusted, file_data=file_data,
+        handoff, "" if replaces else existing, trusted, file_data=file_data,
     )
     if handoff is not None:
-        earlier = restored and state.known_data_changed
+        may_be_older = bool(missing) or (restored and bool(came_later or state.web_calls))
     else:
-        earlier = bool(data) and bool(
-            missing or state.scratchpad_execs or state.web_calls or state.web_notes or (state.known_data or "").strip()
+        # A new iteration still has the notes of the run before it.
+        web = state.web_calls or (state.web_notes and state.entry != cp.ENTRY_NEW_ITERATION)
+        may_be_older = bool(data) and bool(
+            missing or state.scratchpad_execs or web or (state.known_data or "").strip()
         )
-    if earlier:
-        contract += EARLIER_RULES
-    elif data and missing:
-        contract += UNSAVED_RULES.format(sources=", ".join(missing))
-    return PageData(data=data, contract=contract, replaced=replaced, earlier=earlier, missing=missing)
+    if may_be_older:
+        contract += OLDER_RULES.format(sources=": " + ", ".join(missing) if missing else "")
+    return PageData(data=data, contract=contract, replaced=replaced, may_be_older=may_be_older)
 
 
-def not_saved_warnings(state) -> tuple[str, ...]:
-    """The warning about unsaved data, for a run whose page failed its browser check."""
-    return tuple(w for w in state.verify_warnings if w.startswith(NOT_SAVED_WARNING))
+def data_warnings(warnings) -> tuple[str, ...]:
+    """The `warnings` about the page's data, for a run that ends with a page that failed its browser check."""
+    return tuple(w for w in warnings if w.startswith((NOT_SAVED_WARNING, _UNREAD_WARNING)))
 
 
 def section(page: PageData) -> str:
@@ -275,6 +268,7 @@ def section(page: PageData) -> str:
     if page.data:
         return (
             f"## Page data\n{page.contract}\n{page.rules}\n"
-            "The host embeds this data, so in the workflow's data step do not fetch, print or paste it."
+            "The host embeds this data, whatever the other instructions say about embedding data: run no cell "
+            "for it and do not print or paste it."
         )
     return f"## Page data{page.rules}" if page.replaced else ""
