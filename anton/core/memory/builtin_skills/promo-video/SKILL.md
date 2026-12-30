@@ -9,7 +9,7 @@ metadata:
   display_name: Promotional videos from a website
   provenance: builtin
 ---
-Someone gives you a URL and asks for a promotional video. Learn from the site, style it their way (the site's brand by default), storyboard, then produce, check and deliver, with Python in one scratchpad: a headless browser, NumPy, Pillow and ffmpeg. The recipes are tested starting points: copy them into cells and adapt them.
+From a URL to a promotional video: learn from the site, style it their way (the site's brand by default), storyboard, produce, check and deliver, with Python in one scratchpad (a headless browser, NumPy, Pillow, ffmpeg). The recipes are tested starting points: copy and adapt them.
 
 ## Rules
 
@@ -17,7 +17,7 @@ Someone gives you a URL and asks for a promotional video. Learn from the site, s
 - Privacy: the brief, assets and footage stay in this project. Send nothing anywhere except what a shot needs to the person's configured models. Never type real personal data into a form: use made-up values (Ada Example, ada@example.com). Never submit anything that sends mail, pays or posts.
 - Audio: you cannot hear. Report the measured loudness, ask them to listen, and never call the mix good or catchy. Never name an artist or a song in a music prompt.
 - Models: `generate_image()`, `generate_video()`, `generate_music()`, `generate_sfx()` and `speak()` use the person's configured models, exist only when configured, and spend the turn's allowance. Never name or pick a model.
-- Cells: a cell is killed at its time limit (900 s at most). Film one shot per cell, `estimated_execution_time_seconds` at most 450, sized for 3 to 5 frames a second in the cloud. Never put several shots plus an encode in one cell. Each generated clip or music track gets its own cell (estimate about 300).
+- Cells die at their time limit (900 s at most). One shot per cell, `estimated_execution_time_seconds` at most 450, sized for 3 to 5 frames a second in the cloud; never several shots plus an encode. Each generated clip or music track gets its own cell (estimate about 300).
 - If a site blocks headless Chromium, use the shared browser's screenshots as stills, or tell the person.
 
 ## The flow
@@ -26,16 +26,16 @@ Someone gives you a URL and asks for a promotional video. Learn from the site, s
 2. **Set up** one named scratchpad for the job ("Recipe: setup"). Work in `promo/<site-name>/`; frame folders go in a temporary directory you delete at the end.
 3. **Research the site into brief.json** ("Recipe: research"), look at the screenshots with `read_image`, then fill in `message` (the one thing the video says), `features` (3 to 5, in the site's words), `flows` (actions worth filming) and `tone`.
 4. **Style** from their answer and the brief: brand colours, the brand font when Fontsource has it, a preset ("Style presets"). Sizes: 16:9 1920×1080, 9:16 1080×1920, 1:1 1080×1080.
-5. **Storyboard first, in one message.** A table: scene, on screen, on-screen text, voice-over line, duration, source (filmed, generated image or clip, site asset), plus how many images or clips you will generate. Open with the hook; end on the name and the site's call to action. Then produce, unless they asked to approve first. Feedback edits the plan; it never restarts it. With a voice-over, ask for the voice once the plan stands ("Voices").
+5. **Storyboard first, in one message.** A table: scene, on screen, on-screen text, voice-over line, duration, source (filmed, generated image or clip, site asset), plus how many images or clips you will generate. Open with the hook; end on the name and call to action. Then produce, unless they asked to approve first. Feedback edits the plan, never restarts it. With a voice-over, then ask for the voice ("Voices").
 6. **Produce.** Film each scene as its own clip, turn stills into clips, cut them into a silent base with timeline.json, render caption frames, make the sound ("Sound"), then compose.
 7. **Check** a contact sheet with `read_image`: captions inside the frame and readable, nothing cut off, no blank or frozen scene, cards where planned. Measure loudness. Fix and re-render what is wrong.
-8. **Deliver.** `create_artifact(type="mixed")`, primary the main MP4. Beside every MP4: its `-web.mp4`, a poster JPEG, the sound stems and a `.video.json` sidecar ("Recipe: sidecar"); plus the contact sheet. Keep `work/` (brief, edit list, captions, style, timeline) so later changes don't start over. Reply with what you made, where it is, the loudness and that they should listen, and what you assumed.
+8. **Deliver.** `create_artifact(type="mixed")`, primary the main MP4. Beside every MP4: its `-web.mp4`, a poster JPEG, the sound stems and a `.video.json` sidecar ("Recipe: sidecar"); plus the contact sheet. Keep `work/` (brief, edit list, captions, style, timeline) for later changes. Reply with what you made, where, the loudness, that they should listen, and what you assumed.
 
 Variants (other aspects or languages) reuse the footage and images with another edit list and caption folder; never regenerate images for one.
 
 ## Intake card
 
-One card of rows: each option's value is `row:choice`, and the first of each row is the default, so one click proceeds. Cowork draws the rows; older clients show a list. Put what the person said first in its row, and leave out rows they already decided. Ask before researching: language and ending come from the site.
+One card of rows: each value is `row:choice`, the first of each row the default, so one click proceeds. Cowork draws rows; older clients a list. Put what the person said first in its row; leave out rows they decided. Language and ending come from the site later.
 
 ```json
 {"question": "How should the Acme video be?",
@@ -48,15 +48,15 @@ One card of rows: each option's value is `row:choice`, and the first of each row
   {"value": "shape:16:9", "label": "16:9"}, {"value": "shape:9:16", "label": "9:16"}, {"value": "shape:1:1", "label": "1:1"},
   {"value": "sound:music", "label": "Music"}, {"value": "sound:voiceover", "label": "Voice-over"},
   {"value": "sound:sfx", "label": "Sound effects"},
-  {"value": "music:generated", "label": "Generated music"}, {"value": "music:simple", "label": "Simple tune"}],
+  {"value": "music:generated", "label": "Generated"}, {"value": "music:simple", "label": "Simple tune"}],
  "select": "many", "allow_custom": true}
 ```
 
-Keep the `music:` row only when `generate_music()` exists. Read the picks by row (split at the first colon): an empty row takes its first option; `shape` and `sound` keep every pick (several shapes are variants), other rows their first. Custom text is the rest (language, ending). If RUNTIME IDENTITY names MindsHub Air as the serving model, make the question's second line: "Tip: video quality depends a lot on the model; a stronger one than MindsHub Air gives a noticeably better result." Say nothing about other models. On cancel or timeout, end the turn.
+Keep the `music:` row only when `generate_music()` exists. Read picks by row (split at the first colon): an empty row takes its first option; `shape` and `sound` keep every pick (shapes become variants), other rows their first. Custom text is the rest (language, ending). If RUNTIME IDENTITY names MindsHub Air as the serving model, the question's second line is: "Tip: video quality depends a lot on the model; a stronger one than MindsHub Air gives a noticeably better result." Say nothing about other models. On cancel or timeout, end the turn.
 
 ## Voices
 
-Once the storyboard stands, pick 3 voices from `list_voices()` that fit the style and the script's language, the remembered one (`speak()`'s default) first. Speak the first line in each, `speak(line, voice=v["id"], path=str(work / "voices" / f"{v['id']}.mp3"))`, then ask one card, `select: "one"`, options `{"value": "voice:<id>", "label": "Rachel · warm, confident", "detail": "Preview: voices/<id>.mp3"}`. Keep the picked voice's id and name for the sidecar.
+Once the storyboard stands, ask one card, `select: "one"`: 3 voices from `list_voices()` that fit the style and the script's language, the remembered one (`speak()`'s default) first, as `{"value": "voice:<id>", "label": "Rachel", "detail": "American · warm, confident"}`. Cowork plays each voice's sample. Keep the picked id and name for the sidecar.
 
 ## Style presets
 
@@ -114,7 +114,7 @@ def font(family="Inter", weight=400, subset="latin"):
     return path
 ```
 
-Fonts by language: Noto Sans JP/japanese, KR/korean, SC/chinese-simplified, TC/chinese-traditional, Arabic/arabic, Hebrew/hebrew, Devanagari/devanagari, Thai/thai, and Noto Sans/cyrillic; Latin languages use the style font (latin-ext for Polish, Czech, Turkish). If a site's text films as boxes, copy the font into `~/.local/share/fonts`, run `fc-cache -f` and film again. Call `progress()` in long loops.
+Fonts by language: Noto Sans JP/japanese, KR/korean, SC/chinese-simplified, TC/chinese-traditional, Arabic/arabic, Hebrew/hebrew, Devanagari/devanagari, Thai/thai, and Noto Sans/cyrillic; Latin languages use the style font (latin-ext for Polish, Czech, Turkish). Text filmed as boxes: copy the font into `~/.local/share/fonts`, `fc-cache -f`, film again. Call `progress()` in long loops.
 
 ## Recipe: research
 
@@ -303,15 +303,15 @@ window.draw = t => {{ const k = caps.find(x => t >= x.start && t < x.end);
 html_overlay(html, tmp / "overlay-en", 10, 1920, 1080)
 ```
 
-Animate per style in `draw` (fade up, pop, slow fade, `text.slice(0, n)` typewriter). Captions: about 6 words, at least 1.5 s, inside a 5% margin, larger for 9:16. Pillow is faster for plain text. Wrap Chinese and Japanese by character.
+Animate per style in `draw` (fade up, pop, slow fade, `text.slice(0, n)` typewriter). Captions: about 6 words, 1.5 s or more, inside a 5% margin, larger for 9:16; wrap Chinese and Japanese by character. Pillow is faster for plain text.
 
 ## Sound
 
-Make what the intake picked, as stems in `work/audio/`. On a missing helper, a refusal or a used-up allowance, say so once and use the synth below (or leave the voice out); never retry past a refusal.
+Make what the intake picked, as stems in `work/audio/`. On a missing helper, a refusal or a used-up allowance, say so once and use the synth (or drop the voice); never retry a refusal.
 
-- **Generated music:** one instrumental track as long as the video, `generate_music(prompt, duration, path=str(work / "audio" / "music.mp3"))`, the prompt from the preset's music column and the brand's tone (mood, tempo, instruments). "Simple tune" is the synth.
-- **Voice-over:** one `speak()` per script line, each its own file, placed 0.3 s into its scene. A line longer than its scene gets shorter words, not more speed (at most 1.15). Keep `lines` as `[{start, end, text, file}]`, `end` from `probe(file)["duration"]`.
-- **Effects:** subtle, on scene changes: one soft whoosh (`generate_sfx("soft airy whoosh", 1)` or the synth's) reused at each cut, a click on filmed clicks, one closing hit on the end card.
+- **Generated music:** one instrumental track as long as the video, `generate_music(prompt, duration, path=str(work / "audio" / "music.mp3"))`, prompted from the preset's music column and the brand's tone. "Simple tune" is the synth.
+- **Voice-over:** one `speak()` per script line, its own file, 0.3 s into its scene. A line too long for its scene gets fewer words, not more speed (at most 1.15). Keep `lines` as `[{start, end, text, file}]`, `end` from `probe(file)["duration"]`.
+- **Effects:** subtle: one soft whoosh (`generate_sfx("soft airy whoosh", 1)` or the synth's) reused at each cut, a click on filmed clicks, a closing hit on the end card.
 
 `lay()` places clips on silence as one stem; `mix()` levels the stems into the soundtrack:
 
@@ -396,11 +396,11 @@ put(music, scenes[-1]["start"] - 2, riser()); put(music, scenes[-1]["start"], im
 write_wav(work / "music.wav", music)
 ```
 
-Other beds: cinematic, a low saw drone with swells; soft, triangle plucks; chiptune, a square arpeggio over a triangle bass. Fade out over the last 1.5 s. Whooshes and the impact alone make a synth `sfx` stem.
+Other beds: cinematic, a low saw drone with swells; soft, triangle plucks; chiptune, a square arpeggio over triangle bass. Fade out over the last 1.5 s. Whooshes and the impact alone make a synth `sfx` stem.
 
 ## Recipe: compose
 
-One ffmpeg run per variant lays the caption frames over the base and adds the soundtrack, padded with silence and cut at the video's end. A smaller web copy and a poster frame follow.
+One ffmpeg run per variant lays the captions over the base and adds the soundtrack, padded and cut to the video. Then a web copy and a poster.
 
 ```python
 def compose(base, out, overlay_dir=None, audio=None, fps=30):
@@ -474,7 +474,7 @@ def write_sidecar(mp4, scenes, sources, fps, width, height, aspect, style, langu
     mp4.with_name(mp4.stem + ".video.json").write_text(json.dumps(data, indent=2, ensure_ascii=False))
 ```
 
-Keep scene ids across re-renders so a preview's marks and comments keep their scene; a new scene gets a new id. Omit `poster` without a poster file. `audio` lists the tracks the video has, each stem copied beside the MP4 (file names relative to it):
+Keep scene ids across re-renders so marks and comments keep their scene; a new scene gets a new id. Omit `poster` without one. `audio` lists the video's tracks, each stem beside the MP4 (names relative to it):
 
 ```json
 {"music": {"file": "acme.music.mp3", "source": "generated", "prompt": "...", "on": true, "volume": 0.8},
@@ -487,18 +487,18 @@ Keep scene ids across re-renders so a preview's marks and comments keep their sc
 
 ## Changing a video later
 
-Read the `.video.json`, timeline.json and the saved edit list, captions and style first. A message names a file as `.anton/artifacts/<slug>/<file>`: open it at `Path(os.environ.get("ANTON_SCRATCHPAD_ARTIFACTS_ROOT", ".anton/artifacts")) / "<slug>/<file>"` (in the cloud, artifacts live outside the working folder).
+Read the `.video.json`, timeline.json and saved edit list, captions and style first. A message names a file as `.anton/artifacts/<slug>/<file>`: open it at `Path(os.environ.get("ANTON_SCRATCHPAD_ARTIFACTS_ROOT", ".anton/artifacts")) / "<slug>/<file>"` (in the cloud, artifacts live outside the working folder).
 
-- **Time anchor.** `{"kind": "time", "start": 12.4, "end": 15.0}` (`end` optional, maybe with `scenes`), or "At 0:12–0:15 (scene: Features)". It covers every scene it overlaps (a single time: the scene playing). Change only those scenes' cuts, captions and sound cues, keeping each one's length (`end = start + old_length * speed`) so every other scene keeps its time. Re-render, then rewrite the sidecar with the same ids. No anchor means the whole video.
-- **"Use this clip for 0:12–0:15"** splits the cuts there and trims the clip to fit; nothing else moves. **"Insert this clip at 0:12"** splits the scene playing then; everything after, captions and sound cues too, moves later by the clip's length: say what moved.
+- **Time anchor.** `{"kind": "time", "start": 12.4, "end": 15.0}` (`end` optional, maybe with `scenes`), or "At 0:12–0:15 (scene: Features)". It covers every scene it overlaps. Change only their cuts, captions and sound cues, keeping each one's length (`end = start + old_length * speed`) so other scenes keep their time; re-render and rewrite the sidecar with the same ids. No anchor: the whole video.
+- **"Use this clip for 0:12–0:15"** splits the cuts there and trims the clip to fit. **"Insert this clip at 0:12"** splits the scene playing then; everything after (captions, sound cues) moves later by its length: say what moved.
 - **Conform before cutting in.** A generated clip is 24 fps 720p: `ff("-i", src, "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},setsar=1", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-an", out)`.
 
-**Sound alone** (an anchor with `track`: `music`, `voice` or `sfx`, the whole track without `end`; or "Apply" from the preview): change only that stem (in the range, if any), `mix()` the stems the sidecar has `on` at their `volume`, and copy the picture: `ff("-i", mp4, "-i", mix_wav, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", new_mp4)`. Seconds, not a re-render. Then redo the `-web.mp4`, put the new MP4 in place of the old one (the change is the artifact's new version) and update the sidecar's `audio`.
+**Sound alone** (an anchor with `track` `music`, `voice` or `sfx`, the whole track without `end`; or "Apply"): change only that stem (in the range, if any), `mix()` the sidecar's stems that are `on` at their `volume`, and copy the picture: `ff("-i", mp4, "-i", mix_wav, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", new_mp4)`. Then redo the `-web.mp4`, replace the MP4 (the artifact's new version) and update the sidecar's `audio`.
 
-- Re-speak a line: `speak()` just that line with the same voice, then `lay()` the voice stem again. A new voice re-speaks every line. A new music track: `generate_music()` with the old prompt and the mood asked for. Volume or on/off: the sidecar only, then remix.
+- Re-speak a line: `speak()` it with the same voice and `lay()` the voice stem again; a new voice re-speaks every line. A new music track: `generate_music()` with the old prompt and the mood asked for. Volume or on/off: the sidecar only, then remix.
 ## Generated images and clips
 
-- Plan the count in the storyboard (cards, backgrounds, things the site can't show, stickers, the thumbnail; a clip only if needed), generate once and reuse across variants and languages. Text goes in captions.
-- One style line for everything: the preset's image style line plus the brand colours and tone, word for word in every prompt. Ask for the target shape (`size="1536x1024"` for 16:9, `"1024x1536"` for 9:16) and save into the work folder (`path=str(work / "img" / "title-bg.png")`).
-- Clips: `generate_video(prompt, seconds=6, ratio="16:9", reference_images=[...], path=str(work / "gen" / "hero.mp4"))`; left-out arguments take the person's settings. Clips cost by the second: only for shots filming or stills can't make, few and short, and tell the person first. Tag references in the prompt as @Image1, @Video1, @Audio1. Continue one with `mode="continue", previous_video=...` and concat the parts. References go as given: conform videos first to 24 fps at the clip's size, each ≥4 s, ≤30 s in all; mp4 and png/jpg/webp only.
-- If a helper is missing, says no model is set, or the allowance runs out, say so in one line and fall back to drawn cards, gradients, filmed footage and site assets. Don't retry past a refusal.
+- Plan the count in the storyboard (cards, backgrounds, what the site can't show, stickers, the thumbnail), generate once, reuse across variants. Text goes in captions.
+- One style line, word for word in every prompt: the preset's plus the brand colours and tone. Ask for the target shape (`size="1536x1024"` for 16:9, `"1024x1536"` for 9:16) and save into the work folder (`path=str(work / "img" / "title-bg.png")`).
+- Clips: `generate_video(prompt, seconds=6, ratio="16:9", reference_images=[...], path=str(work / "gen" / "hero.mp4"))`; left-out arguments take the person's settings. They cost by the second: only for shots filming or stills can't make, few and short, told first. Tag references in the prompt as @Image1, @Video1, @Audio1. Continue one with `mode="continue", previous_video=...` and concat the parts. References go as given: conform videos first to 24 fps at the clip's size, each ≥4 s, ≤30 s in all; mp4 and png/jpg/webp only.
+- If a helper is missing or refuses, or the allowance runs out, say so in one line and fall back to drawn cards, gradients, footage and site assets.
