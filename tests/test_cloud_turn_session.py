@@ -1424,7 +1424,7 @@ def test_empty_skills_still_resolve_builtins(tmp_path, monkeypatch, skills_tmp):
     monkeypatch.setattr(skills_mod, "_BUILTIN_SKILLS_ROOT", real_builtins)
 
     session = _real_cloud_session(tmp_path, monkeypatch)
-    skill = session._skill_store.load("build-html-dashboard")
+    skill = session._skill_store.load("build-fullstack-backend")
     assert skill is not None and skill.provenance == "builtin"
 
 

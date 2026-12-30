@@ -1,4 +1,4 @@
-"""`cowork-product` and `inline-pages` come from the host; prompts and tools name them only when they can be recalled."""
+"""Cowork's own skills come from the host; prompts and tools name them only when they can be recalled."""
 
 import shutil
 from pathlib import Path
@@ -13,7 +13,7 @@ from anton.core.tools.tool_handlers import handle_create_artifact
 from tests.conftest import write_host_skill
 
 SHIPPED = Path(skills_module.__file__).parent / "builtin_skills"
-HOST_SKILLS = ("cowork-product", "inline-pages")
+HOST_SKILLS = ("cowork-product", "inline-pages", "build-html-dashboard")
 SELF_HOSTED = DeploymentIdentity(kind="self-hosted", product_name="Acme Cowork")
 
 
@@ -42,7 +42,7 @@ async def _taught(session) -> str:
     return await session._build_system_prompt("hi") + str(tools)
 
 
-def test_anton_ships_neither():
+def test_anton_ships_none_of_them():
     assert not [label for label in HOST_SKILLS if (SHIPPED / label).exists()]
 
 
@@ -89,7 +89,7 @@ _WIDGET = {"name": "Pick", "description": "d", "type": "html-app", "primary": "i
 
 @pytest.mark.parametrize("over", [{}, {"proactive_dashboards": True}, {"app_backends_reachable": False}])
 async def test_a_missing_inline_pages_skill_is_never_named(host_session, over):
-    session = host_session("cowork-product", **over)
+    session = host_session("cowork-product", "build-html-dashboard", **over)
     try:
         taught = await _taught(session)
         created = await handle_create_artifact(session, _WIDGET)
@@ -97,13 +97,13 @@ async def test_a_missing_inline_pages_skill_is_never_named(host_session, over):
         await session.close()
     assert created.ok is True
     assert "inline-pages" not in taught and "inline-pages" not in created.content
-    # Widgets stay on offer, with the page skill anton keeps.
+    # Widgets stay on offer, with the host's page skill.
     assert 'display="widget"' in taught and "`build-html-dashboard` and write" in taught
     assert "build-html-dashboard" in created.content
 
 
 async def test_an_inline_pages_skill_from_the_host_is_named(host_session):
-    session = host_session("inline-pages")
+    session = host_session("inline-pages", "build-html-dashboard")
     try:
         taught = await _taught(session)
         created = await handle_create_artifact(session, _WIDGET)
