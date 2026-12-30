@@ -40,7 +40,8 @@ KINDS = {
     "sfx": ("audio_sfx_model", "audio/sound-effects"),
     "voiceover": ("audio_voiceover_model", "audio/speech"),
 }
-MUSIC_SECONDS = (3, 300)
+#: The API takes 3-600 s of music, but answers within a 110 s budget: much past 90 s times out (504).
+MUSIC_SECONDS = (3, 90)
 SFX_SECONDS = (0.5, 30)
 #: One speech call is a line or two of a script, not a document.
 MAX_SPEECH_CHARS = 1000
@@ -217,7 +218,7 @@ def list_voices(*, base_url: str, api_key: str, verify: bool = True, transport: 
     if resp.status_code >= 400:
         raise _error(resp, "voice list", "")
     data = resp.json()
-    rows = data if isinstance(data, list) else (data.get("voices") or data.get("data") or [])
+    rows = data if isinstance(data, list) else (data.get("data") or data.get("voices") or [])
     voices = []
     for row in rows:
         if not isinstance(row, dict) or not (row.get("id") or row.get("voice_id")):

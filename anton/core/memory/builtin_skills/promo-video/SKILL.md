@@ -309,7 +309,7 @@ Animate per style in `draw` (fade up, pop, slow fade, `text.slice(0, n)` typewri
 
 Make what the intake picked, as stems in `work/audio/`. On a missing helper, a refusal or a used-up allowance, say so once and use the synth (or drop the voice); never retry a refusal.
 
-- **Generated music:** one instrumental track as long as the video, `generate_music(prompt, duration, path=str(work / "audio" / "music.mp3"))`, prompted from the preset's music column and the brand's tone. "Simple tune" is the synth.
+- **Generated music:** one instrumental track as long as the video (90 s at most), `generate_music(prompt, duration, path=str(work / "audio" / "music.mp3"))`, prompted from the preset's music column and the brand's tone. "Simple tune" is the synth.
 - **Voice-over:** one `speak()` per script line, its own file, 0.3 s into its scene. A line too long for its scene gets fewer words, not more speed (at most 1.15). Keep `lines` as `[{start, end, text, file}]`, `end` from `probe(file)["duration"]`.
 - **Effects:** subtle: one soft whoosh (`generate_sfx("soft airy whoosh", 1)` or the synth's) reused at each cut, a click on filmed clicks, a closing hit on the end card.
 

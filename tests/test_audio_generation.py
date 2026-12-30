@@ -18,8 +18,10 @@ import pytest
 from anton.core.llm import audio as a
 
 _MP3 = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\x00" * 64
-_VOICES = {"voices": [{"voice_id": "v1", "name": "Rachel", "labels": {"accent": "american", "descriptive": "warm"},
-                       "preview_url": "https://cdn.example.com/v1.mp3"}, {"name": "no id"}]}
+# GET /v1/audio/voices as inference #857 answers it.
+_VOICES = {"object": "list", "data": [{"id": "v1", "name": "Rachel", "category": "premade", "description": "",
+                                       "labels": {"accent": "american", "descriptive": "warm"},
+                                       "preview_url": "https://cdn.example.com/v1.mp3"}, {"name": "no id"}]}
 
 
 def test_the_request_bodies_follow_the_contract():
@@ -29,7 +31,7 @@ def test_the_request_bodies_follow_the_contract():
         "model": "s", "prompt": "soft whoosh", "seconds": 1.5}
     assert a.build_request("voiceover", model="t", text="Hello.", voice="v1", speed=1.1) == {
         "model": "t", "input": "Hello.", "voice": "v1", "response_format": "mp3", "speed": 1.1}
-    for kind, bad in (("music", dict(prompt="x", seconds=1)), ("music", dict(prompt=" ", seconds=10)),
+    for kind, bad in (("music", dict(prompt="x", seconds=1)), ("music", dict(prompt="x", seconds=120)), ("music", dict(prompt=" ", seconds=10)),
                       ("sfx", dict(prompt="x", seconds=31)), ("voiceover", dict(text="Hi")),
                       ("voiceover", dict(text="x" * (a.MAX_SPEECH_CHARS + 1), voice="v1")),
                       ("voiceover", dict(text="Hi", voice="v1", speed=3))):

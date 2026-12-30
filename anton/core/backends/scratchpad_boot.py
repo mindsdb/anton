@@ -1420,9 +1420,9 @@ if _scratchpad_model:
             """Generate one music track with the configured music model, save it, return its path.
 
             ``prompt`` describes mood, genre, tempo and instruments (never an artist
-            or a song); ``seconds`` 3-300. Saved to ``path`` (.mp3/.wav/.ogg/.flac,
-            in the project or an artifact folder; the extension follows what the
-            provider sent) or as an artifact of its own. Raises with a message to
+            or a song); ``seconds`` 3-90 (longer times out). Saved to ``path``
+            (.mp3/.wav/.ogg/.flac, in the project or an artifact folder; the extension
+            follows what the provider sent) or as an artifact of its own. Raises with a message to
             relay; refused before any request once the turn's audio calls are used up.
             """
             return _audio_call("music", "generate_music",
