@@ -24,6 +24,7 @@ from anton.core.browser.models import (
     ErrorBody,
     Fragment,
     HeldStep,
+    OpenedSession,
     Page,
     SavedTab,
     SavedTabAnswer,
@@ -176,11 +177,12 @@ class BrowserClient:
                 f"the browser's answer to {method} {path} is not the expected shape ({exc.error_count()} problems)",
             ) from exc
 
-    async def open_session(self, *, session_id: str, url: str | None = None) -> None:
+    async def open_session(self, *, session_id: str, url: str | None = None) -> bool:
+        """Whether the session was already open: its host then left ``url`` unloaded."""
         body: dict = {"session_id": session_id}
         if url:
             body["url"] = url
-        await self._request("POST", "/sessions", json=body)
+        return (await self._read(OpenedSession, "POST", "/sessions", json=body)).resumed
 
     async def page(self, *, session_id: str, max_text: int = 3000) -> Page:
         return await self._read(Page, "GET", f"/sessions/{quote(session_id)}/page", params={"max_text": max_text})

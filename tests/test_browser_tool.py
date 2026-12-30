@@ -120,6 +120,8 @@ class FakeHost:
         #: Answers to POST inspect, in order: a fragment, or a response. With
         #: none left the host answers 404 not_found, as one without inspect.
         self.inspects: list[dict | httpx.Response] = []
+        #: The session is already open on the host, as an earlier cloud turn left it.
+        self.resumed = False
 
     def page(self):
         self.shown = self.pages[0] if len(self.pages) == 1 else self.pages.pop(0)
@@ -137,6 +139,8 @@ class FakeHost:
         self.calls.append((request.method, path, body, request.headers.get("authorization", "")))
         self.timeouts.append(request.extensions["timeout"]["read"])
         if path == "/sessions" and request.method == "POST":
+            if self.resumed:
+                return httpx.Response(200, json={"session_id": body["session_id"], "resumed": True, "url": self.shown["url"]})
             return httpx.Response(201, json={"session_id": body["session_id"], "url": "about:blank"})
         if path.endswith("/control") and request.method == "POST":
             if body["holder"] != "human":
@@ -1437,6 +1441,33 @@ async def test_show_with_a_url_navigates_records_the_visit_and_returns_the_page(
     assert any(c[2] == {"action": "navigate", "url": "https://shop.example/", "include_page": False} for c in host.calls)
     assert [s.action for s in session._browser_state.step_log][-1] == "navigate"
     assert PAGE["title"] in result.content
+
+
+@pytest.mark.parametrize("action", ["open", "show"])
+async def test_a_url_on_a_session_an_earlier_turn_left_open_navigates_there(action):
+    host = FakeHost()
+    host.resumed = True
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": action, "url": "https://www.cnn.com/"})
+    assert result.ok is True
+    assert host.posted("/action") == [{"action": "navigate", "url": "https://www.cnn.com/", "include_page": False}]
+    assert session.events[0] == StreamBrowserSession(session_id=SID)
+
+
+async def test_a_new_session_opens_on_its_url_with_no_second_load():
+    host = FakeHost()
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "show", "url": "https://www.cnn.com/"})
+    assert host.posted("/sessions") == [{"session_id": SID, "url": "https://www.cnn.com/"}]
+    assert host.posted("/action") == []
+
+
+async def test_a_resumed_session_with_no_url_stays_on_its_page():
+    host = FakeHost()
+    host.resumed = True
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "show"})
+    assert host.posted("/action") == []
 
 
 async def test_a_failed_open_announces_nothing_and_the_next_call_opens_once():

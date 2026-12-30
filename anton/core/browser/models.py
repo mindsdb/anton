@@ -277,6 +277,12 @@ class WaitFor(BaseModel):
         return self
 
 
+class OpenedSession(_Answer):
+    """``POST /sessions``. A resumed session keeps the page it shows and ignores the asked url."""
+
+    resumed: bool = False
+
+
 class SessionInfo(_Answer):
     """``GET /sessions/{id}``, which answers even while the person holds control."""
 
