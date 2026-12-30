@@ -3440,6 +3440,31 @@ async def test_a_second_hand_over_where_the_page_changed_untouched_waits_for_don
     assert [b.get("wait_for") for b in host.posted("/control")] == [{"page": "changes_untouched"}, None]
 
 
+async def test_a_page_that_changed_untouched_to_a_human_check_hands_the_check_over(fake_jev, done_in_the_browser):
+    host = FakeHost(pages=[SIGN_IN])
+    session = make_session(host, elicitor=FakeElicitor())
+    seen = {"n": 0}
+    original = host.handler
+
+    def handler(request):
+        if request.url.path == f"/browser/sessions/{SID}" and request.method == "GET" and host.control["holder"] == "human":
+            seen["n"] += 1
+            if seen["n"] == 2:
+                # The page redirected to a check by itself; the person then solves it.
+                host.pages = [CHALLENGE, PAGE]
+                host.set_control("agent", "", "person")
+                host.control["untouched"] = True
+                host.done_after_hand_over = True
+        return original(request)
+
+    answer_with(session, handler)
+    await read(session, host, SIGN_IN)
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    assert result.content.startswith("The page changed before the user did anything")
+    assert "claude.ai showed a human check (Cloudflare)" in result.content
+    assert [b.get("wait_for") for b in host.posted("/control")] == [{"page": "changes_untouched"}, {"page": "changes"}]
+
+
 # ── human checks ───────────────────────────────────────────────────────────
 
 

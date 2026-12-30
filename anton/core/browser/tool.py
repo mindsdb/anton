@@ -2087,7 +2087,8 @@ async def _after_hand_over(
             state.untouched_urls.add(state.page.url)
         state.new_document = True
         page = await state.client.page(session_id=state.session_id)
-        return f"{_UNTOUCHED}\n\n{_show(state, page)}"
+        checked = await _unless_human_check(session, page)
+        return f"{_UNTOUCHED}\n\n{checked or _show(state, page)}"
     if answer != "done":
         ended = _ENDED_WITHOUT_DONE.get(answer, f"The hand-over card closed ({answer}).")
         return f"{ended} {_STAYS} End your turn and wait for them."
