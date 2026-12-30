@@ -3114,12 +3114,14 @@ async def test_a_hand_over_waiting_for_a_checkbox_continues_once_the_browser_com
     assert ("browser_hand_over_waits", {"state": "checked"}) in sent_events
 
 
-async def test_a_hand_over_without_wait_for_promises_only_done(done_in_the_browser):
+async def test_a_hand_over_without_wait_for_waits_for_an_untouched_change_and_promises_only_done(done_in_the_browser):
     host = FakeHost(pages=[POLICY])
     host.done_after_hand_over = True
     session = make_session(host, elicitor=FakeElicitor())
     await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in to United"})
-    assert host.posted("/control") == [{"holder": "human", "reason": "Sign in to United"}]
+    assert host.posted("/control") == [
+        {"holder": "human", "reason": "Sign in to United", "wait_for": {"page": "changes_untouched"}},
+    ]
     assert done_in_the_browser.requests[0].prompt == f"Your turn on www.united.com: Sign in to United\n\n{HAND_BACK_WITH_DONE}"
 
 
@@ -3350,7 +3352,8 @@ async def test_a_box_whose_state_the_page_read_doesnt_show_cant_be_waited_on(don
     assert host.posted("/control") == []
 
 
-async def test_a_host_without_wait_for_still_takes_the_hand_over(done_in_the_browser):
+@pytest.mark.parametrize("wait_for", [{"element": 12, "state": "checked"}, None])
+async def test_a_host_without_wait_for_still_takes_the_hand_over(done_in_the_browser, wait_for):
     host = FakeHost(pages=[POLICY])
     host.done_after_hand_over = True
     session = make_session(host, elicitor=FakeElicitor())
@@ -3365,12 +3368,64 @@ async def test_a_host_without_wait_for_still_takes_the_hand_over(done_in_the_bro
 
     answer_with(session, handler)
     await read(session, host, POLICY)
-    result = await browser_tool.handle_browser(session, {
-        "action": "hand_to_user", "reason": "Check it", "wait_for": {"element": 12, "state": "checked"},
-    })
+    call = {"action": "hand_to_user", "reason": "Check it"}
+    if wait_for is not None:
+        call["wait_for"] = wait_for
+    result = await browser_tool.handle_browser(session, call)
     assert "The user finished in the browser." in result.content
+    assert host.posted("/refused-control")[0]["wait_for"] == (wait_for or {"page": "changes_untouched"})
     assert host.posted("/control") == [{"holder": "human", "reason": "Check it"}]
     assert done_in_the_browser.requests[0].prompt == f"Your turn on www.united.com: Check it\n\n{HAND_BACK_WITH_DONE}"
+
+
+def handed_back_untouched_after(host: FakeHost, session, polls: int, *, then: dict) -> None:
+    """The host hands the browser back by itself at the ``polls``-th read of
+    the session, because the page changed while the person did nothing."""
+    seen = {"n": 0}
+    original = host.handler
+
+    def handler(request):
+        if request.url.path == f"/browser/sessions/{SID}" and request.method == "GET" and host.control["holder"] == "human":
+            seen["n"] += 1
+            if seen["n"] == polls:
+                host.pages = [then]
+                host.set_control("agent", "", "person")
+                host.control["untouched"] = True
+        return original(request)
+
+    answer_with(session, handler)
+
+
+async def test_a_page_that_changed_untouched_brings_the_browser_back_with_the_new_page(fake_jev, done_in_the_browser):
+    host = FakeHost(pages=[SIGN_IN])
+    session = make_session(host, elicitor=FakeElicitor())
+    handed_back_untouched_after(host, session, 2, then=POLICY)
+    await read(session, host, SIGN_IN)
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    assert result.ok is True
+    assert result.content.startswith(
+        "The page changed before the user did anything, so the browser is back with you. "
+        "Check whether the page still needs them.\n\n"
+    )
+    assert "unaccompanied minor policy" in result.content
+    assert "The user finished in the browser." not in result.content
+    # Nobody signed in, so no sign-in is asked about or noted.
+    assert fake_jev.calls == [] and host.sites == []
+    retired = [e for e in session.events if isinstance(e, StreamAskUserAnswered)]
+    assert len(retired) == 1 and retired[0].answer.values == ("done",)
+    assert done_in_the_browser.requests[0].prompt.endswith(HAND_BACK_WITH_DONE)
+
+
+async def test_a_second_hand_over_where_the_page_changed_untouched_waits_for_done(done_in_the_browser):
+    host = FakeHost(pages=[SIGN_IN])
+    session = make_session(host, elicitor=FakeElicitor())
+    handed_back_untouched_after(host, session, 2, then=SIGN_IN)
+    await read(session, host, SIGN_IN)
+    await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    host.done_after_hand_over = True
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    assert "The user finished in the browser." in result.content
+    assert [b.get("wait_for") for b in host.posted("/control")] == [{"page": "changes_untouched"}, None]
 
 
 # ── human checks ───────────────────────────────────────────────────────────

@@ -7,7 +7,8 @@ browser on the user's machine. The model states a goal; Jev
 the model writes any text and takes over whenever Jev is unsure. The user
 watches beside the chat and takes over for sign-ins, CAPTCHAs and
 confirmations. Only their Done in the browser hands it back, or a host that
-watches for the one box or field a hand-over waits on does it for them.
+watches does it for them: once the one box or field a hand-over waits on is
+done, or once the page changed before they did anything.
 
 Some steps never run on the model's word alone, whoever proposed them:
 typing into a secret field is refused, a step that commits something (a
@@ -56,6 +57,7 @@ from anton.core.browser.client import (
 )
 from anton.core.browser.models import (
     ActionResult,
+    Control,
     Element,
     Fragment,
     HeldStep,
@@ -387,6 +389,9 @@ class _BrowserState:
     checked_urls: set[str] = field(default_factory=set)
     #: Addresses a loading page was already waited for: never waited for again.
     loading_waited: set[str] = field(default_factory=set)
+    #: Addresses whose hand-over came back by itself because the page changed
+    #: untouched: a hand-over there again waits for Done only.
+    untouched_urls: set[str] = field(default_factory=set)
     #: The browser tool ran in the current turn: the turn's end tidies only then.
     used: bool = False
     #: Pages a run kept on its way (``collect``): {url, title, text}, handed to
@@ -1976,21 +1981,23 @@ def _no_wait_for(exc: BrowserError) -> bool:
 
 
 async def _hand_over(session: "ChatSession", *, reason: str, wait_for: WaitFor | None = None) -> str | None:
-    """Give the person the browser. Only they hand it back, with Done in the
-    browser; the agent never takes it back. With ``wait_for``, a host that
-    watches for it says so (``watching``) and hands back by itself, as their
-    Done, once they did it and left the page alone for a few seconds. A host
-    that refuses ``wait_for`` takes the hand-over without it, and one that
-    ignores it doesn't say it watches: only Done ends those, and the card
-    says so.
+    """Give the person the browser. They hand it back with Done in the
+    browser, or the host does it for them; the agent never takes it back.
+    With ``wait_for``, a host that watches for it says so (``watching``) and
+    hands back by itself, as their Done, once they did it and left the page
+    alone for a few seconds, or, for ``changes_untouched``, once the page
+    changed before they acted. A host that refuses ``wait_for`` takes the
+    hand-over without it, and one that ignores it doesn't say it watches:
+    only Done ends those, and the card says so.
 
     The browser shows it's their turn (and refuses the agent's actions and
     page reads) while the chat shows a Finish later / Stop card. Returns
-    "done" when the person's Done arrives, the card's answer or status
-    ("later", "stop", "timeout", "cancelled", "limit", ...) otherwise, or
-    None when nobody can answer in this conversation. In every case but
-    "done" the browser stays the person's. A failed hand-over raises
-    BrowserError: the person was never given the browser.
+    "done" when the person's Done arrives, "untouched" when the host handed
+    back because the page changed while they did nothing, the card's answer
+    or status ("later", "stop", "timeout", "cancelled", "limit", ...)
+    otherwise, or None when nobody can answer in this conversation. In every
+    case but "done" and "untouched" the browser stays the person's. A failed
+    hand-over raises BrowserError: the person was never given the browser.
     """
     state = _state(session)
     await _ensure_open(session)
@@ -2011,26 +2018,42 @@ async def _hand_over(session: "ChatSession", *, reason: str, wait_for: WaitFor |
         wait_for = None
         handed = await state.client.hand_to_person(session_id=state.session_id, reason=reason)
 
+    back: list[Control] = []
+
     async def done_in_the_browser() -> str | None:
         control = await state.client.control(session_id=state.session_id)
         # A relaunched session or a host's own release also reads holder
         # "agent", so only a later change by the person counts as Done.
         if control.holder == "agent" and control.by == "person" and control.seq > handed.seq:
+            back.append(control)
             return "done"
         return None
 
-    return await _ask(
+    # Only a host that said it watches hands back by itself: one released
+    # before wait_for answers 200 and ignores it. One that watches for the page
+    # changing untouched still needs the user's Done once they start.
+    by_itself = wait_for is not None and wait_for.page != "changes_untouched" and handed.watching
+    answer = await _ask(
         session,
         f"{f'Your turn on {host}' if host else 'Your turn on a page with no web address'}: {reason}\n\n"
-        # Only a host that said it watches hands back by itself: one released
-        # before wait_for answers 200 and ignores it.
-        + (_HAND_BACK_BY_ITSELF if wait_for is not None and handed.watching else _HAND_BACK_WITH_DONE),
+        + (_HAND_BACK_BY_ITSELF if by_itself else _HAND_BACK_WITH_DONE),
         [("later", "Finish later"), ("stop", "Stop")],
         answered_elsewhere=done_in_the_browser,
     )
+    # The card closes as Done either way: it knows no other ending.
+    if answer == "done" and back and back[0].untouched:
+        return "untouched"
+    return answer
 
 
-_STAYS = "The browser stays with the user until they click Done in it; until then you can't act in it or read the page."
+_STAYS = (
+    "The browser stays with the user until they click Done in it, or until the page changes before they do "
+    "anything; until then you can't act in it or read the page."
+)
+_UNTOUCHED = (
+    "The page changed before the user did anything, so the browser is back with you. "
+    "Check whether the page still needs them."
+)
 _ENDED_WITHOUT_DONE = {
     "later": "The user will finish in the browser later.",
     "timeout": "No one answered the hand-over in time.",
@@ -2058,6 +2081,13 @@ async def _after_hand_over(
             "don't tell them to click Done to continue. Don't retry the step. Ask them in chat how they "
             "want to continue, and end your turn: their next message carries the task on."
         )
+    if answer == "untouched":
+        # Nobody acted, so no step for the site lessons and no sign-in to note.
+        if state.page is not None:
+            state.untouched_urls.add(state.page.url)
+        state.new_document = True
+        page = await state.client.page(session_id=state.session_id)
+        return f"{_UNTOUCHED}\n\n{_show(state, page)}"
     if answer != "done":
         ended = _ENDED_WITHOUT_DONE.get(answer, f"The hand-over card closed ({answer}).")
         return f"{ended} {_STAYS} End your turn and wait for them."
@@ -2094,7 +2124,14 @@ async def _do_hand_to_user(session: "ChatSession", tc_input: dict) -> str:
         return f"The page finished loading after you read it. Decide again from this page.\n\n{_show(state, page, full=True)}"
     if waited is not None:
         _track(session, "browser_hand_over_waits", state=waited.wait_for.state)
-    answer = await _hand_over(session, reason=reason, wait_for=waited.wait_for if waited is not None else None)
+        wait_for = waited.wait_for
+    elif state.page is not None and state.page.url in state.untouched_urls:
+        # The page already came back by itself here once: a page that keeps
+        # changing on its own would hand back again before the user starts.
+        wait_for = None
+    else:
+        wait_for = WaitFor(page="changes_untouched")
+    answer = await _hand_over(session, reason=reason, wait_for=wait_for)
     return await _after_hand_over(session, answer, waited=waited)
 
 
@@ -2851,7 +2888,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - Never ask for, read out, or type a password, one-time code, or card number; the tool refuses to type into a secret field. For sign-ins, CAPTCHAs, two-factor codes and payments, call action=hand_to_user with a short reason and let the user do it in the browser.
 - Never tick, agree to or affirm a policy, consent, terms or "I've read and understood" box for the user, and never make a choice only they can make; those are theirs, through hand_to_user too. A cookie banner is the one exception: close or reject it when it offers that, and accept it only when accepting is the only way past and the banner covers cookies alone. A banner that also asks to agree to terms, a policy or anything beyond cookies is the user's.
 - hand_to_user is only for those. Never use it to hand over work you found hard; if you can't do something with these actions, stop and say so in the chat, with what you tried and another way to get it done.
-- When the user must act on the page, don't end your turn asking them to do it and tell you: call hand_to_user with a one-line reason they'll see ("Check United's unaccompanied-minor policy box"). The call waits while they do it and returns with the page when they click Done; then carry on. Add wait_for only when the hand-over is one checkbox or toggle ({"element": N, "state": "checked"}) or one text field ({"element": N, "state": "filled"}): the browser can then come back by itself a few seconds after it's done. A sign-in, a code, a payment, a choice among options or anything with several steps leaves wait_for out, so the user's Done ends it.
+- When the user must act on the page, don't end your turn asking them to do it and tell you: call hand_to_user with a one-line reason they'll see ("Check United's unaccompanied-minor policy box"). The call waits while they do it and returns with the page when they click Done; then carry on. If the page changes before they do anything, the browser comes back by itself and the call returns with the new page: check whether it still needs them. Add wait_for only when the hand-over is one checkbox or toggle ({"element": N, "state": "checked"}) or one text field ({"element": N, "state": "filled"}): the browser can then come back by itself a few seconds after it's done. A sign-in, a code, a payment, a choice among options or anything with several steps leaves wait_for out, so the user's Done ends it.
 - Only the user hands the browser back: with Done, or by doing what wait_for named. If the hand-over ends another way (Finish later, Stop, no answer), you can't act in it or read the page: say what you need in chat and end your turn.
 - Never click or try to solve a "verify you are human" check (Cloudflare, reCAPTCHA, hCaptcha). The tool hands those to the user by itself; wait for them.
 - After the user signs in to a site, call action=note_login with the site (and an account hint they'd recognize, never a secret). The browser keeps that record, and action=open lists it in later conversations.
