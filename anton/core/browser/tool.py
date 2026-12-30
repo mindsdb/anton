@@ -706,14 +706,18 @@ async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
     if state.opened:
         # The host relaunches the browser on the same profile by itself if it
         # was reaped for idleness, so only a new URL needs a call here.
-        if url:
-            await state.client.act(session_id=state.session_id, step={"action": "navigate", "url": url, "include_page": False})
-        return
-    await state.client.open_session(session_id=state.session_id, url=url)
-    state.opened = True
-    from anton.core.llm.provider import StreamBrowserSession
+        navigate = bool(url)
+    else:
+        resumed = await state.client.open_session(session_id=state.session_id, url=url)
+        state.opened = True
+        from anton.core.llm.provider import StreamBrowserSession
 
-    await session.emit(StreamBrowserSession(session_id=state.session_id))
+        await session.emit(StreamBrowserSession(session_id=state.session_id))
+        # A cloud turn starts with no memory of the session an earlier turn
+        # opened, and the host keeps a resumed session on its page.
+        navigate = bool(url) and resumed
+    if navigate:
+        await state.client.act(session_id=state.session_id, step={"action": "navigate", "url": url, "include_page": False})
 
 
 def _page_diff(state: _BrowserState, before: Page | None, page: Page) -> str | None:

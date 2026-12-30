@@ -31,6 +31,7 @@ from anton.core.browser.models import (
     ErrorBody,
     Fragment,
     HeldStep,
+    OpenedSession,
     Page,
     SavedTabAnswer,
     SavedTabsAnswer,
@@ -93,8 +94,8 @@ def test_the_contract_is_exactly_these_files():
 # ── answers ────────────────────────────────────────────────────────────────
 
 class _OpenedSession(BaseModel):
-    """``POST /sessions``'s answer. Anton discards it, so this pins the one
-    shape both hosts give, url always present and null before a page loads."""
+    """``POST /sessions``'s answer. Anton reads only ``resumed``, so this pins
+    the one shape both hosts give, url always present and null before a page loads."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -133,6 +134,12 @@ def test_every_answer_parses_into_the_model_the_client_reads_it_with(example):
         assert example.body == {"ok": True}
         return
     ANSWER_MODELS[example.where].model_validate(example.body)
+
+
+def test_the_client_tells_a_resumed_session_from_a_new_one():
+    answers = _load("sessions").examples
+    assert OpenedSession.model_validate(answers["the session already open"].body).resumed is True
+    assert OpenedSession.model_validate(answers["a new session"].body).resumed is False
 
 
 def test_the_page_fixture_reads_as_the_model_sees_it():
