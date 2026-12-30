@@ -1553,7 +1553,7 @@ class SweBashState:
                     f"[Time: {_format_duration(elapsed)} elapsed, limit unknown. If a complete result is "
                     "not at the required output path(s) yet, get one there next. Let a long run that is "
                     "needed finish; do not repeat a run that completed unless its code or inputs changed. "
-                    "If everything required is done and verified, finish now.]"
+                    "Once a result is saved, use the time to test it on inputs other than the given example.]"
                 )
                 _log_pacing_event("elapsed_no_limit", round=turn_rounds, elapsed_s=round(elapsed, 1))
 
