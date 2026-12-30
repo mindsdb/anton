@@ -839,6 +839,7 @@ async def _do_open(session: "ChatSession", tc_input: dict) -> str:
         _record(state, "navigate", url_before=before, url_after=page.url)
     sites = await state.client.sites(session_id=state.session_id)
     lead = f"The browser is open and the user can see it beside the chat.\n{_sites_line(sites)}"
+    page = await _past_loading(session, page)
     checked = await _unless_human_check(session, page)
     if checked is not None:
         return f"{lead}\n\n{checked}"

@@ -2989,6 +2989,14 @@ async def test_run_decides_on_the_page_once_it_loaded(fake_jev, no_loading_sleep
     assert page_reads(host) == 3
 
 
+async def test_open_shows_the_page_once_it_loaded(no_loading_sleep):
+    host = FakeHost(pages=[LOADING, LOADED])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "open", "url": "https://mail.example/"})
+    assert "Sign in" in result.content
+    assert session._browser_state.page.elements
+
+
 @pytest.mark.parametrize("shown", [PAGE, {"url": "about:blank", "title": "", "elements": [], "text": ""}])
 async def test_a_page_that_is_not_loading_is_read_once(no_loading_sleep, shown):
     host = FakeHost(pages=[shown])
