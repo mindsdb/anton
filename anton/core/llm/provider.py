@@ -414,9 +414,13 @@ class StreamBrowserSession:
     event carries the session id only, never a link or a key. Emitted out of
     band through ``session.emit``; ``tool_use_id`` is not known to the
     handler, so hosts correlate by ``session_id``.
+
+    ``show`` asks the host to open its browser pane beside the chat now, even
+    when the user's setting keeps the browser hidden until it is needed.
     """
 
     session_id: str
+    show: bool = False
 
 
 @dataclass
