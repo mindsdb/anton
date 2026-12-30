@@ -40,6 +40,15 @@ CLASSIFY_ENV = "ANTON_SCRATCHPAD_CLASSIFY"
 # then raises. Other internet access from the pad stays allowed. Named apart from
 # the `scratchpad_web_search` setting's env, which a nested Anton would inherit.
 WEB_SEARCH_ENV = "ANTON_SCRATCHPAD_WEB_SEARCH_HELPER"
+# The search provider the host configured for a model without native web
+# search (ENG-6076): "exa" or "brave", its key, and an Exa-compatible base URL.
+# Set only when one is configured; the pad's web_search() then searches there.
+SEARCH_PROVIDER_ENV = "ANTON_SCRATCHPAD_SEARCH_PROVIDER"
+SEARCH_API_KEY_ENV = "ANTON_SCRATCHPAD_SEARCH_API_KEY"
+SEARCH_BASE_URL_ENV = "ANTON_SCRATCHPAD_SEARCH_BASE_URL"
+# "allowed" when that base URL may be a private or local address (the person's
+# own machine); otherwise the pad checks it as the host's fallback tool does.
+SEARCH_PRIVATE_ENV = "ANTON_SCRATCHPAD_SEARCH_PRIVATE"
 # The image model the pad's generate_image() asks for (ENG-4024). Unset: the
 # pad resolves it itself, from ANTON_IMAGE_MODEL or the MindsHub catalogue.
 IMAGE_MODEL_ENV = "ANTON_SCRATCHPAD_IMAGE_MODEL"

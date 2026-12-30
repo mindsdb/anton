@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import PrivateAttr, ValidationInfo, field_validator, model_validator
+from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 
 from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.settings import CoreSettings
@@ -123,6 +123,10 @@ class AntonSettings(CoreSettings):
     # search and the user is on a generic OpenAI-compatible endpoint.
     external_search_provider: str | None = None  # "exa" | "brave" | None
     exa_api_key: str | None = None
+    # An Exa-compatible server to search instead of Exa (ENG-6076); its
+    # `/search` endpoint takes Exa's request. Env ANTON_EXA_BASE_URL.
+    # Unset reads as Exa's own (`web_tools.EXA_DEFAULT_BASE_URL`), through the validator.
+    exa_base_url: str | None = Field(default=None, validate_default=True)
     brave_api_key: str | None = None
 
     skills_root: Path | None = None
@@ -232,6 +236,15 @@ class AntonSettings(CoreSettings):
         if v == "remote" and (not info.data.get("minds_url") or not info.data.get("minds_api_key")):
             raise ValueError("Minds URL and API key are required for remote backend")
         return v
+
+    @field_validator("exa_base_url", mode="before")
+    @classmethod
+    def _exa_base_url_is_http(cls, v):
+        """Exa's own URL for an unset, blank or non-http(s) value: a bad setting
+        must not break startup, and searches then go where they went before."""
+        from anton.core.tools.web_tools import exa_base_url
+
+        return exa_base_url(v)
 
     @field_validator("minds_ssl_verify", mode="before")
     @classmethod
