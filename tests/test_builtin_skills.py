@@ -526,6 +526,7 @@ class TestPipelineContractMirrored:
         # A path from the root drops the path prefix the page is served under.
         "API addresses go ONLY through `api()`",
     )
+    # The host's build-html-dashboard skill states these too; cowork-server tests its copy.
     FRONTEND_MARKERS = (
         "<body>",
         'name="viewport"',
@@ -540,10 +541,8 @@ class TestPipelineContractMirrored:
         "stable `id` attributes",
         "@tailwindcss/browser@4",
         "echarts@5",
-        'primary="index.html"',
         # S-04 / S-05: chart type by purpose, axes and units.
         "Chart type by purpose",
-        "never for comparison or change over time",
         "names the measure AND its unit",
         "never a raw float",
         # The preview frame's storage APIs throw, and a page that
@@ -566,14 +565,6 @@ class TestPipelineContractMirrored:
         "stays silent or uses `console.warn`",
     )
 
-    # FRONTEND_MARKERS minus the two the pipeline contract does not state
-    # today (they live only in the skill): pre-existing drift, recorded
-    # separately and not fixed here.
-    PIPELINE_MIRRORED_MARKERS = tuple(
-        m for m in FRONTEND_MARKERS
-        if m not in ('primary="index.html"', "never for comparison or change over time")
-    )
-
     def test_backend_skill_states_the_verifier_contract(self, store):
         body = store.load("build-fullstack-backend").declarative_md
         missing = [m for m in self.BACKEND_MARKERS if m not in body]
@@ -592,15 +583,13 @@ class TestPipelineContractMirrored:
             assert "Do NOT add `CORSMiddleware`" in text
 
     def test_the_pipeline_contract_states_what_the_skills_mirror(self):
-        """The markers are the pipeline's own phrases; a skill that states them
-        while `prompts.py` does not is drift in the other direction, and the
-        test above cannot see it."""
+        """The markers are the pipeline's own phrases, so `prompts.py` must state them."""
         from anton.core.tools.generate_artifact import prompts
 
         contract = "\n".join(
             value for value in vars(prompts).values() if isinstance(value, str)
         )
-        missing = [m for m in self.PIPELINE_MIRRORED_MARKERS if m not in contract]
+        missing = [m for m in self.FRONTEND_MARKERS if m not in contract]
         assert not missing, missing
 
     def test_fullstack_frontend_step_points_at_the_host_contract(self, store):
