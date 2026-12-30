@@ -8,10 +8,14 @@ JSONL.  Fire-and-forget: never blocks anything.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from anton.utils.nofollow import open_append_nofollow
+from anton.utils.private_dir import left_unread, write_text_with_umask_mode
 
 
 @dataclass
@@ -54,7 +58,13 @@ def _parse_utc(value: object) -> datetime | None:
 
 
 class EpisodicMemory:
-    """Append-only conversation archive stored as per-session JSONL files."""
+    """Append-only conversation archive stored as per-session JSONL files.
+
+    A session file the check of ``~/.anton`` passed over (`left_unread`),
+    such as root's file that its group or others can write, as running
+    anton with sudo can leave it, reads as missing: recall and the session's
+    items skip it, and neither a clear nor a turn's removal changes it.
+    """
 
     def __init__(self, episodes_dir: Path, *, enabled: bool = True) -> None:
         self._dir = episodes_dir
@@ -63,9 +73,10 @@ class EpisodicMemory:
         self._file: Path | None = None
 
     def clear(self) -> None:
-        if self._dir.is_dir():
+        if not left_unread(self._dir) and self._dir.is_dir():
             for f in self._dir.glob("*.jsonl"):
-                f.unlink()
+                if not left_unread(f):
+                    f.unlink()
 
     @property
     def enabled(self) -> bool:
@@ -81,17 +92,15 @@ class EpisodicMemory:
 
     def start_session(self) -> str:
         """Create a new JSONL file for this session and return the session ID."""
-        now = datetime.now(timezone.utc)
-        self._session_id = now.strftime("%Y%m%d_%H%M%S")
-        self._dir.mkdir(parents=True, exist_ok=True)
-        self._file = self._dir / f"{self._session_id}.jsonl"
-        return self._session_id
+        return self.resume_session(datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"))
 
     def resume_session(self, session_id: str) -> str:
         """Resume an existing session by reusing its session ID and file."""
         self._session_id = session_id
-        self._dir.mkdir(parents=True, exist_ok=True)
-        self._file = self._dir / f"{self._session_id}.jsonl"
+        self._file = None
+        if not left_unread(self._dir) and Path(self._session_id).name == self._session_id:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            self._file = self._dir / f"{self._session_id}.jsonl"
         return self._session_id
 
     def log(self, episode: Episode) -> None:
@@ -102,12 +111,16 @@ class EpisodicMemory:
             import sys
 
             line = json.dumps(asdict(episode), ensure_ascii=False) + "\n"
-            with self._file.open("a", encoding="utf-8") as f:
+            if left_unread(self._file) or self._file.is_symlink():
+                return
+            fd = open_append_nofollow(self._dir.parent, self._file, mode=0o666)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
                 if sys.platform != "win32":
                     import fcntl
 
                     fcntl.flock(f, fcntl.LOCK_EX)
                     f.write(line)
+                    f.flush()
                     fcntl.flock(f, fcntl.LOCK_UN)
                 else:
                     f.write(line)
@@ -165,6 +178,8 @@ class EpisodicMemory:
 
         # Iterate files newest-first (filenames sort chronologically)
         for path in sorted(self._dir.glob("*.jsonl"), reverse=True):
+            if left_unread(path):
+                continue
             # Resumed sessions keep appending to the file named after the
             # session's start, so the cutoff is applied per message below.
             file_dt: datetime | None = None
@@ -248,7 +263,7 @@ class EpisodicMemory:
 
     def del_episode_entry(self, turn: int) -> bool:
         """Remove all episode lines for *turn* from the current session file."""
-        if self._file is None or not self._file.is_file():
+        if self._file is None or left_unread(self._file) or not self._file.is_file():
             return False
         kept = []
         removed = 0
@@ -266,7 +281,7 @@ class EpisodicMemory:
             kept.append(line)
         if removed == 0:
             return False
-        self._file.write_text("".join(kept), encoding="utf-8")
+        write_text_with_umask_mode(self._file, "".join(kept))
         return True
 
     def recall_formatted(
@@ -296,7 +311,7 @@ class EpisodicMemory:
         if not self._dir.is_dir():
             return []
         path = self._dir / f"{self._session_id}.jsonl"
-        if not path.is_file():
+        if left_unread(path) or not path.is_file():
             return []
         result: list[Episode] = []
         try:

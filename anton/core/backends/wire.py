@@ -40,6 +40,15 @@ CLASSIFY_ENV = "ANTON_SCRATCHPAD_CLASSIFY"
 # then raises. Other internet access from the pad stays allowed. Named apart from
 # the `scratchpad_web_search` setting's env, which a nested Anton would inherit.
 WEB_SEARCH_ENV = "ANTON_SCRATCHPAD_WEB_SEARCH_HELPER"
+# The search provider the host configured for a model without native web
+# search (ENG-6076): "exa" or "brave", its key, and an Exa-compatible base URL.
+# Set only when one is configured; the pad's web_search() then searches there.
+SEARCH_PROVIDER_ENV = "ANTON_SCRATCHPAD_SEARCH_PROVIDER"
+SEARCH_API_KEY_ENV = "ANTON_SCRATCHPAD_SEARCH_API_KEY"
+SEARCH_BASE_URL_ENV = "ANTON_SCRATCHPAD_SEARCH_BASE_URL"
+# "allowed" when that base URL may be a private or local address (the person's
+# own machine); otherwise the pad checks it as the host's fallback tool does.
+SEARCH_PRIVATE_ENV = "ANTON_SCRATCHPAD_SEARCH_PRIVATE"
 # The image model the pad's generate_image() asks for (ENG-4024). Unset: the
 # pad resolves it itself, from ANTON_IMAGE_MODEL or the MindsHub catalogue.
 IMAGE_MODEL_ENV = "ANTON_SCRATCHPAD_IMAGE_MODEL"
@@ -49,6 +58,27 @@ CELL_IMAGES_MARKER = "__ANTON_CELL_IMAGES__"
 # Pad to host, one line per image call: {"event": "sent"} as its request goes
 # out, then {"event": "usage", "model", ...counts} once it is billed.
 IMAGE_MARKER = "__ANTON_IMAGE__"
+# The video model the pad's generate_video() asks for (ENG-6075). Unset: the
+# helper is not offered; a clip is billed by the second, so there is no default.
+VIDEO_MODEL_ENV = "ANTON_SCRATCHPAD_VIDEO_MODEL"
+# Optional cell line, host to pad: {"clips": n, "seconds": s}, what
+# generate_video() may still make this turn. Absent, the helper is not offered.
+CELL_VIDEOS_MARKER = "__ANTON_CELL_VIDEOS__"
+# Pad to host, one line per accepted video job: {"event": "sent", "seconds": s}.
+VIDEO_MARKER = "__ANTON_VIDEO__"
+# Optional cell line, host to pad (ENG-6108): {"calls": n, "cell_seconds": s}, the
+# audio calls generate_music(), generate_sfx() and speak() may still make this
+# turn. Absent, those helpers are not offered. Their models come in as
+# ANTON_SCRATCHPAD_AUDIO_*_MODEL (anton.core.llm.audio.PROFILE_KEYS).
+CELL_AUDIO_MARKER = "__ANTON_CELL_AUDIO__"
+# Pad to host, one line per audio call spent (it made audio, or reached the provider and
+# may be billed): {"event": "sent", "kind": k}.
+AUDIO_MARKER = "__ANTON_AUDIO__"
+# Pad to host, one line per web_search() call that found pages (ENG-6076):
+# {"query", "sources": [{"url", "title", "snippet", "published_date"}],
+# "cited_urls"}. The host shows them as the cell's sources; the model never
+# reads the line.
+WEB_SOURCES_MARKER = "__ANTON_WEB_SOURCES__"
 # Optional cell line, host to pad: {"allowed": true} when the text a cell passes
 # to print_to_user() reaches the user. Absent, the helper prints it instead.
 CELL_USER_TEXT_MARKER = "__ANTON_CELL_USER_TEXT__"
@@ -157,7 +187,8 @@ MISSING_MODULE_HINT = (
 INJECTED_HELPER_NAMES = frozenset(
     {
         "get_llm", "agentic_loop", "classify", "classify_yes_no", "web_search",
-        "generate_image", "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
+        "generate_image", "generate_video", "generate_music", "generate_sfx", "speak", "list_voices",
+        "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
         "sample", "print_to_user",
     }
 )

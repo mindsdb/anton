@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import errno
 import json
@@ -12,13 +13,14 @@ import hashlib
 import re
 import secrets
 import shutil
+import stat
 import sys
 import tempfile
 import threading
 import venv
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TextIO, TypeVar
+from typing import TYPE_CHECKING, TextIO, TypeVar
 
 from anton.core.artifacts.preview_policy import PreviewPolicy, preview_policy_json
 from anton.core.artifacts.staging import cloud_staging_root
@@ -43,6 +45,8 @@ from anton.core.backends.uv_config import routed_uv_config
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_IMAGES_MARKER,
+    CELL_VIDEOS_MARKER,
+    CELL_AUDIO_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
     CELL_USER_TEXT_MARKER,
@@ -51,12 +55,19 @@ from anton.core.backends.wire import (
     HEARTBEAT_MARKER,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
+    VIDEO_MARKER,
+    VIDEO_MODEL_ENV,
+    AUDIO_MARKER,
     INSTALL_END_MARKER,
     INSTALL_START_MARKER,
     CLASSIFY_ENV,
     INTERNET_RESEARCH_ENV,
     PREVIEW_POLICY_ENV,
     WEB_SEARCH_ENV,
+    SEARCH_API_KEY_ENV,
+    SEARCH_BASE_URL_ENV,
+    SEARCH_PRIVATE_ENV,
+    SEARCH_PROVIDER_ENV,
     LAST_OUTPUT_NAME,
     MAX_OUTPUT,
     SAVED_WHOLE_NOTE,
@@ -70,18 +81,25 @@ from anton.core.backends.wire import (
     USAGE_MARKER,
     USAGE_MARKER_ENV,
     USER_TEXT_MARKER,
+    WEB_SOURCES_MARKER,
     result_markers,
 )
 from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.llm.images import current_turn_images
+from anton.core.llm.audio import PROFILE_KEYS as AUDIO_PROFILE_KEYS
+from anton.core.llm.audio import current_turn_audio
+from anton.core.llm.audio import profile_env_name as audio_profile_env_name
+from anton.core.llm.videos import current_turn_videos
 from anton.core.llm.provider import (
     USAGE_LOG_ENV,
     Usage,
+    StreamWebSources,
     log_usage_record,
     scratchpad_usage_record,
     usage_log_enabled,
 )
 from anton.core.llm.tracing import get_trace_context, trace_context_to_json
+from anton.core.llm.web_sources import MAX_CITED_URLS, MAX_WEB_SOURCES, web_sources_event
 from anton.core.settings import CoreSettings
 from anton.utils.datasources import (
     exact_secret_prefix_at_end,
@@ -99,6 +117,10 @@ from anton.utils.nofollow import (
     unlink_matching_nofollow,
     write_text_nofollow,
 )
+from anton.utils.private_dir import holds_left_unread, private_home_requested
+
+if TYPE_CHECKING:
+    from anton.core.tools.web_tools import ExternalSearch
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +137,8 @@ _SALVAGE_RAW_MAX = 4 * _SALVAGE_MAX
 # The longest line read from a pad. A cell's result is one JSON line, where a
 # character outside ASCII takes 6 or 12 bytes, so asyncio's 64 KiB is too short.
 _PAD_LINE_MAX = 16 * 1024 * 1024
+# The longest `WEB_SOURCES_MARKER` line read; the pad's own stays within MAX_WEB_SOURCES_JSON.
+_WEB_SOURCES_LINE_MAX = 64 * 1024
 
 
 def _add_salvage_chunk(chunks: list[str], chunk: str) -> bool:
@@ -167,6 +191,88 @@ def _record_pad_image(raw: str) -> None:
     except Exception:
         # The books must never fail the cell they count.
         logger.warning("could not book a scratchpad image call", exc_info=True)
+
+
+def _record_pad_video(raw: str) -> None:
+    """Count one accepted pad video job against the running turn's allowance.
+
+    Only the seconds reach the host: the line comes from a process running cell code.
+    """
+    budget = current_turn_videos()
+    if budget is None:
+        return
+    try:
+        sent = json.loads(raw)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(sent, dict) or sent.get("event") != "sent":
+        return
+    seconds = sent.get("seconds")
+    if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds < 0:
+        return
+    try:
+        budget.take(seconds)
+    except Exception:
+        logger.warning("could not count a scratchpad video call", exc_info=True)
+
+
+def _record_pad_audio(raw: str) -> None:
+    """Count one pad audio call that made audio against the running turn's allowance."""
+    budget = current_turn_audio()
+    if budget is None:
+        return
+    try:
+        sent = json.loads(raw)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(sent, dict) or sent.get("event") != "sent":
+        return
+    try:
+        budget.take()
+    except Exception:
+        logger.warning("could not count a scratchpad audio call", exc_info=True)
+
+
+def _pad_web_sources(raw: str) -> StreamWebSources | None:
+    """The pages a cell's web_search() found, from its `WEB_SOURCES_MARKER` line, or None.
+
+    The line comes from a process running cell code, so it is bounded, then
+    capped and cut to the event's limits, and only then scrubbed like the
+    cell's printed text; a source whose URL the scrub would change is left out.
+    The session sets the cell's tool_use id.
+    """
+    if len(raw) > _WEB_SOURCES_LINE_MAX:
+        # The pad's own line is far shorter; a longer one was forged.
+        return None
+    try:
+        sent = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(sent, dict):
+        return None
+    sources = sent.get("sources")
+    cited = sent.get("cited_urls")
+    # Normalized first: it keeps at most MAX_WEB_SOURCES sources and cuts every
+    # string, so the scrub below never runs over more than the event can hold.
+    capped = web_sources_event(
+        tool_use_id=None,
+        query=sent.get("query"),
+        sources=sources[: MAX_WEB_SOURCES * 4] if isinstance(sources, list) else [],
+        cited_urls=cited[: MAX_CITED_URLS * 4] if isinstance(cited, list) else [],
+    )
+    if capped is None:
+        return None
+    kept = [
+        {key: scrub_output(value) if isinstance(value, str) else value for key, value in source.items()}
+        for source in capped.sources
+        if scrub_output(source["url"]) == source["url"]
+    ]
+    return web_sources_event(
+        tool_use_id=None,
+        query=scrub_output(capped.query) if capped.query else None,
+        sources=kept,
+        cited_urls=[url for url in capped.cited_urls if scrub_output(url) == url],
+    )
 
 
 def _salvage_tail(chunks: list[str], dropped: bool) -> str:
@@ -506,11 +612,64 @@ def _inherited_requirements(requirements: list[str]) -> list[str]:
 # turns). Keeping it in one place is the point: if these two disagreed, the guard
 # would silently stop firing again.
 
+#: The folders that stand in for scratchpad venvs folders in this process, by the real one (`default_venvs_base`).
+_STAND_IN_VENVS: dict[Path, Path] = {}
+_STAND_IN_VENVS_GUARD = threading.Lock()
+
+
 def default_venvs_base(workspace_path: Path | None) -> Path:
-    """Where a workspace's scratchpad venvs live."""
+    """Where a workspace's scratchpad venvs live, with the saved sessions beside them (`snapshot_dir`).
+
+    When the check of ``~/.anton`` passed over the venvs folder or the
+    saved sessions' folder as root's, or an entry in one
+    (`anton.utils.private_dir.holds_left_unread`), such as root's link from a
+    venv that ``sudo anton`` made to an interpreter another account can
+    write, this process keeps its venvs and saved sessions in a private
+    temporary folder of its own instead, which it removes at exit: nothing
+    of root's there is run or loaded, and the user can't remove root's
+    entries for the scratchpad to make them again. Every caller in the
+    process gets the same folder, so the runtime and the single-scratchpad
+    guard still agree.
+    """
     if workspace_path is not None:
-        return workspace_path / ".anton" / "scratchpad-venvs"
-    return Path("~/.anton/scratchpad-venvs").expanduser()
+        return _venvs_base_in_use(workspace_path / ".anton" / "scratchpad-venvs")
+    return _venvs_base_in_use(Path("~/.anton/scratchpad-venvs").expanduser())
+
+
+def _scratchpad_entry(path: Path, *, directory: bool = True) -> bool:
+    """A missing name is available. Existing names must lead directly to local state."""
+    try:
+        entry = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    # Windows name-surrogate tags redirect lookups. Cloud placeholders do not.
+    if getattr(entry, "st_reparse_tag", 0) & 0x20000000 or (os.name != "nt" and entry.st_uid != os.getuid()):
+        return False
+    if directory:
+        return stat.S_ISDIR(entry.st_mode)
+    return stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1
+
+
+def _venvs_base_in_use(base: Path) -> Path:
+    """``base``, or the folder that stands in for it in this process when the check of ``~/.anton`` passed over an entry there (`default_venvs_base`).
+
+    The stand-in is a private temporary folder, made once and removed at
+    exit. `LocalScratchpadRuntime` takes a venvs folder it is given the same
+    way.
+    """
+    roots = (base, base.parent / "scratchpad-sessions")
+    private = private_home_requested()
+    if all(not holds_left_unread(root) and (not private or _scratchpad_entry(root)) for root in roots):
+        return base
+    with _STAND_IN_VENVS_GUARD:
+        stand_in = _STAND_IN_VENVS.get(base)
+        if stand_in is None:
+            folder = Path(tempfile.mkdtemp(prefix="anton-scratchpad-"))
+            atexit.register(shutil.rmtree, folder, ignore_errors=True)
+            stand_in = _STAND_IN_VENVS[base] = folder / base.name
+        return stand_in
 
 
 def _safe_segment(value: str, fallback: str) -> str:
@@ -547,7 +706,13 @@ def snapshot_dir(venvs_base: Path, session_id: str | None) -> Path | None:
         return None
     if _safe_segment(session_id, "") != session_id:
         return None
-    return venvs_base.parent / "scratchpad-sessions" / session_id
+    sessions = venvs_base.parent / "scratchpad-sessions"
+    conversation = sessions / session_id
+    if private_home_requested() and not all(
+        _scratchpad_entry(folder) for folder in (venvs_base, sessions, conversation)
+    ):
+        return None
+    return conversation
 
 
 def _pad_filename(pad_name: str) -> str:
@@ -571,6 +736,8 @@ def snapshot_file(venvs_base: Path, session_id: str | None, pad_name: str) -> Pa
     if base is None:
         return None
     path = base / _pad_filename(pad_name)
+    if private_home_requested() and not _scratchpad_entry(path, directory=False):
+        return None
     # Belt for the sanitiser: never hand back a path outside the snapshot root.
     try:
         path.resolve().relative_to(base.resolve())
@@ -638,10 +805,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         classify_enabled: bool = True,
         scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
+        video_model: str | None = None,
+        audio_profile: dict | None = None,
         inherit_server_env: bool = False,
         seatbelt_sandbox: SeatbeltSandbox | None = None,
         artifact_staging_root: Path | None = None,
         preview_policy: PreviewPolicy | None = None,
+        external_search: ExternalSearch | None = None,
         _venvs_base: Path | None = None,
     ) -> None:
         # The name becomes a folder the host deletes and recreates, so one that
@@ -686,9 +856,20 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._classify_enabled = classify_enabled
         # False: the boot script injects a web_search() that raises for zero data retention.
         self._scratchpad_web_search_enabled = scratchpad_web_search_enabled
+        # The host's search provider, for web_search() on a model without
+        # native search (ENG-6076). Not passed with research or search off.
+        self._external_search: ExternalSearch | None = (
+            external_search if internet_research_enabled and scratchpad_web_search_enabled else None
+        )
         # The model the pad's generate_image() asks for; None lets the boot
         # script resolve it (`anton.core.llm.images.resolve_image_model`).
         self._image_model: str | None = image_model
+        # The model the pad's generate_video() asks for; None (and no
+        # ANTON_VIDEO_MODEL) leaves the helper withheld.
+        self._video_model: str | None = video_model
+        # The audio models and default voice (ENG-6108), keyed by
+        # anton.core.llm.audio.PROFILE_KEYS; a key left out falls back to the host's ANTON_<KEY>.
+        self._audio_profile: dict = dict(audio_profile or {})
         # The session's staging folder; None reads it from this process's environment.
         self._artifact_staging_root: Path | None = artifact_staging_root
         # The hosts the pad's report_tools.check() allows; None is the default policy.
@@ -733,7 +914,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._last_resume_refused: bool = False
         self._last_verify_error: str | None = None
         self._venvs_base = (
-            _venvs_base if _venvs_base is not None else default_venvs_base(workspace_path)
+            _venvs_base_in_use(_venvs_base) if _venvs_base is not None else default_venvs_base(workspace_path)
         )
 
     def set_scratchpad_ds_env(self, ds_env: dict[str, str] | None) -> None:
@@ -836,6 +1017,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         another folder.
         """
         venv_path = self._venvs_base / self.name
+        if private_home_requested() and (
+            not _scratchpad_entry(self._venvs_base) or not _scratchpad_entry(venv_path)
+        ):
+            raise ValueError(f"Scratchpad venv {venv_path} is redirected or outside {self._venvs_base}.")
         base = os.path.realpath(self._venvs_base)
         resolved = os.path.realpath(venv_path)
         if not resolved.startswith(base.rstrip(os.sep) + os.sep):
@@ -918,12 +1103,12 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if path is None or not create:
             return path
         try:
-            if not self._confined_host_writes():
-                path.parent.mkdir(parents=True, exist_ok=True)
-            else:
+            if self._confined_host_writes() or private_home_requested():
                 root = self._snapshot_write_root()
                 root.mkdir(parents=True, exist_ok=True)
                 make_dirs_nofollow(root, path.parent)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError):
             return None
         return path
@@ -953,20 +1138,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         root without following a link, so a conversation folder linked to
         another person's never loses their saved state.
         """
-        path = self._session_snapshot_path()
-        if path is None:
-            return
-        if self._confined_host_writes():
-            # The writer suffixes its temp file with a pid, so match any of them.
+        if self._confined_host_writes() or private_home_requested():
+            # Reset operates on names in a trusted directory. Even a directory
+            # at the primary name must not prevent cleanup of partial saves.
+            directory = snapshot_dir(self._venvs_base, self._session_id)
+            if directory is None:
+                return
+            name = _pad_filename(self.name)
             try:
                 unlink_matching_nofollow(
-                    self._snapshot_write_root(), path.parent, patterns=(path.name, f"{path.name}.*.tmp")
+                    self._snapshot_write_root(), directory, patterns=(name, f"{name}.*.tmp")
                 )
             except (OSError, ValueError):
                 pass
             return
+        path = self._session_snapshot_path()
+        if path is None:
+            return
         candidates = [path]
-        # The writer suffixes its temp file with a pid, so match any of them.
+        # The writer names its temp file `<snapshot>.<random hex>.tmp`, so match any of them.
         try:
             candidates += sorted(path.parent.glob(f"{path.name}.*.tmp"))
         except OSError:
@@ -1507,6 +1697,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env[IMAGE_MODEL_ENV] = image_model
         else:
             env.pop(IMAGE_MODEL_ENV, None)
+        video_model = self._video_model or env.get("ANTON_VIDEO_MODEL", "").strip()
+        if video_model:
+            env[VIDEO_MODEL_ENV] = video_model
+        else:
+            env.pop(VIDEO_MODEL_ENV, None)
+        for key in AUDIO_PROFILE_KEYS:
+            value = str(self._audio_profile.get(key) or env.get(audio_profile_env_name(key, pad=False)) or "").strip()
+            if value:
+                env[audio_profile_env_name(key)] = value
+            else:
+                env.pop(audio_profile_env_name(key), None)
         # A cloud pod mounts the project's artifacts folder outside the
         # workspace (anton.cloud_turn.session._ARTIFACTS_ROOT_ENV); elsewhere
         # the pad finds it under the workspace.
@@ -1540,6 +1741,18 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env.pop(WEB_SEARCH_ENV, None)
         else:
             env[WEB_SEARCH_ENV] = "off"
+        # Set or cleared like the switches above, so only the host decides it.
+        search = self._external_search
+        for name, value in (
+            (SEARCH_PROVIDER_ENV, search.provider if search else None),
+            (SEARCH_API_KEY_ENV, search.api_key if search else None),
+            (SEARCH_BASE_URL_ENV, search.base_url if search else None),
+            (SEARCH_PRIVATE_ENV, "allowed" if search and search.allow_private else None),
+        ):
+            if value:
+                env[name] = value
+            else:
+                env.pop(name, None)
         # Propagate provider credentials from the ANTON_* names into the SDK
         # names the scratchpad's nested get_llm() expects.
         if "ANTHROPIC_API_KEY" not in env and "ANTON_ANTHROPIC_API_KEY" in env:
@@ -2014,6 +2227,24 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             if allowed == 0 and images.spend_limited():
                 line["spend_limit"] = True
             payload = f"{CELL_IMAGES_MARKER} {json.dumps(line)}\n" + payload
+        # The turn's remaining video allowance; without it the pad withholds generate_video().
+        videos = current_turn_videos()
+        video_left = videos.allowance() if videos is not None else None
+        if video_left is not None:
+            clips, seconds = video_left
+            # With the cell's time limit, so a clip's wait ends before the cell's does.
+            vline = {"clips": clips, "seconds": seconds, "cell_seconds": int(compute_timeouts(estimated_seconds)[0])}
+            if (clips == 0 or seconds == 0) and videos.spend_limited():
+                vline["spend_limit"] = True
+            payload = f"{CELL_VIDEOS_MARKER} {json.dumps(vline)}\n" + payload
+        # The turn's remaining audio calls; without them the pad withholds its audio helpers.
+        audio = current_turn_audio()
+        audio_left = audio.allowance() if audio is not None else None
+        if audio_left is not None:
+            aline = {"calls": audio_left, "cell_seconds": int(compute_timeouts(estimated_seconds)[0])}
+            if audio_left == 0 and audio.spend_limited():
+                aline["spend_limit"] = True
+            payload = f"{CELL_AUDIO_MARKER} {json.dumps(aline)}\n" + payload
         # A child process the cell starts shares the pad's stdout, so only the
         # result block under this cell's own token is its result (`CELL_TOKEN_MARKER`).
         token = secrets.token_hex(16)
@@ -2055,7 +2286,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 inactivity_timeout=inactivity_timeout,
                 user_text=shown,
             ):
-                if isinstance(item, (str, UserText)):
+                if isinstance(item, (str, UserText, StreamWebSources)):
                     yield item
                 else:
                     result_data = item
@@ -2393,6 +2624,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
             if line.startswith(IMAGE_MARKER):
                 _record_pad_image(line[len(IMAGE_MARKER):])
+                continue
+
+            if line.startswith(VIDEO_MARKER):
+                _record_pad_video(line[len(VIDEO_MARKER):])
+                continue
+
+            if line.startswith(AUDIO_MARKER):
+                _record_pad_audio(line[len(AUDIO_MARKER):])
+                continue
+
+            if line.startswith(WEB_SOURCES_MARKER):
+                try:
+                    found = _pad_web_sources(line[len(WEB_SOURCES_MARKER):])
+                except Exception:
+                    # Display only: never fail the cell over it.
+                    logger.warning("unreadable scratchpad web sources line (%d chars)", len(line))
+                    found = None
+                if found is not None:
+                    yield found
                 continue
 
             if line.startswith(USAGE_MARKER) and usage_log_enabled():
@@ -2784,10 +3034,13 @@ def local_scratchpad_runtime_factory(
     classify_enabled: bool = True,
     scratchpad_web_search_enabled: bool = True,
     image_model: str | None = None,
+    video_model: str | None = None,
+    audio_profile: dict | None = None,
     inherit_server_env: bool = False,
     seatbelt_sandbox: SeatbeltSandbox | None = None,
     artifact_staging_root: Path | None = None,
     preview_policy: PreviewPolicy | None = None,
+    external_search: ExternalSearch | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2809,8 +3062,11 @@ def local_scratchpad_runtime_factory(
         classify_enabled=classify_enabled,
         scratchpad_web_search_enabled=scratchpad_web_search_enabled,
         image_model=image_model,
+        video_model=video_model,
+        audio_profile=audio_profile,
         inherit_server_env=inherit_server_env,
         seatbelt_sandbox=seatbelt_sandbox,
         artifact_staging_root=artifact_staging_root,
         preview_policy=preview_policy,
+        external_search=external_search,
     )

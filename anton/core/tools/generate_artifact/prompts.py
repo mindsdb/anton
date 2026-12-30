@@ -326,7 +326,7 @@ _BROWSER_GATE_SERVED = """\
 
 
 # The one helper every view goes through, here and, word for word, in the
-# build-html-dashboard skill. Each view's own script registers its setup with
+# host's build-html-dashboard skill. Each view's own script registers its setup with
 # `defineView`, and the page starts it by name with `runView`. A browser parses
 # each `<script>` element as a whole, so a syntax error in one view's script
 # stops only that script: its `defineView` never runs, and `runView` finds no

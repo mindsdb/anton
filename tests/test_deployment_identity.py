@@ -230,7 +230,7 @@ async def test_deployment_preface_leads_only_the_product_skill(tmp_path):
     session = SimpleNamespace(
         _skill_store=skill_store(tmp_path), history=[], _deployment_identity=deployment(),
     )
-    result = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+    result = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
     assert result.ok
     assert "TRUSTED DEPLOYMENT FACTS COME FIRST" not in result.content
 

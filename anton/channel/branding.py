@@ -181,7 +181,10 @@ def render_dashboard(console: Console, settings: AntonSettings) -> None:
     try:
         from anton.memory.history_store import HistoryStore
 
-        session_count = HistoryStore.for_workspace(settings.workspace_path).count_sessions()
+        from anton.utils.private_dir import anton_dir_refused
+
+        if not anton_dir_refused(settings.workspace_path / ".anton"):
+            session_count = HistoryStore.for_workspace(settings.workspace_path).count_sessions()
     except Exception:
         pass
 

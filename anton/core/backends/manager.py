@@ -9,7 +9,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, ScratchpadRuntimeFactory
@@ -17,6 +17,9 @@ from anton.core.backends.sandbox import CellSandbox
 from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
 from anton.utils.nofollow import opened_dir_nofollow, read_text_nofollow, replace_text_nofollow
+
+if TYPE_CHECKING:
+    from anton.core.tools.web_tools import ExternalSearch
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +93,11 @@ class ScratchpadManager:
         classify_enabled: bool = True,
         scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
+        video_model: str | None = None,
         artifact_staging_root: Path | None = None,
         preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
+        audio_profile: dict | None = None,
+        external_search: ExternalSearch | None = None,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
         self._runtime_factory = runtime_factory
@@ -136,16 +142,30 @@ class ScratchpadManager:
         # pad to resolve it itself (`anton.core.llm.images.resolve_image_model`).
         self._image_model = image_model.strip() if isinstance(image_model, str) and image_model.strip() else None
         self._factory_takes_image_model = self._probe_factory_kwarg(runtime_factory, "image_model")
+        # The video model the pads' generate_video() asks for (ENG-6075); None
+        # leaves the helper withheld unless the pad's env names one.
+        self._video_model = video_model.strip() if isinstance(video_model, str) and video_model.strip() else None
+        self._factory_takes_video_model = self._probe_factory_kwarg(runtime_factory, "video_model")
+        # The audio models and default voice (ENG-6108), the pads' generate_music(), generate_sfx() and speak().
+        self._audio_profile = dict(audio_profile or {})
+        self._factory_takes_audio_profile = self._probe_factory_kwarg(runtime_factory, "audio_profile")
         self._artifact_staging_root = artifact_staging_root
         self._factory_takes_artifact_staging_root = self._probe_factory_kwarg(
             runtime_factory, "artifact_staging_root"
         )
         self._preview_policy = preview_policy
         self._factory_takes_preview_policy = self._probe_factory_kwarg(runtime_factory, "preview_policy")
+        # The host's search provider for web_search() without native search (ENG-6076).
+        self._external_search = external_search
+        self._factory_takes_external_search = self._probe_factory_kwarg(runtime_factory, "external_search")
         # Only a runtime that names `image_model` (the local one) speaks the pad's image protocol.
         self.pads_offer_images = self._factory_names_kwarg(runtime_factory, "image_model")
         # The same runtime is the one whose `execute_streaming` takes `user_text`.
         self.pads_show_user_text = self.pads_offer_images
+        # Only a runtime that names `video_model` speaks the pad's video protocol.
+        self.pads_offer_videos = self._factory_names_kwarg(runtime_factory, "video_model")
+        # And only one that names `audio_profile` speaks its audio protocol.
+        self.pads_offer_audio = self._factory_names_kwarg(runtime_factory, "audio_profile")
         global _warned_no_internet_research_kwarg
         if (not internet_research_enabled and not self._factory_takes_internet_research
                 and not _warned_no_internet_research_kwarg):
@@ -462,6 +482,16 @@ class ScratchpadManager:
                     else {}
                 ),
                 **(
+                    {"video_model": self._video_model}
+                    if self._factory_takes_video_model and self._video_model is not None
+                    else {}
+                ),
+                **(
+                    {"audio_profile": self._audio_profile}
+                    if self._factory_takes_audio_profile and self._audio_profile
+                    else {}
+                ),
+                **(
                     {"artifact_staging_root": self._artifact_staging_root}
                     if self._factory_takes_artifact_staging_root and self._artifact_staging_root is not None
                     else {}
@@ -469,6 +499,12 @@ class ScratchpadManager:
                 **(
                     {"preview_policy": self._preview_policy}
                     if self._factory_takes_preview_policy and self._preview_policy != DEFAULT_PREVIEW_POLICY
+                    else {}
+                ),
+                # Passed only when configured, so a factory that predates it keeps working.
+                **(
+                    {"external_search": self._external_search}
+                    if self._factory_takes_external_search and self._external_search is not None
                     else {}
                 ),
             )

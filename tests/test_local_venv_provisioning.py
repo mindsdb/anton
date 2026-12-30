@@ -776,3 +776,60 @@ async def test_a_stop_during_cleanup_still_discards_the_namespace_snapshot(
         assert cell.stdout.strip() == "GONE"
     finally:
         await again.cleanup()
+
+
+@pytest.fixture(params=["home", "linked"])
+def group_writable_uv_data(request, tmp_path, monkeypatch):
+    """uv's data folder and the folders above it at 0775, as a umask of 002 makes them, with a uv that does nothing.
+
+    They sit outside every folder anton makes private. With ``linked``,
+    ``~/.local`` is a link into ``~/dotfiles``, as a dotfiles setup makes it,
+    and the folders it leads to are 0775 too. Returns the folders whose modes
+    must stay as they are.
+    """
+    home = tmp_path / "home"
+    linked = request.param == "linked"
+    local_dir = home / "dotfiles" / "local" if linked else home / ".local"
+    folders = [local_dir, local_dir / "share", local_dir / "share" / "uv"]
+    folders[-1].mkdir(parents=True)
+    if linked:
+        folders.insert(0, home / "dotfiles")
+        (home / ".local").symlink_to(local_dir)
+    for folder in folders:
+        folder.chmod(0o775)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    uv = tmp_path / "bin" / "uv"
+    uv.parent.mkdir()
+    uv.write_text("#!/bin/sh\nexit 0\n")
+    uv.chmod(0o755)
+    monkeypatch.setattr(LocalScratchpadRuntime, "_find_uv", staticmethod(lambda: str(uv)))
+    return folders
+
+
+def _modes(*, folders):
+    return [os.lstat(folder).st_mode & 0o7777 for folder in folders]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+def test_the_unsandboxed_uv_venv_changes_no_mode_outside_the_private_folders(tmp_path, group_writable_uv_data):
+    """The pad's `uv venv` reads uv's shared cache, as before, and changes the mode of no folder on the way to it."""
+    make_pad(tmp_path / "venvs")._create_venv()
+
+    assert _modes(folders=group_writable_uv_data) == [0o775] * len(group_writable_uv_data)
+    assert not os.path.lexists(group_writable_uv_data[-1] / ".anton-cache")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+async def test_the_unsandboxed_uv_install_changes_no_mode_outside_the_private_folders(
+    tmp_path, monkeypatch, group_writable_uv_data
+):
+    """The pad's `uv pip install` reads uv's shared cache, as before, and changes the mode of no folder on the way to it."""
+    pad = make_pad(tmp_path / "venvs")
+    pad._venv_python = str(tmp_path / "venv" / "bin" / "python")
+    monkeypatch.setattr(pad, "_ensure_venv", lambda: None)
+
+    await pad.install_packages(["anton-test-not-installed"])
+
+    assert _modes(folders=group_writable_uv_data) == [0o775] * len(group_writable_uv_data)
+    assert not os.path.lexists(group_writable_uv_data[-1] / ".anton-cache")

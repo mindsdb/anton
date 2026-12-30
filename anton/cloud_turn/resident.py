@@ -75,6 +75,7 @@ PRELOAD_MODULES = (
     "anton.core.tools.capture_site_style",
     "anton.core.tools.edit_artifact",
     "anton.core.tools.show_style_options",
+    "anton.core.tools.web_tools",
     "anton.minds_client",
     "anton.tools",
     # The provider's first streamed request.
