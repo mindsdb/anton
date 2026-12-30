@@ -35,6 +35,7 @@ from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
 from anton.core.artifacts.deck_fit import is_component_page, looks_like_deck, settle_deck_fit
+from anton.core.artifacts.data_files import data_paths
 from anton.core.artifacts.presentation_guidance import is_presentation_request
 from anton.core.artifacts.page_checker import app_checker, page_checker_of
 from anton.core.artifacts.preview_policy import preview_policy_of
@@ -356,9 +357,6 @@ async def _data_phase(state: GenState) -> str | None:
     fetched_ok = False
     # Unsaved before this loop; each fetch replaces what it says about its own sources.
     carried = list(state.unsaved_sources)
-    if not state.gathering_complete and state.scratchpad_execs and not carried:
-        # Gathering ended without a finish that would have checked this.
-        state.unsaved_sources = page_data.unsaved_sources(state, {}, final=True)
     while state.data_iterations < DATA_LOOP_MAX:
         if state.winding_down():
             # Not an error: whatever was fetched stays in `data_notes` and
@@ -446,8 +444,11 @@ async def _data_phase(state: GenState) -> str | None:
         fetched_ok = True
         if settled_artifact_type(state) == "html-app":
             read = list(state.unverified_sources) or [it.name for it in required.items]
-            saved = page_data.saved_since(state, handoff_before)
-            state.unsaved_sources = [s for s in carried if s not in read] + ([] if saved else read)
+            if page_data.save_problem(state, handoff_before):
+                state.unsaved_sources = [*(s for s in carried if s not in read), *read]
+            else:
+                # After a gathering that never finished, this fetch was sent for all the page needs.
+                state.unsaved_sources = [s for s in carried if s not in read] if state.gathering_complete else []
         if forced:
             # The decisions said the data was not there; the next define
             # and can-fetch judge what this fetch actually found.
@@ -1840,9 +1841,12 @@ def _bind_page_data(state: GenState, entry_file: Path, data: dict) -> str:
     try:
         root, folder = artifact_io_paths(state.artifact_path, policy)
         target = folder.joinpath(*relative_parts(state.artifact_path, entry_file))
-        html = read_text_nofollow(root, target)
+        html = observed_data.strip_binding(read_text_nofollow(root, target))
+        if not re.search(r"<(?:html|head)\b", html, re.IGNORECASE):
+            # Both tags are optional in HTML, and `bind` needs one of them.
+            html = re.sub(r"\A\s*(?:<!doctype[^>]*>)?", r"\g<0><head></head>", html, flags=re.IGNORECASE)
         found = places.index(data) if places.needed(html) else None
-        bound = observed_data.bind(observed_data.strip_binding(html), data, found, as_files=as_files)
+        bound = observed_data.bind(html, data, found, as_files=as_files)
         with state.page_lock:
             if state.abandoned.is_set():
                 return ""
@@ -1854,6 +1858,11 @@ def _bind_page_data(state: GenState, entry_file: Path, data: dict) -> str:
                 if done["written"] not in state.files_written:
                     state.files_written.append(done["written"])
             write_text_nofollow(root, target, bound)
+            if not data:
+                # The replaced data must not be published with the page.
+                for rel in data_paths(observed_data.DATA_FILE_NAME):
+                    if (old := sub_tools._sandboxed_path(state.artifact_path, rel)) is not None:
+                        old.unlink(missing_ok=True)
     except (OSError, ValueError) as exc:
         return str(exc)
     return ""

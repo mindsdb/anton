@@ -156,13 +156,14 @@ def known_data_sources(inp: dict, *, usable: bool) -> set[str]:
     )
 
 
+_CELL_MARK = re.compile(r"\b(?:scratchpad|cells?)\b", re.IGNORECASE)
 _WEB_MARK = re.compile(r"^\s*https?://|\bweb_(?:search|fetch)\b", re.IGNORECASE)
 
 
 def web_verified_sources(inp: dict) -> set[str]:
     """`source_key`s of the findings a `finish_gathering` call says came from
-    the web: a URL or a web tool in `verified_by`."""
-    return _sources_verified_by(inp, lambda by: bool(_WEB_MARK.search(by)))
+    the web: a URL or a web tool in `verified_by`, and no scratchpad cell."""
+    return _sources_verified_by(inp, lambda by: bool(_WEB_MARK.search(by)) and not _CELL_MARK.search(by))
 
 
 def _sources_verified_by(inp: dict, matches: Callable[[str], bool]) -> set[str]:

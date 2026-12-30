@@ -109,7 +109,7 @@ def reset_discovery(state):
     state.gathering_notes, state.web_notes, state.final_artifact_type = "", "", ""
     state.assumptions, state.open_points, state.declared_sources = [], [], []
     state.unverified_sources, state.known_data_verified = [], []
-    state.gathering_complete = False
+    state.gathering_complete = state.data_save_requested = False
 
 
 def fits(state):
@@ -487,6 +487,7 @@ async def prepare(state):
                     static_gathering.validate_handoff(state.artifact_path, state.handoff_before)
                     state.final_artifact_type = "html-app"
                     state.gathering_complete = True
+                    state.unsaved_sources = []
                     state.record("fast_static_recover", "done", "recovered from fresh validated observed-data.json after nudge")
                 except (OSError, ValueError, RecursionError):
                     pass
@@ -529,7 +530,9 @@ async def run(state):
         existing = observed_data.strip_binding(existing)
     if bound_data:
         contract = page.contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
-        evidence = f"{contract}\n\n{evidence}" if page.missing else contract
+        # What this run itself read, when the bound data lacks it.
+        observed = source_evidence(None, state.messages) if page.earlier or page.missing else ""
+        evidence = f"{contract}\n\n{observed}" if observed else contract
     # The component program reads window.ARTIFACT_DATA, so it needs bound data.
     # A deck is never a component page: it goes straight to the HTML writer
     # with the deck rules, without a round trip that answers USE_HTML_WRITER.
@@ -549,7 +552,7 @@ async def run(state):
     if components and (program := component_page.existing_program(existing)):
         existing = "Existing presentation program (preserve correct views and interactions):\n" + program
     known_data_for_writer = state.known_data or ""
-    if bound_data and not from_known_data and len(known_data_for_writer) > MAX_BOUND_KNOWN_DATA_CHARS:
+    if bound_data and not page.earlier and not from_known_data and len(known_data_for_writer) > MAX_BOUND_KNOWN_DATA_CHARS:
         known_data_for_writer = _compact_head_tail(
             known_data_for_writer,
             MAX_BOUND_KNOWN_DATA_CHARS,

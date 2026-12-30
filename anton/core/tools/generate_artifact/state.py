@@ -556,8 +556,9 @@ class GenState:
     # `page_data.handoff_id` from the checkpoint of the run this call
     # continues: that run's hand-off may be bound too.
     saved_handoff: str = ""
-    # The current gathering was already sent back once to save its data.
-    # Not persisted.
+    # This call continues a run and brought other `known_data` than it had.
+    known_data_changed: bool = False
+    # Gathering was already sent back once to save its data. Not persisted.
     data_save_requested: bool = False
     # Sources gathering or the data loop read without saving. Persisted: when
     # the next call builds the page, its result must still warn.

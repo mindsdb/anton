@@ -1714,7 +1714,9 @@ def build_fetch_data_system_prompt(
            if read_only and saves_page_data else "")
         + "\n\n"
         "Fetch ONLY WHAT IS MISSING. `## Data gathered so far` may already show "
-        "cells the main agent ran — do not repeat them.\n\n"
+        "cells the main agent ran — do not repeat them"
+        + ("; save the rows they read, too, when the data file does not hold them" if saves_page_data else "")
+        + ".\n\n"
         "Work in the SAME scratchpad the brief names, not a new one: a fresh "
         "name is an isolated environment, so its variables, imports and working "
         "connection code do not exist there and you would rebuild them from "

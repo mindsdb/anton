@@ -15,7 +15,7 @@ from anton.core.utils.scratchpad import CELL_NOT_RUN_REASONS, scratchpad_action
 
 from .. import page_data
 from .. import sub_tools as protocol
-from ..state import known_data_usable
+from ..state import known_data_usable, settled_artifact_type
 from . import prompts, sub_tools
 from .notes import known_data_sources, render_gathering_notes, source_key, string_list
 from .state import PrdState, gathering_question_budget
@@ -134,20 +134,29 @@ def _complete_gathering(state, inp):
     state.gathering_complete = True
 
 
-def _data_to_save(state, inp, *, last_round: bool) -> str | None:
+def _data_to_save(
+    state, inp, *, handoff_before: tuple | None, execs_before: int, last_round: bool,
+) -> str | None:
     """Send gathering back once when it read data and saved none: the page
     would be built from what the model copies by hand. The second finish
     stands, and the result warns. A gathering whose cell the page builder
     refused, or one with no round left, is not sent back."""
+    if settled_artifact_type(state) != "html-app":
+        return None
+    problem = page_data.save_problem(state, handoff_before)
+    if not problem:
+        state.unsaved_sources = []
+        return None
     final = last_round or state.data_save_requested or bool(state.skipped_steps)
-    unsaved = page_data.unsaved_sources(state, inp, final=final)
-    if final:
-        state.unsaved_sources = unsaved
+    unsaved = page_data.unsaved_sources(
+        state, inp, ran=len(state.scratchpad_execs) > execs_before, final=final,
+    )
     if final or not unsaved:
+        state.unsaved_sources = unsaved
         return None
     state.data_save_requested = True
     state.gathering_complete = False
-    return page_data.save_request(state, unsaved)
+    return page_data.save_request(state, unsaved, problem)
 
 
 async def _run_gathering_rounds(
@@ -156,7 +165,10 @@ async def _run_gathering_rounds(
     max_rounds: int,
     first_role: str,
     handoff_before: tuple | None,
-) -> None:
+    execs_before: int = 0,
+) -> bool:
+    """Whether a finish of this gathering was accepted. `handoff_before` and
+    `execs_before` are the data file and the number of cells as it began."""
     budget = gathering_question_budget(state.session, act_first=state.act_first)
     # One array for the whole shared-prefix region; availability per step is
     # decided in code by `sub_tools.rejection_for`, not by dropping entries.
@@ -175,7 +187,7 @@ async def _run_gathering_rounds(
             # re-checks the data this run never finished vouching for.
             state.record("gathering", "stopped_over_budget", f"after round {round_idx}")
             state.gathering_complete = False
-            return
+            return False
         role = first_role if round_idx == 0 else "coding"
         await sub_tools.signal_thinking(state.session)
         room = await sub_tools.call_with_room(
@@ -190,7 +202,7 @@ async def _run_gathering_rounds(
             # re-checks the data.
             state.record("gathering", "truncated", f"round {round_idx}")
             state.gathering_complete = False
-            return
+            return False
 
         if not response.tool_calls:
             state.gathering_notes = (response.content or "").strip()
@@ -202,7 +214,7 @@ async def _run_gathering_rounds(
             if state.gathering_notes:
                 state.messages.append({"role": "assistant", "content": state.gathering_notes})
             state.trace_log.node("gathering", "done", detail=state.gathering_notes[:200])
-            return
+            return False
 
         state.messages.append(
             {"role": "assistant", "content": protocol.assistant_blocks(response)}
@@ -259,7 +271,10 @@ async def _run_gathering_rounds(
                     result_blocks.append(protocol.tool_result(tc.id, reason))
                     continue
                 _complete_gathering(state, inp)
-                reason = _data_to_save(state, inp, last_round=round_idx == max_rounds - 1)
+                reason = _data_to_save(
+                    state, inp, handoff_before=handoff_before, execs_before=execs_before,
+                    last_round=round_idx == max_rounds - 1,
+                )
                 if reason is not None:
                     state.trace_log.tool_rejected(node=step, tool=name, reason=reason)
                     result_blocks.append(protocol.tool_result(tc.id, reason))
@@ -331,6 +346,7 @@ async def _run_gathering_rounds(
                             raise ValueError("Completion requires a successful exec after all source work in this response.")
                         static_gathering.validate_handoff(state.artifact_path, before)
                         _complete_gathering(state, {**completion, "artifact_type": "html-app"})
+                        state.unsaved_sources = []
                         state.record("atomic_gather", "done", "successful exec and fresh validated canonical data")
                         model_content = protocol.result_text(model_content) + "\nStatic evidence collection completed from the validated data handoff."
                         finished = True
@@ -366,11 +382,12 @@ async def _run_gathering_rounds(
                 "gathering", "done",
                 detail=f"finish_gathering: type={state.final_artifact_type}",
             )
-            return
+            return True
 
     # MAX_ROUNDS exhausted without finish_gathering — best-effort; caller
     # checks state.final_artifact_type (still "") to detect this case.
     state.trace_log.node("gathering", "fail", detail="MAX_ROUNDS exhausted without finish_gathering")
+    return False
 
 
 async def nudge_gathering_completion(state: "PrdState", message: str) -> None:
@@ -433,8 +450,13 @@ async def run_gathering_loop(state: "PrdState") -> None:
         })
 
     state.step_started(sub_tools.STEP_GATHERING)
-    state.data_save_requested, state.unsaved_sources = False, []
     handoff_before = static_gathering.fingerprint(state.artifact_path)
-    await _run_gathering_rounds(
+    execs_before = len(state.scratchpad_execs)
+    finished = await _run_gathering_rounds(
         state, max_rounds=MAX_ROUNDS, first_role="planning", handoff_before=handoff_before,
+        execs_before=execs_before,
     )
+    if (not finished and settled_artifact_type(state) == "html-app" and len(state.scratchpad_execs) > execs_before
+            and page_data.save_problem(state, handoff_before)):
+        # Recorded before any checkpoint: a call that continues the run has no cells to tell it from.
+        state.unsaved_sources = list(state.declared_sources) or [page_data.UNNAMED_SOURCE]

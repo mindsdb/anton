@@ -670,13 +670,16 @@ _SOURCE_LISTS = ("declared_sources", "unverified_sources", "known_data_verified"
 def _put_back_sources(state, restored: dict[str, list[str]]) -> None:
     """Undo what the direct writer's gathering said about the sources, before
     the normal pipeline runs. A call that continues a run does not gather
-    again, so it needs what `_restore` brought back. The data file that
-    gathering saved is still used, so its own list of unsaved sources stays."""
+    again, so it needs what `_restore` brought back. What that gathering
+    saved, or read without saving, stays true."""
     from . import page_data
 
+    unsaved = list(state.unsaved_sources)
+    if not page_data.saved_now(state):
+        unsaved += [s for s in restored["unsaved_sources"] if s not in unsaved]
     for name, sources in restored.items():
-        if name != "unsaved_sources" or not page_data.saved_now(state):
-            setattr(state, name, list(sources))
+        setattr(state, name, list(sources))
+    state.unsaved_sources = unsaved
 
 
 def _restore(state, stored, *, entry: str = "") -> None:
@@ -701,6 +704,8 @@ def _restore(state, stored, *, entry: str = "") -> None:
         state.skipped_steps = _saved_skipped_steps(records=stored.skipped_steps)
         state.saved_handoff = stored.data_handoff
         state.unsaved_sources = list(stored.unsaved_sources)
+        brought = (state.known_data or "").strip()
+        state.known_data_changed = bool(brought) and brought != (stored.known_data or "").strip()
 
     state.brief = stored.brief_markdown
     state.data_notes = stored.data_notes

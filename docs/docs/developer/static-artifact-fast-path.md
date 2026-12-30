@@ -34,14 +34,17 @@ keeps the normal static and browser checks. It has three parts:
    either, the build goes on and its result warns that the figures need checking.
 2. If discovery settles on `html-app`, the writer builds the page. The host embeds the
    handoff verbatim at `window.ARTIFACT_DATA`; the model writes only presentation code.
-   The host binds only a handoff this call's discovery wrote, never an earlier build's.
+   The host binds only a handoff written by this call, or by an earlier call of the same
+   unfinished run, never an earlier build's.
    An edit without a new handoff keeps the page's previous data, unless discovery verified
    its sources from the rows the agent passed in `known_data`. Then the page binds none of
    the earlier data, and the writer builds the page from those rows.
-   When this call read newer data and did not save it, the writer also gets the observed
-   output and the names of those sources, and the result warns about them.
+   When the call also read data or was given `known_data`, the writer is told that those
+   values win over the page's previous data. The result names each source that a cell read
+   and no file holds.
    A page that never reads `window.ARTIFACT_DATA` although the data has more rows than the
-   writer was shown is sent back once, then kept with a warning. Slide decks are exempt.
+   writer was shown is sent back once, then kept with a warning. Slide decks are exempt, and
+   so is a page whose previous data may be out of date.
 3. The page goes through `verify_frontend` and the browser check with the session's sandbox
    policy, screenshot setting and the previous page for comparison. A page that still fails
    the browser check after one repair ends as `BrowserCheckFailed`, like the normal pipeline.
