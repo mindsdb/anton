@@ -3,9 +3,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
+
+if TYPE_CHECKING:
+    from anton.core.browser.lesson_store import LessonStorage
 
 #: A browser session or project key the hosts accept: 1-64 letters, digits,
 #: '-' or '_'. The hosts check session ids against the same pattern.
@@ -252,9 +256,11 @@ class SiteLessonsConfig:
     """Per-site lessons for the browser tool, from a host that keeps them.
 
     ``dir`` holds one lessons file per site, for one user. With ``write``
-    False the turn reads lessons but never changes them. Only a host builds
-    one, in its own process; no config means no lessons are read or written.
+    False the turn reads lessons but never changes them. ``storage`` is where
+    the host keeps them instead of files in ``dir``. Only a host builds one,
+    in its own process; no config means no lessons are read or written.
     """
 
     dir: Path
     write: bool = True
+    storage: LessonStorage | None = None

@@ -484,7 +484,7 @@ def _state(session: "ChatSession") -> _BrowserState:
         lessons = getattr(session, "_site_lessons_config", None)
         if lessons is not None:
             state.site_lessons = lessons
-            state.lesson_storage = FileLessonStorage(lessons.dir)
+            state.lesson_storage = lessons.storage if lessons.storage is not None else FileLessonStorage(lessons.dir)
         session._browser_state = state
     return state
 

@@ -2492,6 +2492,7 @@ class ChatSession:
         self._tidy_browser = False
         self._site_lessons_config = config.site_lessons
         self._site_lessons_job = None
+        self._site_lessons_task: asyncio.Task | None = None
         self._data_vault = config.data_vault
         self._has_datasources_hint = config.has_datasources
         self._connector_usage_notes = config.connector_usage_notes
@@ -7896,7 +7897,22 @@ class ChatSession:
             # An abandoned turn finalized with no loop: learning is best-effort.
             logger.info("site lessons skipped: no event loop")
             return
-        self._spawn_background(write_site_lessons(job, FileLessonStorage(job.config.dir), self._llm), trace)
+        storage = job.config.storage if job.config.storage is not None else FileLessonStorage(job.config.dir)
+        self._site_lessons_task = self._spawn_background(write_site_lessons(job, storage, self._llm), trace)
+
+    async def settle_site_lessons(self, timeout: float) -> None:
+        """Wait up to ``timeout`` seconds for the site lessons writer this
+        session started last, for a host whose process ends with the turn. On
+        timeout the writer is cancelled. Never raises."""
+        task, self._site_lessons_task = self._site_lessons_task, None
+        if task is None:
+            return
+        try:
+            await asyncio.wait_for(task, timeout)
+        except asyncio.TimeoutError:
+            logger.info("site lessons writer cancelled: it ran past %.0fs", timeout)
+        except Exception as exc:
+            logger.warning("site lessons writer failed: %s", type(exc).__name__)
 
     def _turn_max_tokens(self) -> int:
         """Output-token budget the turn's planning calls actually run with.

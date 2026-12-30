@@ -4569,6 +4569,30 @@ def test_the_browser_state_takes_the_sessions_lessons_config(tmp_path):
     assert bare.site_lessons is None and bare.lesson_storage is None
 
 
+class _LoggedStorage:
+    def __init__(self) -> None:
+        self.loaded: list[str] = []
+
+    def load(self, site: str) -> str | None:
+        self.loaded.append(site)
+        return None
+
+    def save(self, site: str, text: str, *, expected: str | None) -> bool:
+        return False
+
+
+def test_the_browser_state_takes_the_hosts_own_lesson_storage(tmp_path):
+    storage = _LoggedStorage()
+    session = SimpleNamespace(
+        _browser_config=BrowserConfig(base_url=BASE, profile=SID), _browser_state=None,
+        _site_lessons_config=SiteLessonsConfig(dir=tmp_path, storage=storage),
+    )
+    state = browser_tool._state(session)
+    assert state.lesson_storage is storage
+    browser_tool._lessons_for(state, "https://shop.example/")
+    assert storage.loaded == ["shop.example"]
+
+
 async def test_a_read_on_a_page_that_does_not_answer_is_kept_for_the_lessons(tmp_path):
     from anton.core.browser.config import SiteLessonsConfig
 
