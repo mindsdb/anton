@@ -1257,6 +1257,13 @@ _NOTE_PREFIXES = ("SYSTEM:", _CHECK_NOTE, ANTON_NOTE)
 _REFUSED_STOP_REASONS = ("content_filter", "refusal")
 
 
+def lesson_user_texts(history: list | None) -> list[str]:
+    """The user's own texts in ``history`` as the site lessons writer reads
+    them: without anton's notes, and only the goal of a compacted summary. A
+    host that checks a turn's lessons again reads them the same way."""
+    return user_texts(history, _NOTE_PREFIXES, _COMPACTED_MARKER)
+
+
 def _reply_answers(*, response: LLMResponse) -> bool:
     """Whether a reply is an answer the turn can end on: it has text, and no refusal stopped it."""
     return bool((response.content or "").strip()) and response.stop_reason not in _REFUSED_STOP_REASONS
@@ -7850,7 +7857,7 @@ class ChatSession:
         config = getattr(browser, "site_lessons", None)
         if browser.used and steps and config is not None and not raised:
             job = LessonJob(
-                steps=list(steps), user_texts=user_texts(self._history, _NOTE_PREFIXES, _COMPACTED_MARKER), config=config,
+                steps=list(steps), user_texts=lesson_user_texts(self._history), config=config,
                 run_inputs=list(browser.run_inputs),
             )
         steps.clear()

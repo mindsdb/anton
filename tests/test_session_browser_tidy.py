@@ -212,3 +212,14 @@ async def test_settle_cancels_a_writer_past_its_timeout(workspace, tidied, tmp_p
     await _turn(session)
     await session.settle_site_lessons(0.01)
     assert cancelled == [True]
+
+
+def test_lesson_user_texts_leave_out_notes_and_keep_a_summarys_goal():
+    from anton.core.session import _COMPACTED_MARKER, _NOTE_PREFIXES, lesson_user_texts
+
+    history = [
+        {"role": "user", "content": f"{_COMPACTED_MARKER}\n## Goal\nFind a cheap hotel.\n## Completed\n- Opened the Filters panel."},
+        {"role": "user", "content": f"{_NOTE_PREFIXES[0]} keep going"},
+        {"role": "user", "content": "next week please"},
+    ]
+    assert lesson_user_texts(history) == ["Find a cheap hotel.", "next week please"]
