@@ -1076,9 +1076,9 @@ def test_a_recursion_or_a_rebuilt_command_is_read_in_well_under_a_second(earlier
     itself, which every check repeats, while a first check also parses each
     earlier cell once, a cost that grows only with their size."""
     find_cell_writes(code=code, earlier=_earlier(earlier), snapshots=(snap,))
-    started = time.perf_counter()
+    started = time.process_time()
     writes = find_cell_writes(code=code, earlier=_earlier(earlier), snapshots=(snap,))
-    assert time.perf_counter() - started < 1
+    assert time.process_time() - started < 1
     assert writes.unchecked is (card == "unchecked")
     assert writes.needs_approval() is (card != "none")
 
@@ -1112,9 +1112,9 @@ def test_a_helper_many_errored_cells_redefine_is_read_once_per_call(snap):
     have left in place."""
     earlier = [f"def helper(x):\n    print(x, {i})\nrows = int('a')" for i in range(200)]
     code = "\n".join(f"helper({k})" for k in range(50))
-    started = time.perf_counter()
+    started = time.process_time()
     writes = find_cell_writes(code=code, earlier=_earlier(earlier, errored=[True] * 200, stopped_at=[3] * 200), snapshots=(snap,))
-    assert time.perf_counter() - started < 1
+    assert time.process_time() - started < 1
     assert not writes.needs_approval()
 
 
@@ -1130,11 +1130,11 @@ def test_a_long_conversation_of_literal_execs_is_read_in_under_two_seconds(snap)
         for i in range(1400)
     ]
     assert not find_cell_writes(code="go1399()", earlier=_earlier(earlier), snapshots=(snap,)).needs_approval()
-    started = time.perf_counter()
+    started = time.process_time()
     writes = find_cell_writes(code="go1399()", earlier=_earlier(earlier), snapshots=(snap,))
     # GitHub's runners take close to a second here, so a 1s bound failed on
     # the slower ones.
-    assert time.perf_counter() - started < 2
+    assert time.process_time() - started < 2
     assert not writes.needs_approval()
 
 
@@ -2300,9 +2300,9 @@ def test_a_run_of_failed_retries_is_read_in_well_under_a_second(retry, code, hel
     plain = "folder = 'data'\nname = 'stock'\next = 'csv'"
     retries = [PD + retry.format(i=i) + "\ndf['r'] = df['a'] / df['b']\n" + plain for i in range(12)]
     earlier = (PD + plain, *retries, "p = f'{folder}/{name}.{ext}'")
-    started = time.perf_counter()
+    started = time.process_time()
     writes = find_cell_writes(code=code, earlier=_earlier(earlier, errored=(False, *(True,) * len(retries), False)), snapshots=beside_shared)
-    assert time.perf_counter() - started < 1
+    assert time.process_time() - started < 1
     assert sorted((c.action, c.paths) for c in writes.held_files) == held
     assert largest < 50
 
@@ -2319,9 +2319,9 @@ def test_a_long_chain_of_failed_retries_is_read_in_well_under_a_second(c0, step,
     earlier = [f"c0 = {c0}"]
     for _ in range(retries):
         earlier += [step.format(j=j, p=j - 1) + "\nx = 1 / 0" for j in range(1, levels + 1)]
-    started = time.perf_counter()
+    started = time.process_time()
     writes = find_cell_writes(code=code, earlier=_earlier(earlier, errored=(False, *(True,) * (len(earlier) - 1))), snapshots=(snap,))
-    assert time.perf_counter() - started < 1
+    assert time.process_time() - started < 1
     if c0 == "'stock.csv'":
         assert [c.paths for c in writes.held_files] == [("stock.csv",)]
 
@@ -3962,10 +3962,10 @@ def test_the_refusal_names_the_first_requests_and_data_changes_and_the_card_name
 
 def test_fences_and_code_spans_take_linear_time():
     """The fence length used to grow one backtick per scan of the text."""
-    started = time.perf_counter()
+    started = time.process_time()
     _fence("`" * 200_000)
     _code_span("`" * 200_000)
-    assert time.perf_counter() - started < 1
+    assert time.process_time() - started < 1
 
 
 # ── Snapshots ─────────────────────────────────────────────────────────────
@@ -4621,18 +4621,18 @@ def test_a_routine_name_read_through_nested_lists_is_followed_once_per_binding(s
         return reads
 
     assert binding_reads(24) <= 8 * binding_reads(3)
-    started = time.perf_counter()
+    started = time.process_time()
     binding_reads(45)
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
 
 
 def test_a_long_alias_chain_of_a_routine_is_read_in_well_under_a_second(snap):
     """The names that may hold a routine grow one link at a time down a
     chain of aliases, and each link is followed once."""
     earlier = ORA + "a0 = cur.callfunc\n" + "".join(f"a{i} = a{i - 1}\n" for i in range(1, 6000))
-    started = time.perf_counter()
+    started = time.process_time()
     assert not _held("print(len([1, 2]))", snap, earlier=(earlier,))
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
     assert _held("a5999('purge_suppliers', int, [1])", snap, earlier=(earlier,))
 
 
