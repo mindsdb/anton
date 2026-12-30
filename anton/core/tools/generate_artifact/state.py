@@ -250,9 +250,9 @@ class BrowserCheckFailed:
     it comes from the last build's own check: an earlier build's browser
     fields on `GenState` can name a page a later build deleted.
     `comparison` is that check's comparison with the page as the turn found
-    it, when there was one. `warnings` holds the line that names the steps
-    the page builder skipped, when it skipped any
-    (`orchestrator.with_skipped_steps`).
+    it, when there was one. `warnings` says which data was not saved for the
+    page (`page_data.not_saved_warnings`) and names the steps the page
+    builder skipped (`orchestrator.with_skipped_steps`), when there are any.
     """
 
     page: str
@@ -549,9 +549,9 @@ class GenState:
     # because the page builder only reads. The result names them. Saved in
     # the checkpoint, so a call that continues the run names them too.
     skipped_steps: list[SkippedStep] = field(default_factory=list)
-    # `observed-data.json` (`static_gathering.fingerprint`) before this call's
-    # gathering ran, so a page binds only a hand-off this call wrote. None
-    # when there was no file, or no gathering ran.
+    # `observed-data.json` (`static_gathering.fingerprint`) as this call found
+    # it, so a page binds only a hand-off this call wrote. None when there was
+    # no file.
     handoff_before: "tuple | None" = None
     # `page_data.handoff_id` from the checkpoint of the run this call
     # continues: that run's hand-off may be bound too.
@@ -559,8 +559,8 @@ class GenState:
     # The current gathering was already sent back once to save its data.
     # Not persisted.
     data_save_requested: bool = False
-    # Sources gathering read and finished without saving. Persisted: when the
-    # next call builds the page, its result must still warn.
+    # Sources gathering or the data loop read without saving. Persisted: when
+    # the next call builds the page, its result must still warn.
     unsaved_sources: list[str] = field(default_factory=list)
     # Installed by the entry point. None on the bench harness and in unit
     # tests that construct a state directly, so every read goes through

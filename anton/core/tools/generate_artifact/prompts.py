@@ -1694,8 +1694,8 @@ def build_fetch_data_system_prompt(
             "run Python that reads ALL the rows and fields of the required data the page shows (query the "
             "DB, call the API, read the file), calculates the requested figures from them, and saves both "
             f"as one JSON document to `{artifact_path / OBSERVED_DATA_FILENAME}`: the pipeline puts that "
-            "file into the page. When a cell under `## Data gathered so far` already saved data there, add "
-            "to that data; replace any older file. Use `json.dumps(..., allow_nan=False)`, save no "
+            "file into the page, in place of all the data the page had. If the file exists, keep what it "
+            "holds for sources this step does not read. Use `json.dumps(..., allow_nan=False)`, save no "
             "credentials, and print only the shape, types and row counts."
         )
     else:
@@ -1710,6 +1710,8 @@ def build_fetch_data_system_prompt(
         + "You are the `fetch_data_sample` node. Use the `scratchpad` tool to "
         + goal
         + (" " + READ_ONLY_CELLS if read_only else "")
+        + (" Save the data file in a cell of its own, so a refused save does not stop the read."
+           if read_only and saves_page_data else "")
         + "\n\n"
         "Fetch ONLY WHAT IS MISSING. `## Data gathered so far` may already show "
         "cells the main agent ran — do not repeat them.\n\n"

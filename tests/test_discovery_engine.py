@@ -580,7 +580,7 @@ async def test_only_cells_that_ran_are_recorded_for_the_data_notes(monkeypatch):
     ]
     session = _session_with_plan_sequence(
         _response(tool_calls=execs),
-        _response(tool_calls=[_tc("finish_gathering", {"summary": "ok", "artifact_type": "html-app"})]),
+        _response(tool_calls=[_tc("finish_gathering", {"summary": "ok", "artifact_type": "fullstack-stateless-app"})]),
     )
     state = _state(session)
     await engine.run_gathering_loop(state)

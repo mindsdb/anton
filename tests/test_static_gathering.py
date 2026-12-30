@@ -56,14 +56,16 @@ async def test_collection_completes_in_one_call_only_after_successful_fresh_data
         LLMResponse(content="", tool_calls=[ToolCall(id="exec", name="scratchpad", input={
             "action": "exec", "name": "data", "code": "fetch_and_validate()",
             "complete_static_artifact": {"summary": "Scoped revenue", "data_sources": ["warehouse"]}})]),
-        LLMResponse(content="", tool_calls=[ToolCall(id="finish", name="finish_gathering", input={
-            "summary": "normal fallback", "artifact_type": "html-app"})]),
+        # Sent back once when a cell ran and left no usable file.
+        *[LLMResponse(content="", tool_calls=[ToolCall(id="finish", name="finish_gathering", input={
+            "summary": "normal fallback", "artifact_type": "html-app"})])] * 2,
     ])
     async def response(**kwargs):
         return next(responses)
     session = SimpleNamespace(_llm=StreamingLLM(plan=AsyncMock(side_effect=response), code=AsyncMock(side_effect=response)),
                               question_count=0, elicitor=None, emit=AsyncMock())
-    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="revenue", act_first=True)
+    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="revenue", act_first=True,
+                     handoff_before=static_gathering.fingerprint(tmp_path))
     await engine.run_gathering_loop(state)
     assert state.gathering_complete
     if failure is None:
@@ -71,7 +73,7 @@ async def test_collection_completes_in_one_call_only_after_successful_fresh_data
         assert state.declared_sources == ["warehouse"]
         assert not state.unverified_sources
     else:
-        assert session._llm.code.call_count == 1
+        assert session._llm.code.call_count == (2 if failure in {"stale", "invalid"} else 1)
         assert state.gathering_notes.startswith("normal fallback")
         if failure in {"refused", "failed-exec"}:
             assert not state.scratchpad_execs

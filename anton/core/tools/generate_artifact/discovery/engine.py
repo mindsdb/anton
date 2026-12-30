@@ -139,9 +139,11 @@ def _data_to_save(state, inp, *, last_round: bool) -> str | None:
     would be built from what the model copies by hand. The second finish
     stands, and the result warns. A gathering whose cell the page builder
     refused, or one with no round left, is not sent back."""
-    unsaved = page_data.unsaved_sources(state, inp)
-    state.unsaved_sources = unsaved
-    if not unsaved or last_round or state.data_save_requested or state.skipped_steps:
+    final = last_round or state.data_save_requested or bool(state.skipped_steps)
+    unsaved = page_data.unsaved_sources(state, inp, final=final)
+    if final:
+        state.unsaved_sources = unsaved
+    if final or not unsaved:
         return None
     state.data_save_requested = True
     state.gathering_complete = False

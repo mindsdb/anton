@@ -39,7 +39,7 @@ from anton.core.artifacts.presentation_guidance import is_presentation_request
 from anton.core.artifacts.page_checker import app_checker, page_checker_of
 from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.artifacts.staging import owned_artifact_roots
-from . import attachments, design, engine, observed_data, page_data, places, prompts, style, sub_tools, verifiers
+from . import attachments, design, engine, observed_data, page_data, places, prompts, static_gathering, style, sub_tools, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
 from .discovery.notes import (  # noqa: F401  (EXEC_* re-exported: tests import them from here)
@@ -354,6 +354,11 @@ async def _data_phase(state: GenState) -> str | None:
     last_reasoning = "the gathering phase did not verify the data it declared"
     last_required: RequiredData | None = None
     fetched_ok = False
+    # Unsaved before this loop; each fetch replaces what it says about its own sources.
+    carried = list(state.unsaved_sources)
+    if not state.gathering_complete and state.scratchpad_execs and not carried:
+        # Gathering ended without a finish that would have checked this.
+        state.unsaved_sources = page_data.unsaved_sources(state, {}, final=True)
     while state.data_iterations < DATA_LOOP_MAX:
         if state.winding_down():
             # Not an error: whatever was fetched stays in `data_notes` and
@@ -421,6 +426,7 @@ async def _data_phase(state: GenState) -> str | None:
             state.record("is_possible_to_fetch", "yes", can.reasoning)
 
         state.step_started("fetch_data_sample", attempt=state.data_iterations)
+        handoff_before = static_gathering.fingerprint(state.artifact_path)
         fetched = await _fetch_data_sample(state=state, required_text=required_text)
         state.data_iterations += 1
         state.data_notes = (state.data_notes + "\n\n" + fetched.notes).strip()
@@ -438,6 +444,10 @@ async def _data_phase(state: GenState) -> str | None:
             continue
         state.record("fetch_data_sample", "done", fetched.notes[:200])
         fetched_ok = True
+        if settled_artifact_type(state) == "html-app":
+            read = list(state.unverified_sources) or [it.name for it in required.items]
+            saved = page_data.saved_since(state, handoff_before)
+            state.unsaved_sources = [s for s in carried if s not in read] + ([] if saved else read)
         if forced:
             # The decisions said the data was not there; the next define
             # and can-fetch judge what this fetch actually found.
@@ -1148,7 +1158,7 @@ async def _gen_verify_frontend(
         # Before the first attempt, which overwrites the page whose data an edit keeps.
         existing = state.artifact_path / (state.primary or HTML_APP_DEFAULT_PRIMARY)
         page = page_data.collect(state, page_data.existing_page(state, existing))
-    data_section = page_data.section(page)
+    data_section, must_be_read = page_data.section(page), page.must_be_read
     # The render check's screenshot of the page the previous attempt wrote,
     # when the check failed that page: the next kickoff shows it beside the
     # findings in `extra`. Only from the attempt just before.
@@ -1260,10 +1270,9 @@ async def _gen_verify_frontend(
                 policy=preview_policy_of(state.session),
             )
             # A deck may quote a few figures in its text and read no rows.
-            if page.data and not deck:
+            if must_be_read and not deck:
                 read = await asyncio.to_thread(
-                    verifiers.verify_reads_page_data, html, page.data,
-                    retry=verify_failures < GEN_VERIFY_MAX_RETRIES,
+                    verifiers.verify_reads_page_data, html, retry=verify_failures < GEN_VERIFY_MAX_RETRIES,
                 )
                 verdict.errors.extend(read.errors)
                 verdict.warnings.extend(read.warnings)
@@ -1343,6 +1352,7 @@ async def _gen_verify_frontend(
             screenshot=live.screenshot,
             error=state.error,
             comparison=live.comparison,
+            warnings=page_data.not_saved_warnings(state),
         )
     return state.error
 
@@ -1957,7 +1967,7 @@ def with_skipped_steps(
         return f"{result}\n{_skipped_steps_list(state=state)}"
     warning = _skipped_steps_warning(state=state, built=False)
     if isinstance(result, BrowserCheckFailed):
-        return dataclasses.replace(result, warnings=(warning,))
+        return dataclasses.replace(result, warnings=(*result.warnings, warning))
     if "warnings" not in result:
         return {**result, "warnings": [warning]}
     return result
@@ -2068,7 +2078,7 @@ def _save_checkpoint(state: GenState, stage: str) -> None:
             known_data_verified=list(state.known_data_verified),
             skipped_steps=[step.model_dump() for step in state.skipped_steps],
             data_handoff=page_data.handoff_id(state),
-            unsaved_sources=page_data.still_unsaved(state),
+            unsaved_sources=list(state.unsaved_sources),
         ),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )

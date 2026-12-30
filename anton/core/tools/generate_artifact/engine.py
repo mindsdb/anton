@@ -547,6 +547,7 @@ async def generate(
     # draining the progress queue, so the two have to be told about each
     # other; the channel is the only thing they share.
     session._artifact_progress = progress
+    restored = {name: list(getattr(state, name)) for name in _SOURCE_LISTS}
     result = None
     try:
         from . import fast_static
@@ -557,12 +558,14 @@ async def generate(
             result = await fast_static.run(state)
             if result is None:
                 fast_static.reset_discovery(state)
+                _put_back_sources(state, restored)
                 result = await run(state, entry=entry)
         elif state.unanswered_question:
             # Asked by `prepare`, before anything was written: the repeat call
             # carrying the answer starts over.
             result = {"status": "question_unanswered", "unanswered_question": state.unanswered_question}
         else:
+            _put_back_sources(state, restored)
             result = await run(state, entry=entry)
     except BaseException as exc:
         # A crash is a run outcome too. Without this the trace file simply
@@ -659,6 +662,21 @@ def _record_page_check(session, *, state, result: "dict | str | BrowserCheckFail
     turn_pages.record(
         {checked: comparison} if comparison is not None else {}, edited={checked} if wrote_page else ()
     )
+
+
+_SOURCE_LISTS = ("declared_sources", "unverified_sources", "known_data_verified", "unsaved_sources")
+
+
+def _put_back_sources(state, restored: dict[str, list[str]]) -> None:
+    """Undo what the direct writer's gathering said about the sources, before
+    the normal pipeline runs. A call that continues a run does not gather
+    again, so it needs what `_restore` brought back. The data file that
+    gathering saved is still used, so its own list of unsaved sources stays."""
+    from . import page_data
+
+    for name, sources in restored.items():
+        if name != "unsaved_sources" or not page_data.saved_now(state):
+            setattr(state, name, list(sources))
 
 
 def _restore(state, stored, *, entry: str = "") -> None:

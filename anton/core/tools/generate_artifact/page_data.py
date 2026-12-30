@@ -8,6 +8,7 @@ warns that the page's figures were not taken from saved data.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,6 +41,10 @@ REPLACED_RULES = (
     "replaces that data with the caller-provided data, and the host inserts no "
     "window.ARTIFACT_DATA: embed the caller-provided data in the page and build every view from it."
 )
+MISSING_RULES = (
+    "\nwindow.ARTIFACT_DATA does not hold what this run read from: {sources}. Any values it has for them are "
+    "older. Take the newer ones from this run's observed output and write them into the page."
+)
 NOT_SAVED_WARNING = (
     "The data read for this page was not saved for it, so its figures may be copied by hand or come "
     "from the previous build. Check them against the source: "
@@ -48,16 +53,47 @@ NOT_SAVED_WARNING = (
 _SCRATCHPAD_NAMED = re.compile(r"\bscratchpad\b|\bpad\s+`", re.IGNORECASE)
 _JSON_RECORD = re.compile(r"[{\[]\s*[\"'\d-]")
 _MIN_TABLE_LINES = 3
+_UNNAMED_SOURCE = "the data read in scratchpad cells"
 
 
 @dataclass(frozen=True)
 class PageData:
     """What the host binds into one page. `replaced` is true when the page
-    being edited binds data this build must not keep."""
+    being edited binds data this build must not keep. `missing` names the
+    sources this run read that `data` does not hold."""
 
     data: dict[str, Any] = field(default_factory=dict)
     contract: str = ""
     replaced: bool = False
+    missing: tuple[str, ...] = ()
+
+    @property
+    def rules(self) -> str:
+        """What the writer is told about the bound data, beside its contract."""
+        if self.data:
+            return READ_RULES
+        return REPLACED_RULES if self.replaced else ""
+
+    @property
+    def must_be_read(self) -> bool:
+        """Whether a page that never reads the data must show made-up values:
+        the writer saw only a part of it, and nothing newer is missing."""
+        return not self.missing and _shown_in_part(self.data, self.contract)
+
+
+def _shown_in_part(data: dict, contract: str) -> bool:
+    """Whether a key or value of `data` is not written out in `contract`."""
+    pending: list[Any] = [data]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif json.dumps(value, ensure_ascii=False) not in contract:
+            return True
+    return False
 
 
 def existing_page(state, path) -> str:
@@ -67,15 +103,10 @@ def existing_page(state, path) -> str:
         return ""
 
 
-def _saved_now(state) -> bool:
+def saved_now(state) -> bool:
     """Whether this call wrote the hand-off file."""
     current = static_gathering.fingerprint(state.artifact_path)
     return current is not None and current != state.handoff_before
-
-
-def still_unsaved(state) -> list[str]:
-    """`state.unsaved_sources`, unless the data loop saved the file since."""
-    return [] if _saved_now(state) else list(state.unsaved_sources)
 
 
 def handoff_id(state) -> str:
@@ -85,7 +116,7 @@ def handoff_id(state) -> str:
         current = observed_data.identity(observed_data.read_handoff(state.artifact_path))
     except (OSError, ValueError, RecursionError):
         return ""
-    return current if _saved_now(state) or current == state.saved_handoff else ""
+    return current if saved_now(state) or current == state.saved_handoff else ""
 
 
 def _names_a_scratchpad(state) -> bool:
@@ -111,40 +142,55 @@ def _holds_rows(text: str) -> bool:
     return False
 
 
-def _known_data_holds_values(state) -> bool:
+def _known_data_holds_values(state, *, final: bool) -> bool:
     """Whether a source marked `known_data` needs no file. A text that also
-    names a scratchpad may hold only the first rows, so it counts from the
-    second finish on, and only when it holds a table at all."""
+    names a scratchpad may hold only the first rows, so it counts only on the
+    `final` finish, and only when it holds a table at all."""
     if not known_data_usable(state):
         return False
-    return not _names_a_scratchpad(state) or (state.data_save_requested and _holds_rows(state.known_data))
+    return not _names_a_scratchpad(state) or (final and _holds_rows(state.known_data))
 
 
-def unsaved_sources(state, inp: dict) -> list[str]:
+def unsaved_sources(state, inp: dict, *, final: bool) -> list[str]:
     """The declared sources of an html-app whose data should be in the
     hand-off file and is not. Empty when this call saved a valid file, when no
     cell ran and `known_data` holds the values itself, and for a source read
-    from the web or marked as coming from such `known_data`."""
+    from the web or marked as coming from such `known_data`. `final` is true
+    when this finish stands, so gathering is not sent back again."""
     if settled_artifact_type(state) != "html-app":
         return []
     if not state.scratchpad_execs and (not _names_a_scratchpad(state) or handoff_id(state)):
         return []
-    try:
-        static_gathering.validate_handoff(state.artifact_path, state.handoff_before)
+    if saved_since(state, state.handoff_before):
         return []
-    except (OSError, ValueError, RecursionError):
-        pass
-    elsewhere = known_data_sources(inp, usable=_known_data_holds_values(state))
+    if not state.declared_sources:
+        # Named by no source twice, the cells read nothing the page shows.
+        return [] if state.data_save_requested else [_UNNAMED_SOURCE]
+    elsewhere = known_data_sources(inp, usable=_known_data_holds_values(state, final=final))
     if state.web_calls:
         elsewhere |= web_verified_sources(inp)
     return [s for s in state.declared_sources if source_key(s) not in elsewhere]
 
 
+def saved_since(state, before: "tuple | None") -> bool:
+    """Whether a valid hand-off was written after `before` (`static_gathering.fingerprint`)."""
+    try:
+        static_gathering.validate_handoff(state.artifact_path, before)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return True
+
+
 def save_request(state, sources: list[str]) -> str:
+    path, problem = state.artifact_path / OBSERVED_DATA_FILENAME, ""
+    if saved_now(state):
+        try:
+            observed_data.read_handoff(state.artifact_path)
+        except (OSError, ValueError, RecursionError) as exc:
+            problem = f" The file there cannot be used: {exc}"
     return (
-        "Not finished: the page takes its rows from "
-        f"`{state.artifact_path / OBSERVED_DATA_FILENAME}`, and no valid data was saved there for: "
-        f"{', '.join(sources)}. Run one cell that writes the complete rows and the calculated figures to "
+        f"Not finished: the page takes its rows from `{path}`, and no valid data was saved there for: "
+        f"{', '.join(sources)}.{problem} Run one cell that writes the complete rows and the calculated figures to "
         "that file (JSON, no credentials), then finish again. If every row and value the page shows is "
         "written out in the known data itself, or the page shows nothing your cells read, call "
         "finish_gathering again as it is."
@@ -158,7 +204,11 @@ def collect(state, existing: str) -> PageData:
     state.verify_warnings = [w for w in state.verify_warnings if not w.startswith(NOT_SAVED_WARNING)]
     handoff = None
     folder = state.artifact_path
-    if _saved_now(state) or handoff_id(state):
+    from_known_data = bool(state.known_data_verified)
+    # The caller brought rows for every source since an earlier call saved the
+    # file, so the file holds what those rows replace.
+    superseded = from_known_data and set(state.declared_sources) <= set(state.known_data_verified)
+    if saved_now(state) or (handoff_id(state) and not superseded):
         try:
             handoff = observed_data.read_handoff(folder)
             if OBSERVED_DATA_FILENAME not in state.internal_files:
@@ -173,13 +223,12 @@ def collect(state, existing: str) -> PageData:
         except (OSError, ValueError, RecursionError):
             state.verify_warnings.append(
                 "The structured source handoff could not be read; only observed tool output was used.")
-    if unsaved := still_unsaved(state):
-        state.verify_warnings.append(NOT_SAVED_WARNING + ", ".join(unsaved))
+    if state.unsaved_sources:
+        state.verify_warnings.append(NOT_SAVED_WARNING + ", ".join(state.unsaved_sources))
     # A source the gathering verified by the caller's known data ran no cell
     # (`_complete_gathering`), so the data the existing page binds is the
     # previous build's: the edit binds none of it, and the writer builds the
     # page from the caller's rows.
-    from_known_data = bool(state.known_data_verified)
     # Data refreshed by the dashboard refresh skill sits under the page's old key;
     # the unchanged hand-off vouches for it, so the rebuild keeps it.
     trusted = None
@@ -196,15 +245,22 @@ def collect(state, existing: str) -> PageData:
     data, contract = observed_data.collect(
         handoff, "" if from_known_data else existing, trusted, file_data=file_data,
     )
-    return PageData(data=data, contract=contract, replaced=replaced)
+    missing = tuple(state.unsaved_sources)
+    if data and missing:
+        contract += MISSING_RULES.format(sources=", ".join(missing))
+    return PageData(data=data, contract=contract, replaced=replaced, missing=missing)
+
+
+def not_saved_warnings(state) -> tuple[str, ...]:
+    """The warning about unsaved data, for a run whose page failed its browser check."""
+    return tuple(w for w in state.verify_warnings if w.startswith(NOT_SAVED_WARNING))
 
 
 def section(page: PageData) -> str:
     """The normal pipeline's `## Page data` kickoff section, or ""."""
     if page.data:
         return (
-            f"## Page data\n{page.contract}\n{READ_RULES}\n"
-            "This is all the data the page embeds, so skip the workflow's data step: do not fetch, "
-            "print or paste it."
+            f"## Page data\n{page.contract}\n{page.rules}\n"
+            "The host embeds this data, so in the workflow's data step do not fetch, print or paste it."
         )
-    return f"## Page data{REPLACED_RULES}" if page.replaced else ""
+    return f"## Page data{page.rules}" if page.replaced else ""

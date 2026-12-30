@@ -166,6 +166,7 @@ def build_call_kickoff(state: PrdState, *, include_connections: bool = True) -> 
     """
     connections = datasources_or_none(state) if include_connections else ""
     pads = (state.scratchpads_context or "").strip()
+    data_file = state.artifact_path / "observed-data.json"
     attached = render_for_gathering(state.attachments)
     ref = getattr(state, "style_reference", None)
     if ref is not None:
@@ -177,7 +178,10 @@ def build_call_kickoff(state: PrdState, *, include_connections: bool = True) -> 
         f"## Artifact target\n"
         f"Artifact slug: {state.slug}\n"
         f"Artifact folder: {state.artifact_path}\n"
-        f"Observed data file: {state.artifact_path / 'observed-data.json'}\n\n"
+        f"Observed data file: {data_file}"
+        + (" (exists; what you save replaces all the data the page has, so carry over what it still shows)"
+           if data_file.exists() else "")
+        + "\n\n"
         f"## User request\n{state.user_request}\n\n"
         f"## Agent's understanding\n{state.agent_understanding}\n\n"
         f"{KNOWN_DATA_HEADER}\n{state.known_data or '(none provided)'}\n\n"
@@ -278,10 +282,10 @@ _GATHERING_TEMPLATE = (
     "count. A source you name in `data_sources` that is not verified is "
     "fetched before generation starts — naming one is how you request "
     "that.\n"
-    "- For an `html-app`, the cell that reads a source also saves the "
-    "complete rows and the calculated figures the page shows to the "
-    "`Observed data file` path (JSON, no credentials): the page takes its "
-    "data from that file. Never type a derived figure as a literal.\n"
+    "- For an `html-app`, save the complete rows and the calculated "
+    "figures the page shows to the `Observed data file` path (JSON, no "
+    "credentials) in a cell of its own before you finish: the page takes "
+    "its data from that file. Never type a derived figure as a literal.\n"
     "- Keep the whole `finish_gathering` call under about 30 lines.\n"
     "- Keep names of tables, fields, files and APIs as they are, whatever "
     "language you write in.\n\n"

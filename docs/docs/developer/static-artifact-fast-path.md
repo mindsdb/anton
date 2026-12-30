@@ -38,6 +38,8 @@ keeps the normal static and browser checks. It has three parts:
    An edit without a new handoff keeps the page's previous data, unless discovery verified
    its sources from the rows the agent passed in `known_data`. Then the page binds none of
    the earlier data, and the writer builds the page from those rows.
+   When this call read newer data and did not save it, the writer also gets the observed
+   output and the names of those sources, and the result warns about them.
    A page that never reads `window.ARTIFACT_DATA` although the data has more rows than the
    writer was shown is sent back once, then kept with a warning. Slide decks are exempt.
 3. The page goes through `verify_frontend` and the browser check with the session's sandbox

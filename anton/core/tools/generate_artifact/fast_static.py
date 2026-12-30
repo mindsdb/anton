@@ -528,7 +528,8 @@ async def run(state):
     if bound_data or replaced:
         existing = observed_data.strip_binding(existing)
     if bound_data:
-        evidence = page.contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
+        contract = page.contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
+        evidence = f"{contract}\n\n{evidence}" if page.missing else contract
     # The component program reads window.ARTIFACT_DATA, so it needs bound data.
     # A deck is never a component page: it goes straight to the HTML writer
     # with the deck rules, without a round trip that answers USE_HTML_WRITER.
@@ -598,10 +599,7 @@ async def run(state):
     )
     if deck:
         system += "\n## Slide presentation\n" + PRESENTATION_GUIDANCE
-    if bound_data:
-        system += page_data.READ_RULES
-    if replaced:
-        system += page_data.REPLACED_RULES
+    system += page.rules
     html_rules = system
     system = with_session_context(html_rules, design.system_section(state))
     component_system = component_page.SYSTEM + (
@@ -699,8 +697,8 @@ async def run(state):
             if js_errors:
                 verdict.errors.extend(js_errors)
         # A deck may quote a few figures in its text and read no rows.
-        if not deck:
-            read = verifiers.verify_reads_page_data(response.content, bound_data, retry=attempt == 0)
+        if page.must_be_read and not deck:
+            read = verifiers.verify_reads_page_data(response.content, retry=attempt == 0)
             verdict.errors.extend(read.errors)
             verdict.warnings.extend(read.warnings)
         if not verdict.ok:
@@ -760,7 +758,8 @@ async def run(state):
             # Same ending as the normal pipeline: the page stays on disk for the agent to repair.
             state.error = "frontend: browser check failed: " + "; ".join(live.verdict.errors)
             return BrowserCheckFailed(page=primary, findings=tuple(live.verdict.errors), views=live.views,
-                                      screenshot=live.screenshot, error=state.error, comparison=live.comparison)
+                                      screenshot=live.screenshot, error=state.error, comparison=live.comparison,
+                                      warnings=page_data.not_saved_warnings(state))
         if live.status == "unverified":
             state.checks_skipped.append(live.reason)
         # Compared with the site it should look like; one repair at most (ENG-5524).

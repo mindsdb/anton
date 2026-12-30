@@ -815,13 +815,13 @@ _EXEC_JS_SCRIPT_TYPES = frozenset({
 })
 
 
-def verify_reads_page_data(code: str, data: dict, *, retry: bool) -> VerifyResult:
+def verify_reads_page_data(code: str, *, retry: bool) -> VerifyResult:
     """Whether `code`, the page or component program as the model wrote it,
-    reads the `data` the host binds. Checked only for data with more rows than
-    its contract shows: there the model saw samples, so a page that reads
-    nothing shows rows it made up. An error while a `retry` is left, then a
-    warning: a page may still be right without reading the data."""
-    if not observed_data.has_hidden_rows(data) or "ARTIFACT_DATA" in observed_data.strip_binding(code):
+    reads the data the host binds. Only for data the model saw in part
+    (`page_data.PageData.must_be_read`): a page that reads none of it shows
+    rows the model made up. An error while a `retry` is left, then a warning:
+    a page may still be right without reading the data."""
+    if "ARTIFACT_DATA" in observed_data.strip_binding(code):
         return VerifyResult()
     if retry:
         return VerifyResult(errors=[
