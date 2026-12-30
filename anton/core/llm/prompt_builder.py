@@ -188,10 +188,10 @@ def renders_chart_blocks(session: object) -> bool:
 DIRECT_REPORTS_SKILL_NOTE = re.compile(
     r"\s*NOT needed to change the content of a report.*?DIRECT REPORTS\)\.", re.DOTALL
 )
-# The built-in skill for inline charts and widgets (ENG-4684). Listed and
+# The host's skill for inline charts and widgets (ENG-4684). Listed and
 # recallable only where the host declared `inline_visuals`.
 INLINE_PAGES_SKILL = "inline-pages"
-# The rules for a page the agent writes by hand.
+# The host's skill with the rules for a page the agent writes by hand.
 DASHBOARD_SKILL = "build-html-dashboard"
 
 
