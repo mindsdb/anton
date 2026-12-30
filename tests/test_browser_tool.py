@@ -1024,6 +1024,14 @@ def test_the_prompt_and_the_skill_say_page_content_is_untrusted():
     assert "memory" not in skill.split("Remembering logins", 1)[1]
 
 
+def test_the_prompt_and_the_skill_never_claim_the_user_sees_the_browser():
+    prompt, skill = browser_tool.BROWSER_TOOL_PROMPT, _browser_skill()
+    for text in (prompt, skill):
+        assert "user sees it" not in text and "user also sees" not in text
+        assert "Never tell the user they can see the browser" in text
+    assert "use action=show" in prompt and "use `show`" in skill
+
+
 def test_the_prompt_and_the_skill_keep_wait_for_to_one_box_or_field():
     prompt, skill = browser_tool.BROWSER_TOOL_PROMPT, _browser_skill()
     schema = browser_tool.BROWSER_TOOL_SCHEMA["properties"]["wait_for"]["description"]
@@ -1398,6 +1406,37 @@ async def test_open_announces_the_session_only_and_lists_sites(fake_jev):
     await browser_tool.handle_browser(session, {"action": "page"})
     assert len(session.events) == 1
     assert not any("_embed" in path for _, path, *_ in host.calls)
+
+
+async def test_open_says_the_app_may_keep_the_browser_hidden():
+    session = make_session(FakeHost())
+    result = await browser_tool.handle_browser(session, {"action": "open"})
+    assert result.content.startswith("The browser is open. The app may keep it hidden from the user until it needs them.")
+    assert "can see it" not in result.content
+
+
+async def test_show_opens_a_closed_browser_then_asks_the_host_to_show_it_on_every_call():
+    host = FakeHost()
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "show"})
+    assert result.ok is True
+    assert result.content.startswith("Asked the app to show the browser beside the chat.")
+    assert session.events == [StreamBrowserSession(session_id=SID), StreamBrowserSession(session_id=SID, show=True)]
+    assert host.calls[0][:2] == ("POST", "/sessions")
+
+    await browser_tool.handle_browser(session, {"action": "show"})
+    assert session.events[2:] == [StreamBrowserSession(session_id=SID, show=True)]
+
+
+async def test_show_with_a_url_navigates_records_the_visit_and_returns_the_page(tmp_path):
+    host = FakeHost()
+    session = make_session(host)
+    session._browser_state.site_lessons = SiteLessonsConfig(dir=tmp_path)
+    await browser_tool.handle_browser(session, {"action": "open"})
+    result = await browser_tool.handle_browser(session, {"action": "show", "url": "https://shop.example/"})
+    assert any(c[2] == {"action": "navigate", "url": "https://shop.example/", "include_page": False} for c in host.calls)
+    assert [s.action for s in session._browser_state.step_log][-1] == "navigate"
+    assert PAGE["title"] in result.content
 
 
 async def test_a_failed_open_announces_nothing_and_the_next_call_opens_once():
@@ -4006,6 +4045,23 @@ async def test_after_a_turn_jev_closes_a_browser_the_task_is_done_with(fake_jev)
     state = fake_jev.calls[0]["state"]
     assert state["task_request"].startswith("Find the cheapest flight") and "TAP at $212" in state["final_answer"]
     assert set(fake_jev.calls[0]["questions"]) == {"browser"}
+    assert any(c[0] == "DELETE" and c[1] == f"/sessions/{SID}" for c in host.calls)
+
+
+async def test_after_a_turn_that_showed_the_browser_nothing_closes_until_a_later_turn(fake_jev):
+    host = FakeHost()
+    session = turn_session(host)
+    await browser_tool.handle_browser(session, {"action": "show"})
+    await browser_tool.tidy_after_turn(session)
+    assert fake_jev.calls == []
+    assert not any(c[0] == "DELETE" for c in host.calls)
+
+    # The next turn browses without showing: its tidy-up may close.
+    session._browser_state.used = False
+    await browser_tool.handle_browser(session, {"action": "page"})
+    session._tidy_browser = True
+    fake_jev.queue.append(tidy_answers("close"))
+    await browser_tool.tidy_after_turn(session)
     assert any(c[0] == "DELETE" and c[1] == f"/sessions/{SID}" for c in host.calls)
 
 
