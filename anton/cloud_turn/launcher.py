@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import os
 import socket
 import struct
@@ -48,6 +49,14 @@ def forbid_same_user_access() -> None:
     if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
         errno = ctypes.get_errno()
         raise OSError(errno, os.strerror(errno))
+
+
+def refuse_turn(exc: OSError, log_prefix: str) -> int:
+    """End the turn with a failure, unread: its request carries credentials cell code could then read."""
+    print(f"{log_prefix}: could not close /proc access, refusing the turn: {exc}", file=sys.stderr, flush=True)
+    frame = {"kind": "turn_failed", "error": f"OSError: could not close /proc access to the turn ({exc})"}
+    print(json.dumps(frame), flush=True)
+    return 1
 
 
 def connect_to_resident(name: str, resident_pid: int, timeout: float) -> tuple[socket.socket | None, str]:
@@ -128,8 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         forbid_same_user_access()
     except OSError as exc:
-        # A direct turn has no such protection either; losing it is not worth losing the turn.
-        print(f"cloud-turn launcher: could not close /proc access: {exc}", file=sys.stderr, flush=True)
+        return refuse_turn(exc, "cloud-turn launcher")
     sock, reason = connect_to_resident(args.socket, args.resident_pid, READY_TIMEOUT_SECONDS)
     if sock is None:
         run_turn_directly(reason)

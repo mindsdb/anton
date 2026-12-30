@@ -44,3 +44,10 @@ def test_endpoint_configuration_error_defaults_to_setup():
 
 def test_non_connection_error_defaults_to_setup():
     assert _default_turn_error_action(TokenLimitExceeded("out of tokens")) == "setup"
+
+
+def test_a_view_only_workspace_defaults_to_setup():
+    """Retrying can't help; switching key or workspace can."""
+    from anton.core.llm.provider import WorkspaceReadOnlyError
+
+    assert _default_turn_error_action(WorkspaceReadOnlyError("You can only view this workspace.")) == "setup"

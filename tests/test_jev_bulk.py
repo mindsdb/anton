@@ -74,7 +74,7 @@ async def test_each_text_rides_in_its_own_question_and_the_state_holds_only_the_
 
     assert [jev.choice_result(d)["label"] for d in results] == ["Billing", "Support", "Billing"]
     (body,) = seen
-    assert body["model"] == jev.CLASSIFY_MODEL
+    assert body["model"] == jev.JEV_MODEL
     assert body["state"] == jev.BATCH_STATE
     assert [q["instructions"] for q in body["questions"].values()] == [
         "Which?\n\nText:\nan invoice", "Which?\n\nText:\na login error", 'Which?\n\nText:\n{"title": "late invoice"}',
@@ -232,8 +232,10 @@ def test_yes_no_question_and_its_result():
 
 
 def test_detach_conversation_moves_the_session_into_metadata():
-    headers = {"Langfuse-Session-Id": "conv", "Langfuse-Metadata": json.dumps({"turn": "1"}), "X": "y"}
+    headers = {"Langfuse-Session-Id": "conv", "X-Fusion-Session-Id": "conv",
+               "Langfuse-Metadata": json.dumps({"turn": "1"}), "X": "y"}
     out = jev.detach_conversation(headers)
     assert "Langfuse-Session-Id" not in out
+    assert "X-Fusion-Session-Id" not in out
     assert json.loads(out["Langfuse-Metadata"]) == {"turn": "1", "conversation_id": "conv"}
     assert headers["Langfuse-Session-Id"] == "conv"  # the caller's dict is untouched

@@ -157,14 +157,17 @@ def read_text_range(
     end_line: int | None,
     *,
     line_numbers: bool = False,
+    data: bytes | None = None,
 ) -> TextRange:
     """Lines `start_line`..`end_line` of a UTF-8 text file.
 
     The file is read once, so the result is consistent even while something
-    keeps appending to it.
+    keeps appending to it. A caller that already read it the way it approved
+    it passes those bytes as `data`, and the file is not opened again.
     """
-    with open(path, "rb") as f:
-        data = f.read(MAX_FILE_BYTES + 1)
+    if data is None:
+        with open(path, "rb") as f:
+            data = f.read(MAX_FILE_BYTES + 1)
     if len(data) > MAX_FILE_BYTES:
         raise FileTooLargeError
     lines = split_lines(_decode(data))

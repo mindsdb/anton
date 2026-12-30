@@ -116,6 +116,18 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # through its published preview (app_backends_reachable=False below).
         "generate_artifact",
         "edit_artifact",
+        # A website's look for an artifact to follow (ENG-5524): GETs of a
+        # public site through web_fetch's private-address guard, saved into a
+        # host temp folder and then into an artifact folder; no site script
+        # is ever saved. Core registers it wherever the artifact tools are.
+        "capture_site_style",
+        # Style cards (ENG-5738): a widget built in code into an artifact
+        # folder, no network. Core registers it only where the host declared
+        # `inline_visuals`, so the session exempts it when withheld.
+        "show_style_options",
+        # One shell command as a scratchpad cell: the same sandbox and write
+        # check as `scratchpad`, which the prompt sends shell commands to.
+        "run_command",
     }
 )
 
@@ -136,6 +148,7 @@ _CORE_TOOL_NAMES = frozenset(
         "web_fetch",
         "launch_backend",
         "browser",
+        "computer",
         # Host tools of other surfaces that the session's dispatch treats specially.
         "connect_new_datasource",
         "publish_or_preview",
@@ -495,7 +508,8 @@ def _stage_skills(skills: dict[str, TurnSkillEntry] | None) -> Path:
 
     for slug, entry in (skills or {}).items():
         if (skills_memory._BUILTIN_SKILLS_ROOT / slug).is_dir():
-            logger.warning("skills: %r overrides the packaged builtin skill", slug)
+            # Not a problem: the host may send its own copy of a built-in every turn.
+            logger.info("skills: %r overrides the packaged builtin skill", slug)
         skill_dir = dest / slug
         for rel, text in entry.files.items():
             path = _safe_skill_file(skill_dir, rel)
@@ -669,21 +683,15 @@ def _cloud_cortex_class():
 
     class _CloudCortex(Cortex):
         def __init__(self, *args, **kwargs) -> None:
-            # Cortex moves the project's profile facts into the global tier when
-            # it is built, but cowork keeps them in the project tier. Note what
-            # the request's project slot held before that move, so a forget can
-            # name the tier cowork stores the fact in.
-            project_hc = kwargs.get("project_hc")
-            try:
-                self._project_profile_texts = {
-                    normalize_entry_text(e.text) for e in project_hc.get_identities()
-                } if project_hc is not None else set()
-            except (OSError, UnicodeError):
-                self._project_profile_texts = set()
             super().__init__(*args, **kwargs)
             self.pending_memory: list[dict] = []
             # The saved entries this turn asked to remove, each once.
             self.pending_forget: list[MemoryForgetEntry] = []
+            # Each turn replaces its staged slots in place from the host.
+            self._turn_revision = object()
+
+        def pin_revision(self, *, read_learned: bool) -> tuple:
+            return (self._turn_revision,)
 
         def forget(self, requests: list[ForgetRequest]) -> ForgetResult:
             # Existing entries require a host-authorized deletion. A save
@@ -691,19 +699,9 @@ def _cloud_cortex_class():
             matches, not_found = self._find_saved(requests)
             for match in matches:
                 text = normalize_entry_text(match.entry.text)
-                scopes = [match.tier]
-                if (
-                    match.slot == "profile"
-                    and match.tier == "global"
-                    and text in self._project_profile_texts
-                ):
-                    # Held in cowork's project tier before the pod moved it up;
-                    # ask for both so the stored copy goes, wherever it sits.
-                    scopes.append("project")
-                for scope in scopes:
-                    entry = MemoryForgetEntry(text=text, scope=scope)
-                    if entry not in self.pending_forget:
-                        self.pending_forget.append(entry)
+                entry = MemoryForgetEntry(text=text, scope=match.tier)
+                if entry not in self.pending_forget:
+                    self.pending_forget.append(entry)
             targets: dict[tuple[str, str], list[ForgetRequest]] = {}
             for request in requests:
                 text = normalize_prompt_line(request.text)
@@ -781,7 +779,12 @@ def _build_cortex(*, memory: dict | None, writable: bool, llm_client):
 
     global_dir = _global_memory_dir(memory)
     project_dir = _MEMORY_DIR / "project"
-    _write_memory_slots(project_dir, memory.get("project"))
+    # Cowork only stores project rules and lessons. An unsupported project
+    # profile must never enter Cortex's local migration into the global tier.
+    project = memory.get("project")
+    _write_memory_slots(project_dir, (
+        {slot: project.get(slot) for slot in ("rules", "lessons")} if isinstance(project, dict) else None
+    ))
     # Not "off" while writable, or `memorize` refuses to encode; the automatic
     # passes that mode also unlocks are disabled via `background_memory`.
     return _cloud_cortex_class()(
@@ -950,7 +953,7 @@ _SCAN_MAX_ENTRIES = 2000
 _SCAN_MAX_DEPTH = 32
 
 
-def _image_block_from_file(path: Path) -> dict | None:
+def _image_block_from_file(base: Path, path: Path) -> dict | None:
     """A base64 image content block for *path*, or None if it can't be shown.
 
     Format is detected from magic bytes (not the extension: a mislabeled or
@@ -962,9 +965,8 @@ def _image_block_from_file(path: Path) -> dict | None:
     from anton.utils.clipboard import MAX_IMAGE_BYTES, image_content_block, sniff_image_format
 
     try:
-        if path.stat().st_size * 4 // 3 > MAX_IMAGE_BYTES:  # cap before reading into memory
-            return None
-        raw = path.read_bytes()
+        # Check the opened file and bound the read even if it grows after the scan.
+        raw = read_bytes_nofollow(base, path, limit=(MAX_IMAGE_BYTES // 4) * 3)
     except OSError:
         return None
     fmt = sniff_image_format(raw[:16])
@@ -1007,7 +1009,7 @@ def _list_entries(base: Path, parts: tuple[str, ...], remaining: int) -> tuple[l
     the pod puts at any level is refused rather than listed. Raises OSError
     when the folder cannot be opened or listed.
     """
-    with opened_dir_nofollow(base, parts) as fd:
+    with opened_dir_nofollow(base, parts, list_entries=True) as fd:
         with os.scandir(fd if fd is not None else Path(base, *parts)) as entries:
             iterator = iter(entries)
             listed = [_classify(entry) for entry in itertools.islice(iterator, remaining)]
@@ -1094,7 +1096,7 @@ _NOT_COPIED_REASON_TEXT = {
 class _NotCopiedFile(BaseModel):
     """One project file cowork-server did not copy, and why."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     #: The file's path below the project folder, ``/``-separated.
     path: str = Field(max_length=4096)
@@ -1107,7 +1109,7 @@ class _NotCopiedFiles(BaseModel):
     _NOT_COPIED_NAME. Any other shape is reported as unreadable, never as
     "nothing left out"."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     files: list[_NotCopiedFile]
     #: Files left out past the ones the list names, counted only.
@@ -1235,7 +1237,7 @@ def _attachments_section(base: Path) -> _AttachmentsSection:
         # path listing line so "never raises" actually holds.
         try:
             if is_image_path(f.name):
-                block = _image_block_from_file(f)
+                block = _image_block_from_file(base, f)
                 if block is not None:
                     image_blocks.append(block)
                     lines.append(f"  - {_path_item(f)} (image, shown above)")
@@ -1409,6 +1411,19 @@ _POD_PROMPT_SUFFIX_WITH_TEMPLATES = "\n\n".join(
     (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT_WITH_TEMPLATES)
 )
 
+#: Heads the missing-connection rule in a turn that offers no database connection.
+_NO_DATASOURCE_HEADER = "No database connection is offered in this turn."
+
+_FOREIGN_ARTIFACTS_RULE = (
+    "Some artifacts in this project are read-only for you in this turn. `list_artifacts` marks each one "
+    "`access: read-only for you`. You may read them, but never change, rename or delete their files, "
+    "with a tool or in the scratchpad. If the user asks you to change one, say that you can't change it in "
+    "this turn and that nothing in it changed, and offer to build a copy as a new artifact. Build the copy only when "
+    "the user asks for it. Make the copy a new artifact with `create_artifact` (or `generate_artifact` with a "
+    "new `name`) and copy only its content files into it: never `metadata.json`, `README.md`, or a "
+    "file or folder whose name starts with a dot."
+)
+
 
 def _connector_usage_notes(connectors: dict | None) -> dict[str, str]:
     """engine -> usage notes from the turn's `connectors` block.
@@ -1445,7 +1460,11 @@ def build_cloud_chat_session(
     from anton.config.settings import AntonSettings
     from anton.core.backends.local import local_scratchpad_runtime_factory
     from anton.core.llm.client import LLMClient
-    from anton.core.llm.identity import build_runtime_context, render_custom_api_notes
+    from anton.core.llm.identity import (
+        MISSING_DATASOURCE_RULE,
+        build_runtime_context,
+        render_custom_api_notes,
+    )
     from anton.core.session import ChatSession, ChatSessionConfig, SystemPromptContext
     from anton.workspace import Workspace
 
@@ -1494,6 +1513,25 @@ def build_cloud_chat_session(
     artifacts_root = resolve_trusted_artifacts_root()
     if artifacts_root is not None:
         settings.artifacts_dir = str(artifacts_root)
+    # A read-only shared root (the controller mounts each of the user's own
+    # artifacts writable inside it) sends new artifacts to the staging folder.
+    from anton.core.artifacts.staging import any_read_only_artifact, cloud_staging_root
+
+    artifact_staging_root = cloud_staging_root()
+    # Only with staging: an execution-only turn's root is read-only as a
+    # whole, and there the rule's offer of a copy as a new artifact cannot be
+    # kept. The rule names no artifact, so its text is the same on every turn that has it.
+    read_only_rule = (
+        f"\n\n{_FOREIGN_ARTIFACTS_RULE}"
+        if artifact_staging_root is not None
+        and artifacts_root is not None
+        and any_read_only_artifact(artifacts_root)
+        else ""
+    )
+    # A turn with connections states the rule in its datasource block instead.
+    no_datasource_rule = (
+        f"\n\n{_NO_DATASOURCE_HEADER} {MISSING_DATASOURCE_RULE}" if request.datasource is None else ""
+    )
     settings.resolve_workspace(str(base))
     if request.model:
         settings.planning_model = request.model
@@ -1508,6 +1546,12 @@ def build_cloud_chat_session(
     if not request.jev_classify:
         # The organization turned off labelling texts with Jev.
         settings.classify_jev = "off"
+    if not request.web_search:
+        # Zero data retention: the scratchpad offers no web_search().
+        settings.scratchpad_web_search = "off"
+    if request.multi_file_artifacts:
+        # The host builds HTML artifacts as folders (ENG-5509).
+        settings.multi_file_artifacts = True
     # The tenant's limits replace anton's own defaults, as the desktop harness
     # overlays them for an in-process turn. Without them a web turn stopped at
     # the defaults whatever the tenant set.
@@ -1641,6 +1685,7 @@ def build_cloud_chat_session(
 
     custom_api_notes = render_custom_api_notes(request.custom_api, request.connectors)
     config = ChatSessionConfig(
+        scheduled_run=request.scheduled and not request.interactive,
         llm_client=llm_client,
         settings=settings,
         workspace=workspace,
@@ -1674,6 +1719,8 @@ def build_cloud_chat_session(
             suffix=(
                 (f"{custom_api_notes}\n\n" if custom_api_notes else "")
                 + (_POD_PROMPT_SUFFIX_WITH_TEMPLATES if connector_drafts is not None else _POD_PROMPT_SUFFIX)
+                + read_only_rule
+                + no_datasource_rule
                 + render_always_on_skills(_always_on_skills(turn_skills))
             ),
         ),
@@ -1693,18 +1740,28 @@ def build_cloud_chat_session(
         console=None,                       # headless
         elicitor=elicitor,                  # interactive turns only; None = no ask_user
         preview_checker=preview_checker,    # requests with preview_checks only; None = unverified
+        artifact_staging_root=artifact_staging_root,  # None: new artifacts go to the shared root
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,
         # Whether the client draws chart blocks, inline artifacts and widgets
         # (ENG-4684); off, none of it reaches the session.
         inline_visuals=request.inline_visuals,
+        proactive_mode=request.proactive_mode,
+        user_progress=request.user_progress,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
+        preview_policy=request.preview_policy,
+        brand=request.brand,
         cortex=cortex,                      # org memory; writes are reported, not stored
         episodic=None,
         self_awareness=None,
         data_vault=data_vault,              # connectors ON iff request.oauth is set
+        # Database and custom API connections ride by reference, outside the vault.
+        has_datasources=bool(
+            (request.datasource and request.datasource.connections)
+            or (request.custom_api and request.custom_api.connections)
+        ),
         connector_usage_notes=_connector_usage_notes(request.connectors),
         history_store=None,                 # disk history OFF (DB authoritative)
         tools=extra_tools,                   # this turn's MCP and custom MCP tools, the connector draft tool and host tool proxies

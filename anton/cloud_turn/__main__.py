@@ -29,7 +29,7 @@ from structlog.contextvars import bind_contextvars, bound_contextvars
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import BinaryIO, TextIO
 
 from anton.cloud_turn.addons import CloudAddons
@@ -40,7 +40,7 @@ from anton.cloud_turn.elicitor import (
     ask_user_event,
 )
 from anton.cloud_turn.history_rows import split_turn_into_rows
-from anton.cloud_turn.launcher import forbid_same_user_access
+from anton.cloud_turn.launcher import forbid_same_user_access, refuse_turn
 from anton.cloud_turn.session import (
     build_cloud_chat_session,
     build_turn_content,
@@ -135,6 +135,32 @@ def _stderr_log_handler(*, stream: TextIO) -> logging.Handler:
     return handler
 
 
+def _protocol_line(event: dict) -> bytes:
+    return (json.dumps(event) + "\n").encode("utf-8")
+
+
+def _forget_events(entries: list[dict]) -> Iterator[dict]:
+    """Keep JSONL below the local relay's 64 KiB line limit where possible.
+
+    Never split or truncate a single entry. The receiver handles that case.
+    Account for JSON escapes, separators, the envelope and the newline.
+    """
+    event = {"kind": "memory_forget", "entries": []}
+    overhead = len(_protocol_line(event))
+    size = overhead
+    batch = []
+    for entry in entries:
+        length = len(json.dumps(entry).encode("utf-8"))
+        if batch and size + len(b", ") + length >= 64 * 1024:
+            yield {**event, "entries": batch}
+            batch = []
+            size = overhead
+        size += length + (len(b", ") if batch else 0)
+        batch.append(entry)
+    if batch:
+        yield {**event, "entries": batch}
+
+
 @contextlib.contextmanager
 def _isolated_protocol_stdout():
     """OS-level stdout isolation. Yields ``emit(event: dict)`` writing JSONL to
@@ -154,7 +180,7 @@ def _isolated_protocol_stdout():
     logging.getLogger().handlers[0].addFilter(ProviderErrorFilter())
 
     def emit(event: dict) -> None:
-        data = (json.dumps(event) + "\n").encode("utf-8")
+        data = _protocol_line(event)
         view = memoryview(data)
         while view:  # os.write may partial-write; loop until fully flushed
             n = os.write(protocol_fd, view)
@@ -300,9 +326,12 @@ async def _stream_turn(
         StreamToolUseDelta,
         StreamToolUseEnd,
         StreamToolUseStart,
+        StreamServedModels,
         StreamTurnEnded,
+        StreamWebSources,
         WindowAllowanceExhaustedError,
     )
+    from anton.core.llm.web_sources import web_sources_wire
 
     builder = session_builder or build_cloud_chat_session
     session = None
@@ -382,7 +411,7 @@ async def _stream_turn(
         # workspace can't be resolved or a file is bad.
         try:
             turn_content = await asyncio.to_thread(
-                build_turn_content, resolve_trusted_workspace_path(), req.input
+                lambda: build_turn_content(resolve_trusted_workspace_path(), req.input)
             )
         except Exception:
             logger.warning("cloud turn: attachment augmentation failed; using plain input", exc_info=True)
@@ -466,10 +495,16 @@ async def _stream_turn(
                 wire({"kind": "tool_result", "id": event.id, "name": event.name,
                       "action": event.action,
                       "content": _clip_result_content(event.content or "")})
+            elif isinstance(event, StreamWebSources):
+                # cowork shows them under the step that searched (ENG-6076).
+                wire({"kind": "web_sources", **web_sources_wire(event)})
             elif isinstance(event, StreamBrowserSession):
                 # cowork shows the browser beside the chat.
                 logger.info("browser session opened: %s", event.session_id)
-                wire({"kind": "browser", "session_id": event.session_id})
+                line = {"kind": "browser", "session_id": event.session_id}
+                if event.show:
+                    line["show"] = True
+                wire(line)
             elif isinstance(event, StreamContextCompacted):
                 logger.debug("Context compacted", extra={"event": "context_compacted"})
                 wire({"kind": "compacted", "message": event.message})
@@ -486,6 +521,8 @@ async def _stream_turn(
                 wire({"kind": "round_end",
                       "stop_reason": event.response.stop_reason,
                       "had_tool_calls": bool(event.response.tool_calls)})
+            elif isinstance(event, StreamServedModels):
+                wire({"kind": "served_models", "calls": [list(call) for call in event.calls]})
             elif isinstance(event, StreamTurnEnded):
                 logger.info("turn handed back: %s", event.ended_by)
                 wire({"kind": "turn_ended", "ended_by": event.ended_by})
@@ -500,7 +537,8 @@ async def _stream_turn(
             # too, since cowork applies the two in order: the entries the turn
             # started with go first, and a line the turn saves again stays.
             logger.info("emitting %d memory removal(s)", len(forgets))
-            wire({"kind": "memory_forget", "entries": forgets})
+            for event in _forget_events(forgets):
+                wire(event)
         entries = drain_pending_memory(session)
         if entries:
             # Before the terminal event: cowork persists on this, then stops reading.
@@ -595,6 +633,9 @@ async def _stream_turn(
             failed["window"] = exc.window
         if isinstance(exc, ModelNotInTierError) and exc.required_tier:
             failed["required_tier"] = exc.required_tier
+        # Balance use turned off points the host at the setting, not at adding funds.
+        if isinstance(exc, (WindowAllowanceExhaustedError, ModelNotInTierError)) and exc.balance_use:
+            failed["balance_use"] = exc.balance_use
         with contextlib.suppress(Exception):
             addons.return_unread()  # before the terminal: cowork stops reading at it
         wire(failed)
@@ -636,8 +677,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             forbid_same_user_access()
         except OSError as exc:
-            # The launcher makes the same choice: losing it is not worth losing the turn.
-            print(f"cloud turn: could not close /proc access: {exc}", file=sys.stderr, flush=True)
+            return refuse_turn(exc, "cloud turn")
     with _isolated_protocol_stdout() as emit:
         # A private reader over a dup of fd 0, never `sys.stdin` (why: see the
         # cloud_turn/stdin.py docstring).

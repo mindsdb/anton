@@ -14,6 +14,7 @@ behavior (the guard below trips) rather than on an import.
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
 from typing import NamedTuple
 
@@ -30,6 +31,7 @@ from anton.core.llm.provider import (
     StreamTextDelta,
     StreamToolUseDelta,
     StreamToolUseStart,
+    StreamWebToolsDropped,
     Usage,
 )
 from pydantic import BaseModel
@@ -96,11 +98,17 @@ class _Outcome(NamedTuple):
 
 async def _outcome(awaitable) -> _Outcome:
     """Run under the guard; report what it raised (or None) and how long it took."""
+    # A full collection late in a long suite can take longer than the timing
+    # slack, so do it before the clock starts and keep it out of the window.
+    gc.collect()
+    gc.disable()
     started = time.monotonic()
     try:
         await asyncio.wait_for(awaitable, timeout=GUARD_S)
     except Exception as exc:  # noqa: BLE001 - the type is the assertion
         return _Outcome(exc=exc, elapsed=time.monotonic() - started)
+    finally:
+        gc.enable()
     return _Outcome(exc=None, elapsed=time.monotonic() - started)
 
 
@@ -149,9 +157,39 @@ async def test_a_silent_stream_ends_with_the_deadline_error(entry, role):
     _assert_deadline_error(exc, elapsed, role=role)
 
 
+async def test_a_dropped_tools_report_is_not_output():
+    """It comes off the headers, so silence after it is still a model that never answered."""
+    async def _reports_then_silent(**_kwargs):
+        yield StreamWebToolsDropped(tools=frozenset({"web_search"}))
+        await asyncio.Event().wait()
+
+    client = _client(_ScriptedProvider(stream_events=_reports_then_silent))
+    exc, elapsed = await _outcome(_drain(client.plan_stream(system="s", messages=[])))
+    _assert_deadline_error(exc, elapsed, role="planning")
+
+
+async def test_a_web_sources_report_is_not_output():
+    """Display only (ENG-6076): a host that ignores it sees the deadline it saw before."""
+    from anton.core.llm.provider import StreamWebSources
+
+    async def _reports_then_silent(**_kwargs):
+        yield StreamWebSources(tool_use_id="srvtoolu_1", query="q",
+                               sources=[{"url": "https://a.example", "title": "", "snippet": "",
+                                         "published_date": None}])
+        await asyncio.Event().wait()
+
+    client = _client(_ScriptedProvider(stream_events=_reports_then_silent))
+    exc, elapsed = await _outcome(_drain(client.plan_stream(system="s", messages=[])))
+    _assert_deadline_error(exc, elapsed, role="planning")
+
+
 async def test_a_stream_silent_after_some_output_is_cut_too():
     """The deadline restarts on output, so a stream that writes and then goes
-    quiet is cut one deadline after its last event."""
+    quiet is cut one deadline after its last event. Its connection was alive
+    when it started, so the silence is a dropped connection, not a model that
+    never answered: it is raised as a stream drop the session retries
+    (ENG-4884)."""
+    from anton.core.llm.provider import is_stream_drop
 
     async def _then_silent(**_kwargs):
         yield StreamTextDelta(text="partial")
@@ -166,7 +204,8 @@ async def test_a_stream_silent_after_some_output_is_cut_too():
 
     exc, elapsed = await _outcome(_consume())
 
-    _assert_deadline_error(exc, elapsed, role="planning")
+    assert is_stream_drop(exc), f"expected a retryable stream drop, got {exc!r}"
+    assert elapsed < DEADLINE_S + 0.2, f"took {elapsed:.2f}s against a {DEADLINE_S}s deadline"
     assert [e.text for e in seen] == ["partial"]
 
 

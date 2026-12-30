@@ -52,6 +52,9 @@ class _PoolWithHostPython:
     async def venv_python(self, slug):
         return sys.executable
 
+    async def get_or_create(self, slug):
+        return object()
+
 
 @pytest.fixture
 def artifact(tmp_path):

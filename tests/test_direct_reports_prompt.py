@@ -1,7 +1,6 @@
 """The DIRECT REPORTS guidance stays consistent with the code it documents."""
 import inspect
 import re
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -40,6 +39,12 @@ def test_routing_is_stated_once_with_the_criterion_first():
 
 def test_the_block_is_short():
     assert len(_direct_reports_block()) < 2800
+
+
+def test_the_reply_rule_does_not_invite_a_missing_browser():
+    """On a deployment with no browser check, "no browser was used" reads to
+    the user as a warning that the report may be broken."""
+    assert "browser" not in _direct_reports_block().lower()
 
 
 _NO_DIRECT_TEXTS = (
@@ -90,15 +95,6 @@ def test_builder_follows_the_flag(proactive):
 def test_skill_list_drops_the_direct_reports_note_when_off():
     """The build-html-dashboard skill's description points at DIRECT REPORTS;
     with the path off, the skill list must not send the agent there."""
-    import anton
-    from anton.core.llm.prompt_builder import DIRECT_REPORTS_SKILL_NOTE
-
-    skill_md = (
-        Path(anton.__file__).parent / "core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    ).read_text(encoding="utf-8")
-    # The note is matched in the skill's real text, so a reworded skill fails here.
-    assert DIRECT_REPORTS_SKILL_NOTE.search(" ".join(skill_md.split()))
-
     description = (
         "ONLY for writing dashboard HTML BY HAND. NOT needed to change the content of a report "
         "or add sections (report_tools does that; see DIRECT REPORTS). Recall this before rewriting."

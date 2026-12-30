@@ -20,6 +20,8 @@ Gemini) ignore the context entirely.
 from __future__ import annotations
 
 import contextlib
+import functools
+import inspect
 import json
 from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass, replace
@@ -106,6 +108,9 @@ class TraceContext:
     # an eval-run id — without changing this structure.
     tags: tuple[str, ...] = ()
     metadata: dict[str, str] | None = None
+    # True when the session has at least one active external datasource
+    # connection, False when local-only, None when unknown.
+    has_datasources: bool | None = None
 
 
 _trace_ctx: ContextVar[TraceContext | None] = ContextVar(
@@ -147,7 +152,12 @@ def reset_trace_context(token: Token) -> None:
 def trace_context_to_json(ctx: TraceContext) -> str:
     """One-line form of `ctx`, sent to a scratchpad with each cell."""
     # default=str: a host's odd metadata value must not stop the cell being sent.
-    return json.dumps(asdict(ctx), default=str)
+    fields = asdict(ctx)
+    # Unknown stays off the wire, as before the field existed; the reader
+    # defaults it back to None.
+    if fields.get("has_datasources") is None:
+        fields.pop("has_datasources", None)
+    return json.dumps(fields, default=str)
 
 
 def trace_context_from_json(text: str) -> TraceContext | None:
@@ -180,6 +190,55 @@ def call_role(role: str):
         yield
     finally:
         _call_role.reset(token)
+
+
+# Semantic sub-pipeline of the model call in flight, emitted on outbound
+# X-Fusion-Subpipeline headers so external routers do not scrape prompts.
+_call_subpipeline: ContextVar[str | None] = ContextVar(
+    "anton_call_subpipeline", default=None
+)
+
+
+def get_call_subpipeline() -> str | None:
+    """Return the semantic sub-pipeline of the model call in flight, or None."""
+    return _call_subpipeline.get()
+
+
+@contextlib.contextmanager
+def call_subpipeline(name: str):
+    """Mark model calls made inside the block as belonging to sub-pipeline `name`."""
+    token = _call_subpipeline.set(name)
+    try:
+        yield
+    finally:
+        _call_subpipeline.reset(token)
+
+
+#: The sub-pipelines MindsHub's smart router knows: smart-fusion's VALID_SUBPIPELINES as of
+#: v0.7.0 (mindshub_fusion/contract.py). Any other value is silently ignored there.
+FUSION_SUBPIPELINES = frozenset({
+    "main_planning", "artifact_discovery", "artifact_writer", "artifact_editor",
+    "completion_verifier", "router_aux", "coding_other", "subagent",
+})
+
+
+def in_subpipeline(name: str):
+    """Decorate an async function so its model calls belong to sub-pipeline `name`."""
+    if name not in FUSION_SUBPIPELINES:
+        raise ValueError(f"unknown fusion sub-pipeline: {name!r}")
+
+    def decorate(fn):
+        if not inspect.iscoroutinefunction(fn):
+            raise TypeError(f"in_subpipeline needs an async function, got {fn!r}")
+
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            with call_subpipeline(name):
+                return await fn(*args, **kwargs)
+
+        wrapper.fusion_subpipeline = name
+        return wrapper
+    return decorate
 
 
 @contextlib.contextmanager

@@ -332,15 +332,21 @@ class TestMemorizeScope:
 
     def test_the_model_is_told_a_rule_given_in_a_project_stays_there(self):
         from anton.core.llm.prompts import CHAT_SYSTEM_PROMPT
-        from anton.core.tools.tool_defs import MEMORIZE_TOOL
+        from anton.core.tools.tool_defs import LEAN_TOOL_DESCRIPTIONS, MEMORIZE_TOOL
 
         entry = MEMORIZE_TOOL.input_schema["properties"]["entries"]["items"]["properties"]
-        assert entry["scope"]["description"].startswith("'project' unless the user says")
+        assert entry["scope"]["description"].startswith("'project' by default")
+        for description in (
+            entry["scope"]["description"], MEMORIZE_TOOL.description, LEAN_TOOL_DESCRIPTIONS["memorize"], CHAT_SYSTEM_PROMPT,
+        ):
+            assert "for my later chats" in description
+            assert "always" in description and "global" in description
+            assert "this project" in description
         assert "is 'project', even when it says 'always'" in MEMORIZE_TOOL.description
         assert "'Always show amounts in EUR' is 'project'" in MEMORIZE_TOOL.description
         assert "Choose 'global' only when the user says it applies to all their projects" in MEMORIZE_TOOL.description
         assert "An instruction on how to answer or work is a rule, not a profile entry." in MEMORIZE_TOOL.description
-        assert 'Scope is "project" unless the user says a rule applies to all their projects' in CHAT_SYSTEM_PROMPT
+        assert 'Default other rules to "project"' in CHAT_SYSTEM_PROMPT
         assert "Never memorize what the project's own instructions in anton.md already say" in CHAT_SYSTEM_PROMPT
         assert "Choose \"global\" for universal knowledge" not in CHAT_SYSTEM_PROMPT
 

@@ -8,8 +8,12 @@ the negatives here are the ones that matter most, and the first fixture is the
 measured failure: a pacing instruction read as "keep going".
 
 Each case is fired at the real MindsHub gateway with the production prompt.
-Gating, client wiring and model pinning come from the verifier eval: requires
-``MINDSHUB_API_KEY`` (environment or repo-root ``.env``), auto-skips without it.
+Gating, client wiring, model pinning and the handling of a gateway denial come
+from the verifier eval: requires ``MINDSHUB_API_KEY`` (environment or repo-root
+``.env``), auto-skips without it, and skips a case with the verifier eval's
+marker when the key runs out of money. CI runs this file in the verifier eval
+workflow (`.github/workflows/verifier-eval.yml`) on pull requests that change
+the finish-authorization check, the verifier, or either eval.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from anton.core.session import (
     _finish_authorized,
 )
 
-from tests.test_verifier_verdict_live import _KEY, _client
+from tests.test_verifier_verdict_live import _KEY, _client, _structured_call
 
 pytestmark = pytest.mark.skipif(
     not _KEY, reason="MINDSHUB_API_KEY not set — live finish-authorization eval skipped"
@@ -113,11 +117,13 @@ RUNS = 3
 @pytest.mark.parametrize("label,message,expected", CASES, ids=[c[0] for c in CASES])
 async def test_finish_authorization(model, label, message, expected, run):
     system, messages = _build_finish_authorization_request(message)
-    verdict = await _client(model).generate_object_code(
-        _FinishAuthorization,
+    verdict = await _structured_call(
+        llm=_client(model),
+        schema=_FinishAuthorization,
         system=system,
         messages=messages,
-        max_tokens=_VERIFIER_TOKEN_BUDGETS[0],
+        # One budget, as `_user_authorized_finishing` makes one call.
+        budgets=_VERIFIER_TOKEN_BUDGETS[:1],
     )
     got = _finish_authorized(verdict, message)
     if expected is EITHER:

@@ -16,9 +16,13 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import GEOGRAPHY_TEMPLATE, geography_guidance
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_BACKEND, LIVE_DATA_PAGE, LIVE_DATA_POLLING
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
+from anton.core.artifacts.preview_policy import DEFAULT, PreviewPolicy, fill_hosts, preview_policy_of
+from anton.core.artifacts.styles.select import PAGE_KINDS
+from anton.core.artifacts.web_fonts import WEB_FONTS_GUIDANCE
+from anton.core.llm.prompt_builder import with_session_context
 from anton.utils.datasources import DATASOURCES_HEADER
 
 from .discovery.notes import EXEC_OUTPUT_MAX
@@ -144,36 +148,57 @@ VISUAL DESIGN (for every HTML file you produce):
   functional states (loading, empty, error and API error messages) and what
   the rules below require: chart subtitles, units, estimated or converted
   notes. The layout rules arrange that content; they never add other content.
-- Dark theme: background #0d1117, text #e6edf3, surface #161b22, lines
-  #30363d, muted text #9da7b3, one accent (#58a6ff unless the request or a
-  brand says otherwise). System sans-serif font stack, generous padding,
-  responsive layout.
+- DIRECTION: the STYLE section after these rules sets the look: its
+  tokens, fonts, grammar, signature moves and the translation for this
+  page kind. A BRAND block, when there is one, is the organization's: its
+  colours, type, radius and logo win over the style's and are already folded
+  into the STYLE tokens. A brand, logo, reference site, template or colours
+  the user gives in this request (`spec.md`'s `## Design`) win over both.
+  The page kind still sets the job (`spec.md`'s `Page kind` line, when
+  there is one): a dashboard or data tool is scanned, dense and quiet, the
+  data leads; a report reads top to bottom in one column of about 72
+  characters; a landing page persuades in sections that each do one job
+  (hero, proof, how it works, call to action), with a real product visual
+  instead of KPI cards and never the dashboard look.
+- LAYOUT SAFETY: text never lands on other text, at any width. Text sits in
+  normal flow (flex or grid) inside boxes that grow with it: no
+  `position: absolute`, fixed `height` or negative margin on a box that
+  holds text (absolute is for decoration, and for overlays with their own
+  opaque background). Never place an element by assuming a heading fits on
+  one line; display type keeps `line-height` at 1.05 or more. A fixed or
+  sticky bar either has an opaque background or the content reserves room
+  for it with padding.
 - STYLING: Tailwind CSS is the recommended way to style the page. Load it
   once in `<head>` via CDN:
-  `<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.3"></script>`
+  `<script src="{library_base}@tailwindcss/browser@4.3.3"></script>`
   and use utility classes for layout, spacing, typography and colour
-  (`bg-[#0d1117] text-[#e6edf3]` for the theme). Hand-written CSS in a
+  (`bg-[var(--bg)] text-[var(--fg)]` with the STYLE tokens). Hand-written CSS in a
   `<style>` block stays allowed wherever utilities fall short — keyframes,
   chart containers, complex selectors — or when the page is too small to
   need a framework. No other CSS or JS library: the two CDN scripts named in
   these rules (Tailwind, ECharts) and, for a map or globe, the recipe
   packages under MAPS AND GLOBES, each at exactly the version shown, are the
-  ONLY external resources a page may load, besides data files from
-  `https://cdn.jsdelivr.net/npm/<package>@<exact version>/...`; a request to
+  ONLY external resources a page may load, besides the WEB FONTS
+  stylesheets{more_styles} and data files from
+  {data_packages}{more_scripts}{more_images}; a request to
   any other host fails once the page is published. Scripts are fetched every
   time the page opens, so a page that must work OFFLINE or without external
   resources (brief or PRD says so) skips Tailwind and styles itself with
   hand-written CSS.
 - ALWAYS use Apache ECharts for interactive charts via CDN:
-  `<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>`
-  Initialise with `echarts.init(dom, 'dark')` and customise background to #0d1117.
+  `<script src="{library_base}echarts@5.5.1/dist/echarts.min.js"></script>`
+  On a dark page initialise with `echarts.init(dom, 'dark')`; on a light page
+  with `echarts.init(dom)`. Either way a transparent background and the
+  page's own palette and type.
   NEVER use Plotly, matplotlib, or other chart libraries unless explicitly asked.
-""" + GEOGRAPHY_GUIDANCE + "\n" + CRAFT_GUIDANCE + """
+""" + GEOGRAPHY_TEMPLATE + "\n" + CRAFT_GUIDANCE + """
 - PREVIEW POLICY: the web app preview runs the page in a sandboxed frame
   under a content security policy that blocks what it does not allow. Build
   to that policy so the page renders on every deployment: no external
-  stylesheet or web font, no external image or map tile (embed an image as a
-  `data:` URI), no `eval` or `new Function`, and no web workers.
+  stylesheet or web font but those under WEB FONTS{more_styles}, no external image or map
+  tile (embed an image as a `data:` URI){more_images}, no `eval` or `new Function`, and no
+  web workers.
+""" + WEB_FONTS_GUIDANCE + """
 - Chart type by purpose: line for change over time, bar for comparing
   categories (horizontal when labels are long), stacked bar for composition
   across categories, scatter for the relation between two measures. Pie or
@@ -230,16 +255,17 @@ VISUAL DESIGN (for every HTML file you produce):
   Credentials were already used server-side; serialise only the resulting data.\
 """
 
+
 _VERIFIER_CONTRACT = """\
 A static verifier checks each of these after `finish`; a violation fails the
 step and costs a regeneration, unless the item says it is only a warning:
 - A complete HTML document with an explicit `<body>`...`</body>`.
 - `<meta name="viewport" content="width=device-width, initial-scale=1.0">`.
-- No absolute URL in any `fetch()` call except a data file from
-  `https://cdn.jsdelivr.net/npm/`, and no data service in any script: no
-  `ws://`/`wss://` address and no URL of an `api.` host or with an `/api/` or
-  `/v1/`-style path on another host (a data service is called from the
-  browser otherwise).
+- No absolute URL in any `fetch()` or `new EventSource()` call, quoted or in
+  a template literal, except a data file from {data_bases},
+  and no data service in any script: no `ws://`/`wss://` address and no URL
+  of an `api.` host or with an `/api/` or `/v1/`-style path on another host
+  (a data service is called from the browser otherwise).
 - No root-relative path in `src`, `href`, `fetch()` or `new EventSource()`
   (a value that starts with a single `/`, `/api/...` included): the page is
   served under a path prefix, in the app preview and once published, and
@@ -258,9 +284,10 @@ step and costs a regeneration, unless the item says it is only a warning:
 - Significant block containers (`div`, `section`, `table`, `main`,
   `article`) carry stable `id` attributes — the host app attaches comments
   to them. A missing `id` is only a warning.
-- A script from any host but `https://cdn.jsdelivr.net/npm/`, an external
-  stylesheet or an external image is only a warning, but the app preview
-  does not load it: keep styles in `<style>` and embed images as `data:` URIs.\
+- A script from any host but `{library_base}`{more_scripts}, an external
+  stylesheet other than a WEB FONTS one{more_styles}, or an external image{more_images} is only a
+  warning, but the app preview does not load it: keep styles in `<style>`
+  and embed images as `data:` URIs.\
 """
 
 # The browser gate, one bullet per page kind: the html-app page is loaded
@@ -279,8 +306,9 @@ _BROWSER_GATE_HTML = """\
   the preview's content security policy blocks, a separate file the page asks
   for (the preview serves only the page itself), a chart, map or canvas that
   stays blank, a loading message that still shows over a view that has
-  drawn (hide or remove it once the view draws), or a page wider than the
-  screen fails the step; a page with no
+  drawn (hide or remove it once the view draws), text drawn over other
+  text (a heading's second line over the subtitle, controls over a footer),
+  or a page wider than the screen fails the step; a page with no
   visible text or elements is a warning. A library the check cannot load
   leaves the page unverified, which does not fail the step. A page with
   many findings gets the first ones listed and a count of more distinct
@@ -289,15 +317,16 @@ _BROWSER_GATE_HTML = """\
 
 _BROWSER_GATE_SERVED = """\
 - Where a headless browser is available, the page is also loaded once from
-  its running backend after the launch: a console error, a crashed renderer
-  or a request for a URL that failed (a missing asset in `static/`, a
-  `fetch()` to a route the backend does not serve) fails the step; a page
-  with no visible text or elements is a warning.\
+  its running backend after the launch: a console error, a crashed
+  renderer, a request for a URL that failed (a missing asset in `static/`,
+  a `fetch()` to a route the backend does not serve) or text drawn over
+  other text fails the step; a page with no visible text or elements is a
+  warning.\
 """
 
 
 # The one helper every view goes through, here and, word for word, in the
-# build-html-dashboard skill. Each view's own script registers its setup with
+# host's build-html-dashboard skill. Each view's own script registers its setup with
 # `defineView`, and the page starts it by name with `runView`. A browser parses
 # each `<script>` element as a whole, so a syntax error in one view's script
 # stops only that script: its `defineView` never runs, and `runView` finds no
@@ -409,18 +438,10 @@ import argparse
 import os
 from pathlib import Path
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from mangum import Mangum
 
 app = FastAPI()
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # === Secrets ===
 # Keys are the canonical DS_<ENGINE>_<NAME>__<FIELD> names from the
@@ -466,6 +487,11 @@ CRITICAL RULES:
 - MUST expose a health-check endpoint `GET /api/health` returning
   `200 {"status": "ok"}`. The launcher uses it as the readiness probe.
 - API routes MUST be registered BEFORE `app.mount("/", StaticFiles(...))`.
+- Do NOT add `CORSMiddleware` or `Access-Control-*` headers. The page and its
+  API share one origin locally, in the app preview and once published, so the
+  app needs none, and `allow_origins=["*"]` lets any other page the user opens
+  read the app's data. If the user asks for another site to call this API,
+  allow that exact origin, never `*`.
 - The backend MUST accept `--port` via argparse. NEVER hardcode a port.
 - Keep `Mangum(app, lifespan="off")`. Required for Lambda cold-start.
 - SECRETS: expose a module-level `SECRETS` dict keyed by the canonical
@@ -579,8 +605,11 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   items = await todos.list()
   n = await Collection(get_store(), "counters").increment("visits", field="n")
   ```
-  `Collection` stores its items under ITS OWN keys: `pk="_"` (unless you
-  pass `pk=`) and `sk="<name>#<key>"`. Data written through a `Collection`
+  `Collection` stores its items under ITS OWN keys: `pk="_"` and
+  `sk="<name>#<key>"`. For another partition pass `pk=` to EVERY method
+  call, NEVER to the constructor (`TypeError`):
+  `await votes.put("ann", {"option": "pizza"}, pk="poll1")`,
+  `await votes.list(pk="poll1")`. Data written through a `Collection`
   is read back ONLY through the same `Collection` (`get`/`list`) — never
   with raw `store.get(...)`/`store.query(...)` on your own pk/sk, which
   finds nothing. Pick one style per piece of data and stick to it.
@@ -589,8 +618,9 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   put raises `ConditionalCheckFailed` and writes nothing, instead of
   silently overwriting that write; answer 409. Handle a missing document
   first, and make sure some endpoint creates it, e.g. a "new game" route
-  calling `await games.put("current", new_game(), if_not_exists=True)`;
-  until then this route answers 404:
+  calling `await games.put("current", new_game(), if_not_exists=True)`
+  (it raises `ConditionalCheckFailed` when a game already exists: catch it
+  and answer 409); until then this route answers 404:
   ```python
   from fastapi import HTTPException
   from anton_state import ConditionalCheckFailed
@@ -605,7 +635,33 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   except ConditionalCheckFailed:
       raise HTTPException(status_code=409, detail="state changed, reload")
   ```
-  Low-level `store` methods (all async; there is NO `scan()` and NO secondary
+- SEED DATA (defaults, a fixed set of items): read first, and `put` with
+  `if_not_exists=True` only what is missing. That `put` RAISES
+  `ConditionalCheckFailed` when the item exists (it does NOT skip), so catch
+  it too:
+  ```python
+  from anton_state import ConditionalCheckFailed
+
+  async def load_slots():  # call it from every route that needs the slots
+      slots = Collection(get_store(), "slots")
+      items = await slots.list()
+      have = {item.get("_key") for item in items}
+      missing = [t for t in SLOT_TIMES if t not in have]
+      for t in missing:
+          try:
+              await slots.put(t, {"time": t, "team": None}, if_not_exists=True)
+          except ConditionalCheckFailed:
+              pass  # another request created it first
+      return await slots.list() if missing else items
+  ```
+  For one document use `get` instead of `list`. If users can delete seeded
+  items, record in a separate document that seeding was done and check that
+  instead, or the deleted items come back.
+  `pass` is right ONLY for seeding. When creating the item IS a user's claim
+  (a new booking, a taken name), answer 409 instead:
+  `raise HTTPException(status_code=409, detail="already taken")`. An already
+  seeded slot is booked by changing it with `if_version`, as above.
+- Low-level `store` methods (all async; there is NO `scan()` and NO secondary
   indexes — `query` has no `index=` argument):
   * `await store.get(pk, sk=None)` → one item or `None`
   * `await store.put(item)` — the dict MUST include `pk` (and `sk` if the
@@ -650,7 +706,8 @@ root-relative path instead of `api()`, or one whose `fetch()` names a path
   inline `<script>` elements, each view's code in a script of its own (see
   the verifier contract). The only external resources are the CDN scripts
   named in the design rules (Tailwind, ECharts) and, for a map or globe, the
-  recipe packages and world atlas named there, plus data files from jsDelivr.
+  recipe packages and world atlas named there, plus the WEB FONTS
+  stylesheets{data_files}.
 - Include the api-base meta tag in `<head>`:
   ```html
   <meta name="api-base" content="">
@@ -746,8 +803,7 @@ complete frontend of a fullstack app. Inline your own CSS and all JS, each
 view's code in a `<script>` of its own as the verifier contract says; the
 only external resources allowed are the Tailwind and ECharts `<script>` tags
 from the CDNs named in the design rules and, for a map or globe, the recipe
-packages and world atlas named there, plus data files from jsDelivr. The
-backend is generated in parallel
+packages and world atlas named there, plus the WEB FONTS stylesheets{{data_files}}. The backend is generated in parallel
 and serves the endpoints listed under `## API Specification`: take exact
 paths and response shapes from there and call every one of them through the
 `api()` helper (see Fullstack rules). Embed no data — the page fetches it
@@ -769,7 +825,7 @@ replaces each such reference with the asset itself as a `data:` URI, since
 the app preview shows only the page. The only external resources allowed
 are the Tailwind and ECharts `<script>` tags from the CDNs named in the
 design rules and, for a map or globe, the recipe packages and world atlas
-named there, plus data files from jsDelivr."""
+named there, plus the WEB FONTS stylesheets{{data_files}}."""
     return f"""\
 You are a single-purpose worker inside an artifact-generation pipeline. This
 step is `generate_frontend`.
@@ -986,12 +1042,15 @@ def build_subagent_system_prompt(
     recalled_preferences: str = "",
     stated_preferences: str = "",
     presentation: bool = False,
+    design: str = "",
+    policy: PreviewPolicy = DEFAULT,
 ) -> str:
     """System prompt for the single-generator path — the `html-app` page.
 
-    `presentation` adds the deck rules after the fixed blocks, so a deck's
-    build shares every other build's cached prefix and no other build pays
-    for them (`presentation_guidance.is_presentation_request`).
+    `presentation` adds the deck mechanics to the static rules, so every
+    deck's build shares one cached prefix and no other build pays for them
+    (`presentation_guidance.is_presentation_request`). `design` is the
+    BRAND block and the STYLE section (`styles.render`), after the marker.
 
     Serves one artifact type, so it takes none: `orchestrator._gen_verify_frontend`
     calls this only in its non-fullstack branch, and fullstack generation uses
@@ -1013,27 +1072,21 @@ def build_subagent_system_prompt(
     # `artifact_path` is deliberately not quoted: every path the model writes
     # is relative to the artifact root, and an absolute path in the prompt is
     # only something to misuse. The parameter stays for signature stability.
-    # `project_rules`, `artifact_skills` and the recalled preferences sit
-    # after the fixed blocks, so they stay one shared prefix across projects;
-    # "" drops out of the join.
-    return "\n\n".join(
-        part
-        for part in [
-            _gen_html_task(target),
-            _gen_html_inputs(),
-            _gen_html_workflow(target),
-            _gen_html_output_protocol(target),
-            _GEN_SIZE_RULES,
-            _verifier_contract(served=False),
-            "## Design rules\n" + _DESIGN_RULES + "\n" + LIVE_DATA_PAGE,
-            _GEN_TOOLS,
-            project_rules,
-            artifact_skills,
-            recalled_preferences_section(recalled_preferences, stated_preferences),
-            ("## Slide presentation\n" + PRESENTATION_GUIDANCE) if presentation else "",
-            _ui_language(user_language),
-        ]
-        if part
+    static = [
+        _gen_html_task(target),
+        _gen_html_inputs(),
+        _gen_html_workflow(target),
+        _gen_html_output_protocol(target),
+        _GEN_SIZE_RULES,
+        _verifier_contract(served=False),
+        "## Design rules\n" + _DESIGN_RULES + "\n" + LIVE_DATA_PAGE,
+        _GEN_TOOLS,
+        ("## Slide presentation\n" + PRESENTATION_GUIDANCE) if presentation else "",
+    ]
+    return with_session_context(
+        fill_hosts("\n\n".join(part for part in static if part), policy),
+        project_rules, artifact_skills, design,
+        recalled_preferences_section(recalled_preferences, stated_preferences), _ui_language(user_language),
     )
 
 
@@ -1414,16 +1467,27 @@ def build_backend_kickoff(
 FULLSTACK_FRONTEND_TARGET = "static/index.html"
 
 
+def _only_from(hosts: tuple[str, ...]) -> str:
+    return "only from " + (" or ".join(f"`https://{h}`" for h in hosts) if hosts else "the page itself")
+
+
 # A live app's page opens at its own address, whose content security policy
-# loads scripts from one host only, so the verifier fails any other script.
-_LIVE_APP_SCRIPTS = (
-    "## Live app scripts\n"
-    "This app runs as a live app, whose content security policy loads scripts and "
-    "stylesheets only from `https://cdn.jsdelivr.net`, and images and fonts only from the "
-    "page itself. A script from any other host, or one written as `//cdn.jsdelivr.net/...`, "
-    "fails the step instead of warning, in a `<script src>`, an import or an import map "
-    "alike: load every library as `https://cdn.jsdelivr.net/npm/<package>@<version>/...`."
-)
+# loads scripts only from its script hosts, so the verifier fails any other script.
+def _live_app_scripts(policy: PreviewPolicy) -> str:
+    page = policy.live_app
+    if page.style_hosts == page.script_hosts:
+        scripts = f"scripts and stylesheets {_only_from(page.script_hosts)}"
+    else:
+        scripts = f"scripts {_only_from(page.script_hosts)}, stylesheets {_only_from(page.style_hosts)}"
+    return (
+        "## Live app scripts\n"
+        f"This app runs as a live app, whose content security policy loads {scripts}, "
+        "fonts only from the page itself and the WEB FONTS packages there, "
+        f"and images {_only_from(page.img_hosts)}. A script from any other host, or one "
+        f"written as `//{page.script_hosts[0]}/...`, fails the step instead of warning, "
+        "in a `<script src>`, an import or an import map alike: load every library as "
+        f"`{page.library_base}<package>@<version>/...`."
+    )
 
 
 def build_frontend_system_prompt(
@@ -1435,32 +1499,34 @@ def build_frontend_system_prompt(
     artifact_skills: str = "",
     recalled_preferences: str = "",
     stated_preferences: str = "",
+    design: str = "",
+    policy: PreviewPolicy = DEFAULT,
 ) -> str:
     # `artifact_path` is not quoted, for the same reason as in the html-app
     # builder: every path the model writes is relative to the artifact root.
     target = FULLSTACK_FRONTEND_TARGET
-    contract = _verifier_contract(served=True)
+    contract = fill_hosts(_verifier_contract(served=True), policy, live_app=live_app)
     sections = [
-        _gen_html_task(target, fullstack=True),
-        _gen_html_inputs(fullstack=True),
-        _gen_html_workflow(target, fullstack=True),
-        _gen_html_output_protocol(target),
-        _GEN_SIZE_RULES,
+        *(fill_hosts(part, policy, live_app=live_app) for part in (
+            _gen_html_task(target, fullstack=True),
+            _gen_html_inputs(fullstack=True),
+            _gen_html_workflow(target, fullstack=True),
+            _gen_html_output_protocol(target),
+            _GEN_SIZE_RULES,
+        )),
         contract,
-        "## Fullstack rules\n" + _FRONTEND_RULES,
-        "## Design rules\n" + _DESIGN_RULES,
+        fill_hosts("## Fullstack rules\n" + _FRONTEND_RULES, policy, live_app=live_app),
+        fill_hosts("## Design rules\n" + _DESIGN_RULES, policy, live_app=live_app),
         _GEN_TOOLS,
-        project_rules,
-        artifact_skills,
-        recalled_preferences_section(recalled_preferences, stated_preferences),
-        _ui_language(user_language),
     ]
     if live_app:
         # Right after the contract it tightens. Without live apps the prompt
         # is as it was, byte for byte.
-        sections.insert(sections.index(contract) + 1, _LIVE_APP_SCRIPTS)
-    # "" (no anton.md, no artifact skill, nothing recalled) drops out of the join.
-    return "\n\n".join(part for part in sections if part)
+        sections.insert(sections.index(contract) + 1, _live_app_scripts(policy))
+    return with_session_context(
+        "\n\n".join(sections), project_rules, artifact_skills, design,
+        recalled_preferences_section(recalled_preferences, stated_preferences), _ui_language(user_language),
+    )
 
 
 def build_frontend_kickoff(
@@ -1843,7 +1909,14 @@ _TECH_SPEC_CONTENT = (
     "- `## Implementation notes`: component breakdown, state, interaction "
     "details, timings, edge cases, exact UI strings. Terse bullets. Skip what "
     "the frontend's own design rules already decide (theme, fonts, chart "
-    "library); name only what is specific to this artifact."
+    "library); name only what is specific to this artifact.\n"
+    f"- `## Design`: first line `Page kind: {' | '.join(PAGE_KINDS)}` (a "
+    "website is a landing page, a poster an event page), "
+    "which picks how the style lays the page out. Then, only when "
+    "the user gave them, the design inputs verbatim: exact colours, font "
+    "names, the logo or asset file path or URL, and each reference site with "
+    "what to reproduce from it (sections in order, layout, type scale, "
+    "colours, button and navigation style). Never invent a brand."
 )
 
 # The API contract (shapes, fields, formats, examples) lives in ONE place —
@@ -1869,6 +1942,16 @@ _TECH_SPEC_EXCLUSIONS = (
 )
 
 
+def _tech_spec_style(state) -> str:
+    """The `Style:` line under `## Design` (ENG-5738), or "" for a state
+    that carries no style (a bare object)."""
+    if not hasattr(state, "catalog_style_choices"):
+        return ""
+    from .design import spec_instruction
+
+    return spec_instruction(state)
+
+
 def build_tech_spec_instruction(state) -> str:
     """The step message for `make_tech_spec`, complete in itself.
 
@@ -1886,6 +1969,9 @@ def build_tech_spec_instruction(state) -> str:
     if has_prd:
         reach.append(_TECH_SPEC_NO_RESTATE)
     content = [_TECH_SPEC_CONTENT]
+    style_line = _tech_spec_style(state)
+    if style_line:
+        content.append("  " + style_line)
     if fullstack:
         content.append(_TECH_SPEC_BACKEND)
     content.append(_TECH_SPEC_EXCLUSIONS)
@@ -1902,7 +1988,7 @@ def build_tech_spec_instruction(state) -> str:
         + "\n".join(content)
         + "\n\n## Fixed stack\n"
         + _TECH_SPEC_STACK
-        + "\n\n" + GEOGRAPHY_GUIDANCE
+        + "\n\n" + geography_guidance(preview_policy_of(getattr(state, "session", None)))
         + "\n\nKeep the whole document short: it complements the PRD, and "
         "every line is context the build step carries on every round.\n\n"
         "## Language\n"

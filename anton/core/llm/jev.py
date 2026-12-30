@@ -15,7 +15,12 @@ import threading
 import time
 from dataclasses import dataclass
 
-STATUSES = ("COMPLETE", "WAITING", "INCOMPLETE", "STUCK")
+# The Jev version every anton caller uses: the completion verifier, the browser
+# (run steps and their risk rating, the signed-in check, tab tidy), the
+# quick-edit router and the scratchpad's classify helpers.
+JEV_MODEL = "jev-1.16.0"
+
+STATUSES = ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK")
 
 
 @dataclass(frozen=True)
@@ -35,9 +40,9 @@ class JevVerdict:
 
 
 def build_questions(status_description: str, rubric: str, close_to_done_description: str) -> dict:
-    """The verifier's rubric as one Choice over the four statuses, plus the extra yes/no field."""
+    """The verifier's rubric as one Choice over the statuses, plus the extra yes/no field."""
     preamble = status_description[: status_description.index("- COMPLETE:")].strip()
-    bullets = dict(re.findall(r"^- (COMPLETE|WAITING|INCOMPLETE|STUCK): (.*)$", status_description, re.M))
+    bullets = dict(re.findall(r"^- ([A-Z_]+): (.*)$", status_description, re.M))
     if set(bullets) != set(STATUSES):
         raise ValueError("status description no longer has one bullet per status")
     return {
@@ -280,7 +285,7 @@ async def decide(
 
 
 def detach_conversation(headers: dict[str, str]) -> dict[str, str]:
-    """Move the Langfuse session id into the metadata header; returns a new dict.
+    """Move the session id into the metadata header; returns a new dict.
 
     The console marks a conversation failed when any call in it fails, and a
     refused decision is one the turn recovers from. The conversation rides in
@@ -288,6 +293,7 @@ def detach_conversation(headers: dict[str, str]) -> dict[str, str]:
     """
     headers = dict(headers)
     conversation_id = headers.pop("Langfuse-Session-Id", None)
+    headers.pop("X-Fusion-Session-Id", None)
     if conversation_id and "Langfuse-Metadata" in headers:
         metadata = json.loads(headers["Langfuse-Metadata"])
         metadata["conversation_id"] = conversation_id
@@ -305,7 +311,6 @@ def detach_conversation(headers: dict[str, str]) -> dict[str, str]:
 # they halve the tokens per text, but Jev then gives about 1.5 times as many
 # texts p < 0.9, which the agent re-checks with the chat model.
 
-CLASSIFY_MODEL = "jev-1.13.0"
 # The MindsHub edge refuses an IP address for a minute once it sends about 300
 # non-model requests in a minute, decisions included. Stay below with a margin.
 CLASSIFY_PER_MINUTE = 270
@@ -404,7 +409,7 @@ async def decide_many(
     base_url: str,
     api_key: str,
     pacer: Pacer,
-    model: str = CLASSIFY_MODEL,
+    model: str = JEV_MODEL,
     headers: dict[str, str] | None = None,
     client=None,
     concurrency: int = CLASSIFY_CONCURRENCY,
@@ -564,7 +569,6 @@ def yes_no_result(decision: JevDecision) -> dict:
 
 # ── which decisions model, if any (ENG-4227) ─────────────────────────
 
-DEFAULT_DECISIONS_MODEL = "jev-1.13.0"
 _DISABLED = ("", "off", "none", "false", "0")
 
 
@@ -637,7 +641,7 @@ def _active_mindshub(settings) -> tuple[str, str] | None:
 
 def default_decisions_model(settings) -> str | None:
     """The decisions model when none is configured: Jev when the LLM provider is MindsHub, otherwise none."""
-    return DEFAULT_DECISIONS_MODEL if _active_mindshub(settings) else None
+    return JEV_MODEL if _active_mindshub(settings) else None
 
 
 def decisions_model(settings) -> str | None:

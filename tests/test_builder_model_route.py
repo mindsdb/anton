@@ -305,6 +305,7 @@ async def test_the_data_loops_llm_call_events_name_the_model_each_call_asked_for
     llm, provider = _client()
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm = llm
     state = GenState(
         session=session, artifact_type="html-app", artifact_path=tmp_path, slug="a",

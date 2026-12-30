@@ -42,9 +42,8 @@ representations that **coexist** (rather than graduating between stages):
 
 A second, **read-only** root ships inside the package
 (`anton/core/memory/builtin_skills/<label>/SKILL.md`) for contracts every
-install must carry from the first session — currently
-`build-fullstack-backend` (the backend/fullstack generation contract) and
-`build-html-dashboard` (the HTML dashboard output contract). Built-ins appear
+install must carry from the first session, such as
+`build-fullstack-backend` (the backend/fullstack generation contract). Built-ins appear
 in listings and `recall_skill` lookups exactly like user skills, with
 `provenance: "builtin"`. A user/consolidator skill with the same label shadows
 the built-in (the shadow is logged); if a same-label user dir exists but is

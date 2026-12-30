@@ -19,6 +19,7 @@ modules, so the file runs in a bare python image (`--noconftest` runs every
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import subprocess
 import sys
@@ -349,6 +350,32 @@ def test_the_launcher_refuses_where_landlock_is_unavailable(tmp_path, dirs):
     assert str(result.refusal).startswith(f"SandboxUnavailable: {SANDBOX_REFUSED_MARKER}")
     with pytest.raises(SandboxUnavailable, match="SandboxUnavailable: anton-sandbox: refused:"):
         sandbox.self_test(scratch_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (errno.ENOSYS, "the kernel has no Landlock (ENOSYS), or an old container seccomp profile hides it"),
+        (errno.EOPNOTSUPP, "Landlock is built in but off (EOPNOTSUPP); add landlock to the lsm= boot parameter"),
+        (errno.EPERM, "a seccomp filter blocks Landlock (EPERM); Docker Engine 20.10.18 or later allows it"),
+        (errno.EINVAL, f"the Landlock probe failed: {os.strerror(errno.EINVAL)}"),
+    ],
+    ids=["ENOSYS", "EOPNOTSUPP", "EPERM", "another-errno"],
+)
+def test_each_failed_abi_probe_refuses_with_the_reason_for_its_errno(monkeypatch, code, reason):
+    """No runner reaches these: the Linux shards have Landlock, and macOS
+    refuses on the platform before it probes. So the probe's errno is faked."""
+    calls = []
+
+    def failing_syscall(libc, number, *args):
+        calls.append((number, args[-1].value))
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(landlock_launcher, "_syscall", failing_syscall)
+    with pytest.raises(landlock_launcher._Refused) as refused:
+        landlock_launcher._probe_abi(None)
+    assert str(refused.value) == reason
+    assert calls == [(landlock_launcher._SYS_CREATE_RULESET, landlock_launcher._CREATE_RULESET_VERSION)]
 
 
 # ── HOME and TMPDIR: read, write and execute ─────────────────────────────────

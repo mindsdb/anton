@@ -1,0 +1,84 @@
+name: PR tests
+on:
+  pull_request:
+    branches: [main, staging]
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+# Only the PR's tests enter this group. Publishing and image jobs have independent queues.
+concurrency:
+  group: anton-pr-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  evidence:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'staging' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reuse: ${{ steps.source.outputs.reuse }}
+      url: ${{ steps.source.outputs.reuse_url }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify every staging test and its aggregate
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! -f scripts/ci_pr_evidence.py ]]; then
+            echo 'The staging revision predates test forwarding. Running fresh tests.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 scripts/ci_pr_evidence.py \
+            --source-workflow publish-staging.yml --promotion-wait-seconds 360 --complete-prefix 'unit-tests / ' \
+            --group 'unit-tests / unit-tests (0)' --group 'unit-tests / unit-tests (1)' \
+            --group 'unit-tests / unit-tests (2)' --group 'unit-tests / unit-tests (3)' \
+            --group 'unit-tests / stub-e2e' --group 'unit-tests / sandbox-packages' \
+            --group 'unit-tests / native-browser' --group 'unit-tests / windows-installer' \
+            --group 'unit-tests / run-tests' \
+            --runner 'unit-tests / native-browser=macos-15' \
+            --runner 'unit-tests / windows-installer=windows-latest'
+
+  fresh-tests:
+    needs: evidence
+    if: ${{ !cancelled() && needs.evidence.outputs.reuse != 'true' }}
+    uses: ./.github/workflows/tests.yml
+
+  run-tests:
+    if: always()
+    needs: [evidence, fresh-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Require the complete test group
+        env:
+          EVIDENCE: ${{ needs.evidence.result }}
+          REUSE: ${{ needs.evidence.outputs.reuse }}
+          URL: ${{ needs.evidence.outputs.url }}
+          FRESH: ${{ needs.fresh-tests.result }}
+        # A canceled run cancels the fresh tests, or skips them when the evidence
+        # made no reuse claim. A timed-out evidence job still lets them run, and
+        # their result decides.
+        run: |
+          if [[ "$FRESH" == cancelled || ( "$FRESH" == skipped && "$REUSE" != true ) ]]; then
+            echo '::error title=PR tests canceled::Another PR event or a manual cancel stopped these tests. The newest PR tests run for this PR reports run-tests.'
+          fi
+          if [[ "$EVIDENCE" == success && "$REUSE" == true && -n "$URL" && "$FRESH" == skipped ]]; then
+            echo "Verified [staging test results]($URL)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            test "$FRESH" = success
+          fi
+      - name: Reject cancellation
+        if: cancelled()
+        run: exit 1

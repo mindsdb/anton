@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Style options</title>
+<style>
+/*__FONTS__*/
+/* The host's live --host-* variables when it sets them; else Cowork's own values per theme. */
+:root {
+  color-scheme: light dark;
+  --f-surface: #ffffff; --f-text: #0e0f10; --f-muted: #6b6f73; --f-border: #e4e4e1;
+  --f-accent: #177584; --solid-ink: #ffffff; --shade: rgba(14, 15, 16, 0.46);
+}
+:root[data-theme="dark"] {
+  --f-surface: #0e1626; --f-text: #f2f6ff; --f-muted: #8a97ae; --f-border: #1e2a44;
+  --f-accent: #22d3ee; --solid-ink: #080d18; --shade: rgba(4, 8, 16, 0.58);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --f-surface: #0e1626; --f-text: #f2f6ff; --f-muted: #8a97ae; --f-border: #1e2a44;
+    --f-accent: #22d3ee; --solid-ink: #080d18; --shade: rgba(4, 8, 16, 0.58);
+  }
+}
+:root {
+  --surface: var(--host-surface, var(--f-surface));
+  --ink: var(--host-text, var(--f-text)); --ink-3: var(--host-muted, var(--f-muted));
+  --line: var(--host-border, var(--f-border)); --solid: var(--host-accent, var(--f-accent));
+  --radius: var(--host-radius, 10px);
+  --ink-2: color-mix(in srgb, var(--ink) 80%, var(--ink-3)); --line-2: color-mix(in srgb, var(--line) 75%, var(--ink-3));
+  --surface-2: color-mix(in srgb, var(--surface) 94%, var(--ink)); --ring: color-mix(in srgb, var(--solid) 60%, transparent);
+}
+/* Transparent, like every inline widget: the chat shows through. Overflow
+   hidden makes the preview shim measure what is on screen (its "locked"
+   measure: the lowest visible leaf that starts inside the frame) rather than
+   the scroll height, which never drops below the frame, so the frame shrinks
+   back after browsing. The page keeps within 640 px and scrolls inside its
+   own boxes (`fit`), so nothing is cut off. */
+html, body { background: transparent; overflow: hidden; }
+body { margin: 0; color: var(--ink); font: 14px/1.45 var(--host-font, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif); }
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+#options { position: relative; padding: 14px 16px 12px; }
+/* A leaf from the top of the page to its bottom, so that measure is the
+   page's whole height: it starts inside the frame however small the frame. */
+.ruler { position: absolute; top: 0; bottom: 0; left: 0; width: 2px; pointer-events: none; }
+.head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.quiet { padding: 2px 4px; border: 0; border-radius: 6px; background: none; color: var(--ink-3); font-size: 13px; cursor: pointer; }
+.quiet:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+@media (min-width: 420px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 640px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.card { position: relative; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.thumb { position: relative; aspect-ratio: 16 / 10; overflow: hidden; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface-2); cursor: pointer; }
+.thumb img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top left; }
+.overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  background: var(--shade); opacity: 0; pointer-events: none; transition: opacity 120ms ease; }
+.card:hover .overlay, .card:focus-within .overlay, .card.show .overlay { opacity: 1; pointer-events: auto; }
+.btn { min-width: 128px; padding: 7px 14px; border-radius: 8px; border: 1px solid transparent; font-size: 13px; font-weight: 600; cursor: pointer; }
+.btn.primary { background: var(--solid); color: var(--solid-ink); }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn.ghost { background: rgba(255, 255, 255, 0.92); color: #0e0f10; }
+.btn.ghost:hover { background: #ffffff; }
+.overlay .btn:focus-visible { outline-color: #ffffff; }
+.small .btn { min-width: 112px; padding: 5px 10px; font-size: 12.5px; }
+.label { display: flex; flex-direction: column; gap: 1px; padding: 0 2px; min-width: 0; }
+.name { font-weight: 600; }
+.about { color: var(--ink-3); font-size: 12.5px; }
+.card .about { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.small .about { display: block; white-space: nowrap; text-overflow: ellipsis; }
+.more { margin-top: 10px; }
+.tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
+.tools input { flex: 1 1 200px; min-width: 0; padding: 6px 10px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+.tools input::placeholder { color: var(--ink-3); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.chip { padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 999px; background: var(--surface); color: var(--ink-2); font-size: 12.5px; cursor: pointer; }
+.chip:hover { background: var(--surface-2); }
+.chip[aria-pressed="true"] { background: var(--solid); border-color: var(--solid); color: var(--solid-ink); }
+.count { margin: 0 0 8px; color: var(--ink-3); font-size: 12px; }
+/* The host caps the frame at 640 px and hides the rest, so the browser and an
+   opened card keep the page within it and scroll inside their own box
+   (`fit`): the one place this page breaks the no-inner-scroll rule of
+   widgets, because 85 styles cannot fit a message. */
+.scroll { overflow-y: auto; overscroll-behavior: contain; }
+.scroll > .grid { padding: 2px; }
+.none { padding: 24px 4px; text-align: center; color: var(--ink-3); display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.detail { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; }
+@media (max-width: 559px) { .detail { grid-template-columns: minmax(0, 1fr); } }
+.side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.detail .shot { border-radius: var(--radius); border: 1px solid var(--line); overflow: hidden; background: var(--surface-2); }
+.detail .shot img { display: block; width: 100%; }
+.detail .shot.natural { align-self: start; }
+.detail .shot.natural img { width: auto; max-width: 100%; }
+.info { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.info h4 { margin: 0; font-size: 22px; line-height: 1.15; font-weight: 600; }
+.info p { margin: 0; }
+.moves { margin: 0; padding-left: 18px; color: var(--ink-2); font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
+.kicker { color: var(--ink-3); font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.type { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; align-items: baseline; }
+.type .face { font-size: 19px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.moods { color: var(--ink-3); font-size: 12.5px; }
+.palette { display: flex; flex-wrap: wrap; gap: 10px 14px; }
+.swatch { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-3); }
+.swatch i { width: 18px; height: 18px; border-radius: 5px; border: 1px solid var(--line-2); }
+.swatch b { color: var(--ink-2); font-weight: 500; }
+.specimen { display: flex; align-items: center; gap: 12px; padding: 16px 18px; border-radius: var(--radius); border: 1px solid var(--line); }
+.specimen span { font-size: 26px; line-height: 1.1; overflow-wrap: anywhere; }
+.specimen img { max-width: 64px; max-height: 28px; margin-left: auto; }
+.actions { display: flex; align-items: center; gap: 12px; }
+.credit { color: var(--ink-3); font-size: 11px; }
+.foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.check { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 13px; cursor: pointer; }
+.check input { appearance: none; margin: 0; width: 16px; height: 16px; border: 1.5px solid var(--line-2); border-radius: 4px; background: var(--surface); display: grid; place-content: center; cursor: pointer; }
+.check input:checked { background: var(--solid); border-color: var(--solid); }
+.check input:checked::after { content: ""; width: 8px; height: 4px; border: solid var(--solid-ink); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
+.seg { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg label { padding: 3px 10px; border-radius: 6px; font-size: 12.5px; color: var(--ink-3); cursor: pointer; }
+.seg input:checked + label { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
+.seg input:focus-visible + label { outline: 2px solid var(--ring); outline-offset: 1px; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main id="options">
+<div class="head">
+  <h3 id="heading"></h3>
+  <button type="button" class="quiet" id="pick">Just pick for me</button>
+</div>
+<section id="top">
+  <div class="grid" id="cards"></div>
+  <button type="button" class="quiet more" id="browse">Browse other styles</button>
+</section>
+<section id="browser" hidden>
+  <div class="tools">
+    <label for="q" hidden>Search styles</label>
+    <input type="search" id="q" placeholder="Search by name, mood or family" autocomplete="off">
+    <button type="button" class="quiet" id="surprise">Surprise me</button>
+    <button type="button" class="quiet" id="back-top">Back to top picks</button>
+  </div>
+  <div class="chips" id="chips" role="group" aria-label="Filter styles"></div>
+  <p class="count" id="count" aria-live="polite"></p>
+  <div class="scroll" id="scroller">
+    <div class="grid small" id="all"></div>
+    <div id="sentinel"></div>
+    <div class="none" id="none" hidden>
+      <p id="none-text"></p>
+      <button type="button" class="btn primary" id="ask"></button>
+    </div>
+  </div>
+</section>
+<section class="detail" id="detail" hidden></section>
+<div class="foot">
+  <label class="check" for="again"><input type="checkbox" id="again"> Don't ask me again</label>
+  <div class="seg" id="scope" role="radiogroup" aria-label="Where not to ask again" hidden>
+    <input type="radio" name="scope" id="scope-global" value="global"><label for="scope-global">Everywhere</label>
+    <input type="radio" name="scope" id="scope-project" value="project"><label for="scope-project">This project</label>
+  </div>
+</div>
+<div class="ruler" aria-hidden="true"></div>
+</main>
+<script>
+const STYLES = /*__STYLES__*/;  // every style, best first
+const TOP = /*__TOP__*/;  // the top picks' previews and faces
+const LOGO = /*__LOGO__*/;
+let state = /*__STATE__*/;
+const api = window.anton;
+const AGAIN = {global: "everywhere", project: "in this project"};
+const PALETTE = ["Background", "Surface", "Ink", "Accent", "Rule"];
+const BY = Object.fromEntries(STYLES.map((s, i) => [s.slug, Object.assign(s, {rank: i})]));
+const BATCH = 18, MAX_HEIGHT = 640;
+let mode = "top", open = null, results = STYLES, shown = 0;
+const filters = {scheme: new Set(), family: new Set()};
+const $ = (id) => document.getElementById(id);
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text) n.textContent = text;
+  return n;
+}
+function button(cls, text, slug, action) {
+  const b = el("button", cls, text);
+  b.type = "button";
+  b.dataset.slug = slug;
+  b.dataset.action = action;
+  return b;
+}
+function picture(s, large) {
+  const img = el("img"), top = TOP[s.slug];
+  img.alt = s.name + " preview";
+  img.decoding = "async";
+  const src = top ? top.preview : s.thumb;
+  if (src) img.src = src;
+  if (!large && !top) { img.width = 240; img.height = 150; }
+  return img;
+}
+function tile(s) {  // a card: the picture, its actions on hover or focus, the name
+  const top = TOP[s.slug], c = el("article", "card"), thumb = el("div", "thumb"), ov = el("div", "overlay");
+  c.dataset.slug = s.slug;
+  ov.append(button("btn primary", "Use this style", s.slug, "use"), button("btn ghost", "Learn more", s.slug, "learn"));
+  ov.firstChild.setAttribute("aria-label", "Use " + s.name);
+  ov.lastChild.setAttribute("aria-label", "Learn more about " + s.name);
+  thumb.append(picture(s, false), ov);
+  const label = el("div", "label"), name = el("span", "name", s.name);
+  if (top && mode === "top") name.style.fontFamily = top.display;
+  label.append(name, el("span", "about", s.about));
+  c.append(thumb, label);
+  return c;
+}
+function detail(s) {  // a style opened: its picture, title and palette; what it does and its type
+  const top = TOP[s.slug], side = el("div", "side"), shot = el("div", top ? "shot" : "shot natural"), info = el("div", "info");
+  shot.append(picture(s, true));
+  const h = el("h4", "", s.name);
+  if (top) { h.style.fontFamily = top.display; h.style.fontWeight = top.weight; }
+  const moves = el("ul", "moves");
+  s.moves.forEach((m) => moves.append(el("li", "", m)));
+  const type = el("div", "type");
+  for (const [role, family, stack] of [["Display", s.display, top && top.display], ["Body", s.body, top && top.body]]) {
+    const f = el("span", "face", family);
+    if (stack) { f.style.fontFamily = stack; if (role === "Display") f.style.fontWeight = top.weight; }
+    type.append(el("span", "kicker", role), f);
+  }
+  const palette = el("div", "palette");
+  s.palette.forEach((value, i) => {
+    const sw = el("span", "swatch"), chip = el("i");
+    chip.style.background = value;
+    sw.append(chip, el("b", "", PALETTE[i]), document.createTextNode(value));
+    palette.append(sw);
+  });
+  const specimen = el("div", "specimen"), words = el("span", "", state.title || s.name);
+  specimen.style.background = s.palette[0];
+  specimen.style.color = s.palette[2];
+  if (top) { words.style.fontFamily = top.display; words.style.fontWeight = top.weight; }
+  specimen.append(words);
+  if (LOGO) { const img = el("img"); img.src = LOGO; img.alt = ""; specimen.append(img); }
+  const actions = el("div", "actions");
+  actions.append(button("btn primary", "Use this style", s.slug, "use"), button("quiet", "Back", s.slug, "back"));
+  actions.firstChild.setAttribute("aria-label", "Use " + s.name);
+  side.append(shot, specimen, palette);
+  info.append(h, el("p", "about", s.about), el("p", "moods", s.family + " · " + s.moods.join(", ")), moves, type, actions,
+    el("p", "credit", "Preview and style adapted from the interfaces collection (interfaces.apps.jbl2024.com), MIT licence."));
+  return [side, info];
+}
+function words(text) { return text.toLowerCase().match(/[a-z0-9]+/g) || []; }
+function score(s, query) {  // as `select.query_score`: every word starts a word of the name (3), moods (2) or the rest (1)
+  const fields = [[3, words(s.name)], [2, s.moods], [1, words([s.about, s.family, ...s.tags].join(" "))]];
+  let total = 0;
+  for (const w of query) {
+    const best = Math.max(0, ...fields.filter(([, ws]) => ws.some((x) => x.startsWith(w))).map(([n]) => n));
+    if (!best) return 0;
+    total += best;
+  }
+  return total;
+}
+function search() {  // the filtered styles, best match first, else in ranked order
+  const query = words($("q").value);
+  results = STYLES.filter((s) => (!filters.scheme.size || filters.scheme.has(s.scheme))
+    && (!filters.family.size || filters.family.has(s.family)));
+  if (query.length) {
+    const scored = results.map((s) => [score(s, query), s]).filter(([n]) => n > 0);
+    results = scored.sort((a, b) => b[0] - a[0] || a[1].rank - b[1].rank).map(([, s]) => s);
+  }
+  const q = $("q").value.trim();
+  $("count").textContent = results.length === STYLES.length ? "" : results.length + " of " + STYLES.length + " styles";
+  $("none").hidden = results.length > 0;
+  $("none-text").textContent = "No style matches “" + q + "”" + (filters.scheme.size || filters.family.size ? " with these filters." : ".");
+  $("ask").textContent = "Ask Anton for ‘" + q + "’";
+  $("ask").hidden = !q;
+  $("all").replaceChildren();
+  shown = 0;
+  more();
+  fit($("scroller"));
+  $("scroller").scrollTop = 0;
+}
+function more() {  // the next batch of tiles, as the sentinel scrolls into view
+  $("all").append(...results.slice(shown, shown + BATCH).map(tile));
+  shown = Math.min(results.length, shown + BATCH);
+}
+function fit(box) {  // keep the page within the host's 640 px frame, `box` scrolling inside
+  box.style.maxHeight = "";
+  const over = document.documentElement.scrollHeight - MAX_HEIGHT;
+  if (over > 0) box.style.maxHeight = Math.max(200, box.offsetHeight - over) + "px";
+  box.classList.toggle("scroll", over > 0 || box === $("scroller"));
+}
+function render() {
+  $("heading").textContent = state.title ? "Pick a style for " + state.title : "Pick a style";
+  const opened = open && BY[open];
+  $("top").hidden = !!opened || mode !== "top";
+  $("browser").hidden = !!opened || mode !== "browse";
+  $("detail").hidden = !opened;
+  if (opened) { $("detail").replaceChildren(...detail(opened)); fit($("detail")); }
+  else if (mode === "top") $("cards").replaceChildren(...state.options.map((o) => BY[o.slug]).filter(Boolean).map(tile));
+  const again = $("again"), scope = $("scope");
+  again.checked = !!state.dont_ask_again;
+  scope.hidden = !state.dont_ask_again;
+  for (const r of scope.querySelectorAll("input")) r.checked = r.value === state.dont_ask_again;
+}
+function apply(s) {  // any valid state, from the user or pushed from outside
+  if (!s || !Array.isArray(s.options)) return;
+  const known = s.options.filter((o) => o && TOP[o.slug]);
+  state = {
+    title: typeof s.title === "string" ? s.title : state.title,
+    options: known.length ? known : state.options,
+    chosen: BY[s.chosen] ? s.chosen : null,
+    dont_ask_again: AGAIN[s.dont_ask_again] ? s.dont_ask_again : null,
+  };
+  render();
+}
+function save() { if (api) api.setState(state); }
+function send(message) {
+  if (state.dont_ask_again) message += " — don't ask again (" + AGAIN[state.dont_ask_again] + ")";
+  if (api) { api.setState(state); api.submit(state, message); }
+}
+function focus(selector) { const n = document.querySelector(selector); if (n) n.focus(); }
+let scrolled = 0;
+function show(slug) { scrolled = $("scroller").scrollTop; open = slug; render(); focus("#detail .btn"); }
+document.getElementById("options").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-action]");
+  if (!b) {  // a tap on a picture shows its actions (touch has no hover)
+    const card = e.target.closest(".card");
+    if (card) card.classList.toggle("show");
+    return;
+  }
+  const slug = b.dataset.slug;
+  if (b.dataset.action === "use") {
+    state.chosen = slug;
+    send("Use " + BY[slug].name);
+  } else if (b.dataset.action === "learn") {
+    show(slug);
+  } else {
+    open = null;
+    render();
+    $("scroller").scrollTop = scrolled;
+    focus('.card[data-slug="' + CSS.escape(slug) + '"] .btn');
+  }
+});
+$("browse").addEventListener("click", () => { mode = "browse"; render(); search(); $("q").focus(); });
+$("back-top").addEventListener("click", () => { mode = "top"; render(); focus("#cards .btn"); });
+$("surprise").addEventListener("click", () => {
+  const pool = STYLES.filter((s) => !TOP[s.slug]);
+  if (pool.length) show(pool[Math.floor(Math.random() * pool.length)].slug);
+});
+$("q").addEventListener("input", search);
+$("ask").addEventListener("click", () => { if (api) api.submit(state, "Show me styles like \"" + $("q").value.trim() + "\""); });
+const chips = [["scheme", "light", "Light"], ["scheme", "dark", "Dark"],
+  ...[...new Set(STYLES.map((s) => s.family))].map((f) => ["family", f, f])];
+$("chips").append(...chips.map(([group, value, text]) => {
+  const c = el("button", "chip", text);
+  c.type = "button";
+  c.setAttribute("aria-pressed", "false");
+  c.addEventListener("click", () => {
+    const on = !filters[group].has(value);
+    if (on) filters[group].add(value); else filters[group].delete(value);
+    c.setAttribute("aria-pressed", String(on));
+    search();
+  });
+  return c;
+}));
+new IntersectionObserver((seen) => { if (seen.some((x) => x.isIntersecting) && shown < results.length) more(); },
+  {root: $("scroller"), rootMargin: "300px"}).observe($("sentinel"));
+window.addEventListener("resize", () => { if (open) fit($("detail")); else if (mode === "browse") fit($("scroller")); });
+$("pick").addEventListener("click", () => { state.chosen = null; send("Just pick for me"); });
+$("again").addEventListener("change", (e) => {
+  state.dont_ask_again = e.target.checked ? "global" : null;
+  render();
+  save();
+});
+$("scope").addEventListener("change", (e) => {
+  if (AGAIN[e.target.value]) state.dont_ask_again = e.target.value;
+  save();
+});
+render();
+if (api) { apply(api.getState()); api.onState(apply); }
+</script>
+</body>
+</html>

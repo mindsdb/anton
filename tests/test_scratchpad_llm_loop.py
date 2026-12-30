@@ -34,7 +34,9 @@ from pydantic import BaseModel, TypeAdapter
 
 from anton.core.backends.local import LocalScratchpadRuntime, local_scratchpad_runtime_factory
 from anton.core.backends.manager import ScratchpadManager
-from anton.core.backends.wire import CELL_DELIM, CLASSIFY_ENV, INTERNET_RESEARCH_ENV, RESULT_START
+from anton.core.backends.wire import (
+    CELL_DELIM, CLASSIFY_ENV, INTERNET_RESEARCH_ENV, RESULT_START, WEB_SEARCH_ENV,
+)
 from anton.core.llm.openai import OpenAIProvider
 from anton.core.llm.tracing import TraceContext, reset_trace_context, set_trace_context
 
@@ -187,10 +189,11 @@ class _StubServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
 
-    def __init__(self, *, idle_timeout: float | None, held: frozenset[str]) -> None:
+    def __init__(self, *, idle_timeout: float | None, held: frozenset[str], dropped: str | None = None) -> None:
         super().__init__(("127.0.0.1", 0), _ResponsesHandler)
         self.idle_timeout = idle_timeout
         self.held = held  # prompts answered _HELD_S late
+        self.dropped = dropped  # X-MindsHub-Dropped-Params on every answer
         self.seen: list[_SeenRequest] = []
 
 
@@ -236,15 +239,17 @@ class _ResponsesHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
+        if self.server.dropped:
+            self.send_header("X-MindsHub-Dropped-Params", self.server.dropped)
         self.end_headers()
         self.wfile.write(payload)
 
 
 @contextmanager
 def _serving(
-    *, idle_timeout: float | None = None, held: frozenset[str] = frozenset()
+    *, idle_timeout: float | None = None, held: frozenset[str] = frozenset(), dropped: str | None = None
 ) -> Iterator[_StubServer]:
-    server = _StubServer(idle_timeout=idle_timeout, held=held)
+    server = _StubServer(idle_timeout=idle_timeout, held=held, dropped=dropped)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -775,6 +780,44 @@ def test_web_search_raises_without_a_model_call_when_internet_research_is_off(tm
     assert len(server.seen) == 1
 
 
+def test_web_search_raises_without_a_model_call_under_zero_data_retention(tmp_path):
+    with _serving() as server:
+        web, ask = _run_cells(
+            [_WEB_SEARCH_CELL, _ASK_CELL],
+            tmp_path,
+            base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            extra_env={WEB_SEARCH_ENV: "off"},
+        )
+
+    assert web.error is not None and "zero data retention" in web.error
+    assert ask.error is None, ask.error
+    assert len(server.seen) == 1
+
+
+@pytest.mark.parametrize(("dropped", "raises"), [
+    ("temperature,tools.web_search.unavailable,tools.fetch.unavailable", True),
+    ("tools.fetch.unavailable", False),
+    (None, False),
+])
+def test_web_search_raises_when_the_gateway_dropped_the_search(tmp_path, dropped, raises):
+    """The gateway answers 200 without searching; that text must not pass as a result."""
+    with _serving(dropped=dropped) as server:
+        [web] = _run_cells(
+            [_WEB_SEARCH_CELL],
+            tmp_path,
+            base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            extra_env={"ANTON_SCRATCHPAD_FLAVOR": OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH},
+        )
+
+    assert [request.path for request in server.seen] == ["/v1/chat/completions"]
+    if raises:
+        assert web.error is not None and "web_search() is unavailable" in web.error
+        assert "answer to:" not in web.stdout
+    else:
+        assert web.error is None, web.error
+        assert "answer to: latest news" in web.stdout
+
+
 
 # Jev lives on the MindsHub gateway only. Elsewhere classify() raises with the
 # fallback in its message, and sends nothing.
@@ -848,3 +891,27 @@ async def test_the_session_flag_decides_web_search_whatever_the_pad_inherits(tmp
     else:
         assert cell.error is not None and "Internet research is turned off" in cell.error
         assert server.seen == []
+
+
+@pytest.mark.slow
+async def test_the_session_flag_turns_off_web_search_under_zero_data_retention(tmp_path, monkeypatch):
+    """Through the manager and the real local runtime; an inherited value doesn't turn it back on."""
+    monkeypatch.setenv(WEB_SEARCH_ENV, "on")
+    with _serving() as server:
+        manager = ScratchpadManager(
+            runtime_factory=local_scratchpad_runtime_factory,
+            coding_provider="openai",
+            coding_model="stub-model",
+            coding_api_key="test-key",
+            coding_base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            workspace_path=tmp_path,
+            scratchpad_web_search_enabled=False,
+        )
+        try:
+            pad = await manager.get_or_create("research")
+            cell = await pad.execute(_WEB_SEARCH_CELL)
+        finally:
+            await manager.close_all()
+
+    assert cell.error is not None and "zero data retention" in cell.error
+    assert server.seen == []

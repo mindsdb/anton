@@ -1,0 +1,8 @@
+{"ok": true,
+ "frame": {"seq": 44, "captured_at": 1734450000.789, "width": 768, "height": 560, "display": 1,
+           "changed": true, "changed_rect": null, "jpeg_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q=="},
+ "elements": null,
+ "frontmost": {"app": "System Settings", "bundle": "com.apple.systempreferences", "pid": 502},
+ "pointer": null,
+ "frames_held": null,
+ "stopped": null}

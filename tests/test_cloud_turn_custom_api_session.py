@@ -271,3 +271,24 @@ def test_a_scratchpad_child_holds_nothing_of_a_custom_connection_but_ids_and_ver
         assert not [k for k, v in gained.items() if value in v], value
     assert set(custom["names"]) - set(plain["names"]) == {"call_minds_api"}
     assert set(plain["names"]) <= set(custom["names"])
+
+
+def test_the_turn_reports_its_datasource_and_custom_api_connections_with_no_vault(
+    tmp_path, monkeypatch
+):
+    """The router's data-source header counts connections that never enter a vault."""
+    datasource = {
+        "protocol_version": 1,
+        "connections": [{"connection_id": 7, "credential_version": 3}],
+    }
+
+    custom_only = _captured_config(tmp_path, monkeypatch, _request())
+    database_only = _captured_config(
+        tmp_path, monkeypatch, _request(custom_api=None, datasource=datasource)
+    )
+    neither = _captured_config(tmp_path, monkeypatch, _request(custom_api=None))
+
+    assert custom_only.data_vault is None and database_only.data_vault is None
+    assert custom_only.has_datasources is True
+    assert database_only.has_datasources is True
+    assert neither.has_datasources is False

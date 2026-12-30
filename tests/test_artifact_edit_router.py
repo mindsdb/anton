@@ -20,7 +20,7 @@ from anton.core.artifact_editor.router import (
     describe_artifact,
     route_request,
 )
-from anton.core.llm.jev import POLICY_UNAVAILABLE
+from anton.core.llm.jev import JEV_MODEL, POLICY_UNAVAILABLE
 
 FIXTURES = Path(__file__).parent / "fixtures" / "artifact_edits"
 BASE = "https://hub.example/v1"
@@ -76,7 +76,7 @@ async def test_a_confident_edit_is_routed_to_the_editor():
     assert str(request.url) == f"{BASE}/decisions"
     assert request.headers["Authorization"] == "Bearer k-test"
     body = jev.body()
-    assert body["model"] == "jev-1.13.0"
+    assert body["model"] == JEV_MODEL
     assert body["state"]["request"] == "make the revenue line purple"
     assert body["state"]["artifact"] == {"kind": "html-app", "files": ["index.html"]}
     question = body["questions"]["route"]
@@ -298,6 +298,13 @@ async def test_with_allow_reply_edit_and_agent_still_route_as_before():
     assert (await route(FakeJev(answer("agent", 0.95)), "add last quarter", allow_reply=True)).route == "agent"
 
 
+def test_renaming_the_artifact_itself_goes_to_the_agent():
+    # The quick editor can only change the page; the artifact's name lives in its metadata.
+    for criteria in (CRITERIA, REPLY_CRITERIA):
+        assert "renaming the artifact itself" in criteria["agent"]
+        assert "renam" not in criteria["edit"]
+
+
 def test_the_outline_shows_what_the_page_contains():
     from anton.core.artifact_editor.router import artifact_outline
 
@@ -386,9 +393,9 @@ def test_minds_cloud_is_available_with_jev_by_default(settings_env):
     from anton.core.artifact_editor.router import decisions_available, decisions_config
 
     settings = settings_env(**mindshub())
-    assert settings.decisions_model == "jev-1.13.0"
+    assert settings.decisions_model == JEV_MODEL
     assert decisions_available(settings)
-    assert decisions_config(settings) == ("https://api.mindshub.ai/v1", "k-hub", "jev-1.13.0")
+    assert decisions_config(settings) == ("https://api.mindshub.ai/v1", "k-hub", JEV_MODEL)
 
 
 def test_openai_compatible_on_api_mindshub_is_available(settings_env):
@@ -396,8 +403,8 @@ def test_openai_compatible_on_api_mindshub_is_available(settings_env):
 
     settings = settings_env(ANTON_PLANNING_PROVIDER="openai-compatible", ANTON_CODING_PROVIDER="openai-compatible",
                             ANTON_OPENAI_BASE_URL="https://api.mindshub.ai/v1", ANTON_OPENAI_API_KEY="k-oc")
-    assert settings.decisions_model == "jev-1.13.0"
-    assert decisions_config(settings) == ("https://api.mindshub.ai/v1", "k-oc", "jev-1.13.0")
+    assert settings.decisions_model == JEV_MODEL
+    assert decisions_config(settings) == ("https://api.mindshub.ai/v1", "k-oc", JEV_MODEL)
 
 
 @pytest.mark.parametrize("url", [
@@ -413,9 +420,9 @@ def test_decisions_go_to_the_mindshub_the_person_is_signed_in_to(settings_env, u
     from anton.core.artifact_editor.router import decisions_available, decisions_config
 
     settings = settings_env(**mindshub(ANTON_MINDS_URL=url))
-    assert settings.decisions_model == "jev-1.13.0"
+    assert settings.decisions_model == JEV_MODEL
     assert decisions_available(settings)
-    assert decisions_config(settings) == (f"{url}/v1", "k-hub", "jev-1.13.0")
+    assert decisions_config(settings) == (f"{url}/v1", "k-hub", JEV_MODEL)
 
 
 def test_openai_compatible_on_staging_mindshub_is_available(settings_env):
@@ -423,7 +430,7 @@ def test_openai_compatible_on_staging_mindshub_is_available(settings_env):
 
     settings = settings_env(ANTON_PLANNING_PROVIDER="openai-compatible", ANTON_CODING_PROVIDER="openai-compatible",
                             ANTON_OPENAI_BASE_URL="https://api.staging.mindshub.ai/v1", ANTON_OPENAI_API_KEY="k-oc")
-    assert decisions_config(settings) == ("https://api.staging.mindshub.ai/v1", "k-oc", "jev-1.13.0")
+    assert decisions_config(settings) == ("https://api.staging.mindshub.ai/v1", "k-oc", JEV_MODEL)
 
 
 LEFTOVER_HUB = {"ANTON_MINDS_URL": "https://api.mindshub.ai", "ANTON_MINDS_API_KEY": "k-leftover"}
@@ -500,7 +507,7 @@ def test_plain_core_settings_resolve_the_same_way():
 
     hub = SimpleNamespace(decisions_model=None, planning_provider="minds-cloud",
                           minds_url="https://api.mindshub.ai", minds_api_key="k-hub")
-    assert decisions_config(hub) == ("https://api.mindshub.ai/v1", "k-hub", "jev-1.13.0")
+    assert decisions_config(hub) == ("https://api.mindshub.ai/v1", "k-hub", JEV_MODEL)
     other = SimpleNamespace(decisions_model="jev-1.13.0", planning_provider="anthropic",
                             minds_url="https://api.mindshub.ai", minds_api_key="k-leftover",
                             openai_base_url="https://api.mindshub.ai/v1", openai_api_key="k-leftover")

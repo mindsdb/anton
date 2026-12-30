@@ -355,6 +355,12 @@ def test_reads_and_prose(text):
     assert write_statements(text) == ()
 
 
+@pytest.mark.parametrize("show", ["print", "print_to_user"])
+def test_showing_a_statement_is_not_a_write(show, snap):
+    assert not _held(f"ddl = 'DROP TABLE users;'\n{show}(ddl)", snap)
+    assert _held(f"ddl = 'DROP TABLE users;'\n{show}(ddl)\ncur.execute(ddl)", snap, earlier=(PG,))
+
+
 PYODBC = "import os, pyodbc\nconn = pyodbc.connect(os.environ['DSN'])\ncur = conn.cursor()\n"
 
 
@@ -1952,6 +1958,25 @@ def test_the_clis_output_folder_is_one_of_the_agents_folders(tmp_path, monkeypat
         ("overwrite", (".anton/output/q3.html",), False)
     ]
     assert _files("import os\nos.remove('.anton/output/q3.html')", (snap,)) == [("delete", (".anton/output/q3.html",))]
+
+
+def test_the_artifact_staging_folder_is_one_of_the_agents_folders(tmp_path, monkeypatch):
+    """A cloud turn creates new artifacts in `.anton/artifact-staging`: writing
+    a new one is no overwrite, rewriting one an earlier turn left is the
+    agent's own, and a delete is still held."""
+    folder = tmp_path / ".anton" / "artifact-staging" / "sales-1"
+    folder.mkdir(parents=True)
+    (folder / "index.html").write_text("v1")
+    monkeypatch.chdir(tmp_path)
+    snap = snapshot_project_files(root=tmp_path, label="project", taken_at=time.time() + 60)
+
+    assert _changes("open('.anton/artifact-staging/new-2/index.html', 'w').write('v1')", snap) == []
+    assert _changes("open('.anton/artifact-staging/sales-1/index.html', 'w').write('v2')", snap) == [
+        ("overwrite", (".anton/artifact-staging/sales-1/index.html",), False)
+    ]
+    assert _files("import os\nos.remove('.anton/artifact-staging/sales-1/index.html')", (snap,)) == [
+        ("delete", (".anton/artifact-staging/sales-1/index.html",))
+    ]
 
 
 @pytest.mark.parametrize("earlier, code, path", [

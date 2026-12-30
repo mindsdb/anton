@@ -30,16 +30,7 @@ def test_slash_exit_leaves_the_chat(cfg, stub, tmp_path):
     assert_not_output(result, "Traceback (most recent call last)")
 
 
-def test_sessions_subcommand_empty_listing(cfg, stub, tmp_path):
-    # run_chat writes to HistoryStore, not SessionStore; the sessions command
-    # reads SessionStore, so the listing is always empty under this harness.
-    stub.queue_text("Hi there!")
-    stub.queue_verification_ok()
-    setup_result = run_anton(["--folder", str(tmp_path)], ["hello", "exit"],
-                             env=base_env(stub), timeout=cfg.timeout(20))
-    assert_exit_ok(setup_result)
-    assert_not_output(setup_result, "Traceback (most recent call last)")
-
+def test_sessions_subcommand_on_fresh_workspace(cfg, stub, tmp_path):
     result = run_anton(["--folder", str(tmp_path), "sessions"], [],
                        env=base_env(stub), timeout=cfg.timeout(10))
     assert_exit_ok(result)

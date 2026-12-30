@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from anton.core.artifacts.preview_policy import DEFAULT, fill_hosts
 from anton.core.datasources.data_vault import LocalDataVault
 from anton.core.tools.generate_artifact import engine, prompts, sub_tools
 from anton.core.tools.generate_artifact.state import GenState
@@ -311,6 +312,25 @@ def test_stateful_rules_show_versioned_read_modify_write():
     assert 'games.put("current", new_game(), if_not_exists=True)' in stateful
 
 
+def test_stateful_rules_send_pk_to_the_methods_not_the_constructor():
+    stateful = prompts.build_backend_system_prompt(Path("/tmp/a"), stateless=False)
+    assert "NEVER to the constructor" in " ".join(stateful.split())
+    assert 'votes.list(pk="poll1")' in stateful
+
+
+def test_stateful_rules_show_seeding_once():
+    stateful = prompts.build_backend_system_prompt(Path("/tmp/a"), stateless=False)
+    assert "RAISES `ConditionalCheckFailed` when the item exists" in " ".join(stateful.split())
+    assert 'slots.put(t, {"time": t, "team": None}, if_not_exists=True)' in stateful
+
+
+def test_stateful_rules_answer_409_when_a_claimed_item_exists():
+    stateful = prompts.build_backend_system_prompt(Path("/tmp/a"), stateless=False)
+    assert "when a game already exists: catch it and answer 409" in " ".join(stateful.split())
+    assert "`pass` is right ONLY for seeding" in stateful
+    assert 'detail="already taken"' in stateful
+
+
 def test_stateful_rules_say_which_items_come_back_without_keys():
     """An app counted with `increment` and listed with `query`, read the option
     from `sk`, got None and showed every count as 0: the items those calls
@@ -530,7 +550,7 @@ def test_design_rules_recommend_tailwind_but_keep_hand_written_css():
     allowed, and no other library may be loaded. Both frontend prompts and
     the spec writer's stack block must agree, or the spec forbids what the
     frontend step is told to do."""
-    rules = prompts._DESIGN_RULES
+    rules = fill_hosts(prompts._DESIGN_RULES, DEFAULT)
     assert "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4" in rules
     assert "recommended" in rules
     assert "Hand-written CSS" in rules

@@ -20,9 +20,10 @@ from anton.core.artifacts.live_data_guidance import (
     LIVE_DATA_CHOICE,
     LIVE_DATA_PAGE,
     LIVE_DATA_POLLING,
+    data_service_in_page,
 )
 from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
-from anton.core.tools.generate_artifact import prompts, verifiers
+from anton.core.tools.generate_artifact import observed_data, prompts, verifiers
 from anton.core.tools.generate_artifact.state import GenState
 
 
@@ -110,14 +111,6 @@ def test_the_local_browser_check_fails_a_page_that_calls_another_host():
     assert "query1.finance.yahoo.com" in verdict.errors[0]
 
 
-def test_the_runner_blocks_other_hosts_only_for_a_static_page():
-    runner = (Path(html_lint.__file__).parent / "_html_lint_runner.js").read_text()
-    assert "if (!isUrl && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net')" in runner
-    assert "result.blockedRequests.push" in runner
-    # Websockets to another host are blocked too; data: and blob: never are.
-    assert "['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)" in runner
-
-
 @pytest.mark.parametrize("builder", [prompts.build_subagent_system_prompt, prompts.build_frontend_system_prompt])
 def test_each_rule_starts_on_its_own_line(builder, tmp_path):
     """GEOGRAPHY_GUIDANCE ends without a newline; the next item was glued to it."""
@@ -147,6 +140,38 @@ def test_a_page_that_calls_a_data_service_from_the_browser_fails(script, flagged
     assert any("A data service is called from the browser" in e for e in errors) is flagged
 
 
+def test_a_source_url_in_the_host_bound_data_is_not_a_browser_call():
+    """The host embeds the gathered data with its source; the writer can't remove it, so flagging it failed every build."""
+    page = ('<!doctype html><html><head><meta name="viewport" content="width=device-width, '
+            'initial-scale=1.0"></head><body><p>BTC</p>'
+            '<script>document.title = window.ARTIFACT_DATA.source;</script></body></html>')
+    source = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin"
+    html = observed_data.bind(page, {"source": source, "fetched_at": "2026-12-07T10:00:00+00:00"})
+    assert not any("A data service" in e for e in verifiers.verify_frontend(html, is_fullstack=False).errors)
+
+
+@pytest.mark.parametrize(("open_tag", "flagged"), [
+    ('<script type="application/json">', False),
+    ('<script type="application/ld+json">', False),
+    ("<script type='text/plain'>", False),
+    ('<script type="module">', True),
+    ('<script type="text/javascript; charset=utf-8">', True),
+    ('<script type="text/babel">', True),
+    ('<script data-type="application/json">', True),
+    ('<script class="type=application/json">', True),
+    ('<script data-note="x type=application/json">', True),
+    ('<script type="importmap">', False),
+    ('<script type="text/jsx">', True),
+    ('<script type="text/jscript">', True),
+    ('<script type="application/x-javascript">', True),
+    ('<script data-cowork-observed type="application/json">', False),
+    ('<script data-cowork-observed>', False),
+])
+def test_only_scripts_the_browser_runs_are_read(open_tag, flagged):
+    html = f'{open_tag}const u = "https://api.coingecko.com/api/v3/simple/price";</script>'
+    assert (data_service_in_page(html) is not None) is flagged
+
+
 @pytest.mark.parametrize("fullstack_offered", [True, False])
 def test_gathering_always_keeps_a_starting_snapshot_for_live_data(tmp_path, fullstack_offered):
     """ENG-5126: a live BTC deck opened on blank numbers: nothing fetched them."""
@@ -167,3 +192,15 @@ def test_a_deck_never_polls_and_labels_its_numbers():
     assert "never polls or calls a data service" in PRESENTATION_GUIDANCE
     assert '"always on"' in PRESENTATION_GUIDANCE
     assert "eyebrow" in CRAFT_GUIDANCE and "Sentence case" in CRAFT_GUIDANCE
+
+
+def test_gathering_settles_the_type_itself_and_asks_only_in_plain_words(tmp_path):
+    """"build me a test live full stack artifact" registered as an html-app made
+    gathering ask the user "html-app or full-stack?", a choice they can't read."""
+    session = AsyncMock(question_count=0, _fullstack_offered=True)
+    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="t",
+                     user_request="build me a test live full stack artifact")
+    system = state.pipeline_system
+    assert "The artifact type is yours to settle from the request" in system
+    assert "never ask the user to choose a type or any other technical option" in system
+    assert "Ask only what only the user can decide, in plain words." in system

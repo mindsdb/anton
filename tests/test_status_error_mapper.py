@@ -40,6 +40,8 @@ from anton.core.llm.provider import (
     BudgetExceededError,
     ModelNotInTierError,
     ModelRestrictedError,
+    WorkspaceReadOnlyError,
+    ZdrRestrictedError,
     ModelUnavailableError,
     ProviderAuthError,
     ProviderErrorBody,
@@ -758,6 +760,8 @@ def test_the_error_body_is_split_into_its_two_levels():
     # The plan stops' fields sit at the top level of the wire body, beside `error`.
     plan = ProviderErrorBody.parse({"window": "5h", "required_tier": "pro", "error": {"window": "7d"}})
     assert (plan.top.window, plan.top.required_tier, plan.envelope.window) == ("5h", "pro", "7d")
+    balance = ProviderErrorBody.parse({"balance_use": "off", "error": {"balance_use": "on"}})
+    assert (balance.top.balance_use, balance.envelope.balance_use) == ("off", "on")
     # Anything but a dict parses as empty, and so does a non-object `error`.
     for junk in (None, "<html>402</html>", [{"code": "wallet_empty"}], {"error": "denied"}):
         parsed = ProviderErrorBody.parse(junk)
@@ -1477,6 +1481,96 @@ def test_a_required_tier_that_is_not_an_identifier_is_dropped(raw):
     assert err.value.required_tier is None
 
 
+_WINDOW_BALANCE_USE_CTA = (
+    "Turn on balance use at https://console.mindshub.ai/settings/organization/billing?highlight=balance-use "
+    "(and add credits if empty), or wait for it to reset."
+)
+_TIER_BALANCE_USE_CTA = (
+    "Upgrade, or turn on balance use at "
+    "https://console.mindshub.ai/settings/organization/billing?highlight=balance-use (and add credits if empty)."
+)
+
+
+# With balance use off, the plan stops carry `balance_use` and point at the setting.
+
+def test_a_plan_window_stop_with_balance_use_off_points_at_the_setting():
+    exc = _sdk_error(
+        429,
+        json_body={"error": {"code": "window_allowance_exhausted"},
+                   "window": "5h", "balance_use": "off"},
+    )
+    assert "balance_use" not in exc.body  # the premise: the SDK dropped the top level
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use == "off"
+    assert str(err.value) == (
+        f"Server returned 429: your MindsHub plan's 5-hour allowance is used up. "
+        f"{_WINDOW_BALANCE_USE_CTA}"
+    )
+    # Fits the cloud turn's 300-character cap on error text.
+    assert len(f"{type(err.value).__name__}: {err.value}") <= 300
+
+
+def test_a_model_tier_stop_with_balance_use_off_points_at_the_setting():
+    exc = _sdk_error(
+        403,
+        json_body={"error": {"code": "model_not_in_tier"},
+                   "required_tier": "pro", "balance_use": "off"},
+    )
+    with pytest.raises(ModelNotInTierError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use == "off"
+    assert str(err.value) == (
+        f"Server returned 403: your MindsHub plan does not cover this model; "
+        f"it needs Pro. {_TIER_BALANCE_USE_CTA}"
+    )
+    # Fits the cloud turn's 300-character cap on error text.
+    assert len(f"{type(err.value).__name__}: {err.value}") <= 300
+
+
+def test_balance_use_is_read_inside_the_error_envelope():
+    exc = _sdk_error(429, json_body={"error": {"code": "window_allowance_exhausted",
+                                               "balance_use": "off"}})
+    assert exc.body.get("balance_use") == "off"  # the envelope survives the SDK
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use == "off"
+
+
+def test_the_anthropic_twin_reads_balance_use_too():
+    exc = _anthropic_sdk_error(
+        403,
+        json_body={"type": "error",
+                   "error": {"type": "permission_error", "message": "denied",
+                             "balance_use": "off"}},
+        headers={"X-MindsHub-Reason": "model_not_in_tier"},
+    )
+    with pytest.raises(ModelNotInTierError) as err:
+        _raise_anthropic(exc, model="claude-sonnet")
+    assert err.value.balance_use == "off"
+    assert _TIER_BALANCE_USE_CTA in str(err.value)
+
+
+@pytest.mark.parametrize("raw", ["on", "OFF", "", False, ["off"], None])
+def test_a_balance_use_other_than_off_is_ignored(raw):
+    body = {"error": {"code": "window_allowance_exhausted"}}
+    if raw is not None:
+        body["balance_use"] = raw
+    exc = _sdk_error(429, json_body=body)
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use is None
+    assert str(err.value).endswith(_WINDOW_CTA)
+
+
+def test_balance_use_off_on_another_billing_stop_is_not_carried():
+    exc = _sdk_error(402, json_body={"error": {"code": "wallet_empty"}, "balance_use": "off"})
+    with pytest.raises(WalletEmptyError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert not hasattr(err.value, "balance_use")
+    assert str(err.value).endswith(_BILLING_CTA)
+
+
 @pytest.mark.parametrize("code,status", [
     ("model_not_in_tier", 429),          # the tier stop rides only a 403
     ("model_not_in_tier", 402),
@@ -1827,6 +1921,44 @@ def test_the_anthropic_twin_raises_the_same_restriction(carrier):
     _assert_restricted(exc=err.value)
 
 
+@pytest.mark.parametrize("door", ["openai", "anthropic"])
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_a_zdr_refusal_raises_its_own_type(carrier, door):
+    """Zero data retention's 403 names the model and ZDR, never an admin, on both mappers."""
+    denial = _restricted_403(carrier=carrier)
+    error = {**denial.error, "deny_detail": "zdr_restricted"} if "deny_detail" in denial.error else denial.error
+    headers = {**denial.headers, "X-MindsHub-Deny-Detail": "zdr_restricted"} if carrier == "header" else denial.headers
+    with pytest.raises(ZdrRestrictedError) as err:
+        if door == "openai":
+            _raise_for_status_error(_sdk_error(403, json_body={"error": error}, headers=headers), "opus")
+        else:
+            exc = _anthropic_sdk_error(403, json_body={"type": "error", "error": error}, headers=headers)
+            _raise_anthropic(exc, model="opus")
+    assert isinstance(err.value, ModelUnavailableError)
+    assert err.value.code == "zdr_restricted"
+    assert err.value.model == "opus"
+    assert "Zero data retention" in str(err.value) and "admin" not in str(err.value)
+
+
+@pytest.mark.parametrize("door", ["openai", "anthropic"])
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_a_view_only_workspace_raises_its_own_type(carrier, door):
+    """The key's owner may only view its workspace: not a model problem and not a bad key."""
+    denial = _restricted_403(carrier=carrier)
+    detail = "workspace_read_only"
+    error = {**denial.error, "deny_detail": detail} if "deny_detail" in denial.error else denial.error
+    headers = {**denial.headers, "X-MindsHub-Deny-Detail": detail} if carrier == "header" else denial.headers
+    with pytest.raises(WorkspaceReadOnlyError) as err:
+        if door == "openai":
+            _raise_for_status_error(_sdk_error(403, json_body={"error": error}, headers=headers), "opus")
+        else:
+            exc = _anthropic_sdk_error(403, json_body={"type": "error", "error": error}, headers=headers)
+            _raise_anthropic(exc, model="opus")
+    assert not isinstance(err.value, (ModelUnavailableError, ProviderAuthError))
+    assert err.value.code == "workspace_read_only"
+    assert "can no longer use" in str(err.value)
+
+
 @pytest.mark.parametrize("host", ["api.mindshub.ai", "mindshub.ai", "api.mdb.ai"])
 def test_every_real_gateway_host_gets_the_restriction(host):
     denial = _restricted_403(carrier="header")
@@ -1916,6 +2048,38 @@ def test_the_anthropic_twin_gives_a_third_party_no_restriction(carrier):
         _raise_anthropic(exc, model="opus")
     assert type(err.value) is ConnectionError
     assert "admin" not in str(err.value).lower()
+
+
+def _read_only_denial(*, carrier):
+    denial = _restricted_403(carrier="both")
+    error = {**denial.error, "deny_detail": "workspace_read_only"}
+    headers = {**denial.headers, "X-MindsHub-Deny-Detail": "workspace_read_only"}
+    if carrier == "body":
+        headers.pop("X-MindsHub-Deny-Detail")
+    if carrier == "header":
+        error.pop("deny_detail")
+    return error, headers
+
+
+@pytest.mark.parametrize("carrier", ["header", "body", "both"])
+def test_a_third_party_cannot_claim_a_view_only_workspace(carrier):
+    """A foreign host can't force the view-only copy or its no-retry path."""
+    error, headers = _read_only_denial(carrier=carrier)
+    exc = _byok_error("openrouter.ai", status=403, json_body={"error": error}, headers_extra=headers)
+    with pytest.raises(ConnectionError) as err:
+        _raise_for_status_error(exc, "opus")
+    assert type(err.value) is ConnectionError
+    assert "can no longer use" not in str(err.value)
+
+
+def test_a_402_naming_a_view_only_workspace_is_no_read_only_stop():
+    """The view-only stop rides a 403 only; a 402 carrying the detail stays plain."""
+    error, headers = _read_only_denial(carrier="both")
+    exc = _sdk_error(402, json_body={"error": error}, headers=headers)
+    with pytest.raises(ConnectionError) as err:
+        _raise_for_status_error(exc, "opus")
+    assert type(err.value) is ConnectionError
+    assert "can no longer use" not in str(err.value)
 
 
 def test_the_budget_stop_sends_the_user_to_budgets_not_to_buy_credits():

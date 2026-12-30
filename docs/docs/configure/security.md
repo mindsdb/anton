@@ -57,12 +57,18 @@ model. See [Web fetch](/connect/web-fetch).
 ## Windows firewall
 
 On Windows, the scratchpad's Python needs outbound network access. The
-installer offers to add a firewall rule; if you skipped it, run this in an
-elevated PowerShell:
+installer offers to add a firewall rule, but it only covers scratchpads under
+`%USERPROFILE%\.anton\scratchpad-venvs`. A project outside your home folder keeps
+its scratchpads in its own `.anton\scratchpad-venvs`, which the installer never
+covers. For those, or if you skipped the prompt, run this in an elevated
+PowerShell:
 
 ```powershell
-netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="$env:USERPROFILE\.anton\scratchpad-venv\Scripts\python.exe"
+netsh advfirewall firewall add rule name="Anton Scratchpad" dir=out action=allow program="C:\path\to\workspace\.anton\scratchpad-venvs\<name>\Scripts\python.exe"
 ```
+
+Each scratchpad has its own environment, so use the path of the one that is
+blocked.
 
 ## Your responsibility
 

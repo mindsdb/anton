@@ -202,6 +202,7 @@ async def build_chat_session(
         harness=harness,
         proactive_dashboards=settings.proactive_dashboards,
         act_first=settings.act_first,
+        proactive_mode=settings.proactive_mode,
         tools=list(extra_tools) if extra_tools else [],
     )
     return ChatSession(config)

@@ -24,6 +24,7 @@ from anton.core.llm.provider import (
     StreamComplete,
     StreamContextCompacted,
     StreamTaskProgress,
+    StreamServedModels,
     StreamTextDelta,
     StreamToolResult,
     StreamToolUseDelta,
@@ -224,6 +225,18 @@ def test_step_events_go_on_the_wire():
     assert events[-1] == {"kind": "turn_completed"}
 
 
+def test_the_models_that_answered_go_on_the_wire():
+    """ENG-5543: cowork names the model behind a router from this line."""
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamTextDelta(text="done")
+            yield StreamServedModels(calls=(("planning", "auto", "opus-5-5"),))
+
+    events = _drive(_S())
+    assert {"kind": "served_models", "calls": [["planning", "auto", "opus-5-5"]]} in events
+    assert events[-1] == {"kind": "turn_completed"}
+
+
 def test_the_browser_line_carries_the_session_only_through_the_wire_clock(monkeypatch):
     """The line is what cowork stores, so it carries no link or key, and it
     counts as activity on the wire like every line but the heartbeat."""
@@ -246,6 +259,44 @@ def test_the_browser_line_carries_the_session_only_through_the_wire_clock(monkey
     events = _drive(_S())
     assert [e for e in events if e.get("kind") == "browser"] == [{"kind": "browser", "session_id": "t-1"}]
     assert {"kind": "browser", "session_id": "t-1"} in clocked
+
+
+def test_the_browser_line_carries_show_only_when_the_tool_asks_for_it():
+    from anton.core.llm.provider import StreamBrowserSession
+
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamBrowserSession(session_id="t-1")
+            yield StreamBrowserSession(session_id="t-1", show=True)
+
+    events = _drive(_S())
+    assert [e for e in events if e.get("kind") == "browser"] == [
+        {"kind": "browser", "session_id": "t-1"},
+        {"kind": "browser", "session_id": "t-1", "show": True},
+    ]
+
+
+def test_web_sources_go_on_the_wire_in_order_with_the_steps():
+    """ENG-6076: cowork shows them under the step whose id they carry."""
+    from anton.core.llm.provider import StreamWebSources
+
+    source = {"url": "https://nasa.gov/rover", "title": "Rover news", "snippet": "Sample 30.",
+              "published_date": None}
+
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamToolUseStart(id="t1", name="scratchpad")
+            yield StreamWebSources(tool_use_id="t1", query="mars rover", sources=[source],
+                                   cited_urls=["https://nasa.gov/rover"])
+            yield StreamTextDelta(text="done")
+
+    events = _drive(_S())
+    kinds = [e["kind"] for e in events]
+    assert kinds[:3] == ["tool_start", "web_sources", "delta"]
+    assert events[1] == {"kind": "web_sources", "tool_use_id": "t1", "query": "mars rover",
+                         "sources": [source], "cited_urls": ["https://nasa.gov/rover"]}
+    assert json.loads(json.dumps(events[1])) == events[1]
+    assert events[-1] == {"kind": "turn_completed"}
 
 
 def test_handback_reason_goes_on_the_wire_before_the_terminal():
@@ -477,6 +528,35 @@ def test_an_admin_model_restriction_names_itself_on_the_wire():
     )
 
 
+def test_a_zdr_restriction_names_itself_on_the_wire():
+    """As the admin rule: the host keys the ZDR card on the `TypeName:` prefix."""
+    body = {
+        "message": "Zero data retention is on, so the model 'latest:sonnet' is unavailable.",
+        "type": "permission_error",
+        "code": "permission_denied",
+        "deny_detail": "zdr_restricted",
+    }
+    events = _drive(_FakeSession(raise_on_stream=_mapped_denial(status=403, body=body)))
+    assert events[0]["kind"] == "turn_failed"
+    assert events[0]["error"] == (
+        "ZdrRestrictedError: Zero data retention is on for your organization, so the model "
+        "'latest:sonnet' isn't available. Choose another model in Settings."
+    )
+
+
+def test_a_view_only_workspace_names_itself_on_the_wire():
+    """The host keys its copy on the `TypeName:` prefix, as for the model rules."""
+    body = {
+        "message": "You can only view the workspace this API key belongs to.",
+        "type": "permission_error",
+        "code": "permission_denied",
+        "deny_detail": "workspace_read_only",
+    }
+    events = _drive(_FakeSession(raise_on_stream=_mapped_denial(status=403, body=body)))
+    assert events[0]["kind"] == "turn_failed"
+    assert events[0]["error"].startswith("WorkspaceReadOnlyError: You can no longer use the MindsHub workspace")
+
+
 _RESET_AT = "2026-09-26T00:00:00Z"
 _RESET_AT_NORMALIZED = "2026-09-26T00:00:00+00:00"
 
@@ -574,6 +654,34 @@ def test_a_model_tier_stop_carries_its_required_tier_on_the_wire():
     assert events[0]["error"].startswith(
         "ModelNotInTierError: Server returned 403: your MindsHub plan does not cover this model; it needs Pro."
     )
+
+
+@pytest.mark.parametrize("status,body", [
+    pytest.param(429, {"code": "window_allowance_exhausted", "window": "5h"}, id="window"),
+    pytest.param(403, {"code": "model_not_in_tier", "required_tier": "pro"}, id="tier"),
+])
+def test_a_plan_stop_with_balance_use_off_carries_it_on_the_wire(status, body):
+    """cowork-server reads `balance_use` beside `error` to point the card at the setting."""
+    events = _drive(_FakeSession(raise_on_stream=_mapped_denial(
+        status=status, body={**body, "balance_use": "off"},
+    )))
+    assert events[0]["kind"] == "turn_failed"
+    assert events[0]["balance_use"] == "off"
+    assert "turn on balance use at" in events[0]["error"].lower()
+
+
+def test_a_constructed_plan_stop_with_balance_use_off_carries_it_on_the_wire():
+    stop = ModelNotInTierError(
+        "denied", reason="model_not_in_tier", status_code=403,
+        required_tier="pro", balance_use="off",
+    )
+    events = _drive(_FakeSession(raise_on_stream=stop))
+    assert events == [{
+        "kind": "turn_failed",
+        "error": "ModelNotInTierError: denied",
+        "required_tier": "pro",
+        "balance_use": "off",
+    }]
 
 
 @pytest.mark.parametrize("stop", [
@@ -800,6 +908,32 @@ def test_memory_forget_precedes_memory_and_the_terminal_event(tmp_path):
     assert "- Reply in Spanish" in (tmp_path / "global" / "rules.md").read_text()
 
 
+def test_large_forget_is_batched_by_wire_bytes_before_replacement_and_completion(tmp_path):
+    cortex = _cloud_cortex(tmp_path)
+    texts = [f"{number} " + '茶🎨"' * 120 for number in range(80)]
+    (tmp_path / "global" / "rules.md").write_text("## Always\n" + "".join(f"- {t}\n" for t in texts))
+    saved = {**_ENTRY, "text": texts[0]}
+    events = _drive(_ForgetSession(cortex, texts, save_after=saved))
+    assert events[-2:] == [{"kind": "memory", "entries": [saved]}, {"kind": "turn_completed"}]
+    batches = events[:-2]
+    assert len(batches) > 1
+    assert all(e["kind"] == "memory_forget" and len((json.dumps(e) + "\n").encode()) < 65536 for e in batches)
+    assert [item["text"] for event in batches for item in event["entries"]] == texts
+
+
+def test_forget_batches_count_the_envelope_and_keep_a_single_oversized_entry_whole():
+    from anton.cloud_turn.__main__ import _forget_events, _protocol_line
+
+    first = {"text": "A", "scope": "global"}
+    second = {"text": "茶", "scope": "project"}
+    event = {"kind": "memory_forget", "entries": [first, second]}
+    second["text"] += "x" * (65536 - len(_protocol_line(event)))
+    assert len(_protocol_line(event)) == 65536
+    oversized = {"text": "🎨" * 20000, "scope": "project"}
+    batches = list(_forget_events([first, second, oversized, first]))
+    assert [batch["entries"] for batch in batches] == [[first], [second], [oversized], [first]]
+
+
 def test_no_memory_forget_event_when_nothing_matched(tmp_path):
     events = _drive(_ForgetSession(_cloud_cortex(tmp_path), ["no such line"], deltas=["ok"]))
     assert events == [{"kind": "delta", "text": "ok"}, {"kind": "turn_completed"}]
@@ -928,6 +1062,13 @@ def test_turn_content_is_built_off_the_event_loop(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTON_CLOUD_WORKSPACE_PATH", str(tmp_path))
     seen = {}
     real = entry.build_turn_content
+    resolve = entry.resolve_trusted_workspace_path
+
+    def resolve_recording():
+        seen["resolve"] = threading.current_thread()
+        return resolve()
+
+    monkeypatch.setattr(entry, "resolve_trusted_workspace_path", resolve_recording)
 
     def recording(base, user_text):
         seen["thread"] = threading.current_thread()
@@ -935,7 +1076,7 @@ def test_turn_content_is_built_off_the_event_loop(tmp_path, monkeypatch):
 
     monkeypatch.setattr(entry, "build_turn_content", recording)
     _drive(_FakeSession(deltas=["ok"]))
-    assert seen["thread"] is not threading.main_thread()
+    assert seen["thread"] is seen["resolve"] and seen["thread"] is not threading.main_thread()
 
 
 # ── turn-history rows ────────────────────────────────────────────────────────

@@ -63,6 +63,19 @@ class TestLastCompaction:
         # The last 4 (uncompacted) turns survive verbatim, in order.
         assert session.history[-4:] == original[6:]
 
+    async def test_a_compaction_moves_the_history_generation_and_a_declined_one_does_not(self):
+        mock_llm = make_mock_llm()
+        mock_llm.summarize = AsyncMock(return_value=_summarize_response("## Goal\nTest goal"))
+        session = ChatSession(ChatSessionConfig(llm_client=mock_llm, initial_history=_alternating_history(10, "x" * 50)))
+        assert session.history_generation == 0
+        assert await session._summarize_history() is True
+        assert session.history_generation == 1
+
+        mock_llm.summarize = AsyncMock(return_value=_summarize_response("Let me re-read the files first."))
+        declined = ChatSession(ChatSessionConfig(llm_client=mock_llm, initial_history=_alternating_history(10, "x" * 50)))
+        assert await declined._summarize_history() is False
+        assert declined.history_generation == 0
+
     async def test_a_reply_that_is_not_a_record_keeps_history(self):
         original = _alternating_history(10, "x" * 50)
         mock_llm = make_mock_llm()

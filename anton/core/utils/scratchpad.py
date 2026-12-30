@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
+from anton.core.backends.user_text import SHOWN_LABEL
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
@@ -1201,7 +1202,9 @@ def observe_scratchpad_cell(session, name: str, cell) -> None:
         )
 
 
-async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat"):
+async def prepare_scratchpad_exec(
+    session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat", agent_cell: bool = True
+):
     """Validate and prepare a scratchpad exec call.
 
     Returns (pad, code, description, estimated_time, estimated_seconds) or
@@ -1217,7 +1220,9 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     events live here, not in `handle_scratchpad` (which the streaming path
     bypasses). `origin` says whose step it is: the page builder's loops
     pass "page_builder" through `handle_scratchpad`; every other path,
-    the streaming one included, is the chat's.
+    the streaming one included, is the chat's. `agent_cell` is False for a
+    cell the host wrote (`run_command`): it leaves none of the agent's
+    variables, so it doesn't make the pad one the agent works in.
     """
     name = tc_input.get("name", "")
     code = tc_input.get("code")
@@ -1273,9 +1278,15 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
                 known |= persisted
         except Exception:
             pass
+    # Pads `run_command` used this turn. Its result names the pad and cut output stays
+    # there in `last_output`, so the agent may go to it from its own pad.
+    command_pads = getattr(session, "_command_scratchpad_names", None)
+    if not isinstance(command_pads, set):
+        command_pads = set()
+        session._command_scratchpad_names = command_pads
     confirm_new = bool(tc_input.get("confirm_new_scratchpad", False))
     challenged_before = getattr(session, "_scratchpad_challenged", False) is True
-    if name not in known and known and not confirm_new and not challenged_before:
+    if name not in known | command_pads and known and not confirm_new and not challenged_before:
         session._scratchpad_challenged = True
         existing = "', '".join(sorted(known))
         # ok=True: the challenge is guidance, not a tool failure — it must
@@ -1299,12 +1310,15 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
             # guidance from a cell that ran (`discovery.engine`).
             reason="new_scratchpad_challenged",
         )
-    seen.add(name)
-    if manager is not None and hasattr(manager, "record_agent_pad"):
-        try:
-            manager.record_agent_pad(name)
-        except Exception:
-            pass
+    if agent_cell:
+        seen.add(name)
+        if manager is not None and hasattr(manager, "record_agent_pad"):
+            try:
+                manager.record_agent_pad(name)
+            except Exception:
+                pass
+    else:
+        command_pads.add(name)
 
     pad = await session._scratchpads.get_or_create(name)
 
@@ -1353,38 +1367,45 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     return pad, code, description, estimated_time, estimated_seconds
 
 
-def format_cell_result(cell) -> str:
+_LLM_LOGS_MAX = 1_200
+_LLM_STDERR_MAX = 2_500
+
+
+def format_cell_result(cell, *, shown_to_user: str = "") -> str:
     """Format a Cell into a tool result string.
 
     Every section is labeled so the LLM can tell what came from where:
     [output] — print() / stdout from the cell code
     [logs]   — library logging (httpx, urllib3, etc.) captured at INFO+
     [stderr] — warnings and stderr writes
-    [error]  — Python traceback if the cell raised an exception
+    [shown to user] — `shown_to_user`, about the text the cell showed the user
+    [error]  — Python traceback if the cell raised an exception; last, because
+               what clips a long result keeps its end
 
-    cowork-server's figure sources read these labels, the truncation note and
-    the no-output sentence (cowork/harnesses/anton_harness/stream_formatter.py),
+    cowork-server's figure sources read these labels and the no-output
+    sentence (cowork/harnesses/anton_harness/stream_formatter.py),
     so a change here needs the same change there.
     """
     parts: list[str] = []
     if cell.stdout:
-        stdout = cell.stdout
-        from anton.core.backends.wire import MAX_OUTPUT, TRUNCATION_PREFIX, truncation_note
-
-        # Output the scratchpad already cut carries its note, which scrubbing can move before
-        # MAX_OUTPUT; cutting again would split it and misstate the total.
-        if len(stdout) > MAX_OUTPUT and TRUNCATION_PREFIX not in stdout:
-            stdout = stdout[:MAX_OUTPUT] + truncation_note(len(stdout))
-        parts.append(f"[output]\n{stdout}")
+        # The scratchpad already limits stdout length and marks its own cuts.
+        parts.append(f"[output]\n{cell.stdout}")
     if cell.logs if hasattr(cell, "logs") else False:
         logs = cell.logs.strip()
-        if len(logs) > 3_000:
-            logs = logs[:3_000] + "\n... (logs truncated)"
+        if len(logs) > _LLM_LOGS_MAX:
+            half = _LLM_LOGS_MAX // 2
+            logs = logs[:half] + "\n... (logs truncated)\n" + logs[-half:]
         parts.append(f"[logs]\n{logs}")
     if cell.stderr:
-        parts.append(f"[stderr]\n{cell.stderr}")
+        stderr = cell.stderr
+        if len(stderr) > _LLM_STDERR_MAX:
+            half = _LLM_STDERR_MAX // 2
+            stderr = stderr[:half] + "\n... (stderr truncated)\n" + stderr[-half:]
+        parts.append(f"[stderr]\n{stderr}")
+    if not parts and not cell.error:
+        parts.append("Code executed successfully (no output).")
+    if shown_to_user:
+        parts.append(f"{SHOWN_LABEL}\n{shown_to_user}")
     if cell.error:
         parts.append(f"[error]\n{cell.error}")
-    if not parts:
-        return "Code executed successfully (no output)."
     return "\n".join(parts)

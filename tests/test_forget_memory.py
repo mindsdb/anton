@@ -11,13 +11,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from anton.core.llm.identity import DeploymentIdentity
+from anton.core.memory import hippocampus
+from anton.diagnostics import make_formatter
 from anton.core.memory.cortex import Cortex, ForgetRequest
 from anton.core.memory.hippocampus import Hippocampus, normalize_entry_text, normalize_prompt_line
 from anton.core.session import ChatSession, ChatSessionConfig
@@ -84,7 +86,7 @@ async def test_failed_locked_profile_read_preserves_every_fact(tmp_path, memory_
     session = _session(tmp_path, memory_dirs)
     profile = memory_dirs[0] / "profile.md"
     before = profile.read_bytes()
-    read_text = Path.read_text
+    read_text = hippocampus._read_slot
     profile_reads = 0
 
     def fail_on_locked_read(path, *args, **kwargs):
@@ -95,7 +97,7 @@ async def test_failed_locked_profile_read_preserves_every_fact(tmp_path, memory_
                 raise OSError("temporarily unreadable")
         return read_text(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", fail_on_locked_read)
+    monkeypatch.setattr(hippocampus, "_read_slot", fail_on_locked_read)
     result = await handle_forget(session, {"entries": [{"text": "Name: Ada", "scope": "global"}]})
 
     assert not result.ok
@@ -135,6 +137,23 @@ async def test_removal_record_counts_the_result_without_the_text(tmp_path, memor
         ("requested" if cloud else "removed", "global", "profile", 2)
     ]
     assert "Ada" not in repr(records[0].__dict__) and "PST" not in repr(records[0].__dict__)
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    rendered = make_formatter().format(records[0])
+    assert "Ada" not in rendered and "PST" not in rendered
+    event = json.loads(rendered)
+    assert {k: event[k] for k in ("event", "action", "tier", "slot", "count")} == {
+        "event": "memory_forget", "action": "requested" if cloud else "removed",
+        "tier": "global", "slot": "profile", "count": 2,
+    }
+
+
+def test_forget_log_rejects_unknown_labels_and_text_in_count(monkeypatch):
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    record = logging.makeLogRecord(dict(
+        name="anton.core.tools.tool_handlers", levelno=logging.INFO, msg="memory forget %s", args=(TEAL,),
+        event="memory_forget", action=TEAL, tier=TEAL, slot=TEAL, count=TEAL,
+    ))
+    assert TEAL not in make_formatter().format(record)
 
 
 @pytest.mark.parametrize("forget_first", [False, True])
@@ -144,7 +163,8 @@ async def test_project_preference_retry_and_forget_stay_in_one_project(tmp_path,
     invalid = await handle_memorize(session, {"entries": [{"kind": "profile", "scope": "project", "text": TEAL}]})
     assert not invalid.ok and invalid.reason == "invalid_type"
     assert "retry with kind='always' and scope='project'" in invalid.content
-    assert "scope='global' if the user asked for it in all their projects" in invalid.content
+    assert "'for my later chats' or across all projects" in invalid.content
+    assert "scope='global' unless limited to this project" in invalid.content
     assert "scope='global' only for personal identity facts" in invalid.content
     await session.settle_memory_writes()
     assert not global_hc.get_identities() and not project_hc.get_rules()
@@ -175,7 +195,8 @@ async def test_project_preference_retry_and_forget_stay_in_one_project(tmp_path,
         assert (await handle_forget(session, forget)).ok
     rules = {entry.text for entry in project_hc.get_rules()}
     assert (TEAL in rules) == forget_first
-    assert "Use EUR for invoices" in rules
+    assert "Use EUR for invoices" not in rules
+    assert "Use EUR for invoices" in siblings.content
     assert {entry.text for entry in global_hc.get_identities()} == {"Name: Ada", "Timezone: PST"}
     assert not global_hc.get_rules() and not project_hc.get_identities()
 
@@ -992,23 +1013,23 @@ async def test_a_cloud_move_to_another_tier_removes_only_the_tier_it_was_found_i
     ]
 
 
-async def test_a_cloud_project_profile_fact_is_forgotten_in_the_tier_cowork_keeps_it(
-    tmp_path, monkeypatch, memory_dir,
-):
-    """The pod moves a project profile fact up to its global tier when it builds
-    the Cortex, so it matches as global. cowork stores it in the project tier,
-    so the forget names both."""
+@pytest.mark.parametrize("unsupported", [False, True])
+async def test_cloud_profile_removal_leaves_identical_project_rule(tmp_path, monkeypatch, memory_dir, unsupported):
     from anton.cloud_turn.session import drain_pending_forget
 
-    memory = {"global": {}, "project": {"profile": "# Profile\n- Charts: teal"}}
+    memory = {
+        "global": {"profile": "# Profile\n- Charts: teal"},
+        "project": {"rules": "## Always\n- Charts: teal"},
+    }
+    if unsupported:
+        memory["project"]["profile"] = "# Profile\n- Charts: teal\n- Extra: unsupported"
     session = _real_cloud_session(tmp_path, monkeypatch, memory=memory)
-
+    prompt = await session._build_system_prompt("Chart sales")
+    assert "Extra: unsupported" not in prompt
     result = await handle_forget(session, {"entries": [{"text": "Charts: teal", "scope": "global"}]})
-
     assert result.ok is True
-    assert sorted(
-        (e["text"], e["scope"]) for e in drain_pending_forget(session)
-    ) == [("charts: teal", "global"), ("charts: teal", "project")]
+    assert drain_pending_forget(session) == [{"text": "charts: teal", "scope": "global"}]
+    assert session.recalled_preferences().count("Charts: teal") == 1
 
 
 async def test_a_cloud_entry_saved_with_a_bullet_is_sent_in_coworks_form(tmp_path, monkeypatch, memory_dir):
@@ -1163,9 +1184,10 @@ async def test_a_read_only_cloud_turn_recalls_memory_as_a_writable_one(tmp_path,
     assert built[False] == built[True]
 
 
-def test_requests_carry_their_scope_or_any():
-    assert ForgetRequest(text="x").scope == "any"
-    for bad in ({"text": ""}, {"text": "- "}, {"text": "x", "scope": "everywhere"}, {"scope": "any"}):
+def test_requests_require_explicit_scope_even_for_any():
+    assert ForgetRequest(text="x", scope="any").scope == "any"
+    for bad in ({"text": "x"}, {"text": "", "scope": "global"}, {"text": "- ", "scope": "any"},
+                {"text": "x", "scope": "everywhere"}, {"scope": "any"}):
         with pytest.raises(ValueError):
             ForgetRequest.model_validate(bad)
 
@@ -1207,3 +1229,164 @@ async def test_memorize_saves_the_valid_entries_and_names_the_rest(tmp_path, mem
     assert "Not saved: 'Prefer bar charts' (kind 'preference')." in result.content
     assert "Answer in Spanish" in (global_dir / "rules.md").read_text()
     assert not (global_dir / "lessons.md").exists()
+
+
+@pytest.mark.parametrize("scope", ["global", "project"])
+async def test_later_chat_rule_reaches_the_next_projects_chart_only_when_global(tmp_path, memory_dirs, scope):
+    """Drive the tool arguments described to the model, then inspect both real writer prompts."""
+    from anton.core.tools.generate_artifact.prompts import build_frontend_system_prompt, build_subagent_system_prompt
+    from anton.core.tools.tool_handlers import _recalled_preferences
+
+    first = _session(tmp_path, memory_dirs)
+    request = "Please remember this for my later chats: my preferred chart color is teal (#008080)."
+    if scope == "project":
+        request += " Only in this project."
+    prompt = await first._build_system_prompt(request)
+    assert "for my later chats" in prompt and "unless the user limits it to this project" in prompt
+    rejected = await handle_memorize(first, {"entries": [{"text": TEAL, "kind": "profile", "scope": "project"}]})
+    assert not rejected.ok
+    assert f"retry with kind='always' and scope='{scope}'" in rejected.content
+    saved = await handle_memorize(first, {"entries": [{"text": TEAL, "kind": "always", "scope": scope}]})
+    assert saved.ok
+    await first.settle_memory_writes()
+
+    other = _session(tmp_path, (memory_dirs[0], tmp_path / "other"), session_id=OTHER_CONV)
+    await other._build_system_prompt("Create an HTML bar chart for A 3, B 5, C 2.")
+    for writer in (build_subagent_system_prompt, build_frontend_system_prompt):
+        system = writer(tmp_path, recalled_preferences=_recalled_preferences(other), stated_preferences="")
+        assert (TEAL in system) == (scope == "global")
+
+
+@pytest.mark.parametrize("denied", ["off", "unavailable"])
+async def test_unbranded_memory_access_controls_pin_reuse_independently_of_writes(tmp_path, memory_dirs, denied):
+    _save(memory_dirs)
+    first = _session(tmp_path, memory_dirs, learned_memory_scope="personal")
+    assert TEAL in await first._build_system_prompt("Chart")
+    disabled = _session(tmp_path, memory_dirs, mode="off", learned_memory_scope=denied)
+    assert TEAL not in await disabled._build_system_prompt("Chart")
+    assert TEAL not in disabled.recalled_preferences()
+    assert "Name: Ada" not in disabled.recalled_preferences()
+    comparison = _session(tmp_path, memory_dirs, mode="off", learned_memory_scope="personal")
+    assert TEAL in await comparison._build_system_prompt("Chart")
+    assert TEAL in comparison.recalled_preferences()
+    assert "read-only" in await handle_forget(comparison, {"entries": [{"text": TEAL, "scope": "global"}]})
+    assert TEAL in (memory_dirs[0] / "rules.md").read_text()
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+async def test_forgetting_elsewhere_invalidates_a_warm_chart_prompt(tmp_path, memory_dirs, reuse):
+    _save(memory_dirs)
+    first = _session(tmp_path, memory_dirs)
+    assert TEAL in await first._build_system_prompt("Chart")
+    second = _session(tmp_path, memory_dirs, session_id=OTHER_CONV)
+    assert TEAL in await second._build_system_prompt("Forget teal")
+    result = await handle_forget(second, {"entries": [{"text": TEAL, "scope": "global"}]})
+    assert result.ok
+    later = first if reuse else _session(tmp_path, memory_dirs)
+    assert TEAL not in await later._build_system_prompt("Chart again")
+    assert TEAL not in later.recalled_preferences()
+    assert "Answer in English" in later.recalled_preferences()
+    assert "Never show salaries" in later.recalled_preferences()
+
+
+async def test_invalid_forget_scope_leaves_duplicates_and_accepts_a_valid_sibling(tmp_path, memory_dirs):
+    _save(memory_dirs)
+    (memory_dirs[1] / "rules.md").write_text(f"## Always\n- {TEAL}\n")
+    session = _session(tmp_path, memory_dirs)
+    result = await handle_forget(session, {"entries": [
+        {"text": TEAL}, {"text": TEAL, "scope": None}, {"text": TEAL, "scope": "team"},
+        {"text": "Answer in English", "scope": "global"},
+    ]})
+    assert result.ok and "Skipped 3" in result.content
+    assert "Answer in English" not in (memory_dirs[0] / "rules.md").read_text()
+    assert all(TEAL in (d / "rules.md").read_text() for d in memory_dirs)
+    assert (await handle_forget(session, {"entries": [{"text": TEAL, "scope": "any"}]})).ok
+    assert all(TEAL not in (d / "rules.md").read_text() for d in memory_dirs)
+
+
+@pytest.mark.parametrize("scope", ["any", "team", None, 1, [], {}])
+async def test_invalid_save_scope_never_falls_back_to_project(tmp_path, memory_dirs, scope):
+    session = _session(tmp_path, memory_dirs)
+    result = await handle_memorize(session, {"entries": [
+        {"text": TEAL, "kind": "always", "scope": scope},
+        {"text": "Valid sibling", "kind": "lesson", "scope": "global"},
+    ]})
+    assert result.ok and "Not saved" in result.content
+    await session.settle_memory_writes()
+    assert not any(TEAL in text for text in _files(memory_dirs).values())
+    assert "Valid sibling" in (memory_dirs[0] / "lessons.md").read_text()
+
+
+@pytest.mark.parametrize("slot", ["rules", "lessons"])
+@pytest.mark.parametrize("error", ["denied", "unicode", "oversize", "fifo"])
+async def test_unreadable_store_aborts_discovery_before_mutation(tmp_path, memory_dirs, monkeypatch, slot, error):
+    _save(memory_dirs)
+    session = _session(tmp_path, memory_dirs)
+    path = memory_dirs[1] / f"{slot}.md"
+    if error == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("No FIFOs")
+        path.unlink(missing_ok=True)
+        os.mkfifo(path)
+    elif error == "unicode":
+        path.write_bytes(b"\xff")
+    elif error == "oversize":
+        monkeypatch.setattr(hippocampus, "_MAX_SLOT_BYTES", 1024)
+        path.write_bytes(b"x" * 1025)
+    else:
+        original = hippocampus._read_slot
+
+        def denied(p):
+            if p == path:
+                raise PermissionError
+            return original(p)
+
+        monkeypatch.setattr(hippocampus, "_read_slot", denied)
+
+    result = await handle_forget(session, {"entries": [{"text": TEAL, "scope": "any"}]})
+    assert not result.ok and result.reason == "store_unavailable"
+    assert "Not found" not in result.content
+    assert TEAL in (memory_dirs[0] / "rules.md").read_text()
+
+
+@pytest.mark.parametrize(("slot", "text"), [("rules", TEAL), ("lessons", "Orders are partitioned by month")])
+@pytest.mark.parametrize("failure", [2, 3])
+async def test_locked_mutation_read_failure_keeps_every_entry(tmp_path, memory_dirs, monkeypatch, slot, text, failure):
+    _save(memory_dirs)
+    session = _session(tmp_path, memory_dirs)
+    path = memory_dirs[0] / f"{slot}.md"
+    before = path.read_bytes()
+    original = hippocampus._read_slot
+    reads = 0
+
+    def interrupted(p):
+        nonlocal reads
+        if p == path:
+            reads += 1
+            if reads == failure:
+                raise PermissionError
+        return original(p)
+
+    monkeypatch.setattr(hippocampus, "_read_slot", interrupted)
+    result = await handle_forget(session, {"entries": [{"text": text, "scope": "global"}]})
+    assert not result.ok and result.reason == "store_unavailable"
+    assert path.read_bytes() == before
+
+
+async def test_read_only_comparison_never_migrates_a_legacy_project_profile(tmp_path, memory_dirs):
+    _save(memory_dirs)
+    (memory_dirs[1] / "profile.md").write_text("# Profile\n- Legacy project fact\n")
+    before = _files(memory_dirs)
+    session = _session(tmp_path, memory_dirs, mode="off", learned_memory_scope="personal")
+    assert TEAL in await session._build_system_prompt("Chart")
+    with pytest.raises(PermissionError):
+        session._cortex.forget([ForgetRequest(text=TEAL, scope="global")])
+    assert _files(memory_dirs) == before
+
+
+def test_adding_an_identity_never_overwrites_an_unreadable_profile(memory_dirs):
+    path = memory_dirs[0] / "profile.md"
+    path.write_bytes(b"# Profile\n- saved\n\xff")
+    with pytest.raises(UnicodeError):
+        Hippocampus(memory_dirs[0]).rewrite_identity(["Name: Ada"])
+    assert path.read_bytes() == b"# Profile\n- saved\n\xff"

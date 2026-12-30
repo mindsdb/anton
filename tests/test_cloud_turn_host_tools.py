@@ -346,6 +346,14 @@ async def test_scheduled_connector_reporting_needs_no_bridge_and_checks_the_save
     assert not interactive.tools
 
 
+@pytest.mark.parametrize(("scheduled", "interactive", "expected"), [
+    (True, False, True), (True, True, False), (False, False, False),
+])
+def test_only_scheduled_turns_report_waiting(tmp_path, monkeypatch, scheduled, interactive, expected):
+    cfg = _config(tmp_path, monkeypatch, bridge=None, scheduled=scheduled, interactive=interactive)
+    assert cfg.scheduled_run is expected
+
+
 def test_a_request_without_host_tools_builds_as_before(tmp_path, monkeypatch):
     cfg = _config(tmp_path, monkeypatch, bridge=CloudHostTools(lambda e: None))
     assert cfg.tools == []
@@ -404,8 +412,8 @@ async def test_a_real_session_offers_the_proxy_and_puts_its_prompt_in_the_system
     prompt = await session._build_system_prompt()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld where no images API serves it, as with this mock client,
-    # and `inspect_artifact` outside a Cowork surface (ENG-4684); this session reports none.
-    assert names == (set(CLOUD_TOOL_ALLOWLIST) - {"generate_image", "inspect_artifact"}) | {"read_note"}
+    # and `inspect_artifact` and the style cards outside a Cowork surface (ENG-4684); this session reports none.
+    assert names == (set(CLOUD_TOOL_ALLOWLIST) - {"generate_image", "inspect_artifact", "show_style_options"}) | {"read_note"}
     assert NOTE_TOOL["prompt"] in prompt
 
 

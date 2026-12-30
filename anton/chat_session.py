@@ -131,6 +131,7 @@ async def rebuild_session(
         tool_messages=True,
         proactive_dashboards=settings.proactive_dashboards,
         act_first=settings.act_first,
+        proactive_mode=settings.proactive_mode,
         output_dir=settings.artifacts_dir,
         # ENG-1166: without this, resumed / post-settings-change sessions
         # register only core tools and silently lose publish_or_preview +

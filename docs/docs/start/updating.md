@@ -23,15 +23,14 @@ MAJOR.YY.MONTH.DAY.PATCH
 | `YY` | Last two digits of the release year |
 | `MONTH` | Month of the release (1–12, no zero-padding) |
 | `DAY` | Day of the release (1–31, no zero-padding) |
-| `PATCH` | `0` for scheduled releases; `1`, `2`, … for hotfixes of that release |
+| `PATCH` | Sequence number within the day, starting at `1` |
 
 In short: the version *is* the ship date. A worked example:
 
 ```
-2026-04-30   2.26.4.30.0     ← released April 30, 2026
-2026-07-15   3.26.7.15.0     ← MAJOR bumped for an announced milestone
-2027-01-05   3.27.1.5.0      ← YY rolls over in January; MAJOR stays
-hotfix       3.26.7.15.1     ← patches the 3.26.7.15.0 release
+2026-12-20   2.26.12.20.1    ← released December 20, 2026
+2026-12-20   2.26.12.20.2    ← a second release the same day
+2027-01-05   2.27.1.5.1      ← YY changes with the year; MAJOR stays
 ```
 
 ## Checking your version

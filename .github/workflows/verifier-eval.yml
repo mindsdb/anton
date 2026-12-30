@@ -6,6 +6,12 @@ name: Verifier verdict eval
 # the eval itself) — a rubric edit that regresses a case should be caught by
 # the PR, not by a customer.
 #
+# A full-scope run also runs the finish-authorization eval
+# (tests/test_finish_authorization_live.py): ~150 calls asking whether a
+# user's message already says to keep going past a turn limit. Its prompt
+# lives in session.py too, and it shares this eval's key, client, model pins
+# and gateway-denial handling.
+#
 # Requires the MINDSHUB_API_KEY repo secret.
 #
 # That used to mean "no key -> every case skips -> job green", which made the
@@ -40,11 +46,12 @@ on:
       - "anton/core/llm/structured.py"
       - "anton/core/llm/client.py"
       - "tests/test_verifier_verdict_live.py"
+      - "tests/test_finish_authorization_live.py"
       # The scope decision itself: a change here must prove the eval still runs.
       - ".github/scripts/verifier_eval_scope.py"
 
 # One live run per PR at a time — a force-push cancels the superseded run
-# instead of stacking ~100 prod gateway calls per push.
+# instead of stacking ~250 prod gateway calls per push.
 concurrency:
   group: verifier-eval-${{ github.ref }}
   cancel-in-progress: true
@@ -52,7 +59,8 @@ concurrency:
 jobs:
   verdict-eval:
     runs-on: ubuntu-latest
-    # A real run is ~90s. The retry budget bounds throttle sleeping to ~5min,
+    # A full run took about 4 minutes before the finish-authorization eval
+    # added its 150 calls. The retry budget bounds throttle sleeping to ~5min,
     # so anything past this is hung rather than slow — and the GitHub default
     # of 360 would hold a runner for six hours to find that out.
     timeout-minutes: 20
@@ -111,7 +119,8 @@ jobs:
       # session.py does not. Any change to the eval module or the structured-
       # output builder is always full. Otherwise only the one-call truncation
       # guard runs, which is why the two plumbing files are trigger paths at
-      # all (ENG-1081).
+      # all (ENG-1081). The finish-authorization check's spans and eval module
+      # count toward full too, and a guard run deselects that eval entirely.
       #
       # A job-level decision, deliberately not a pytest.skip: the out-of-money
       # branch below requires every junit skip to be a gateway denial.
@@ -143,9 +152,10 @@ jobs:
             echo "### Verifier eval — guard only"
             echo ""
             echo "This PR touches a trigger path but none of the verifier's criteria,"
-            echo "request builder, transcript renderer, schema plumbing, or the eval module,"
-            echo "so only the truncation guard ran (one call per matrix alias). The verdict"
-            echo "matrix was not needed and did not run (ENG-2863)."
+            echo "request builder, transcript renderer, schema plumbing, the finish-authorization"
+            echo "check, or the eval modules, so only the truncation guard ran (one call per"
+            echo "matrix alias). The verdict matrix and the finish-authorization eval were not"
+            echo "needed and did not run (ENG-2863)."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run verdict-quality eval
@@ -161,7 +171,8 @@ jobs:
           # arguments and "" contributes nothing (review of #486).
           PYTEST_ARGS: ${{ steps.scope.outputs.pytest_args }}
         run: >-
-          uv run --group dev pytest tests/test_verifier_verdict_live.py -v
+          uv run --group dev pytest tests/test_verifier_verdict_live.py
+          tests/test_finish_authorization_live.py -v
           --junitxml=eval-junit.xml $PYTEST_ARGS
 
       # Belt and braces. The guard in the test module catches an absent key, but

@@ -1,12 +1,12 @@
 """Earth geography guidance reaches the prompts used to plan, build and repair."""
 import json
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import geography_guidance
+from anton.core.artifacts.preview_policy import DEFAULT
 from anton.core.llm.prompt_builder import (
     SESSION_CONTEXT_MARKER,
     ChatSystemPromptBuilder,
@@ -17,6 +17,8 @@ from anton.core.tools.generate_artifact import component_page, engine, fast_stat
 from anton.core.tools.generate_artifact.discovery import sub_tools
 from anton.core.tools.generate_artifact.discovery.prompts import step_message
 from anton.core.tools.generate_artifact.state import BrowserCheck, GenState
+
+GEOGRAPHY_GUIDANCE = geography_guidance(DEFAULT)
 
 
 @pytest.mark.parametrize("tool_has_name", [False, True])
@@ -56,7 +58,7 @@ def test_standard_page_builders_receive_the_shared_geography_recipe(builder, tmp
 
 def _state(tmp_path, **overrides):
     values = dict(
-        session=AsyncMock(question_count=0), artifact_type="html-app",
+        session=AsyncMock(question_count=0, _scratchpads=None), artifact_type="html-app",
         artifact_path=tmp_path, slug="geography", user_request="Show an Earth globe",
         agent_understanding="A globe showing the supplied places",
         brief="A globe showing the supplied places", prd="# Globe requirements",
@@ -119,16 +121,6 @@ def test_geography_policy_keeps_authentic_data_schematics_and_repairs_supported(
         "echarts@5.5.1", "globe.gl@2.34.2",
     ):
         assert f"https://cdn.jsdelivr.net/npm/{package}/" in GEOGRAPHY_GUIDANCE
-
-
-def test_manual_dashboard_skill_keeps_the_same_geography_and_repair_scope():
-    skill = (Path(__file__).resolve().parents[1]
-             / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md").read_text()
-    assert "authentic user-supplied GeoJSON" in skill
-    assert "explicitly requested schematics" in skill
-    assert "Load the atlas in the page's JavaScript, not in Python or a scratchpad" in skill
-    assert "During repairs, preserve the real geography" in skill
-    assert "Not needed to repair a page generate_artifact returned as browser_check_failed" in skill
 
 
 @pytest.mark.parametrize("components", [False, True], ids=["ordinary-html", "component"])

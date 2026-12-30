@@ -83,7 +83,7 @@ async def _tool_publish(tmp_path: Path, publish_url: str) -> str:
         minds_api_key="key", publish_url=publish_url, minds_ssl_verify=True,
         artifacts_dir=str(f.parent.parent),
     )
-    session = mock.Mock(_console=Console(), _settings=None)
+    session = mock.Mock(_console=Console(), _settings=None, _scratchpads=None)
     session._workspace.base = str(tmp_path)
     with mock.patch("anton.config.settings.AntonSettings", return_value=settings), \
          mock.patch("webbrowser.open"):

@@ -632,10 +632,19 @@ async def test_without_a_sandbox_a_given_ds_env_replaces_the_inherited_ds(tmp_pa
     assert seen == ["DS_POSTGRES_PROD_DB__PASSWORD"]
 
 
-async def test_without_a_sandbox_and_no_ds_env_the_import_inherits_the_ds(tmp_path: Path, monkeypatch):
+class _CliPool(_FakePool):
+    """A pool whose pads keep the server's environment, as the CLI's do."""
+
+    inherit_server_env = True
+
+
+@pytest.mark.parametrize("pool, inherited", [(_FakePool, False), (_CliPool, True)], ids=["cowork", "cli"])
+async def test_without_a_sandbox_and_no_ds_env_only_a_cli_import_inherits_the_ds(
+    tmp_path: Path, monkeypatch, pool, inherited
+):
     monkeypatch.setenv("DS_OTHER_DB__PASSWORD", "inherited")
     (tmp_path / "backend.py").write_text(_DUMP_DS_KEYS)
 
-    await verify_backend(scratchpad_pool=_FakePool(), slug="x", artifact_path=tmp_path)
+    await verify_backend(scratchpad_pool=pool(), slug="x", artifact_path=tmp_path)
 
-    assert "DS_OTHER_DB__PASSWORD" in json.loads((tmp_path / "ds_keys.json").read_text())
+    assert ("DS_OTHER_DB__PASSWORD" in json.loads((tmp_path / "ds_keys.json").read_text())) is inherited

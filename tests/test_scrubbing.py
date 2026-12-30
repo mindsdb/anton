@@ -439,7 +439,8 @@ class TestEncodedSavedSecrets:
 class TestScrubProviderKeys:
     """Provider API keys must never reach model context (ENG-463)."""
 
-    MINDS_KEY = "mdb_dI2OzIgO.5t7QUxqGPdgrdg2wNwvFFDTUHPyYUZRH"
+    # Key-shaped but never issued: auth's 8-character prefixes are alphanumeric, so no real key has `_` in it.
+    MINDS_KEY = "mdb_test_key.notARealKeyOnlyForTests000000000"
 
     def test_provider_key_value_scrubbed_with_label(self, monkeypatch):
         """A live provider key present in env is redacted with its var label."""

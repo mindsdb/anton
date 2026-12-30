@@ -60,12 +60,12 @@ async def _classify(handler, timeout_s=2.0):
 
 def test_questions_carry_the_production_rubric():
     q = _jev_questions()
-    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "INCOMPLETE", "STUCK"]
+    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK"]
     # The criteria are the verifier's own bullets, not a second copy.
     assert q["status"]["criteria"]["STUCK"] in _VerifierVerdict.model_fields["status"].description
 
 
-def test_questions_refuse_a_rubric_without_all_four_bullets():
+def test_questions_refuse_a_rubric_without_all_bullets():
     with pytest.raises(ValueError):
         jev.build_questions("Classify:\n- COMPLETE: done\n- WAITING: asks\n", "rubric", "small")
 
@@ -81,6 +81,13 @@ async def test_classify_reads_the_verdict_and_sends_the_request():
     result = await _classify(handler)
     assert (result.status, result.p_status, result.p_complete, result.error) == ("INCOMPLETE", 0.01, 0.12, "")
     assert seen == {"url": "https://api.example/v1/decisions", "auth": "Bearer k"}
+
+
+async def test_classify_accepts_a_refusal():
+    result = await _classify(lambda _: _answer(body={"answers": {"status": {
+        "choice": "FULL_REFUSAL", "probabilities": {"FULL_REFUSAL": 0.99, "COMPLETE": 0.01},
+    }}}))
+    assert (result.status, result.p_status, result.error) == ("FULL_REFUSAL", 0.99, "")
 
 
 @pytest.mark.parametrize(
@@ -180,18 +187,18 @@ class _Stream:
         return self._items.pop(0)
 
 
-def _one_turn():
+def _one_turn(reply="Done: 1."):
     """A turn's model calls: one tool call, then the answer."""
     calls = iter([
         LLMResponse(content="Running.", tool_calls=[ToolCall(id="t1", name="scratchpad", input={"action": "exec", "name": "m", "code": "print(1)"})],
                     usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
-        LLMResponse(content="Done: 1.", tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+        LLMResponse(content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
     ])
     return lambda **kwargs: _Stream([StreamComplete(response=next(calls))])
 
 
 def _session(workspace, *, jev_setting="on", base_url="https://api.mindshub.ai/v1", llm_status="COMPLETE", ssl_verify=None,
-             coding_provider=None, harness=None, surface=None):
+             coding_provider=None, harness=None, surface=None, scheduled_run=False):
     from anton.core.tools.registry import ToolOutcome
 
     llm = make_mock_llm()
@@ -205,7 +212,7 @@ def _session(workspace, *, jev_setting="on", base_url="https://api.mindshub.ai/v
         llm.coding_provider.current_api_key = AsyncMock(return_value="k")
     llm.plan_stream = _one_turn()
     session = ChatSession(ChatSessionConfig(
-        llm_client=llm, workspace=workspace, session_id="conv-jev",
+        llm_client=llm, workspace=workspace, session_id="conv-jev", scheduled_run=scheduled_run,
         settings=CoreSettings(verifier_jev=jev_setting), harness=harness, surface=surface,
     ))
     session.tool_registry.dispatch_tool = AsyncMock(return_value=ToolOutcome(content="1", ok=True))
@@ -229,6 +236,80 @@ def test_on_by_default():
     assert CoreSettings().verifier_jev == "on"
 
 
+@pytest.mark.parametrize("reply", [
+    "Please confirm, and I’ll send it.",
+    "I’m ready to post this exact message to #paul-testing in Slack. Please confirm, and I’ll send it.",
+])
+@pytest.mark.parametrize("scheduled, verdict, expected", [
+    (True, "WAITING", ["question_unanswered"]),
+    (True, "COMPLETE", []),
+    (True, "INCOMPLETE", []),
+    (True, None, []),
+    (False, "WAITING", []),
+])
+async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, expected, reply):
+    from anton.core.llm.provider import StreamTurnEnded
+
+    session, llm = _session(workspace, jev_setting="off", scheduled_run=scheduled)
+    session._verify_min_tool_rounds = 2
+    llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=LLMResponse(
+        content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn",
+    ))])
+    if verdict:
+        llm.generate_object_code.return_value = _VerifierVerdict(status=verdict, reason="test")
+    else:
+        llm.generate_object_code.side_effect = ValueError("no verdict")
+    try:
+        endings = [event.ended_by async for event in session.turn_stream("Post the update")
+                   if isinstance(event, StreamTurnEnded)]
+        assert endings == expected
+        assert llm.generate_object_code.call_count == int(scheduled)
+        assert session._history[-1]["content"] == reply
+        if expected:
+            reply = "The update has been posted."
+            llm.generate_object_code.return_value = _VerifierVerdict(status="COMPLETE", reason="posted")
+            follow_up = [event async for event in session.turn_stream("Yes, send it.")]
+            assert not any(isinstance(event, StreamTurnEnded) for event in follow_up)
+            assert session._history[-1]["content"] == reply
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("backend", ["jev", "llm"])
+@pytest.mark.parametrize("with_tools", [True, False])
+@pytest.mark.parametrize("status, expected", [
+    ("FULL_REFUSAL", "task_refused"),
+    ("PARTIAL_REFUSAL", "partial_refusal"),
+    ("WAITING", "question_unanswered"),
+])
+async def test_scheduled_terminal_verdict(workspace, backend, with_tools, status, expected):
+    from anton.core.llm.provider import StreamTurnEnded
+
+    session, llm = _session(workspace, scheduled_run=True, llm_status=status)
+    reply = {
+        "FULL_REFUSAL": "I cannot post as someone else.",
+        "PARTIAL_REFUSAL": "I saved the draft, but I cannot post as someone else.",
+        "WAITING": "Please confirm before I post.",
+    }[status]
+    if with_tools:
+        session._verify_min_tool_rounds = 1
+        llm.plan_stream = _one_turn(reply)
+    else:
+        session._verify_min_tool_rounds = 2
+        llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=LLMResponse(
+            content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn",
+        ))])
+    decision = _jev(status, 0.97) if backend == "jev" else jev.JevVerdict(error="timeout")
+    try:
+        with patch("anton.core.llm.jev.classify", new=AsyncMock(return_value=decision)):
+            endings = [event.ended_by async for event in session.turn_stream("Post the update")
+                       if isinstance(event, StreamTurnEnded)]
+        assert endings == [expected]
+        assert llm.generate_object_code.call_count == int(backend == "llm" or status != "WAITING")
+    finally:
+        await session.close()
+
+
 @pytest.mark.parametrize("status", ["COMPLETE", "WAITING"])
 async def test_a_confident_jev_verdict_skips_the_llm(workspace, status):
     session, llm = _session(workspace)
@@ -241,6 +322,8 @@ async def test_a_confident_jev_verdict_skips_the_llm(workspace, status):
 @pytest.mark.parametrize(
     "result",
     [
+        _jev("FULL_REFUSAL", 0.99),
+        _jev("PARTIAL_REFUSAL", 0.99),
         _jev("COMPLETE", 0.6),  # below the threshold
         _jev("INCOMPLETE", 0.95, p_complete=0.02),  # needs the LLM's reason
         _jev("STUCK", 0.95, p_complete=0.01),
@@ -392,3 +475,96 @@ async def test_the_check_is_traced_like_the_llm_verifier_it_replaces(workspace):
     assert seen["langfuse-tags"] == "anton,surface:desktop"
     # Its answer decides the turn, so it is not a background probe hidden from the user.
     assert "x-minds-request-kind" not in seen
+
+
+async def test_a_clean_reply_still_needs_jev_to_clear_the_configured_threshold(workspace):
+    """A clean reply does not lower the Jev threshold: below it, the LLM verifier decides."""
+    session, llm = _session(workspace)
+    calls = iter([
+        LLMResponse(content="Running.", tool_calls=[ToolCall(id="t1", name="scratchpad", input={"action": "exec", "name": "m", "code": "print(1)"})],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        LLMResponse(content="The script ran and printed 1, which is the value you asked for.", tool_calls=[],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+    ])
+    llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=next(calls))])
+
+    event, _ = await _run(session, _jev("COMPLETE", 0.7))
+
+    llm.generate_object_code.assert_called_once()
+    assert (event["jev_checks"], event["jev_decided"]) == ("1", "0")
+
+
+async def test_a_turn_whose_page_verified_still_gets_its_completion_check(workspace):
+    """A verified page does not prove the rest of the request was done, so the check still runs."""
+    from anton.core.tools.registry import ToolOutcome
+
+    session, llm = _session(workspace)
+    page = json.dumps({"status": "generated", "verified_in_browser": True})
+    session.tool_registry.dispatch_tool = AsyncMock(return_value=ToolOutcome(content=page, ok=True))
+    calls = iter([
+        LLMResponse(content="Building.", tool_calls=[ToolCall(id="t1", name="generate_artifact", input={"task": "page"})],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        LLMResponse(content="The page is built and opened in the browser without a problem.", tool_calls=[],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+    ])
+    llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=next(calls))])
+
+    event, classify = await _run(session, _jev("COMPLETE", 0.97))
+
+    classify.assert_awaited_once()
+    assert event["verification_skipped"] == "false"
+
+
+async def test_a_skill_then_a_page_is_not_a_single_action_turn(workspace, monkeypatch):
+    """Recalling a skill and building a page still gets its completion check at the default threshold."""
+    from anton.core.tools.registry import ToolOutcome
+
+    monkeypatch.delenv("ANTON_VERIFY_MIN_TOOL_ROUNDS")
+    session, llm = _session(workspace)
+    page = json.dumps({"status": "generated", "verified_in_browser": True})
+    session.tool_registry.dispatch_tool = AsyncMock(return_value=ToolOutcome(content=page, ok=True))
+    calls = iter([
+        LLMResponse(content="Recalling.", tool_calls=[ToolCall(id="t0", name="recall_skill", input={"label": "build-html-dashboard"})],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        LLMResponse(content="Building.", tool_calls=[ToolCall(id="t1", name="generate_artifact", input={"task": "page"})],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        LLMResponse(content="The page is built and opened in the browser without a problem.", tool_calls=[],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+    ])
+    llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=next(calls))])
+
+    event, classify = await _run(session, _jev("COMPLETE", 0.97))
+
+    classify.assert_awaited_once()
+    assert event["verification_skipped"] == "false"
+
+
+async def test_a_page_turn_stays_off_the_fast_path_after_a_message_added_mid_turn(workspace, monkeypatch):
+    """The page flag carries past the round taken for text the user adds, so the check still runs."""
+    from anton.core.tools.registry import ToolOutcome
+
+    monkeypatch.delenv("ANTON_VERIFY_MIN_TOOL_ROUNDS")
+    session, llm = _session(workspace)
+    page = json.dumps({"status": "generated", "verified_in_browser": True})
+    session.tool_registry.dispatch_tool = AsyncMock(return_value=ToolOutcome(content=page, ok=True))
+
+    def _answer_while_the_user_adds():
+        assert session.add_user_input("a1", "also make the title bigger")
+        return LLMResponse(content="The page is built and opened in the browser without a problem.", tool_calls=[],
+                           usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn")
+
+    calls = iter([
+        lambda: LLMResponse(content="Recalling.", tool_calls=[ToolCall(id="t0", name="recall_skill", input={"label": "build-html-dashboard"})],
+                            usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        lambda: LLMResponse(content="Building.", tool_calls=[ToolCall(id="t1", name="generate_artifact", input={"task": "page"})],
+                            usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        _answer_while_the_user_adds,
+        lambda: LLMResponse(content="The page is built, the title is bigger, and it opened in the browser without a problem.",
+                            tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+    ])
+    llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=next(calls)())])
+
+    event, classify = await _run(session, _jev("COMPLETE", 0.97))
+
+    classify.assert_awaited_once()
+    assert event["verification_skipped"] == "false"

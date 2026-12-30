@@ -65,7 +65,8 @@ async def test_direct_generation_uses_one_coding_call_and_the_existing_verifiers
     assert (tmp_path / "index.html").read_text() == html
 
 
-async def test_the_direct_writer_reads_the_recalled_preferences(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stated", ["", "Use a dark theme"])
+async def test_the_direct_writer_reads_the_recalled_preferences(tmp_path, monkeypatch, stated):
     from anton.core.tools.generate_artifact.prompts import (
         RECALLED_PREFERENCES_FOOTER,
         RECALLED_PREFERENCES_HEADING,
@@ -82,15 +83,16 @@ async def test_the_direct_writer_reads_the_recalled_preferences(tmp_path, monkey
                         lambda *args, **kwargs: BrowserCheck(status="passed"))
     session = SimpleNamespace(_llm=SimpleNamespace(code_stream=stream), history=[])
     state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path,
-                     slug="sales", user_request="Chart sales", user_preferences="Use a dark theme",
+                     slug="sales", user_request="Chart sales", user_preferences=stated, known_data="A 3, B 5, C 2",
                      recalled_preferences="- Always use teal (#008080) for chart bars", act_first=True)
     assert (await fast_static.run(state))["status"] == "generated"
     content = calls[0]["messages"][0]["content"]
     # The footer closes the recalled block, so the data line after it is not
     # read as one more recalled rule the writer must never print.
-    assert (f"Preferences: Use a dark theme\n\n{RECALLED_PREFERENCES_HEADING}\n"
+    prefix = f"{stated}\n\n" if stated else ""
+    assert (f"Preferences: {prefix}{RECALLED_PREFERENCES_HEADING}\n"
             f"- Always use teal (#008080) for chart bars\n{RECALLED_PREFERENCES_FOOTER}\n"
-            "Caller-provided data: ") in content
+            "Caller-provided data: A 3, B 5, C 2") in content
 
 
 async def test_primary_cannot_read_or_write_outside_the_artifact(tmp_path):
@@ -552,3 +554,33 @@ async def test_recovery_from_a_fresh_hand_off_needs_the_last_exec_to_have_passed
     state = GenState(session=SimpleNamespace(history=[]), artifact_type="html-app", artifact_path=tmp_path,
                      slug="sites", act_first=True, agent_understanding="Map the sites")
     assert await fast_static.prepare(state) is (not last_exec_failed)
+
+
+async def test_a_rebuild_keeps_data_refreshed_under_the_original_key(tmp_path, monkeypatch):
+    import json
+    from anton.core.tools.generate_artifact import component_page, observed_data, static_gathering
+
+    old = {"rows": [{"amount": 1}]}
+    fresh = {"rows": [{"amount": 2}]}
+    key = observed_data.identity(old)
+    page = ('<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width">'
+            '</head><body>Totals</body></html>')
+    (tmp_path / "index.html").write_text(observed_data.bind(page, {key: fresh}))
+    (tmp_path / "observed-data.json").write_text(json.dumps(fresh))
+    calls = []
+
+    async def stream(**kwargs):
+        calls.append(kwargs)
+        yield StreamComplete(LLMResponse(content=component_page.FALLBACK if len(calls) == 1 else page))
+
+    session = SimpleNamespace(_llm=SimpleNamespace(code_stream=stream), history=[])
+    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path,
+                     slug="totals", act_first=True, agent_understanding="Change the heading")
+    state.handoff_before = static_gathering.fingerprint(tmp_path)
+    monkeypatch.setattr(fast_static.verifiers, "verify_frontend_live",
+                        lambda *args, **kwargs: BrowserCheck(status="passed"))
+    result = await fast_static.run(state)
+    assert isinstance(result, dict), result
+    assert result["status"] == "generated"
+    html = (tmp_path / "index.html").read_text()
+    assert observed_data.previous_data(html, observed_data.read_handoff(tmp_path)) == {key: fresh}

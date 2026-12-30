@@ -28,10 +28,10 @@ We follow the standard fork-and-pull Git workflow:
 6. Run the tests locally.
 7. Commit your changes with a clear commit message.
 8. Push your branch to your fork.
-9. Open a pull request against the `main` branch.
+9. Open a pull request against the `staging` branch.
 10. Make sure all CI checks pass.
 
-> Note: Before opening a pull request, please sync your fork with the latest changes from `upstream/main`.
+> Note: Before opening a pull request, please sync your fork with the latest changes from `upstream/staging`.
 
 ## Feature requests and bug reports
 

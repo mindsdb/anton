@@ -16,6 +16,8 @@ from anton import __version__
 if TYPE_CHECKING:
     from rich.console import Console
 
+    from anton.config.settings import AntonSettings
+
 TAGLINES = [
     "autonomous by design",
     "your problem, my obsession",
@@ -164,12 +166,7 @@ def render_banner(console: Console, *, animate: bool = True) -> None:
     )
 
 
-def render_dashboard(console: Console) -> None:
-    from pathlib import Path
-
-    from anton.config.settings import AntonSettings
-
-    settings = AntonSettings()
+def render_dashboard(console: Console, settings: AntonSettings) -> None:
     tagline = pick_tagline()
 
     _render_robot_static(console)
@@ -180,17 +177,13 @@ def render_dashboard(console: Console) -> None:
     console.print(f"[anton.cyan_dim] {'━' * 40}[/]")
     console.print()
 
-    # Count sessions
     session_count = 0
-    if settings.memory_enabled:
-        try:
-            from anton.memory.store import SessionStore
+    try:
+        from anton.memory.history_store import HistoryStore
 
-            memory_dir = Path(settings.memory_dir).expanduser()
-            store = SessionStore(memory_dir)
-            session_count = len(store.list_sessions())
-        except Exception:
-            pass
+        session_count = HistoryStore.for_workspace(settings.workspace_path).count_sessions()
+    except Exception:
+        pass
 
     from anton.channel.theme import detect_color_mode
 

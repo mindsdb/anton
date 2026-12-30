@@ -415,6 +415,14 @@ class TestNativeWebToolsByFlavor:
         assert provider.native_web_tools() == {"web_search", "web_fetch"}
 
 
+def _mock_raw_create(mock_client) -> AsyncMock:
+    """The raw-response create, which a call with native web tools uses to read the headers."""
+    raw = MagicMock(headers={}, parse=MagicMock(return_value=_make_mock_response()))
+    create = AsyncMock(return_value=raw)
+    mock_client.chat.completions.with_raw_response.create = create
+    return create
+
+
 class TestMindsPassthroughTools:
     """The mdb.ai passthrough must accept ``{"type": "web_search"}`` /
     ``{"type": "fetch"}`` raw — they cannot be routed through
@@ -425,9 +433,7 @@ class TestMindsPassthroughTools:
         with patch("anton.core.llm.openai.openai") as mock_openai:
             mock_client = AsyncMock()
             mock_openai.AsyncOpenAI.return_value = mock_client
-            mock_client.chat.completions.create = AsyncMock(
-                return_value=_make_mock_response()
-            )
+            create = _mock_raw_create(mock_client)
 
             provider = OpenAIProvider(
                 api_key="k", flavor=OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH
@@ -440,7 +446,7 @@ class TestMindsPassthroughTools:
                 native_web_tools={"web_search"},
             )
 
-            kwargs = mock_client.chat.completions.create.call_args.kwargs
+            kwargs = create.call_args.kwargs
             tools = kwargs["tools"]
             # Existing function tool was translated to chat.completions shape
             assert any(
@@ -454,9 +460,7 @@ class TestMindsPassthroughTools:
         with patch("anton.core.llm.openai.openai") as mock_openai:
             mock_client = AsyncMock()
             mock_openai.AsyncOpenAI.return_value = mock_client
-            mock_client.chat.completions.create = AsyncMock(
-                return_value=_make_mock_response()
-            )
+            create = _mock_raw_create(mock_client)
 
             provider = OpenAIProvider(
                 api_key="k", flavor=OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH
@@ -468,7 +472,7 @@ class TestMindsPassthroughTools:
                 native_web_tools={"web_fetch"},
             )
 
-            kwargs = mock_client.chat.completions.create.call_args.kwargs
+            kwargs = create.call_args.kwargs
             assert {"type": "fetch"} in kwargs["tools"]
 
     async def test_generic_flavor_does_not_inject_native_tools(self):
@@ -900,7 +904,7 @@ class TestKeepalive:
             provider = OpenAIProvider(
                 api_key="sk-test", base_url="http://localhost:11434/v1", ssl_verify=ssl_verify
             )
-        pool = provider._client._client._transport._pool
+        pool = provider._client._client._transport.inner._pool
         assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in pool._socket_options
         assert pool._max_connections == 1000
 
@@ -920,7 +924,7 @@ class TestKeepalive:
 
         with patch.dict("os.environ", env, clear=True):
             provider = OpenAIProvider(api_key="sk-test", base_url="https://api.example/v1")
-        pool = provider._client._client._transport._pool
+        pool = provider._client._client._transport.inner._pool
         assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in pool._socket_options
 
 

@@ -12,7 +12,7 @@ import shutil
 import urllib.parse
 import uuid
 import yaml
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -205,7 +205,42 @@ _PROVIDER_SECRET_VARS: tuple[str, ...] = (
     "ANTON_ANTHROPIC_API_KEY",
     "ANTON_GEMINI_API_KEY",
     "ANTON_MINDS_API_KEY",
+    "ANTON_EXA_API_KEY",
+    "ANTON_BRAVE_API_KEY",
 )
+
+# Provider keys a session handed to its scratchpad that this process's
+# environment may not hold (a key read from a .env file, or set by the host):
+# value -> (label, sessions holding it). The search key reaches the pad's env
+# (ENG-6076), so cell output could print it. Held while a session that passed
+# it is open, so a key removed later stops changing other sessions' output.
+_registered_provider_secrets: dict[str, tuple[str, int]] = {}
+# Shorter keys are not registered: the cut-edge helpers would trim ordinary
+# text that happens to start one.
+_REGISTERED_SECRET_MIN_LENGTH = 16
+
+
+def register_provider_secret(label: str, value: str | None) -> Callable[[], None]:
+    """Hide ``value`` from scrubbed output, shown as ``[label]``, until the
+    returned release is called (once per registration; repeat calls do nothing)."""
+    if not value or len(value) < _REGISTERED_SECRET_MIN_LENGTH:
+        return lambda: None
+    known_label, count = _registered_provider_secrets.get(value, (label, 0))
+    _registered_provider_secrets[value] = (known_label, count + 1)
+    released = False
+
+    def release() -> None:
+        nonlocal released
+        if released:
+            return
+        released = True
+        held_label, held = _registered_provider_secrets.get(value, (label, 0))
+        if held <= 1:
+            _registered_provider_secrets.pop(value, None)
+        else:
+            _registered_provider_secrets[value] = (held_label, held - 1)
+
+    return release
 
 # Well-known provider key formats — scrubbed by shape so a key is redacted even
 # when it didn't come from one of our env vars (e.g. the model already emitted
@@ -761,6 +796,7 @@ def _exact_secrets() -> list[_ExactSecret]:
         value = os.environ.get(key, "")
         if len(value) > _SHORT_SECRET_MAX:
             secrets.append(_ExactSecret(key, value))
+    secrets += [_ExactSecret(label, value) for value, (label, _held) in _registered_provider_secrets.items()]
     live = {secret.value for secret in secrets}
     secrets += [
         secret for value, secret in (_held_exact_secrets.get() or {}).items()
@@ -819,6 +855,39 @@ def exact_secret_suffix_at_start(text: str) -> int:
                 longest = length
                 break
     return longest
+
+
+# A shorter match is more likely ordinary text than part of a secret.
+_CUT_SECRET_MIN_LENGTH = 8
+
+
+def redact_cut_exact_secrets(text: str) -> str:
+    """Redact the parts of exact-match secrets that a cut left anywhere in `text`.
+
+    For text printed from slices of unscrubbed output, where a cut can fall on
+    any line. A part counts when it starts or completes a secret and whitespace
+    or the edge of the text is on the side of the cut. Call it on scrubbed text.
+    """
+    for form in _exact_secret_forms():
+        if len(form) > _CUT_SECRET_MIN_LENGTH:
+            text = _redact_secret_starts(text, form, "[REDACTED_TOKEN]")
+            text = _redact_secret_starts(text[::-1], form[::-1], "[REDACTED_TOKEN]"[::-1])[::-1]
+    return text
+
+
+def _redact_secret_starts(text: str, form: str, marker: str) -> str:
+    """Replace each start of `form` in `text` that whitespace or the end of `text` follows."""
+    anchor = form[:_CUT_SECRET_MIN_LENGTH]
+    start = text.find(anchor)
+    while start != -1:
+        end = start + len(os.path.commonprefix([form, text[start : start + len(form)]]))
+        if end == len(text) or text[end].isspace():
+            text = text[:start] + marker + text[end:]
+            end = start + len(marker)
+        else:
+            end = start + 1
+        start = text.find(anchor, end)
+    return text
 
 
 @functools.cache
@@ -1078,6 +1147,81 @@ def _redact_unquoted_token_values(text: str) -> str:
         position = end
     parts.append(text[position:])
     return "".join(parts)
+
+
+# Key material a file can carry that no configured value names. A PEM or
+# OpenSSH private key counts only with a real body after its header: a run
+# of at least 32 base64 characters, after optional `Proc-Type:`-style header
+# lines, its lines split by newlines or by the `\\n` escapes of a JSON or JS
+# string. The redaction runs from the header through the END line, or through
+# the last base64 line when the key is cut off: never to the end of the text,
+# so a script that only names the header (`"-----BEGIN RSA PRIVATE KEY-----"`
+# in jsencrypt or node-forge) is untouched. Every part is linear: the body's
+# runs are separated by at least one separator, so a run is matched one way.
+_PEM_SEP = r"(?:\\[rn]|[\r\n \t])"
+# Between body lines: line breaks only, never spaces, and every base64 run
+# must be a whole line (ended by a line break, a closing quote, the END line
+# or the end of the text), so the words of the code after a cut-off key are
+# never taken for its last line.
+_PEM_LINE_SEP = r"(?:\\[rn]|[\r\n])"
+_PEM_LINE_END = r"""(?=\\[rn]|[\r\n]|["'`]|-----|\Z)"""
+_PEM_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"
+    rf"(?:{_PEM_SEP}+[A-Za-z][A-Za-z-]{{0,30}}:[^\r\n\\]{{0,200}})*"
+    rf"{_PEM_SEP}+[A-Za-z0-9+/=]{{32,}}{_PEM_LINE_END}"
+    rf"(?:{_PEM_LINE_SEP}+[A-Za-z0-9+/=]+{_PEM_LINE_END})*"
+    rf"(?:{_PEM_SEP}*-----END [A-Z0-9 ]{{0,40}}PRIVATE KEY-----)?"
+)
+_AWS_KEY_ID = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+# The value must look like an AWS secret (40 base64 characters for a secret
+# key, longer for a session token), so code that only names the setting
+# (`"aws_secret_access_key: " + v`) stays as written.
+_AWS_SECRET_SETTING = re.compile(
+    r"""(?i)((?:^|(?<=[\s"',{]))["']?(?:aws_secret_access_key|aws_session_token|aws_security_token)["']?"""
+    r"""[ \t]*[=:][ \t]*["']?)([A-Za-z0-9/+=]{40,})(?![A-Za-z0-9/+=])"""
+)
+# Provider token shapes a published file may carry and `scrub_output` does not
+# name: GitHub, Stripe, Slack. Bounded runs after a fixed prefix.
+_PUBLISHED_TOKEN_SHAPES = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"gh[pousr]_[A-Za-z0-9]{36,255}"
+    r"|github_pat_[A-Za-z0-9_]{60,255}"
+    r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,255}"
+    r"|xox[abposr]-[A-Za-z0-9-]{10,255}"
+    r")(?![A-Za-z0-9_])"
+)
+
+
+def redact_key_material(text: str) -> str:
+    """`text` with private key blocks, AWS key ids and secret values, JWTs,
+    Google `ya29.` tokens and GitHub/Stripe/Slack tokens redacted: shapes
+    only, never a value found by the name of the key before it, so code
+    (`idToken: r?.idToken?.secret || ""`) reads as written.
+
+    Separate from `scrub_credentials` on purpose: that one also cleans inbound
+    text, where a pasted key must still reach the vault. Callers that send a
+    file outward (the publisher, the render check's inlined files) add this.
+    """
+    text = _PEM_PRIVATE_KEY.sub("[REDACTED_PRIVATE_KEY]", text)
+    text = _AWS_KEY_ID.sub("[REDACTED_AWS_KEY_ID]", text)
+    text = _AWS_SECRET_SETTING.sub(r"\1[REDACTED]", text)
+    text = _TOKEN_SHAPE_PATTERN.sub("[REDACTED_TOKEN]", text)
+    return _PUBLISHED_TOKEN_SHAPES.sub("[REDACTED_TOKEN]", text)
+
+
+def scrub_outgoing_file(text: str, *, code: bool) -> str:
+    """A file's text scrubbed before it leaves for the web (publishing) or a
+    service (the render check).
+
+    Every file: `scrub_credentials` (configured values, provider key shapes)
+    and `redact_key_material` (key material and token shapes). A data file
+    (``code=False``: JSON, text, CSV, Markdown...) also gets `scrub_output`'s
+    key-named rules, which redact the value after `access_token:` and the
+    like. Code (scripts, pages, styles, SVG) never does: in code that value
+    is an expression (`{access_token: tokenVar}`), and redacting it breaks
+    the script.
+    """
+    return redact_key_material(scrub_credentials(text) if code else scrub_output(text))
 
 
 def scrub_output(text: str) -> str:

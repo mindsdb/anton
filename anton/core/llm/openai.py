@@ -7,7 +7,6 @@ import logging
 import os
 import re
 import secrets
-import socket
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, NoReturn
@@ -18,6 +17,7 @@ from contextlib import aclosing
 from openai import AsyncAzureOpenAI
 
 from .effort import LONGEST_SILENCE_S
+from .transport import model_http_client
 from .provider import register_provider, safe_parse_tool_input, unregister_provider
 from .provider import (
     ContextOverflowError,
@@ -36,6 +36,7 @@ from .provider import (
     StreamToolUseDelta,
     StreamToolUseEnd,
     StreamToolUseStart,
+    StreamWebToolsDropped,
     TokenLimitExceeded,
     ToolCall,
     TransientProviderError,
@@ -55,6 +56,12 @@ from .provider import (
     mindshub_model_restriction,
     raise_on_empty_response,
     ensure_replayable_tool_call,
+)
+from .web_sources import (
+    WebSourcesCollector,
+    chat_annotations_cite,
+    responses_output_sources,
+    responses_search_call,
 )
 
 if TYPE_CHECKING:
@@ -116,6 +123,28 @@ def _rejects_cache_breakpoint(exc: "openai.BadRequestError") -> bool:
 # because Cowork builds a provider per turn: one refusal is enough.
 _CACHE_BREAKPOINT_REFUSED: set[tuple[str, str]] = set()
 
+# (base_url, model) pairs whose chat.completions endpoint refused `cache_control`.
+_CACHE_CONTROL_REFUSED: set[tuple[str, str]] = set()
+
+
+def _rejects_cache_control(exc: "openai.APIStatusError") -> bool:
+    """True when a 400/422 refuses the ``cache_control`` field itself, not a limit on its use."""
+    body = _error_body(exc)
+    # A FastAPI/Pydantic 422 names the field in a ``detail`` loc of any depth,
+    # e.g. ["body", "messages", 0, "content", 0, "cache_control"].
+    if _detail_locs_name(body, "cache_control", any_depth=True):
+        return True
+    err = body.get("error", body) if isinstance(body, dict) else {}
+    if not isinstance(err, dict):
+        return False
+    if "cache_control" in str(err.get("param") or ""):
+        return True
+    msg = str(err.get("message") or "").lower()
+    refusals = ("extra inputs", "not permitted", "not allowed", "unknown", "unrecognized",
+                "unsupported", "not supported", "unexpected", "additional properties")
+    return "cache_control" in msg and any(phrase in msg for phrase in refusals)
+
+
 # Process-wide salt so distinct OpenAIProvider instances within the same
 # process (Cowork per-turn providers, planning/coding roles) hash the same
 # TraceContext.session_id to the exact same opaque sticky routing key.
@@ -127,14 +156,24 @@ _PROMPT_CACHE_KEY_REFUSED: set[tuple[str, str]] = set()
 _CHAT_USER_REFUSED: set[tuple[str, str]] = set()
 
 
-def _detail_locs_name(body: object, field: str) -> bool:
-    """True when a FastAPI/Pydantic ``detail`` list has an error located at ``field``."""
+def _detail_locs_name(body: object, field: str, *, any_depth: bool = False) -> bool:
+    """True when a FastAPI/Pydantic ``detail`` list has an error located at ``field``.
+
+    By default only a top-level field counts (a loc of length 1 or 2); with
+    ``any_depth`` the field may sit anywhere in the loc, for nested fields such
+    as a ``cache_control`` inside a message's content block.
+    """
     if not (isinstance(body, dict) and isinstance(body.get("detail"), list)):
         return False
     for item in body["detail"]:
         if isinstance(item, dict):
             loc = item.get("loc")
-            if isinstance(loc, (list, tuple)) and 1 <= len(loc) <= 2 and loc[-1] == field:
+            if not isinstance(loc, (list, tuple)):
+                continue
+            if any_depth:
+                if field in loc:
+                    return True
+            elif 1 <= len(loc) <= 2 and loc[-1] == field:
                 return True
     return False
 
@@ -214,26 +253,52 @@ def _cache_marked(message: dict) -> dict | None:
 
 
 def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_messages: bool = True) -> list[dict]:
-    """Chat messages for MindsHub with the Anthropic cache marks placed here.
+    """Chat messages with the Anthropic cache marks placed here, for Claude models.
 
     MindsHub marks the system prompt as one block whose tail differs per
     conversation, so every conversation re-wrote the shared rules. Any mark we
     send turns MindsHub's own off, so the history marks come from here too,
-    or not at all when ``mark_messages`` is False.
+    or not at all when ``mark_messages`` is False. Other OpenAI-compatible
+    proxies in front of Claude cache nothing unless the request is marked.
     """
-    from .prompt_builder import SESSION_CONTEXT_MARKER
+    from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
 
     if not messages or not any(word in model.lower() for word in _CLAUDE_MODEL_WORDS):
         return messages
     out = list(messages)
     system = out[0].get("content") if out[0].get("role") == "system" else None
     if isinstance(system, str) and system:
-        parts = [system]
+        blocks: list[dict] = []
         if system.count(SESSION_CONTEXT_MARKER) == 1:
-            static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-            parts = [static, SESSION_CONTEXT_MARKER + session]
-        out[0] = {**out[0], "content": [
-            {"type": "text", "text": p, "cache_control": _EPHEMERAL} for p in parts if p]}
+            static, rest = system.split(SESSION_CONTEXT_MARKER, 1)
+            if rest.count(VOLATILE_CONTEXT_MARKER) == 1:
+                project_part, volatile_part = rest.split(VOLATILE_CONTEXT_MARKER, 1)
+                if static:
+                    blocks.append({"type": "text", "text": static, "cache_control": _EPHEMERAL})
+                if project_part.strip():
+                    blocks.append({
+                        "type": "text",
+                        "text": SESSION_CONTEXT_MARKER + project_part,
+                        "cache_control": _EPHEMERAL,
+                    })
+                    blocks.append({"type": "text", "text": VOLATILE_CONTEXT_MARKER + volatile_part})
+                else:
+                    blocks.append({
+                        "type": "text",
+                        "text": SESSION_CONTEXT_MARKER + project_part + VOLATILE_CONTEXT_MARKER + volatile_part,
+                    })
+            else:
+                for p in (static, SESSION_CONTEXT_MARKER + rest):
+                    if p:
+                        blocks.append({"type": "text", "text": p, "cache_control": _EPHEMERAL})
+        elif system.count(VOLATILE_CONTEXT_MARKER) == 1:
+            static, volatile_part = system.split(VOLATILE_CONTEXT_MARKER, 1)
+            if static:
+                blocks.append({"type": "text", "text": static, "cache_control": _EPHEMERAL})
+            blocks.append({"type": "text", "text": VOLATILE_CONTEXT_MARKER + volatile_part})
+        else:
+            blocks.append({"type": "text", "text": system, "cache_control": _EPHEMERAL})
+        out[0] = {**out[0], "content": blocks}
     if not mark_messages:
         return out
     # Where the previous request ended (just before the latest assistant turn),
@@ -250,10 +315,10 @@ def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_mes
 
 
 _MINDS_SESSION_CONTEXT_LEAD = (
-    "[System session context — not a user message; never use this English wrapper "
+    "[System conversation context — not a user message; never use this English wrapper "
     "to determine the user's language (judge language strictly from the user's own "
-    "messages below). Follow these project/custom skills, rules, connected data "
-    "sources, and workspace details alongside the system instructions.]\n\n"
+    "messages below). Follow these workspace paths, attachments, memory, and live "
+    "session details alongside the system instructions.]\n\n"
 )
 
 _MINDS_SESSION_UPDATE_LEAD = (
@@ -400,6 +465,33 @@ def _resolve_pinned_minds_session(
     return entry["initial"], [(idx, text) for idx, text, _ in entry["updates"]]
 
 
+def _split_minds_non_claude_system(system: str) -> tuple[str, str, str] | None:
+    """Split `system` for MindsHub non-Claude prefix caching.
+
+    Returns `(cacheable_system, marker, volatile_tail)` where `cacheable_system`
+    stays in `instructions` / `role="system"` (receiving cross-conversation
+    prefix cache hits across distinct conversation IDs) and only `volatile_tail`
+    moves into the pinned leading `user` context message. When only
+    `SESSION_CONTEXT_MARKER` is present without `VOLATILE_CONTEXT_MARKER`, all
+    content is project-static so `cacheable_system` is the full prompt and
+    `volatile_tail` is empty.
+    """
+    from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
+
+    if not isinstance(system, str) or not system.strip():
+        return None
+    if system.count(VOLATILE_CONTEXT_MARKER) == 1:
+        cacheable, volatile = system.split(VOLATILE_CONTEXT_MARKER, 1)
+        if cacheable.endswith(SESSION_CONTEXT_MARKER):
+            cacheable = cacheable[: -len(SESSION_CONTEXT_MARKER)]
+        if not cacheable.strip():
+            return None
+        return cacheable, VOLATILE_CONTEXT_MARKER, volatile
+    if system.count(SESSION_CONTEXT_MARKER) == 1:
+        return system, VOLATILE_CONTEXT_MARKER, ""
+    return None
+
+
 def _with_minds_non_claude_cache_boundary(
     messages: list[dict],
     model: str,
@@ -410,45 +502,42 @@ def _with_minds_non_claude_cache_boundary(
     """Align the prompt-cache boundary on MindsHub chat.completions for non-Claude models.
 
     MindsHub merges multiple system/developer messages and ignores `cache_control`
-    sub-blocks on non-Claude models (e.g. `gpt-6-luna`), caching at the end of
-    `role="system"`. Keeping the static prefix in `role="system"` and moving the
-    per-session tail after `SESSION_CONTEXT_MARKER` into a pinned leading `user`
-    context message enables cross-conversation prefix caching on `tools` +
-    `system` while preserving multi-turn prefix caching if volatile workspace,
-    memory, or attachment context updates on later turns.
+    sub-blocks on non-Claude models, caching at the end of `role="system"`.
+    Keeping both universal and project-static sections in `role="system"` and
+    moving only the volatile per-conversation tail after `VOLATILE_CONTEXT_MARKER`
+    into a pinned leading `user` context message enables cross-conversation
+    project-static prefix caching while preserving multi-turn cache hits.
     """
-    from .prompt_builder import SESSION_CONTEXT_MARKER
-
     if not messages or any(word in model.lower() for word in _CLAUDE_MODEL_WORDS):
         return messages
     first = messages[0]
     if first.get("role") != "system":
         return messages
     system = first.get("content")
-    if not isinstance(system, str) or system.count(SESSION_CONTEXT_MARKER) != 1:
+    split = _split_minds_non_claude_system(system) if isinstance(system, str) else None
+    if split is None:
         return messages
-    static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-    if not static.strip() or not session.strip():
-        return messages
+    static, marker, volatile = split
 
     static_system = {**first, "content": static}
     body = list(messages[1:])
     initial_session, updates = _resolve_pinned_minds_session(
         static=static,
-        session=session,
+        session=volatile,
         body=body,
         pin_key=pin_key,
         pin_session_context=pin_session_context,
         responses_api=False,
     )
-    initial_msg = {
-        "role": "user",
-        "content": _MINDS_SESSION_CONTEXT_LEAD + SESSION_CONTEXT_MARKER.lstrip("\n") + initial_session,
-    }
+    out: list[dict] = [static_system]
+    if initial_session.strip():
+        out.append({
+            "role": "user",
+            "content": _MINDS_SESSION_CONTEXT_LEAD + marker.lstrip("\n") + initial_session,
+        })
     if not updates:
-        return [static_system, initial_msg, *body]
+        return [*out, *body]
 
-    out: list[dict] = [static_system, initial_msg]
     updates_by_idx = dict(updates)
     for idx, msg in enumerate(body):
         if idx in updates_by_idx:
@@ -464,13 +553,15 @@ def _with_minds_non_claude_responses_session(
     *,
     static: str,
     session: str,
+    marker: str | None = None,
     pin_key: str | None = None,
     pin_session_context: bool = True,
 ) -> list[dict]:
-    """Build Responses API `input` with pinned leading session-context user item
+    """Build Responses API `input` with pinned leading volatile-context user item
     for MindsHub non-Claude models (where `instructions` holds `static`)."""
-    from .prompt_builder import SESSION_CONTEXT_MARKER
+    from .prompt_builder import VOLATILE_CONTEXT_MARKER
 
+    ctx_marker = marker or VOLATILE_CONTEXT_MARKER
     body = list(responses_input)
     initial_session, updates = _resolve_pinned_minds_session(
         static=static,
@@ -480,15 +571,16 @@ def _with_minds_non_claude_responses_session(
         pin_session_context=pin_session_context,
         responses_api=True,
     )
-    initial_item = {
-        "role": "user",
-        "type": "message",
-        "content": _MINDS_SESSION_CONTEXT_LEAD + SESSION_CONTEXT_MARKER.lstrip("\n") + initial_session,
-    }
+    out: list[dict] = []
+    if initial_session.strip():
+        out.append({
+            "role": "user",
+            "type": "message",
+            "content": _MINDS_SESSION_CONTEXT_LEAD + ctx_marker.lstrip("\n") + initial_session,
+        })
     if not updates:
-        return [initial_item, *body]
+        return [*out, *body]
 
-    out: list[dict] = [initial_item]
     updates_by_idx = dict(updates)
     for idx, item in enumerate(body):
         if idx in updates_by_idx:
@@ -602,7 +694,8 @@ def _raise_for_status_error(exc: "openai.APIStatusError", model: str) -> NoRetur
         402s stay generic.
       - 403 with the gateway's ``model_restricted`` deny detail
         (``X-MindsHub-Deny-Detail`` header or ``deny_detail`` in the body)
-        → ModelRestrictedError from ``mindshub_model_restriction``. A 403
+        → ModelRestrictedError from ``mindshub_model_restriction`` (``zdr_restricted`` and
+        ``workspace_read_only`` get their own types there). A 403
         ``permission_denied`` without the detail stays generic.
       - any other 429, one whose body carries only a FastAPI ``detail``
         included → TransientProviderError from ``classify_transient``. The
@@ -1286,6 +1379,22 @@ def _native_web_entries_for_flavor(
     return []
 
 
+# The gateway's names for a web tool it dropped, and ours.
+_DROPPED_WEB_TOOL_LABELS = {
+    "tools.web_search.unavailable": "web_search",
+    "tools.fetch.unavailable": "web_fetch",
+}
+
+
+def _dropped_web_tools(headers) -> frozenset[str]:
+    """The web tools the gateway's ``X-MindsHub-Dropped-Params`` header says did not run."""
+    value = headers.get("x-mindshub-dropped-params") if headers is not None else None
+    if not isinstance(value, str):
+        return frozenset()
+    labels = (label.strip() for label in value.split(","))
+    return frozenset(_DROPPED_WEB_TOOL_LABELS[label] for label in labels if label in _DROPPED_WEB_TOOL_LABELS)
+
+
 def build_chat_completion_kwargs(
     *,
     model: str,
@@ -1376,41 +1485,6 @@ async def _aclose_stream(stream: object) -> None:
 # The SDK's own 600 s read timeout would end a call that thinks in silence for
 # longer, before anton's own deadline (`LLMClient._idle_timeout_for`) does.
 _SDK_TIMEOUT = openai.Timeout(LONGEST_SILENCE_S, connect=5.0)
-
-
-def _keepalive_socket_options() -> list[tuple[int, int, int]]:
-    # A model can think for minutes before its first byte. With no traffic on
-    # the socket, NAT gateways and firewalls drop the idle connection.
-    options = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
-    for name, value in (
-        ("TCP_KEEPIDLE", 30),  # Linux
-        ("TCP_KEEPALIVE", 30),  # macOS name for the idle time
-        ("TCP_KEEPINTVL", 10),
-        ("TCP_KEEPCNT", 6),
-    ):
-        if hasattr(socket, name):
-            options.append((socket.IPPROTO_TCP, getattr(socket, name), value))
-    return options
-
-
-def _http_client(*, verify: bool) -> openai.DefaultAsyncHttpxClient:
-    import urllib.request
-
-    import httpx2 as httpx
-
-    # Only the schemes httpx routes through a proxy; NO_PROXY or FTP_PROXY alone keep keepalive on.
-    proxies = urllib.request.getproxies()
-    if any(proxies.get(scheme) for scheme in ("http", "https", "all")):
-        # httpx applies HTTP(S)_PROXY and NO_PROXY only to a client without its
-        # own transport, so a proxied setup keeps the SDK's plain client.
-        return openai.DefaultAsyncHttpxClient(verify=verify)
-    transport = httpx.AsyncHTTPTransport(
-        verify=verify,
-        socket_options=_keepalive_socket_options(),
-        # The SDK's own pool size, which a custom transport would otherwise drop.
-        limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
-    )
-    return openai.DefaultAsyncHttpxClient(transport=transport, verify=verify)
 
 
 class OpenAIProvider(LLMProvider):
@@ -1511,7 +1585,9 @@ class OpenAIProvider(LLMProvider):
                 azure_kwargs["api_key"] = client_api_key
             if base_url:
                 azure_kwargs["azure_endpoint"] = base_url
-            azure_kwargs["http_client"] = _http_client(verify=ssl_verify)
+            azure_kwargs["http_client"] = model_http_client(
+                openai.DefaultAsyncHttpxClient, verify=ssl_verify
+            )
             self._client = AsyncAzureOpenAI(**azure_kwargs, timeout=_SDK_TIMEOUT)
         else:
             kwargs: dict = {}
@@ -1519,7 +1595,9 @@ class OpenAIProvider(LLMProvider):
                 kwargs["api_key"] = client_api_key
             if base_url:
                 kwargs["base_url"] = base_url
-            kwargs["http_client"] = _http_client(verify=ssl_verify)
+            kwargs["http_client"] = model_http_client(
+                openai.DefaultAsyncHttpxClient, verify=ssl_verify
+            )
             self._client = openai.AsyncOpenAI(**kwargs, timeout=_SDK_TIMEOUT)
 
         # Gate Chat Completions session-affinity (`user` + `x-session-id` /
@@ -1678,7 +1756,7 @@ class OpenAIProvider(LLMProvider):
         """
         if not self._emit_trace_headers:
             return None
-        from .tracing import get_call_role, get_trace_context, surface_tag
+        from .tracing import get_call_role, get_call_subpipeline, get_trace_context, surface_tag
 
         ctx = get_trace_context()
         if ctx is None:
@@ -1686,6 +1764,7 @@ class OpenAIProvider(LLMProvider):
         headers: dict[str, str] = {}
         if ctx.session_id:
             headers["Langfuse-Session-Id"] = ctx.session_id
+            headers["X-Fusion-Session-Id"] = ctx.session_id
         # Langfuse-Tags: the harness identity plus any caller-supplied tags
         # (e.g. an eval harness adding "eval", "eval_run:<id>"). Comma-joined;
         # the MindsHub router splits, trims and de-dupes them. Caller tags are
@@ -1732,7 +1811,75 @@ class OpenAIProvider(LLMProvider):
         extra["anton_version"] = _anton_version
         if extra:
             headers["Langfuse-Metadata"] = json.dumps(extra)
+
+        # Generic Smart Fusion routing hints (strictly optional metadata; no
+        # routing logic lives in Anton). Explicit sub-pipeline context wins,
+        # otherwise derive cleanly from the active LLMClient call role.
+        subpipeline = get_call_subpipeline()
+        if not subpipeline:
+            if role == "router":
+                subpipeline = "router_aux"
+            elif role == "coding":
+                subpipeline = "coding_other"
+            elif role == "planning":
+                subpipeline = "main_planning"
+        if subpipeline:
+            headers["X-Fusion-Subpipeline"] = subpipeline
+        if ctx.has_datasources is not None:
+            headers["X-Fusion-Has-Datasources"] = "true" if ctx.has_datasources else "false"
+        if ctx.turn_id is not None and ctx.turn_id >= 1:
+            headers["X-Fusion-Turn-Index"] = str(ctx.turn_id)
+
         return headers or None
+
+    def _marks_claude_cache(self, model: str) -> bool:
+        """Whether chat.completions requests carry Claude cache marks (only Claude models get them)."""
+        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+            return True
+        # A MindsHub URL keeps MindsHub's own system mark, as before.
+        return (
+            self._flavor == self.FLAVOR_OPENAI_COMPATIBLE_GENERIC
+            and not self._is_mindshub_endpoint
+            and (self._base_url or "", model) not in _CACHE_CONTROL_REFUSED
+        )
+
+    def _chat_retry_kwargs(
+        self, kwargs: dict, exc: "openai.APIStatusError", model: str, unmarked_messages: list[dict],
+    ) -> dict | None:
+        """The request again without a field the endpoint refused, or None to raise."""
+        if "user" in kwargs and _rejects_chat_user_field(exc):
+            logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
+            _CHAT_USER_REFUSED.add((self._base_url or "", model))
+            return {k: v for k, v in kwargs.items() if k != "user"}
+        # The marking helper returns the very list it was given when it adds no marks.
+        if (
+            self._flavor == self.FLAVOR_OPENAI_COMPATIBLE_GENERIC
+            and kwargs.get("messages") is not unmarked_messages
+            and _rejects_cache_control(exc)
+        ):
+            logger.warning("cache_control refused for %s; continuing without cache marks", model)
+            _CACHE_CONTROL_REFUSED.add((self._base_url or "", model))
+            return {**kwargs, "messages": unmarked_messages}
+        return None
+
+    async def _create_chat(
+        self, kwargs: dict, model: str, unmarked_messages: list[dict], *, raw: bool = False
+    ):
+        """chat.completions.create, sent again without each field the endpoint refuses.
+
+        ``raw`` returns the SDK's raw response, for a caller that reads the headers.
+        """
+        completions = self._client.chat.completions
+        create = completions.with_raw_response.create if raw else completions.create
+        for _ in range(2):  # `user` and `cache_control`, in either order
+            try:
+                return await create(**kwargs)
+            except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
+                retry_kwargs = self._chat_retry_kwargs(kwargs, exc, model, unmarked_messages)
+                if retry_kwargs is None:
+                    raise
+                kwargs = retry_kwargs
+        return await create(**kwargs)
 
     async def complete(
         self,
@@ -1759,7 +1906,8 @@ class OpenAIProvider(LLMProvider):
             )
 
         oai_messages = _translate_messages(system, messages, supports_vision=self._supports_vision, vision_format=self._vision_format)
-        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+        unmarked_messages = oai_messages
+        if self._marks_claude_cache(model):
             # No mark on the messages: one-off calls (structured output,
             # compaction) never send the same history again.
             oai_messages = _with_claude_cache_breakpoints(oai_messages, model, mark_messages=False)
@@ -1787,7 +1935,11 @@ class OpenAIProvider(LLMProvider):
             merged_tools.extend(_translate_tools(tools))
         # Native server-tool entries (mdb.ai passthrough) are appended *raw* so
         # they aren't routed through the function-shape translation.
-        merged_tools.extend(_native_web_entries_for_flavor(self._flavor, native_web_tools))
+        web_entries = _native_web_entries_for_flavor(self._flavor, native_web_tools)
+        merged_tools.extend(web_entries)
+        # Only the gateway takes these entries here, and only its headers say it dropped one.
+        reads_drops = bool(web_entries)
+        dropped_web_tools: frozenset[str] = frozenset()
         if merged_tools:
             kwargs["tools"] = merged_tools
         if tool_choice:
@@ -1805,16 +1957,10 @@ class OpenAIProvider(LLMProvider):
             kwargs["extra_headers"] = trace_headers
 
         try:
-            try:
-                response = await self._client.chat.completions.create(**kwargs)
-            except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
-                if "user" in kwargs and _rejects_chat_user_field(exc):
-                    logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
-                    _CHAT_USER_REFUSED.add((self._base_url or "", model))
-                    retry_kwargs = {k: v for k, v in kwargs.items() if k != "user"}
-                    response = await self._client.chat.completions.create(**retry_kwargs)
-                else:
-                    raise
+            response = await self._create_chat(kwargs, model, unmarked_messages, raw=reads_drops)
+            if reads_drops:
+                dropped_web_tools = _dropped_web_tools(response.headers)
+                response = response.parse()
         except openai.BadRequestError as exc:
             _raise_for_bad_request(exc)
             raise
@@ -1835,6 +1981,11 @@ class OpenAIProvider(LLMProvider):
 
         content_text = message.content or ""
         tool_calls: list[ToolCall] = []
+        # Display only (ENG-6076): the pages the answer cites, which the
+        # MindsHub passthrough reports as `annotations` in the url_citation shape.
+        web_sources = WebSourcesCollector()
+        chat_annotations_cite(web_sources, getattr(message, "annotations", None))
+        web_sources.finish()
 
         if message.tool_calls:
             for tc in message.tool_calls:
@@ -1882,6 +2033,8 @@ class OpenAIProvider(LLMProvider):
             usage=usage,
             stop_reason=choice.finish_reason,
             model=getattr(response, "model", None),
+            dropped_web_tools=dropped_web_tools,
+            web_sources=tuple(web_sources.events),
         )
 
     async def stream(
@@ -1913,13 +2066,15 @@ class OpenAIProvider(LLMProvider):
             return
 
         oai_messages = _translate_messages(system, messages, supports_vision=self._supports_vision, vision_format=self._vision_format)
-        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH or self._is_mindshub_endpoint:
+        unmarked_messages = oai_messages
+        marks_claude_cache = self._marks_claude_cache(model)
+        if marks_claude_cache or self._is_mindshub_endpoint:
             # One-off compaction calls (`router` role) never resend the same
             # transcript, so mark only the reusable system prompt (matching `complete`).
             from .tracing import get_call_role
 
             mark_messages = (get_call_role() or self.trace_role) != "router"
-            if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+            if marks_claude_cache:
                 oai_messages = _with_claude_cache_breakpoints(
                     oai_messages, model, mark_messages=mark_messages
                 )
@@ -1943,7 +2098,8 @@ class OpenAIProvider(LLMProvider):
         merged_tools: list[dict] = []
         if tools:
             merged_tools.extend(_translate_tools(tools))
-        merged_tools.extend(_native_web_entries_for_flavor(self._flavor, native_web_tools))
+        web_entries = _native_web_entries_for_flavor(self._flavor, native_web_tools)
+        merged_tools.extend(web_entries)
         if merged_tools:
             kwargs["tools"] = merged_tools
         trace_headers = self._build_trace_headers()
@@ -1970,6 +2126,9 @@ class OpenAIProvider(LLMProvider):
 
         # Track tool call deltas by index
         tc_state: dict[int, dict] = {}
+        # Display only (ENG-6076): pages the answer cites, from `annotations`
+        # on a delta, yielded once the text is complete.
+        web_sources = WebSourcesCollector()
 
         # True once the 200 stream has been established. Anything that fails
         # AFTER this point is mid-stream: the SDK's retry wrapper already
@@ -1980,17 +2139,12 @@ class OpenAIProvider(LLMProvider):
 
         stream = None
         try:
-            try:
-                stream = await self._client.chat.completions.create(**kwargs)
-            except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
-                if "user" in kwargs and _rejects_chat_user_field(exc):
-                    logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
-                    _CHAT_USER_REFUSED.add((self._base_url or "", model))
-                    retry_kwargs = {k: v for k, v in kwargs.items() if k != "user"}
-                    stream = await self._client.chat.completions.create(**retry_kwargs)
-                else:
-                    raise
+            stream = await self._create_chat(kwargs, model, unmarked_messages)
             stream_started = True
+            if web_entries:
+                dropped = _dropped_web_tools(getattr(getattr(stream, "response", None), "headers", None))
+                if dropped:
+                    yield StreamWebToolsDropped(tools=dropped)
             async for chunk in stream:
                 served_model = getattr(chunk, "model", None) or served_model
                 if chunk.usage:
@@ -2033,6 +2187,8 @@ class OpenAIProvider(LLMProvider):
                 )
                 if isinstance(reasoning_delta, str) and reasoning_delta:
                     yield StreamReasoningDelta(text=reasoning_delta)
+
+                chat_annotations_cite(web_sources, getattr(delta, "annotations", None))
 
                 # Tool call deltas
                 if delta.tool_calls:
@@ -2204,6 +2360,10 @@ class OpenAIProvider(LLMProvider):
                     session_backoff=False, model=model,
                 )
 
+        cited = web_sources.finish()
+        if cited is not None:
+            yield cited
+
         yield StreamComplete(
             response=LLMResponse(
                 content=content_text,
@@ -2241,33 +2401,35 @@ class OpenAIProvider(LLMProvider):
         }
         from .prompt_builder import SESSION_CONTEXT_MARKER
 
-        if (
-            self._flavor == self.FLAVOR_OPENAI
-            and self._is_mindshub_endpoint
-            and not any(word in model.lower() for word in _CLAUDE_MODEL_WORDS)
-            and system.count(SESSION_CONTEXT_MARKER) == 1
-        ):
+        minds_split = (
+            _split_minds_non_claude_system(system)
+            if (
+                self._flavor == self.FLAVOR_OPENAI
+                and self._is_mindshub_endpoint
+                and not any(word in model.lower() for word in _CLAUDE_MODEL_WORDS)
+            )
+            else None
+        )
+        if minds_split is not None:
             # MindsHub /v1/responses merges developer messages and ignores
-            # explicit prompt_cache_breakpoint on non-Claude models (e.g.
-            # gpt-6-luna), placing its automatic prefix cache boundary after
-            # `instructions` + `tools`. Keep the shared static prefix in
-            # `instructions` and move SESSION CONTEXT into a pinned leading
+            # explicit prompt_cache_breakpoint on non-Claude models, placing its
+            # automatic prefix cache boundary after `instructions` + `tools`.
+            # Keep universal + project-static sections in `instructions` and
+            # move only the volatile per-conversation tail into a pinned leading
             # `user` item for cross-conversation and multi-turn cache hits.
-            static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-            if static.strip() and session.strip():
-                from .tracing import get_call_role
+            static, marker, session = minds_split
+            from .tracing import get_call_role
 
-                pin_session = (get_call_role() or self.trace_role) != "router"
-                kwargs["instructions"] = static
-                kwargs["input"] = _with_minds_non_claude_responses_session(
-                    responses_input,
-                    static=static,
-                    session=session,
-                    pin_key=self._session_affinity_key() if pin_session else None,
-                    pin_session_context=pin_session,
-                )
-            elif system:
-                kwargs["instructions"] = system
+            pin_session = (get_call_role() or self.trace_role) != "router"
+            kwargs["instructions"] = static
+            kwargs["input"] = _with_minds_non_claude_responses_session(
+                responses_input,
+                static=static,
+                session=session,
+                marker=marker,
+                pin_key=self._session_affinity_key() if pin_session else None,
+                pin_session_context=pin_session,
+            )
         elif (
             self._flavor == self.FLAVOR_OPENAI
             and system.count(SESSION_CONTEXT_MARKER) == 1
@@ -2437,6 +2599,9 @@ class OpenAIProvider(LLMProvider):
         # Map output_index → in-flight function-call state. Responses API uses
         # a per-output_index stable handle for streaming arguments.
         fc_state: dict[int, dict] = {}
+        # Display only (ENG-6076): web_search_call items as they finish, then
+        # the url_citation annotations on the final response.
+        web_sources = WebSourcesCollector()
 
         # See the chat-completions path: True once the 200 stream is established;
         # a failure after this is mid-stream and was never SDK-retried (ENG-673).
@@ -2486,6 +2651,13 @@ class OpenAIProvider(LLMProvider):
                         if call_id and name:
                             fc_state[idx]["started"] = True
                             yield StreamToolUseStart(id=call_id, name=name)
+
+                elif etype == "response.output_item.done":
+                    item = getattr(event, "item", None)
+                    if getattr(item, "type", None) == "web_search_call":
+                        found = responses_search_call(web_sources, item)
+                        if found is not None:
+                            yield found
 
                 # Function-call argument deltas
                 elif etype == "response.function_call_arguments.delta":
@@ -2547,6 +2719,10 @@ class OpenAIProvider(LLMProvider):
                             output_tokens = getattr(usage, "output_tokens", 0) or 0
                         stop_reason = _responses_stop_reason(final_response)
                         served_model = getattr(final_response, "model", None) or served_model
+                        for found in responses_output_sources(
+                            web_sources, getattr(final_response, "output", None),
+                        ):
+                            yield found
 
                 # A failed response and a stream `error` event both arrive as
                 # ordinary events (the SDK only raises on a top-level `error`
@@ -2675,6 +2851,10 @@ class OpenAIProvider(LLMProvider):
                     session_backoff=False, model=model,
                 )
 
+        cited = web_sources.finish()
+        if cited is not None:
+            yield cited
+
         yield StreamComplete(
             response=LLMResponse(
                 content=content_text,
@@ -2754,7 +2934,8 @@ def _parse_response_object(response, model: str) -> LLMResponse:
                 parse_error=parse_error, repaired=repaired,
             )))
         # Other item types (web_search_call, reasoning, etc.) are skipped —
-        # the model's output_text already incorporates their effects.
+        # the model's output_text already incorporates their effects. Their
+        # sources are read below for display only (ENG-6076).
 
     if getattr(response, "status", None) == "failed":
         body = _responses_error_body(getattr(response, "error", None))
@@ -2773,12 +2954,16 @@ def _parse_response_object(response, model: str) -> LLMResponse:
         content=content_text, tool_calls=tool_calls, stop_reason=status, model=model,
     )
 
+    web_sources = WebSourcesCollector()
+    responses_output_sources(web_sources, getattr(response, "output", None))
+    web_sources.finish()
     return LLMResponse(
         content=content_text,
         tool_calls=tool_calls,
         usage=_responses_usage(response, model),
         stop_reason=status,
         model=getattr(response, "model", None),
+        web_sources=tuple(web_sources.events),
     )
 
 

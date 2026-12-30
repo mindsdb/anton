@@ -234,6 +234,20 @@ class TestAutoResume:
         await pad._auto_resume()
         assert calls[-1] == "reset"
 
+    async def test_seatbelt_refusal_preserves_the_saved_pad(self, monkeypatch):
+        from anton.core.backends.seatbelt import SeatbeltUnavailable
+
+        pad = make_scratchpad(name="seatbelt-refusal")
+
+        async def refused():
+            raise SeatbeltUnavailable("launcher unavailable")
+
+        monkeypatch.setattr(pad, "resume", refused)
+        for _ in range(pad._MAX_CONSECUTIVE_AUTO_RESUMES + 1):
+            assert not await pad._auto_resume()
+            assert pad._last_resume_refused
+            assert pad._consecutive_deaths == 0
+
     async def test_manual_reset_also_clears_the_death_counter(self):
         pad = make_scratchpad(name="manual-reset-clears")
         await pad.start()
@@ -283,18 +297,6 @@ class TestScratchpadEdgeCases:
             # The kill takes what the cell bound with it, and the process.
             assert cell.stopped_at == NOTHING_KEPT
             assert cell.ended_process
-        finally:
-            await pad.close()
-
-    async def test_output_truncation(self):
-        """stdout exceeding _MAX_OUTPUT is capped in the boot script."""
-        pad = make_scratchpad(name="test")
-        await pad.start()
-        try:
-            cell = await pad.execute("print('x' * 20000)")
-            assert "truncated" in cell.stdout
-            assert len(cell.stdout) < 20000
-            assert cell.error is None
         finally:
             await pad.close()
 

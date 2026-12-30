@@ -260,6 +260,9 @@ async def test_handler_forwards_primary_to_generate(monkeypatch, tmp_path):
         def folder_for(self, slug):
             return tmp_path
 
+        def is_read_only(self, slug):
+            return False
+
     monkeypatch.setattr(th, "resolve_artifact_store", lambda session: _Store())
 
     _, out = await _collect(
@@ -406,7 +409,7 @@ def test_the_tool_schema_has_no_context_parameter():
     }
     assert set(props) == {
         "slug", "name", "user_request", "user_language", "agent_understanding",
-        "known_data", "user_preferences", "attachments",
+        "known_data", "user_preferences", "attachments", "style_reference", "style",
     }
 
 
@@ -999,6 +1002,9 @@ async def test_handler_forwards_attachments_to_generate(monkeypatch, tmp_path):
         def folder_for(self, slug):
             return tmp_path
 
+        def is_read_only(self, slug):
+            return False
+
     monkeypatch.setattr(th, "resolve_artifact_store", lambda session: _Store())
 
     await _collect(
@@ -1032,6 +1038,9 @@ async def test_handler_accepts_a_single_attachment_path_as_a_string(monkeypatch,
 
         def folder_for(self, slug):
             return tmp_path
+
+        def is_read_only(self, slug):
+            return False
 
     monkeypatch.setattr(th, "resolve_artifact_store", lambda session: _Store())
     await _collect(
@@ -1424,14 +1433,11 @@ def test_no_rule_forbids_the_repair_and_each_names_the_one_path():
     from anton.core.llm import prompts
     from anton.core.tools.tool_defs import GENERATE_ARTIFACT_TOOL
 
-    skill = Path(__file__).resolve().parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    frontmatter = skill.read_text(encoding="utf-8").split("---")[1]
     rules = {
         "tool": GENERATE_ARTIFACT_TOOL.description,
         "artifacts": prompts.ARTIFACTS_PROMPT,
         "html": prompts.VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
         "markdown": prompts.VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
-        "skill": frontmatter,
     }
     for name, text in rules.items():
         flat = " ".join(text.split())
@@ -1456,10 +1462,12 @@ async def _published_instruction(tmp_path: Path, monkeypatch, *, datasources=(),
 
 
 def test_every_generated_instruction_carries_the_url_sentence_the_variant_replaces():
-    for key in ("generated", "generated_unverified", "generated_live_app"):
+    for key in ("generated", "generated_unverified", "generated_unchecked", "generated_live_app"):
         assert th._URL_REPORTING in th._STATUS_INSTRUCTIONS[key], key
     # generated_live_app tells the agent to give the live address, so it has no variant.
-    assert set(th._STATUS_INSTRUCTIONS_PUBLISHED_APPS) == {"generated", "generated_unverified"}
+    assert set(th._STATUS_INSTRUCTIONS_PUBLISHED_APPS) == {
+        "generated", "generated_unverified", "generated_unchecked",
+    }
     for key in th._STATUS_INSTRUCTIONS_PUBLISHED_APPS:
         assert th._URL_REPORTING not in th._STATUS_INSTRUCTIONS_PUBLISHED_APPS[key], key
         assert th._PUBLISHED_APP_REPORTING in th._STATUS_INSTRUCTIONS_PUBLISHED_APPS[key], key

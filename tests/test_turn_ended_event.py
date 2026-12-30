@@ -13,7 +13,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from tests.conftest import make_mock_llm
-from tests.test_spend_ceiling import _REFUSAL, _described_call
+from tests.test_status_error_mapper import _sdk_error
+from tests.test_spend_ceiling import (
+    _REFUSAL,
+    _described_call,
+    _drain_shown,
+    _filter_every_handback,
+    _refused_reply,
+)
 from tests.test_spend_ceiling import _session as _ceiling_session
 from tests.test_spend_ceiling import _text as _ceiling_text
 from tests.test_spend_ceiling import _tool_call as _ceiling_tool_call
@@ -25,15 +32,27 @@ from tests.test_turn_cost_terminals import (
     _verdict_llm,
 )
 
+from anton.core.llm.openai import _raise_for_status_error
+from anton.core.llm.tracing import get_call_subpipeline
 from anton.core.llm.provider import (
+    EndpointConfigurationError,
     LLMResponse,
+    ModelUnavailableError,
+    ProviderAuthError,
+    RequestRefusedError,
     StreamComplete,
+    StreamServedModels,
     StreamTaskProgress,
     StreamTextDelta,
     StreamTurnEnded,
+    TokenLimitExceeded,
     ToolCall,
+    TransientProviderError,
+    WorkspaceReadOnlyError,
 )
 from anton.core.session import (
+    _CHECK_NOTE,
+    _HOST_ACTION_ERRORS,
     ChatSession,
     ChatSessionConfig,
     _handback_report,
@@ -160,6 +179,44 @@ async def test_completed_turn_sends_no_reason(workspace):
     assert not any(isinstance(e, StreamTurnEnded) for e in events)
 
 
+async def test_a_turn_names_the_models_that_answered_before_it_ends(workspace):
+    # ENG-5543: the books the client fills reach the host as one event.
+    mock_llm = _verdict_llm("COMPLETE")
+    plan = mock_llm.plan_stream.side_effect
+
+    def _answered(**kw):
+        mock_llm.served_listener("planning", "auto", "opus-5-5")
+        return plan(**kw)
+
+    mock_llm.plan_stream = MagicMock(side_effect=_answered)
+    events, booked = await _drain(_plain(workspace, mock_llm))
+    assert booked == "completed"
+    served = [e for e in events if isinstance(e, StreamServedModels)]
+    assert served == [StreamServedModels(calls=(("planning", "auto", "opus-5-5"),))]
+
+
+async def test_a_cancelled_turn_names_no_answering_model(workspace):
+    # The books hold a served call, but a Stop is not a result worth naming a model for.
+    mock_llm = _verdict_llm("COMPLETE")
+    plan = mock_llm.plan_stream.side_effect
+    session = _plain(workspace, mock_llm)
+
+    def _answered_then_cancelled(**kw):
+        mock_llm.served_listener("planning", "auto", "opus-5-5")
+        session._cancel_event.set()
+        return plan(**kw)
+
+    mock_llm.plan_stream = MagicMock(side_effect=_answered_then_cancelled)
+    events, booked = await _drain(session)
+    assert booked == "cancelled"
+    assert not any(isinstance(e, StreamServedModels) for e in events)
+
+
+async def test_a_turn_with_no_answering_model_sends_none(workspace):
+    events, _ = await _drain(_completed(workspace))
+    assert not any(isinstance(e, StreamServedModels) for e in events)
+
+
 async def test_failed_turn_sends_no_reason(workspace):
     # A failed turn ends in an error, which the host maps to response.failed.
     mock_llm = make_mock_llm()
@@ -235,10 +292,11 @@ async def test_filtered_handback_is_dropped(workspace):
     # And the next question stays the user's own words, not merged into the note.
     session._append_history({"role": "user", "content": "next question"})
     assert session.history[-1] == {"role": "user", "content": "next question"}
-    # The answer stands, so no second try; the reason names the filter.
+    # The answer stands, so no second try. The filter stopped the diagnosis, not the
+    # answer, so the turn ends with the hand-back's own reason.
     assert session._llm.plan_stream.call_count == 3
-    assert booked == "content_filter"
-    assert events[-1] == StreamTurnEnded(ended_by="content_filter")
+    assert booked == "handback_verifier_failure"
+    assert events[-1] == StreamTurnEnded(ended_by="handback_verifier_failure")
 
 
 async def test_unfiltered_handback_still_streams(workspace):
@@ -477,3 +535,277 @@ async def test_filtered_main_reply_names_the_filter(workspace):
     events, booked = await _drain(session)
     assert booked == "content_filter"
     assert events[-1] == StreamTurnEnded(ended_by="content_filter")
+
+
+async def test_the_completion_verifier_call_carries_its_subpipeline_label(workspace):
+    # The router reads the label off the verifier's own call, not off the turn around it.
+    seen: list[str | None] = []
+
+    async def _verdict(*args, **kwargs):
+        seen.append(get_call_subpipeline())
+        return _VerifierVerdict(status="COMPLETE", reason="ok")
+
+    mock_llm = _verdict_llm("COMPLETE")
+    mock_llm.generate_object_code = AsyncMock(side_effect=_verdict)
+    await _drain(_plain(workspace, mock_llm))
+    assert seen == ["completion_verifier"]
+    assert get_call_subpipeline() is None
+
+
+@pytest.mark.parametrize(
+    "vault_has,hint,expected",
+    [
+        (None, None, None),
+        (None, False, False),
+        (None, True, True),
+        (False, False, False),
+        (False, True, True),
+        (True, False, True),
+        (True, None, True),
+    ],
+)
+def test_a_turns_data_sources_are_the_vaults_or_the_hosts(workspace, vault_has, hint, expected):
+    vault = None
+    if vault_has is not None:
+        vault = MagicMock()
+        vault.list_connections.return_value = [object()] if vault_has else []
+    session = ChatSession(
+        ChatSessionConfig(
+            llm_client=make_mock_llm(), workspace=workspace, session_id="conv-t",
+            data_vault=vault, has_datasources=hint,
+        )
+    )
+    assert session._turn_has_datasources() is expected
+
+
+def _azure_429(*, retry_after_ms: bool) -> TransientProviderError:
+    """Azure's per-minute 429, mapped by anton's real status mapper from a real SDK error."""
+    headers = {"retry-after-ms": "5500", "retry-after": "6"} if retry_after_ms else {"retry-after": "6"}
+    exc = _sdk_error(429, json_body={"error": {
+        "code": "rate_limit_exceeded",
+        "message": "Requests have exceeded the token rate limit. Please retry after 6 seconds.",
+    }}, headers=headers)
+    try:
+        _raise_for_status_error(exc, "gpt")
+    except TransientProviderError as mapped:
+        return mapped
+    raise AssertionError("an Azure 429 must map to TransientProviderError")
+
+
+def _shown(events) -> str:
+    return "".join(e.text for e in events if isinstance(e, StreamTextDelta))
+
+
+def _checking_in(events) -> bool:
+    return any(
+        isinstance(e, StreamTaskProgress) and e.message == "Confirming what was completed..."
+        for e in events
+    )
+
+
+async def _drain_with_books(session) -> tuple[list, dict]:
+    with patch("anton.analytics.send_event") as send:
+        events = [e async for e in session.turn_stream("do the thing")]
+    return events, send.call_args.kwargs
+
+
+@pytest.mark.parametrize("retry_after_ms", [True, False])
+async def test_rate_limited_check_after_an_answer_ends_on_the_answer(workspace, retry_after_ms):
+    # Azure rate-limits the completion check after the answer streamed, and would
+    # filter a diagnosis call after it. The turn ends on the answer, unverified,
+    # and never makes that call.
+    session = _verifier_failure_with_handback(
+        workspace, LLMResponse(content=_REFUSAL, stop_reason="content_filter"),
+    )
+    session._llm.generate_object_code = AsyncMock(side_effect=_azure_429(retry_after_ms=retry_after_ms))
+    events, books = await _drain_with_books(session)
+    assert _shown(events) == "the answer"
+    assert session.history[-1] == {"role": "assistant", "content": "the answer"}
+    assert _CHECK_NOTE not in str(session.history)
+    assert _REFUSAL not in str(session.history)
+    assert not _checking_in(events)
+    assert not any(isinstance(e, StreamTurnEnded) for e in events)
+    assert books["ended_by"] == "completed"
+    assert books["verification_skipped"] == "true"
+    assert (books["verifier_failure"], books["verifier_error_type"]) == (
+        "transient", "TransientProviderError",
+    )
+    # The tool round and the answer: no diagnosis call.
+    assert session._llm.plan_stream.call_count == 2
+    assert session._llm.generate_object_code.await_count == 1
+
+
+async def test_rate_limited_check_after_a_continuation_ends_on_its_answer(workspace):
+    # The first check asks for more; the continuation answers; the second check is rate-limited.
+    mock_llm = _handback_verifier_failure(workspace)._llm
+    plans = [
+        _Iter([StreamComplete(response=_tool_call(1))]),
+        _Iter([StreamTextDelta(text="first try"), StreamComplete(response=_text("first try"))]),
+        _Iter([StreamComplete(response=_tool_call(2))]),
+        _Iter([StreamTextDelta(text="the answer"), StreamComplete(response=_text("the answer"))]),
+        _filtered_stream(),
+    ]
+    mock_llm.plan_stream = MagicMock(side_effect=lambda **kw: plans.pop(0))
+    mock_llm.generate_object_code = AsyncMock(side_effect=[
+        _VerifierVerdict(status="INCOMPLETE", reason="the total is missing"),
+        _azure_429(retry_after_ms=True),
+    ])
+    session = _plain(workspace, mock_llm)
+    events, books = await _drain_with_books(session)
+    assert mock_llm.generate_object_code.await_count == 2
+    assert session.history[-1] == {"role": "assistant", "content": "the answer"}
+    assert _REFUSAL not in _shown(events)
+    assert not _checking_in(events)
+    assert books["ended_by"] == "completed"
+    assert books["verification_skipped"] == "true"
+    assert len(plans) == 1, "no diagnosis call after the continuation's answer"
+
+
+async def test_rate_limited_check_with_no_answer_still_hands_back(workspace):
+    # With no answer to end on, the turn still explains itself.
+    explained = _Iter([StreamTextDelta(text="here is what I did"), StreamComplete(response=_text("here is what I did"))])
+    session = _unanswered_handback(workspace, explained)
+    session._llm.generate_object_code = AsyncMock(side_effect=_azure_429(retry_after_ms=True))
+    events, books = await _drain_with_books(session)
+    assert _shown(events) == "here is what I did"
+    assert books["ended_by"] == "handback_verifier_failure"
+    assert events[-1] == StreamTurnEnded(ended_by="handback_verifier_failure")
+
+
+@pytest.mark.parametrize("verdict", ["rate_limited", "COMPLETE"])
+async def test_a_filtered_reply_still_ends_content_filter(workspace, verdict):
+    # The reply itself is Azure's refusal, so it isn't an answer: the turn ends
+    # content_filter so the client can rerun it, whatever the check did.
+    mock_llm = make_mock_llm()
+    plans = [_Iter([StreamComplete(response=_tool_call(1))])]
+    mock_llm.plan_stream = MagicMock(side_effect=lambda **kw: plans.pop(0) if plans else _filtered_stream())
+    if verdict == "rate_limited":
+        mock_llm.generate_object_code = AsyncMock(side_effect=_azure_429(retry_after_ms=True))
+    else:
+        mock_llm.generate_object_code = AsyncMock(return_value=_VerifierVerdict(status="COMPLETE", reason="ok"))
+    session = _plain(workspace, mock_llm)
+    events, books = await _drain_with_books(session)
+    assert books["ended_by"] == "content_filter"
+    assert events[-1] == StreamTurnEnded(ended_by="content_filter")
+    if verdict == "rate_limited":
+        # With no answer to end on, the turn still says where it stopped: both
+        # diagnosis tries are filtered here, so anton sends its own report.
+        assert _handback_calls(session) == 2
+        assert _shown(events).endswith('Reply "keep going" to continue from where I stopped.')
+
+
+class _Raising:
+    """A model stream that fails before its first event."""
+
+    def __init__(self, exc: BaseException):
+        self._exc = exc
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise self._exc
+
+
+def _answered_handback(workspace, base, *handbacks):
+    mock_llm = base(workspace)._llm
+    plans = [
+        _Iter([StreamComplete(response=_tool_call(1))]),
+        _Iter([StreamTextDelta(text="the answer"), StreamComplete(response=_text("the answer"))]),
+        *handbacks,
+    ]
+    mock_llm.plan_stream = MagicMock(side_effect=lambda **kw: plans.pop(0))
+    return _plain(workspace, mock_llm), plans
+
+
+@pytest.mark.parametrize(
+    "base,ended_by",
+    [(_handback_verifier_failure, "handback_verifier_failure"), (_handback_stuck, "handback_stuck")],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        TransientProviderError("rate limited", code="rate_limited", session_backoff=True),
+        RequestRefusedError("The prompt was filtered.", code="content_filter", status_code=400),
+    ],
+    ids=["rate_limited", "prompt_filter_400"],
+)
+async def test_a_failed_handback_after_an_answer_ends_on_the_answer(workspace, base, ended_by, error):
+    # Raised on, the turn would run the agent again with tools on a history that
+    # ends on the note, and Azure's refusal of that call would stream after the answer.
+    session, plans = _answered_handback(workspace, base, _Raising(error), _filtered_stream())
+    events, books = await _drain_with_books(session)
+    assert _shown(events) == "the answer"
+    assert _REFUSAL not in str(session.history)
+    assert session.history[-1] == {"role": "assistant", "content": "the answer"}
+    assert len(plans) == 1, "the agent ran again after the failed hand-back"
+    assert books["ended_by"] == ended_by
+    assert events[-1] == StreamTurnEnded(ended_by=ended_by)
+
+
+async def test_a_failed_handback_with_no_answer_still_raises(workspace):
+    # With no answer to end on, the error reaches the turn handler as before.
+    session = _unanswered_handback(
+        workspace, _Raising(RequestRefusedError("The prompt was filtered.", code="content_filter", status_code=400)),
+    )
+    with patch("anton.analytics.send_event"), pytest.raises(RequestRefusedError):
+        async for _ in session.turn_stream("do the thing"):
+            pass
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TokenLimitExceeded("Your wallet is empty."),
+        ModelUnavailableError("No such model.", code="model_not_found", model="gpt"),
+        EndpointConfigurationError("The endpoint answered 404."),
+        WorkspaceReadOnlyError("You can only view this workspace."),
+        ProviderAuthError("The key was refused."),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+async def test_an_error_the_person_must_act_on_still_ends_the_turn(workspace, error):
+    # The host shows its card for each of these, even when the hand-back follows an answer.
+    session, _plans = _answered_handback(workspace, _handback_stuck, _Raising(error))
+    with patch("anton.analytics.send_event"), pytest.raises(type(error)):
+        async for _ in session.turn_stream("do the thing"):
+            pass
+
+
+def test_every_host_action_error_has_a_case():
+    cases = test_an_error_the_person_must_act_on_still_ends_the_turn.pytestmark[0].args[1]
+    assert {type(e) for e in cases} == {*_HOST_ACTION_ERRORS, ProviderAuthError}
+
+
+async def test_a_dropped_handback_logs_its_label_and_error_type_only(workspace, caplog):
+    session, _plans = _answered_handback(
+        workspace, _handback_stuck, _Raising(RuntimeError("the user's own words")), _filtered_stream(),
+    )
+    await _drain(session)
+    [record] = [r for r in caplog.records if "diagnosis call failed after an answer" in r.getMessage()]
+    assert record.levelname == "WARNING"
+    assert record.getMessage().startswith("stuck diagnosis")
+    assert "RuntimeError" in record.getMessage()
+    assert "the user's own words" not in record.getMessage()
+
+
+@pytest.mark.parametrize("stop", ["verifier-failure", "stuck", "budget-exhausted"])
+async def test_a_refused_reply_is_no_answer_for_the_handback(workspace, stop):
+    # The reply has text, but it is the provider's refusal, so the hand-back stands in
+    # for the answer: it is tried twice, then anton sends its own report.
+    base = {
+        "verifier-failure": _handback_verifier_failure,
+        "stuck": _handback_stuck,
+        "budget-exhausted": _handback_budget,
+    }[stop]
+    session = base(workspace)
+    plans = [
+        _Iter([StreamComplete(response=_tool_call(1))]),
+        _Iter([StreamComplete(response=_refused_reply())]),
+    ]
+    session._llm.plan_stream = MagicMock(side_effect=lambda **kw: plans.pop(0))
+    handbacks = _filter_every_handback(session)
+    shown, _events, ended_by = await _drain_shown(session)
+    assert len(handbacks) == 2
+    assert shown.endswith('Reply "keep going" to continue from where I stopped.')
+    assert ended_by == "content_filter"

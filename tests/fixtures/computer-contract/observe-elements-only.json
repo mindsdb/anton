@@ -1,0 +1,13 @@
+{"ok": true,
+ "frame": {"seq": 43, "captured_at": 1734450000.456, "width": 1512, "height": 982, "display": 1,
+           "changed": true, "changed_rect": null, "jpeg_b64": null},
+ "elements": {"table_id": "t43", "truncated": false, "app": "System Settings", "bundle": "com.apple.systempreferences", "pid": 502,
+   "items": [
+     {"n": 1, "role": "searchfield", "name": "Search", "value": "", "enabled": true, "layer": null, "dialog": null, "x": 120, "y": 60, "w": 180, "h": 22, "secure": false, "path": "System Settings"},
+     {"n": 2, "role": "row", "name": "Sound", "value": null, "enabled": true, "layer": null, "dialog": null, "x": 120, "y": 420, "w": 200, "h": 24, "secure": false, "path": "System Settings > Sidebar"},
+     {"n": 3, "role": "checkbox", "name": "Mute", "value": "0", "enabled": true, "layer": null, "dialog": null, "x": 860, "y": 300, "w": 40, "h": 22, "secure": false, "path": "Sound > Output"}
+   ]},
+ "frontmost": {"app": "System Settings", "bundle": "com.apple.systempreferences", "pid": 502},
+ "pointer": {"x": 700, "y": 500},
+ "frames_held": null,
+ "stopped": null}

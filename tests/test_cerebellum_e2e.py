@@ -81,6 +81,9 @@ def _build_session_with_cerebellum(
     pad = MagicMock()
     pad.execute = AsyncMock(return_value=pad_returns)
     session._scratchpads = MagicMock()
+    # An unconfined pool: a MagicMock policy is refused as no policy.
+    session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._scratchpads.get_or_create = AsyncMock(return_value=pad)
 
     return session, cortex, llm, cerebellum

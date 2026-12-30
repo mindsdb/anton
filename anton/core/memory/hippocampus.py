@@ -28,8 +28,17 @@ from pathlib import Path
 from typing import Literal
 
 from anton.core.memory.base import Engram, MemoryPresence
+from anton.utils.nofollow import read_bytes_nofollow
 
-def _entry_text(text: str) -> str:
+# A malformed or unbounded slot must never turn a removal into a partial rewrite.
+_MAX_SLOT_BYTES = 8 * 1024 * 1024
+
+
+def _read_slot(path: Path) -> str:
+    return read_bytes_nofollow(path.parent, path, limit=_MAX_SLOT_BYTES).decode("utf-8")
+
+
+def entry_text(text: str) -> str:
     """Make `text` safe to store as one entry line, changing nothing else.
 
     Every slot file is line-per-entry with an optional trailing ``<!-- meta -->``,
@@ -156,7 +165,7 @@ def _entry_line(entry: Engram) -> str:
     ]
     ts = entry.updated_at.strftime("%Y-%m-%d") if entry.updated_at else time.strftime("%Y-%m-%d")
     parts.append(f"ts:{ts}")
-    return f"- {_entry_text(entry.text)} <!-- {' '.join(parts)} -->\n"
+    return f"- {entry_text(entry.text)} <!-- {' '.join(parts)} -->\n"
 
 
 def _rule_lines(content: str) -> list[tuple[str, Engram | None]]:
@@ -241,6 +250,60 @@ def writer_lock_name(file_name: str) -> str:
     return file_name + ".lock"
 
 
+@contextmanager
+def file_lock(path: Path):
+    """Hold the writer lock for `path`: a sibling `.lock` file, flocked.
+
+    One lock for every writer of the file, append or rewrite, in every
+    process that shares it, so a rewrite's check and replace and another
+    session's append cannot interleave. Readers do not take it: a rewrite
+    is an atomic replace, so a reader always sees one complete version.
+    No-op on Windows, where fcntl is unavailable, as the lock was before.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(writer_lock_name(path.name))
+    with open(lock_path, "a", encoding="utf-8") as lock:
+        if sys.platform != "win32":
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if sys.platform != "win32":
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def rewrite_if_unchanged(
+    path: Path, text: str, *, read: Callable[[Path], object], snapshot: object
+) -> bool:
+    """Replace `path` with `text` unless `read(path)` no longer equals `snapshot`.
+
+    The writer lock is held across the check and the replace, so an append
+    from another session waits and lands on the new file instead of being
+    erased by it. Returns whether the file was written.
+    """
+    with file_lock(path):
+        if read(path) != snapshot:
+            return False
+        write_atomic(path, text, mode="write")
+        return True
+
+
+def write_atomic(path: Path, text: str, mode: str) -> None:
+    """Replace the file atomically (temp file + rename) or append; the
+    caller holds the writer lock."""
+    if mode == "write":
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+        tmp_path.replace(path)
+    else:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text)
+
+
 class Hippocampus:
     """Reads and writes memory traces at a single scope (global OR project).
 
@@ -260,6 +323,26 @@ class Hippocampus:
         self._profile_path = base_dir / "profile.md"
         self._rules_path = base_dir / "rules.md"
         self._lessons_path = base_dir / "lessons.md"
+
+    def pin_revision(self) -> tuple:
+        """Include store identity and replacements, while allowing in-place appends.
+
+        All three delete paths replace their file atomically under its writer
+        lock. A different inode (or a missing file) means a cached entry may
+        have disappeared, including when the writer was in another process.
+        """
+        revision = [self._dir]
+        for path in (self._profile_path, self._rules_path, self._lessons_path):
+            try:
+                info = path.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                revision.append(None)
+            except OSError:
+                # Unverified access must never revive an earlier read.
+                revision.append(object())
+            else:
+                revision.append((info.st_dev, info.st_ino, info.st_mode, info.st_nlink))
+        return tuple(revision)
 
     def memory_presence(self) -> MemoryPresence:
         """Inspect saved content before retrieval filters, without hiding read errors.
@@ -283,7 +366,7 @@ class Hippocampus:
                     return "unavailable"
             for path in paths:
                 try:
-                    content = path.read_text(encoding="utf-8")
+                    content = _read_slot(path)
                 except FileNotFoundError:
                     # A broken link is not an empty store whose absence we know.
                     if path.is_symlink():
@@ -315,7 +398,7 @@ class Hippocampus:
         if not self._profile_path.is_file():
             return ""
         try:
-            return self._profile_path.read_text(encoding="utf-8").strip()
+            return _read_slot(self._profile_path).strip()
         except (OSError, UnicodeDecodeError):
             return ""
 
@@ -323,7 +406,7 @@ class Hippocampus:
         """Load profile facts. A mutation must propagate a failed read."""
         if strict:
             try:
-                content = self._profile_path.read_text(encoding="utf-8")
+                content = _read_slot(self._profile_path)
             except FileNotFoundError:
                 return []
         else:
@@ -376,13 +459,11 @@ class Hippocampus:
         """
 
         with self._file_lock(self._profile_path):
-            existing_entries = [
-                item.text
-                for item in self.get_identities()
-            ]
+            # An unreadable profile must never be mistaken for an empty one.
+            existing_entries = [item.text for item in self.get_identities(strict=True)]
 
             for fact in entries:
-                fact = _entry_text(fact) if isinstance(fact, str) else fact
+                fact = entry_text(fact) if isinstance(fact, str) else fact
                 if isinstance(fact, str) and fact and fact not in existing_entries:
                     # Check if this updates an existing fact (same key prefix)
                     key = fact.split(":")[0].strip().lower() if ":" in fact else ""
@@ -408,7 +489,7 @@ class Hippocampus:
     def _save_identities_unlocked(self, entries: list[Engram]) -> None:
         """Rewrite profile.md from `entries`; the caller holds its writer lock."""
         self._dir.mkdir(parents=True, exist_ok=True)
-        content = "# Profile\n" + "\n".join(f"- {_entry_text(e.text)}" for e in entries) + "\n"
+        content = "# Profile\n" + "\n".join(f"- {entry_text(e.text)}" for e in entries) + "\n"
         self._write_unlocked(self._profile_path, content, mode="write")
 
     def clear_identity(self) -> None:
@@ -437,7 +518,7 @@ class Hippocampus:
         (~4 chars/token).
         """
         try:
-            content = self._lessons_path.read_text(encoding="utf-8")
+            content = _read_slot(self._lessons_path)
         except FileNotFoundError:
             return []
         except (OSError, UnicodeDecodeError):
@@ -561,7 +642,7 @@ class Hippocampus:
         if not self._rules_path.is_file():
             return ""
         try:
-            return self._rules_path.read_text(encoding="utf-8").strip()
+            return _read_slot(self._rules_path).strip()
         except (OSError, UnicodeDecodeError):
             return ""
 
@@ -575,7 +656,7 @@ class Hippocampus:
         affected — those aren't part of that injection.
         """
         try:
-            content = self._rules_path.read_text(encoding="utf-8")
+            content = _read_slot(self._rules_path)
         except FileNotFoundError:
             return []
         except (OSError, UnicodeDecodeError):
@@ -647,7 +728,7 @@ class Hippocampus:
         # Sanitize at ingest too, not just on write: the dedupe below compares
         # against text parsed back off disk, which is already sanitized.
         new_rule = Engram(
-            text=_entry_text(text),
+            text=entry_text(text),
             updated_at=dt.datetime.now(),
             confidence=confidence,
             kind=kind,
@@ -673,7 +754,7 @@ class Hippocampus:
         A section that is missing is added at the end of the file, and a
         missing or empty file is created with all three headings.
         """
-        content = self._rules_path.read_text(encoding="utf-8") if self._rules_path.is_file() else ""
+        content = _read_slot(self._rules_path) if self._rules_path.is_file() else ""
         if not content.strip():
             self._save_rules_unlocked([rule])
             return
@@ -719,11 +800,11 @@ class Hippocampus:
         """
         out: list[str] = []
         updated = False
-        for line, entry in parse(path.read_text(encoding="utf-8")):
+        for line, entry in parse(_read_slot(path)):
             if entry is None or entry.id != id or updated:
                 out.append(line)
             elif text is not None:
-                entry.text = _entry_text(text)
+                entry.text = entry_text(text)
                 entry.updated_at = dt.datetime.now()
                 out.append(_entry_line(entry))
                 updated = True
@@ -740,7 +821,7 @@ class Hippocampus:
 
         # Sanitize before the dedupe check below, which compares against text
         # parsed back off disk.
-        text = _entry_text(text)
+        text = entry_text(text)
         if not text:
             return
         ts = time.strftime("%Y-%m-%d")
@@ -757,7 +838,7 @@ class Hippocampus:
                 self._write_unlocked(self._lessons_path, f"# Lessons\n{entry}", mode="write")
                 return
             # Check for duplicate (exact entry match, ignoring metadata)
-            existing = self._lessons_path.read_text(encoding="utf-8")
+            existing = _read_slot(self._lessons_path)
             if text in self._extract_entry_texts(existing):
                 return
             self._write_unlocked(self._lessons_path, entry, mode="append")
@@ -777,7 +858,7 @@ class Hippocampus:
         for path in (self._rules_path, self._lessons_path):
             if path.is_file():
                 try:
-                    content = path.read_text(encoding="utf-8")
+                    content = _read_slot(path)
                     count += sum(
                         1 for ln in content.splitlines() if ln.strip().startswith("- ")
                     )
@@ -785,57 +866,17 @@ class Hippocampus:
                     continue
         return count
 
-    @contextmanager
     def _file_lock(self, path: Path):
-        """Hold the writer lock for `path`: a sibling `.lock` file, flocked.
-
-        One lock for every writer of the file, append or rewrite, in every
-        process that shares it, so a rewrite's check and replace and another
-        session's append cannot interleave. Readers do not take it: a rewrite
-        is an atomic replace, so a reader always sees one complete version.
-        No-op on Windows, where fcntl is unavailable, as the lock was before.
-        """
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = path.with_name(writer_lock_name(path.name))
-        with open(lock_path, "a", encoding="utf-8") as lock:
-            if sys.platform != "win32":
-                import fcntl
-
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                if sys.platform != "win32":
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        return file_lock(path)
 
     def rewrite_if_unchanged(
         self, path: Path, text: str, *, read: Callable[[Path], object], snapshot: object
     ) -> bool:
-        """Replace `path` with `text` unless `read(path)` no longer equals `snapshot`.
-
-        The writer lock is held across the check and the replace, so an append
-        from another session waits and lands on the new file instead of being
-        erased by it. Returns whether the file was written.
-        """
-        with self._file_lock(path):
-            if read(path) != snapshot:
-                return False
-            self._write_unlocked(path, text, mode="write")
-            return True
+        return rewrite_if_unchanged(path, text, read=read, snapshot=snapshot)
 
     @staticmethod
     def _write_unlocked(path: Path, text: str, mode: str) -> None:
-        """Replace the file atomically (temp file + rename) or append; the
-        caller holds the writer lock."""
-        if mode == "write":
-            tmp_path = path.with_suffix(path.suffix + ".tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(text)
-                f.flush()
-            tmp_path.replace(path)
-        else:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(text)
+        write_atomic(path, text, mode)
 
     @staticmethod
     def _extract_entry_texts(content: str) -> set[str]:

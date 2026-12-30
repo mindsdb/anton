@@ -84,6 +84,61 @@ def test_oversized_image_is_skipped_not_inlined(tmp_path, monkeypatch):
     assert "could not be shown" in next(b for b in content if b["type"] == "text")["text"]
 
 
+@pytest.mark.parametrize("swap", ["symlink", "hardlink", "grown", "missing"])
+def test_inline_image_is_checked_when_opened_after_scan(tmp_path, monkeypatch, swap):
+    folder = tmp_path / "attachments" / "id"
+    folder.mkdir(parents=True)
+    image = folder / "swapped.png"
+    image.write_bytes(_PNG)
+    outside = tmp_path / "unrelated.png"
+    outside.write_bytes(_PNG)
+    read = cloud_session._image_block_from_file
+
+    def replace_before_open(base, path):
+        assert path == image
+        path.unlink()
+        if swap == "symlink":
+            path.symlink_to(outside)
+        elif swap == "hardlink":
+            path.hardlink_to(outside)
+        elif swap == "grown":
+            path.write_bytes(_PNG * 4)
+        return read(base, path)
+
+    monkeypatch.setattr(cloud_session, "_image_block_from_file", replace_before_open)
+    monkeypatch.setattr("anton.utils.clipboard.MAX_IMAGE_BYTES", 128)
+    content = cloud_session.build_turn_content(tmp_path, "look")
+    assert "swapped.png" in _text(content) and "could not be shown" in _text(content)
+    assert all(block["type"] != "image" for block in content)
+
+
+def test_growth_after_the_descriptor_size_check_still_refuses_the_image(tmp_path, monkeypatch):
+    folder = tmp_path / "attachments" / "id"
+    folder.mkdir(parents=True)
+    image = folder / "growing.png"
+    image.write_bytes(_PNG)
+    initial = image.stat()
+    fstat = os.fstat
+    grown = False
+
+    def grow_after_stat(fd):
+        nonlocal grown
+        info = fstat(fd)
+        if not os.path.samestat(info, initial):
+            return info
+        if not grown:
+            with image.open("ab") as out:
+                out.write(_PNG * 4)
+            grown = True
+        return initial
+
+    monkeypatch.setattr(os, "fstat", grow_after_stat)
+    monkeypatch.setattr("anton.utils.clipboard.MAX_IMAGE_BYTES", 128)
+    content = cloud_session.build_turn_content(tmp_path, "look")
+    assert grown and "could not be shown" in _text(content)
+    assert all(block["type"] != "image" for block in content)
+
+
 def test_corrupt_image_degrades_to_listing_not_a_broken_block(tmp_path):
     """A mislabeled/corrupt .png (no valid signature) must NOT be inlined — the
     model would reject it and fail the turn — it degrades to a path listing."""
@@ -458,6 +513,19 @@ def test_an_unreadable_not_copied_list_is_reported_not_treated_as_empty(tmp_path
     assert len(text) < 2000
 
 
+@pytest.mark.parametrize(("key", "value"), [
+    ("unnamed", "0"), ("unnamed", True), ("listing_truncated", "false"), ("copy_failed", 1), ("size", "1"),
+])
+def test_manifest_rejects_coerced_metadata(tmp_path, key, value):
+    folder = _project_files(tmp_path, "kept.md")
+    data = json.loads(_SERVER_NOT_COPIED)
+    target = data["files"][0] if key == "size" else data
+    target[key] = value
+    (folder / ".not-copied.json").write_text(json.dumps(data))
+    text = _text(cloud_session.build_turn_content(tmp_path, "look"))
+    assert "could not be read this turn" in text and "kept.md" in text
+
+
 def test_a_linked_not_copied_list_is_refused_not_followed(tmp_path):
     folder = _project_files(tmp_path, "kept.md")
     outside = tmp_path / "outside.json"
@@ -513,7 +581,7 @@ def test_a_non_utf8_name_shows_as_a_mark_and_the_turn_encodes(tmp_path, monkeypa
             raise FileNotFoundError(errno.ENOENT, "No such file or directory")
         return listing[parts][:remaining], len(listing[parts]) > remaining
 
-    def image_block(path):
+    def image_block(base, path):
         if not path.name.startswith("b"):
             return None
         return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": ""}}

@@ -74,7 +74,7 @@ logger = logging.getLogger(__name__)
 #     only way to observe the EXCEPTION outcome at all (a failed call leaves no
 #     observation to count).
 _RULE_RETRIEVAL_TAG = "rule-retrieval"
-_RULE_RETRIEVAL_MAX_TOKENS = 4096
+_RULE_RETRIEVAL_MAX_TOKENS = 256
 
 
 def learned_memory_notice(
@@ -467,7 +467,7 @@ class ForgetRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     text: str
-    scope: Literal["global", "project", "any"] = "any"
+    scope: Literal["global", "project", "any"]
 
     @field_validator("text")
     @classmethod
@@ -612,7 +612,16 @@ class Cortex:
         # and how to work; see prompt_preferences.
         self._prompt_preferences = ""
 
-        self._move_project_identity()
+        # A comparison can read the user's stores but must never migrate
+        # legacy data. Leave those entries for a subsequent writable turn.
+        if self.mode != "off":
+            self._move_project_identity()
+
+    def pin_revision(self, *, read_learned: bool) -> tuple:
+        stores = [self.managed_hc]
+        if read_learned:
+            stores.extend((self.global_hc, self.project_hc))
+        return tuple(hc.pin_revision() if isinstance(hc, Hippocampus) else hc for hc in stores)
 
     @property
     def memory_read(self) -> MemoryRead | None:
@@ -671,7 +680,7 @@ class Cortex:
             if to_migrate:
                 self.global_hc.rewrite_identity(to_migrate)
             self.project_hc.clear_identity()
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             # Type name only; the message can quote a path under the person's
             # memory folder.
             logger.warning("memory: project profile not moved (%s)", type(exc).__name__)
@@ -684,10 +693,10 @@ class Cortex:
     _LESSONS_BUDGET_TOKENS = 1000
 
     _RULES_RETRIEVAL_PROMPT = """\
-Given the user's current message, select only the conditional (When/If) rules that are \
-relevant. Return the selected rules exactly as they appear, one per line (keep the "- " prefix).
-If all rules are relevant, return them all. If none are relevant, return "NONE".
-Do NOT add, modify, or summarize rules — return them verbatim.
+Given the user's current message, select only the numbered conditional (When/If) rules \
+below that are relevant. Return ONLY their rule numbers as a comma-separated list \
+(for example: 1, 4, 7), or NONE if none apply. Do NOT repeat the rule text, explain, \
+or invent numbers.
 """
 
     # Rendering first doesn't tell the model which tier wins, so the first
@@ -935,6 +944,25 @@ Do NOT add, modify, or summarize rules — return them verbatim.
                 parts.extend(f"- {e.text}" for e in items)
         return "\n".join(parts)
 
+    @staticmethod
+    def _parse_retrieved_rules(result: str, when_engrams: list[Engram]) -> list[Engram]:
+        """Parse either compact 1-based rule indices (`1, 4, 7`) or verbatim echoed lines."""
+        body = result.strip()
+        if body.startswith("```"):
+            body = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", body).strip()
+        body = body.strip("`").strip()
+        body_no_prefix = re.sub(r"^(?:rules?\s*[:\-]\s*)", "", body, flags=re.I).strip()
+        if body_no_prefix and re.fullmatch(r"(?:[\s,;\-\u2022\*#]*\d+\.?)+[\s,;\.]*", body_no_prefix):
+            indices = {int(tok) for tok in re.findall(r"\d+", body_no_prefix)}
+            return [e for i, e in enumerate(when_engrams, start=1) if i in indices]
+
+        returned = {
+            re.sub(r"^(?:-\s+|\d+\.\s+)", "", line.strip()).strip()
+            for line in result.splitlines()
+            if line.strip()
+        }
+        return [e for e in when_engrams if e.text in returned]
+
     async def _retrieve_relevant_rules(
         self, engrams: list[Engram], user_message: str
     ) -> list[Engram]:
@@ -964,6 +992,14 @@ Do NOT add, modify, or summarize rules — return them verbatim.
         if len(when_engrams) <= 5 and len(when_text) < 1200:
             return engrams
 
+        # Static numbered rules sit in `system` so repeated turns and
+        # conversations against the same rule set hit prompt cache, while the
+        # per-turn `user_message` rides alone in `messages`.
+        numbered_rules = "\n".join(
+            f"{i}. {e.text}" for i, e in enumerate(when_engrams, start=1)
+        )
+        retrieval_system = f"{self._RULES_RETRIEVAL_PROMPT.rstrip()}\n\nRules:\n{numbered_rules}"
+
         # ENG-1390 instrumentation. Purely observational — every branch below
         # produces exactly the value it produced before. What is new is that the
         # branches are now DISTINGUISHABLE: `filtered_when = when_engrams` is
@@ -989,11 +1025,11 @@ Do NOT add, modify, or summarize rules — return them verbatim.
             # Isolate this call from every other auxiliary caller in the trace.
             with tagged_trace(_RULE_RETRIEVAL_TAG):
                 response = await filter_call(
-                    system=self._RULES_RETRIEVAL_PROMPT,
+                    system=retrieval_system,
                     messages=[
                         {
                             "role": "user",
-                            "content": f"User message: {user_message}\n\nRules:\n{when_text}",
+                            "content": f"User message: {user_message}",
                         }
                     ],
                     max_tokens=_RULE_RETRIEVAL_MAX_TOKENS,
@@ -1001,18 +1037,17 @@ Do NOT add, modify, or summarize rules — return them verbatim.
             usage = getattr(response, "usage", None)
             stop_reason = getattr(response, "stop_reason", None) or ""
             result = response.content.strip()
-            if result.upper() == "NONE":
+            cleaned = result.strip("`").strip().rstrip(".")
+            if cleaned.upper() == "NONE":
                 # A fourth outcome the ticket did not name: EVERY conditional rule
                 # is discarded. The opposite of the permissive fallback, and ~30%
                 # of calls.
                 outcome, kept, early = "dropped_all", 0, mandatory
             elif result:
-                returned = {line.lstrip("- ").strip() for line in result.splitlines() if line.strip()}
-                filtered_when = [e for e in when_engrams if e.text in returned]
+                filtered_when = self._parse_retrieved_rules(result, when_engrams)
                 if not filtered_when:
-                    # Exact string equality against the model's echo. Any rewrap,
-                    # added punctuation, or a response truncated at the ceiling
-                    # yields zero matches — and then we silently keep everything.
+                    # Neither valid rule indices nor exact verbatim lines
+                    # matched — keep everything as the permissive fallback.
                     outcome, filtered_when = "kept_all_no_match", when_engrams
                 else:
                     outcome, kept = "filtered", len(filtered_when)
@@ -1171,14 +1206,19 @@ Do NOT add, modify, or summarize rules — return them verbatim.
         """Each saved rule, lesson and profile fact the requests name, once, and
         the requests that name none. Each tier a request names is read once
         per call, however many requests there are."""
+        if self.mode == "off":
+            raise PermissionError("Saved memory is read-only in this conversation.")
         saved: dict[tuple[str, str], list[MemoryMatch]] = {}
         for tier, hc in (("global", self.global_hc), ("project", self.project_hc)):
             if not any(request.scope in (tier, "any") for request in requests):
                 continue
+            # File-backed prompt readers tolerate damaged files. Discovery for
+            # a mutation must succeed in every requested tier before deleting.
+            options = {"strict": True} if isinstance(hc, Hippocampus) else {}
             slots = (
-                ("rule", hc.get_rules()),
-                ("lesson", hc.get_lessons()),
-                ("profile", hc.get_identities()),
+                ("rule", hc.get_rules(**options)),
+                ("lesson", hc.get_lessons(**options)),
+                ("profile", hc.get_identities(**options)),
             )
             for slot, entries in slots:
                 for entry in entries:

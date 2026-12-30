@@ -333,7 +333,10 @@ class TestAnthropicProvider:
         with patch("anton.core.llm.anthropic.anthropic") as mock_anthropic:
             mock_anthropic.AsyncAnthropic.return_value = AsyncMock()
             provider = AnthropicProvider()
-            mock_anthropic.AsyncAnthropic.assert_called_once_with(timeout=anthropic_sdk_timeout)
+            mock_anthropic.AsyncAnthropic.assert_called_once()
+            kwargs = mock_anthropic.AsyncAnthropic.call_args.kwargs
+            assert "api_key" not in kwargs
+            assert kwargs["timeout"] == anthropic_sdk_timeout
 
 
 class _FakeAnthropicStream:

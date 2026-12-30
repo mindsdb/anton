@@ -122,22 +122,25 @@ class TestLivenessHeartbeat:
 
     async def test_no_stray_beats_corrupt_next_cell(self, monkeypatch):
         """Beats stop with the cell: the next cell parses cleanly AND sees no
-        leaked heartbeat thread from its predecessor (its own is the only
-        daemon thread alive in the worker)."""
+        leaked heartbeat thread from its predecessor (it has as many daemon
+        threads as the pad's first cell had)."""
         shrink_timers(monkeypatch)
         pad = make_pad()
         await pad.start()
+        count = (
+            "import threading\n"
+            "alive = [t for t in threading.enumerate()\n"
+            "         if t is not threading.main_thread() and t.daemon]\n"
+            "print(f'daemon-threads={len(alive)}')\n"
+        )
         try:
+            first = await pad.execute(count)
             await pad.execute("import time; time.sleep(2); print('one')")
             await asyncio.sleep(1)  # idle gap where a leaked thread would tick
-            cell = await pad.execute(
-                "import threading\n"
-                "alive = [t for t in threading.enumerate()\n"
-                "         if t is not threading.main_thread() and t.daemon]\n"
-                "print(f'daemon-threads={len(alive)}')\n"
-            )
+            cell = await pad.execute(count)
             assert cell.error is None
-            assert "daemon-threads=1" in cell.stdout
+            assert first.stdout.strip().startswith("daemon-threads=")
+            assert cell.stdout == first.stdout
         finally:
             await pad.close()
 

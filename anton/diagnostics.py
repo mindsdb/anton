@@ -129,6 +129,19 @@ def _event_schema(logger, method_name, event_dict):
             type(value) is float and isfinite(value)
         ):
             payload[field] = value
+    if payload.get("event") == "memory_forget":
+        # Only these closed sets can be emitted. Never log saved text, even
+        # if a caller mistakenly passes it under one of the audit fields.
+        for field, allowed in (
+            ("action", ("removed", "requested")),
+            ("tier", ("global", "project")),
+            ("slot", ("rule", "lesson", "profile")),
+        ):
+            value = getattr(record, field, None)
+            if type(value) is str and value in allowed:
+                payload[field] = value
+        if type(payload.get("count")) is not int or payload["count"] < 0:
+            payload.pop("count", None)
     exc_info = event_dict.get("exc_info")
     if exc_info:
         payload["exc_info"] = exc_info

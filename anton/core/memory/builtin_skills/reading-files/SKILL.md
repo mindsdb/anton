@@ -1,9 +1,8 @@
 ---
 name: reading-files
-description: 'Recall BEFORE reading a web page, PDF, Word file, image, photo or
-  scanned document in the scratchpad. Which libraries to use, how to read a
-  scanned page or a photo of text with the model, and how to handle large
-  files without losing the work done so far.'
+description: 'Recall BEFORE reading web pages, PDFs, Word files, images, or
+  scans in scratchpad: preferred libraries, vision OCR for scans, and large-file
+  handling.'
 metadata:
   display_name: Reading web pages, documents and scans
   provenance: builtin
@@ -14,7 +13,7 @@ Libraries: `requests`, `beautifulsoup4` with `lxml`, `pypdfium2` (fast C++ PDF t
 
 Use these Python libraries, not command-line tools such as pdftotext, pdftoppm, qpdf, tesseract or LibreOffice. The web sandbox has none of them and a person's computer usually doesn't either, so trying them costs a step.
 
-Keep text out of the conversation. Write extracted text to a file under `.anton/output` and print only a short excerpt and its length; printed output stops at 10,000 characters. Search or read the file for what you need.
+Keep text out of the conversation. Write extracted text to a file under `.anton/output` and print only a short excerpt and its length; printed output over 12,000 characters is cut in the middle. Search or read the file for what you need.
 
 WEB PAGE
 ```python

@@ -99,6 +99,13 @@ dev = [
     "pytest-xdist>=3.6",
     "uvicorn>=0.40",
 ]
+# What a generated app's backend imports. The backend verifier's integration
+# tests load such a backend in this interpreter, so CI's sandbox-packages job
+# installs the group; without it those tests skip.
+app-backend = [
+    "fastapi>=0.115",
+    "mangum>=0.19",
+]
 
 [project.urls]
 Homepage = "https://github.com/mindsdb/anton"

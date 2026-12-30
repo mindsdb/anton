@@ -486,6 +486,7 @@ def test_create_skill_draft_with_no_store_is_an_accepted_wall(tmp_path):
 #: both ways (a new handler; a migrated one regressing to bare returns).
 _ALL_HANDLERS = frozenset({
     "handle_ask_user",
+    "handle_capture_site_style",
     "handle_create_artifact",
     "handle_create_skill_draft",
     "handle_edit_artifact",
@@ -500,8 +501,10 @@ _ALL_HANDLERS = frozenset({
     "handle_read_text_file",
     "handle_recall",
     "handle_recall_skill",
+    "handle_run_command",
     "handle_scratchpad",
     "handle_select_path",
+    "handle_show_style_options",
     "handle_update_artifact_metadata",
     "handle_web_fetch_fallback",
     "handle_web_search_fallback",
@@ -513,6 +516,10 @@ _VERDICT_DECLARING_HANDLERS = frozenset({
     # Tier 1 on a question that timed out or was skipped: the tool worked, and
     # its reason ends the turn. Every other result stays a bare return.
     "handle_ask_user",
+    # ENG-5524: tier 1 when the site was read and registered, tier 2 when it
+    # could not be (`capture_failed`, `site_is_js_shell`, `capture_crashed`)
+    # or the address is missing.
+    "handle_capture_site_style",
     "handle_create_skill_draft",
     # Tier 1 when an entry is removed, or on a cloud turn when its removal is
     # asked of the host; tier 2 when nothing matched or the call was malformed.
@@ -537,6 +544,12 @@ _VERDICT_DECLARING_HANDLERS = frozenset({
     "handle_read_image",
     "handle_read_text_file",
     "handle_recall_skill",
+    # ENG-5738: tier 1 when the cards are shown or need not be (the user
+    # turned them off, the org has a house style); tier 2 with no store.
+    "handle_show_style_options",
+    # Tier 2 on bad arguments; a command that runs returns the scratchpad
+    # exec's own verdict, and a non-zero exit code is not a tool failure.
+    "handle_run_command",
     "handle_scratchpad",          # partially migrated before this ticket
     "handle_web_fetch_fallback",  # ENG-2677: 2xx only; non-2xx stays tier 3
     "handle_web_search_fallback", # ENG-2677: hits only; no-results stays tier 3

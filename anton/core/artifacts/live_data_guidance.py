@@ -15,6 +15,9 @@ to its page writers.
 """
 
 import re
+from urllib.parse import urlsplit
+
+from anton.core.artifacts.preview_policy import DEFAULT
 
 
 # The main agent, folded into its artifacts section (prompt_builder), one
@@ -103,15 +106,78 @@ _DATA_SERVICE_URL = re.compile(
     r"""['"`]((?:wss?://[^'"`\s]+)|(?:https?://(?:(?:api|query\d*|stream)[.-][^/'"`\s]+|[^/'"`\s]+/(?:[^'"`\s]*/)?(?:api|v\d+)/)[^'"`\s]*))""",
     re.I,
 )
-_INLINE_SCRIPT = re.compile(r"<script\b(?![^>]*\bsrc\s*=)[^>]*>(?P<body>.*?)</script\s*>", re.I | re.S)
-_ALLOWED_HOST = "https://cdn.jsdelivr.net"
+# Script types that only hold data, which no browser or Babel runs. Anything else
+# stays checked, so an old or unexpected JavaScript type can't hide a call.
+_DATA_SCRIPT_TYPES = frozenset({"application/json", "application/ld+json", "text/plain", "importmap"})
+# The block the host inserts from the gathered data; the writer can't remove it.
+_OBSERVED_MARKER = "data-cowork-observed"
 
 
-def data_service_in_page(html: str) -> str | None:
-    """The first data-service URL a page's inline scripts name, or None."""
-    for script in _INLINE_SCRIPT.finditer(html or ""):
-        for match in _DATA_SERVICE_URL.finditer(script.group("body")):
+def _inline_script_bodies(html: str) -> list[str]:
+    """Bodies of the inline scripts that aren't the host's data block or a data type.
+
+    Reads attributes with `HTMLParser`, so text inside another attribute's value
+    (`data-note="x type=application/json"`) is never taken for a `type`.
+    """
+    from html.parser import HTMLParser
+
+    bodies: list[str] = []
+
+    class _Collector(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self.chunks: list[str] | None = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag.lower() != "script":
+                return
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            mime = attr_map.get("type", "").split(";", 1)[0].strip().lower()
+            skip = "src" in attr_map or _OBSERVED_MARKER in attr_map or mime in _DATA_SCRIPT_TYPES
+            self.chunks = None if skip else []
+
+        def handle_data(self, data):
+            if self.chunks is not None:
+                self.chunks.append(data)
+
+        def handle_endtag(self, tag):
+            if tag.lower() == "script":
+                self._finish()
+
+        def _finish(self):
+            if self.chunks is not None:
+                bodies.append("".join(self.chunks))
+            self.chunks = None
+
+    collector = _Collector()
+    collector.feed(html or "")
+    collector.close()
+    collector._finish()
+    return bodies
+
+
+def data_service_in_page(html: str, *, allowed_hosts: tuple[str, ...] = DEFAULT.static.connect_hosts) -> str | None:
+    """The first data-service URL a page's inline scripts name, or None.
+
+    A URL on one of `allowed_hosts` is not one. Scripts the host inserts from
+    the gathered data and data blocks (JSON, ld+json) are skipped: they hold
+    source URLs, not browser calls.
+    """
+    for body in _inline_script_bodies(html):
+        for match in _DATA_SERVICE_URL.finditer(body):
             url = match.group(1)
-            if not url.lower().startswith(_ALLOWED_HOST):
+            if not _on_hosts(url, allowed_hosts):
                 return url
     return None
+
+
+def _on_hosts(url: str, hosts: tuple[str, ...]) -> bool:
+    """An https URL whose host is one of `hosts`, compared as parsed: a string
+    prefix would take `cdn.jsdelivr.net.evil.com` or `cdn.jsdelivr.net@evil.com`."""
+    # Browsers read a backslash in an https URL as a slash; urlsplit does not.
+    parts = urlsplit(url.replace("\\", "/"))
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    return parts.scheme.lower() == "https" and parts.hostname in hosts and port in (None, 443)

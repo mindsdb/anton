@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest import mock
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,7 @@ from anton.core.tools.tool_handlers import (
     handle_create_artifact,
     handle_update_artifact_metadata,
 )
+from tests.conftest import write_host_skill
 
 _RECORD = dict(
     id="3f2c1a9b7d4e4c0f9a51b2e6c8d0f413",
@@ -393,47 +395,10 @@ def test_the_markdown_variant_speaks_of_the_chat_only_where_it_is_one():
 # ── skill ───────────────────────────────────────────────────────
 
 
-_INLINE_SKILL_MD = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/inline-pages/SKILL.md"
-_DASHBOARD_SKILL_MD = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-
-
-def test_the_inline_skill_has_the_inline_contract():
-    inline = _skill_inline_section()
-    for needle in ('data-theme="dark"', ":root[data-theme=\"dark\"]", "600 px", "100vh",
-                   "NO NETWORK", "fetch", "echarts@5.5.1", "MutationObserver"):
-        assert needle in inline, needle
-
-
-def test_the_inline_skill_sends_the_model_to_the_dashboard_contract_too():
-    text = _INLINE_SKILL_MD.read_text(encoding="utf-8")
-    assert "Recall build-html-dashboard as well" in text
-    assert "Everything in `build-html-dashboard` still holds" in text
-    assert "`build-html-dashboard` item 10" in text
-
-
-def test_the_dashboard_skill_no_longer_mentions_inline_pages():
-    """ENG-4904: inline charts and widgets live in their own skill, so the
-    dashboard skill is the same for every session and needs no trimming."""
-    text = _DASHBOARD_SKILL_MD.read_text(encoding="utf-8")
-    for gone in ("INLINE AND WIDGET", 'display="inline"', 'display="widget"', "widget", "window.anton", "setState"):
-        assert gone not in text, gone
-
-
-def test_the_inline_skill_documents_the_page_api():
-    inline = _skill_inline_section()
-    for needle in ("anton.setState(obj)", "32 KB", "`state.json`", "anton.getState()", "anton.onState(cb)",
-                   "anton.submit(obj, message)", "if (window.anton)", "Render from the data in the page first",
-                   "same slug", "a checklist in that state shape", "api.submit(", "api.onState(apply)"):
-        assert needle in inline, needle
-    assert "innerHTML" not in inline.split("a checklist in that state shape", 1)[1]
+_SHIPPED_SKILLS = Path(__file__).parents[1] / "anton/core/memory/builtin_skills"
 
 
 # ── widget (ENG-4684) ───────────────────────────────────────────
-
-
-def _skill_inline_section() -> str:
-    body = _INLINE_SKILL_MD.read_text(encoding="utf-8")
-    return body.split('INLINE AND WIDGET (display="inline" or "widget")', 1)[1]
 
 
 def test_store_writes_widget_and_turns_it_inline_in_place(tmp_path: Path):
@@ -510,23 +475,6 @@ def test_the_widget_rung_is_voice_friendly():
         assert needle in flat, needle
 
 
-def test_the_skill_teaches_widgets_and_voice():
-    inline = _skill_inline_section()
-    for needle in ('display="widget"', "not a deliverable", "no Share", "Artifacts list",
-                   'update_artifact(slug=..., display="inline")', "VOICE", "voice call",
-                   '{"people":[{"name":"Ana Li","picked":true}]}', "Render fully from `onState`",
-                   "pushed from outside at any time", "short and human"):
-        assert needle in inline, needle
-
-
-def test_the_skill_example_uses_the_readable_state_shape():
-    example = _skill_inline_section().split("```html", 1)[1].split("```", 1)[0]
-    assert "people:" in example and "name:" in example and "picked:" in example
-    assert "api.onState(apply)" in example and "api.submit(" in example
-    assert "Contact " in example  # a short, human submit message
-    assert "innerHTML" not in example
-
-
 # ── gating: only a chat that draws inline pages is offered `display` ─────────
 
 
@@ -580,10 +528,15 @@ def test_a_session_without_inline_pages_is_not_offered_display(make_session, tmp
     assert "widget" not in tools["list_artifacts"].description
 
 
-def _builtin_store(tmp_path):
+def _host_store(tmp_path):
+    """anton's own skills, and `inline-pages` from the host."""
     from anton.core.memory.skills import SkillStore
 
-    return SkillStore(root=tmp_path / "skills", builtin_root=_DASHBOARD_SKILL_MD.parents[1])
+    if not (tmp_path / "host").exists():
+        write_host_skill(tmp_path / "host", "inline-pages", "INLINE AND WIDGET")
+    return SkillStore(
+        root=tmp_path / "skills", builtin_root=_SHIPPED_SKILLS, extra_roots=[tmp_path / "host"],
+    )
 
 
 @pytest.mark.parametrize("chart_blocks", [True, False])
@@ -591,19 +544,19 @@ def test_the_skill_list_offers_inline_pages_only_with_the_flag(tmp_path, chart_b
     prompt = ChatSystemPromptBuilder().build(
         conversation_started="2026-11-26T00:00:00+00:00",
         system_prompt_context=SystemPromptContext(runtime_context="test runtime"),
-        proactive_dashboards=True, output_dir="", skill_store=_builtin_store(tmp_path),
+        proactive_dashboards=True, output_dir="", skill_store=_host_store(tmp_path),
         chart_blocks=chart_blocks,
     )
     assert ("`inline-pages`" in prompt) is chart_blocks
     assert ('display="widget"' in prompt) is chart_blocks
-    assert "`build-html-dashboard`" in prompt
+    assert "`build-fullstack-backend`" in prompt
 
 
 @pytest.mark.parametrize("inline_visuals", [True, False])
 async def test_recall_skill_serves_inline_pages_only_with_the_flag(tmp_path, inline_visuals):
     from anton.core.tools.recall_skill import handle_recall_skill
 
-    session = SimpleNamespace(_skill_store=_builtin_store(tmp_path), history=[], inline_visuals=inline_visuals)
+    session = SimpleNamespace(_skill_store=_host_store(tmp_path), history=[], inline_visuals=inline_visuals)
     outcome = await handle_recall_skill(session, {"label": "inline-pages"})
     if inline_visuals:
         assert "INLINE AND WIDGET" in outcome.content
@@ -611,18 +564,6 @@ async def test_recall_skill_serves_inline_pages_only_with_the_flag(tmp_path, inl
         # Hidden like an unoffered skill: no match, and not offered as the closest one.
         text = outcome if isinstance(outcome, str) else outcome.content
         assert "INLINE AND WIDGET" not in text and "inline-pages" not in text.split("Available skills:")[-1]
-
-
-async def test_the_dashboard_skill_is_the_same_with_or_without_the_flag(tmp_path):
-    from anton.core.tools.recall_skill import handle_recall_skill
-
-    def recall(flag):
-        session = SimpleNamespace(_skill_store=_builtin_store(tmp_path), history=[], inline_visuals=flag)
-        return handle_recall_skill(session, {"label": "build-html-dashboard"})
-
-    on, off = await recall(True), await recall(False)
-    assert on.content == off.content
-    assert "widget" not in off.content
 
 
 @pytest.mark.parametrize("proactive", [True, False])
@@ -649,3 +590,84 @@ def test_cowork_prompt_speaks_of_the_chat():
     assert "Format all analysis output as markdown for the chat." in prompt
     assert "The chat is the primary display" in prompt
     assert "terminal is the primary display" not in prompt
+
+
+async def test_update_artifact_renames_and_reports_the_name(tmp_path):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Sample slide", "description": "d", "type": "html-app"})
+    slug = next(tmp_path.iterdir()).name
+
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "name": "November usage deck"})
+
+    assert outcome.ok is True
+    payload = json.loads(outcome.content)
+    assert _metadata(tmp_path)["name"] == "November usage deck"
+    assert next(tmp_path.iterdir()).name == slug
+    assert "November usage deck" in payload["message"]
+    assert payload["details"]["name"] == "November usage deck"
+
+
+async def test_update_artifact_refuses_a_blank_name(tmp_path):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Keep", "description": "d", "type": "html-app"})
+    slug = next(tmp_path.iterdir()).name
+
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "name": "  "})
+
+    assert outcome.ok is False
+    assert outcome.reason == "invalid_name"
+    assert _metadata(tmp_path)["name"] == "Keep"
+
+
+async def test_update_artifact_refuses_a_name_that_is_not_a_string(tmp_path):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Keep", "description": "d", "type": "html-app"})
+    slug = next(tmp_path.iterdir()).name
+
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "name": 42})
+
+    assert outcome.ok is False
+    assert outcome.reason == "invalid_name"
+    assert "must be a string" in outcome.content
+    assert _metadata(tmp_path)["name"] == "Keep"
+
+
+async def test_update_artifact_does_not_report_other_value_errors_as_invalid_name(tmp_path):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Keep", "description": "d", "type": "html-app"})
+    slug = next(tmp_path.iterdir()).name
+
+    with mock.patch.object(ArtifactStore, "update", side_effect=ValueError("boom")):
+        with pytest.raises(ValueError, match="boom"):
+            await handle_update_artifact_metadata(session, {"slug": slug, "name": "Valid name"})
+
+
+@pytest.mark.parametrize("doc_by", ["primary", "file"])
+async def test_update_artifact_does_not_rename_a_doc(tmp_path, doc_by):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Notes", "description": "d", "type": "document"})
+    folder = next(tmp_path.iterdir())
+    (folder / "doc.cdoc.json").write_text("{}", encoding="utf-8")
+    if doc_by == "primary":
+        await handle_update_artifact_metadata(session, {"slug": folder.name, "primary": "doc.cdoc.json"})
+    # "file": the doc file alone, with no primary pointing at it, marks a doc too.
+
+    outcome = await handle_update_artifact_metadata(session, {"slug": folder.name, "name": "Renamed"})
+
+    assert outcome.ok is False
+    assert outcome.reason == "doc_rename"
+    assert "edit_doc op rename_doc" in outcome.content
+    assert "doc-tools" in outcome.content
+    assert _metadata(tmp_path)["name"] == "Notes"
+
+
+@pytest.mark.parametrize("tool", [
+    tool_defs.UPDATE_ARTIFACT_METADATA_TOOL,
+    tool_defs.STATIC_UPDATE_ARTIFACT_METADATA_TOOL,
+    tool_defs.without_display(tool_defs.UPDATE_ARTIFACT_METADATA_TOOL),
+    tool_defs.without_display(tool_defs.STATIC_UPDATE_ARTIFACT_METADATA_TOOL),
+])
+def test_every_update_artifact_variant_offers_a_rename(tool):
+    assert tool.input_schema["properties"]["name"]["type"] == "string"
+    assert "`name`" in tool.description
+    assert "<title>" in tool.description

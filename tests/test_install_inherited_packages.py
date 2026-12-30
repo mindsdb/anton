@@ -85,10 +85,10 @@ class _Spawns:
 def pad(tmp_path, monkeypatch):
     pad = LocalScratchpadRuntime(name="probe", _venvs_base=tmp_path / "venvs", **_DEFAULTS)
 
-    async def no_venv_work(fn):
+    def fake_ensure_venv():
         pad._venv_python = str(tmp_path / "pad-python")
 
-    monkeypatch.setattr(pad, "_run_venv_work", no_venv_work)
+    monkeypatch.setattr(pad, "_ensure_venv", fake_ensure_venv)
     monkeypatch.setattr(pad, "_uv", lambda: "/fake/uv")
     return pad
 
