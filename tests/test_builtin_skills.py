@@ -737,3 +737,48 @@ def test_the_promo_mix_keeps_the_voice_over_audible_over_music(tmp_path):
         gain = sum(a * b for a, b in zip(v, y)) / vv
         rest = sum((b - gain * a) ** 2 for a, b in zip(v, y))
         assert gain * gain * vv > 4 * rest, f"voice buried at {start} s"   # voice at least 6 dB over the rest
+
+
+def test_the_promo_sidecar_puts_every_stem_beside_the_mp4(tmp_path, monkeypatch):
+    # The preview plays `audio.*.file` (and voice-over lines) as bare names beside the MP4 (ENG-6108),
+    # on the first write and again after an Apply that rewrites the sidecar from its own audio block.
+    import ast
+    import json
+
+    md = (Path(skills_mod.__file__).parent / "builtin_skills" / "promo-video" / "SKILL.md").read_text()
+    ns: dict = {}
+    exec("import json, shutil\nfrom pathlib import Path", ns)
+    for block in re.findall(r"```python\n(.*?)```", md, re.S):
+        for node in ast.parse(block).body:
+            if isinstance(node, ast.FunctionDef) and node.name == "write_sidecar":
+                exec(ast.get_source_segment(block, node), ns)
+    work, out = tmp_path / "work" / "audio", tmp_path / "artifact"
+    work.mkdir(parents=True); out.mkdir()
+    for name in ("music.mp3", "voice.wav", "line1.mp3", "sfx.wav"):
+        (work / name).write_bytes(name.encode())
+    mp4 = out / "acme.mp4"
+    mp4.write_bytes(b"mp4")
+    audio = {"music": {"file": work / "music.mp3", "on": True, "volume": 0.8},
+             "voiceover": {"file": str(work / "voice.wav"), "on": True, "volume": 1.0,
+                           "lines": [{"start": 0.3, "end": 2.6, "text": "Meet Acme.", "file": str(work / "line1.mp3")}]},
+             "sfx": {"file": str(work / "sfx.wav"), "on": True, "volume": 0.5}}
+    scenes = [{"id": "s1", "start": 0, "end": 3, "label": "Intro"}]
+
+    def check():
+        sidecar = json.loads((out / "acme.video.json").read_text())
+        files = [t["file"] for t in sidecar["audio"].values()]
+        files += [line["file"] for line in sidecar["audio"]["voiceover"]["lines"]]
+        for name in files:
+            assert "/" not in name and (out / name).is_file(), name
+        return sidecar
+
+    monkeypatch.chdir(tmp_path)
+    ns["write_sidecar"](mp4, scenes, ["filmed"], 30, 1920, 1080, "16:9", {}, ["en"], [], audio=audio)
+    first = check()
+    assert (out / "acme.voiceover.wav").read_bytes() == b"voice.wav"
+    # Apply: a new music stem, the rest passed back from the sidecar as it is.
+    (work / "music2.mp3").write_bytes(b"new music")
+    again = dict(first["audio"], music=dict(first["audio"]["music"], file=str(work / "music2.mp3"), volume=0.5))
+    monkeypatch.chdir(work)   # bare names resolve beside the MP4, wherever the cell runs
+    ns["write_sidecar"](mp4, scenes, ["filmed"], 30, 1920, 1080, "16:9", {}, ["en"], [], audio=again)
+    assert check()["audio"]["music"]["volume"] == 0.5 and (out / "acme.music.mp3").read_bytes() == b"new music"

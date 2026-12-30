@@ -56,7 +56,7 @@ Keep the `music:` row only when `generate_music()` exists. Read picks by row (sp
 
 ## Voices
 
-Once the storyboard stands, ask one card, `select: "one"`: 3 voices from `list_voices()` that fit the style and the script's language, the remembered one (`speak()`'s default) first, as `{"value": "voice:<id>", "label": "Rachel", "detail": "American · warm, confident"}`. Cowork plays each voice's sample. Keep the picked id and name for the sidecar.
+Once the storyboard stands, ask one card, `select: "one"`: 3 voices from `list_voices()` that fit the style and the script's language, the remembered one (`speak()`'s default) first, as `{"value": "voice:<id>", "label": "Rachel", "detail": "American · warm, confident"}` (exactly that prefix and `select: "one"`, or cowork shows a plain list without samples). Keep the picked id and name for the sidecar.
 
 ## Style presets
 
@@ -470,24 +470,31 @@ def write_sidecar(mp4, scenes, sources, fps, width, height, aspect, style, langu
             "style": style, "languages": languages,
             "variants": variants,       # [{"name": "16x9-en", "file": "acme-16x9-en.mp4", "aspect": "16:9", "language": "en"}]
             "poster": mp4.stem + ".poster.jpg"}
-    if audio:
-        data["audio"] = audio
+    if audio:                    # stem files from work/audio/ are copied beside the MP4 under bare names
+        data["audio"] = audio = json.loads(json.dumps(audio, default=str))
+        for track, t in audio.items():
+            for item, tag in [(t, track)] + [(l, f"{track}-{i + 1}") for i, l in enumerate(t.get("lines", []))]:
+                src = Path(item["file"]); src = src if src.exists() else mp4.parent / src   # a bare name: beside it
+                name = f"{mp4.stem}.{tag}{src.suffix}"
+                if src.resolve() != (mp4.parent / name).resolve():
+                    shutil.copyfile(src, mp4.parent / name)
+                item["file"] = name
     for a, b in zip(data["scenes"], data["scenes"][1:]):   # crossfades overlap: split them mid-transition
         if b["start"] < a["end"]:
             a["end"] = b["start"] = round((a["end"] + b["start"]) / 2, 3)
     mp4.with_name(mp4.stem + ".video.json").write_text(json.dumps(data, indent=2, ensure_ascii=False))
 ```
 
-Keep scene ids across re-renders so marks and comments keep their scene; a new scene gets a new id. Omit `poster` without one. `audio` lists the video's tracks, each stem beside the MP4 (names relative to it):
+Keep scene ids across re-renders so marks and comments keep their scene; a new scene gets a new id. Omit `poster` without one. `audio` lists the video's tracks; pass each `file` as its stem's path and the stems land beside the MP4 under the bare names the preview plays:
 
 ```json
-{"music": {"file": "acme.music.mp3", "source": "generated", "prompt": "...", "on": true, "volume": 0.8},
- "voiceover": {"file": "acme.voice.wav", "voice": {"id": "...", "name": "Rachel"}, "on": true, "volume": 1.0,
-               "speed": 1.0, "lines": [{"start": 0.3, "end": 2.6, "text": "Meet Acme.", "file": "acme.voice-1.mp3"}]},
- "sfx": {"file": "acme.sfx.wav", "on": true, "volume": 0.5}}
+{"music": {"file": "work/audio/music.mp3", "source": "generated", "prompt": "...", "on": true, "volume": 0.8},
+ "voiceover": {"file": "work/audio/voice.wav", "voice": {"id": "...", "name": "Rachel"}, "on": true, "volume": 1.0,
+               "speed": 1.0, "lines": [{"start": 0.3, "end": 2.6, "text": "Meet Acme.", "file": "work/audio/line1.mp3"}]},
+ "sfx": {"file": "work/audio/sfx.wav", "on": true, "volume": 0.5}}
 ```
 
-`source` is `generated` or `synth`.
+That writes `acme.music.mp3`, `acme.voiceover.wav`, `acme.voiceover-1.mp3` and `acme.sfx.wav` beside `acme.mp4`. `source` is `generated` or `synth`.
 
 ## Changing a video later
 
@@ -497,7 +504,7 @@ Read the `.video.json`, timeline.json and saved edit list, captions and style fi
 - **"Use this clip for 0:12–0:15"** splits the cuts there and trims the clip to fit. **"Insert this clip at 0:12"** splits the scene playing then; everything after (captions, sound cues) moves later by its length: say what moved.
 - **Conform before cutting in.** A generated clip is 24 fps 720p: `ff("-i", src, "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},setsar=1", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-an", out)`.
 
-**Sound alone** (an anchor with `track` `music`, `voice` or `sfx`, the whole track without `end`; or "Apply"): change only that stem (in the range, if any), `mix()` the sidecar's stems that are `on` at their `volume`, and copy the picture: `ff("-i", mp4, "-i", mix_wav, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", new_mp4)`. Then redo the `-web.mp4`, replace the MP4 (the artifact's new version) and update the sidecar's `audio`.
+**Sound alone** (an anchor with `track` `music`, `voice` or `sfx`, the whole track without `end`; or "Apply"): change only that stem (in the range, if any), `mix()` the sidecar's stems that are `on` at their `volume`, and copy the picture: `ff("-i", mp4, "-i", mix_wav, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", new_mp4)`. Then redo the `-web.mp4`, replace the MP4 (the artifact's new version) and rewrite the sidecar with `write_sidecar()`, passing the changed stem's new path, so the stems beside the MP4 match it.
 
 - Re-speak a line: `speak()` it with the same voice and `lay()` the voice stem again; a new voice re-speaks every line. A new music track: `generate_music()` with the old prompt and the mood asked for. Volume or on/off: the sidecar only, then remix.
 ## Generated images and clips
