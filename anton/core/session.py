@@ -4353,10 +4353,11 @@ class ChatSession:
         user message.
 
         Returns True only if history was actually replaced, so callers don't
-        emit a StreamContextCompacted event for a compaction that didn't happen. A failed summarization returns False,
-        and proactive callers count it in `_compaction_failures_this_turn` so it
-        isn't re-attempted every round. Too little history to fold returns None,
-        which leaves a later round free to try once the history has grown.
+        emit a StreamContextCompacted event for a compaction that didn't happen.
+        A failed summarization returns False, and proactive callers count it in
+        `_compaction_failures_this_turn` so it isn't re-attempted every round.
+        Too little history to fold returns None, which leaves a later round
+        free to try once the history has grown.
 
         ``last_resort`` marks the reactive callers, which run *after* the
         provider already rejected the request as too long. There, declining to
