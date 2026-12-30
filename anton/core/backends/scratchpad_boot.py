@@ -30,6 +30,10 @@ from anton.core.backends.wire import (
     USAGE_MARKER_ENV,
     WEB_SEARCH_ENV,
     WEB_SOURCES_MARKER,
+    SEARCH_API_KEY_ENV,
+    SEARCH_BASE_URL_ENV,
+    SEARCH_PRIVATE_ENV,
+    SEARCH_PROVIDER_ENV,
     cell_stopped_at,
     heal_surrogate_source,
     result_markers,
@@ -488,6 +492,10 @@ _cell_images_lock = threading.Lock()
 _cell_videos = {"clips": None, "seconds": 0, "spend_limit": False, "cell_seconds": None}
 _cell_videos_lock = threading.Lock()
 
+# The host's search key (ENG-6076) leaves the environment at boot, so cell code
+# and the processes it starts never see it; web_search() keeps it below.
+_search_key = os.environ.pop(SEARCH_API_KEY_ENV, "")
+
 # --- Inject get_llm() for LLM access from scratchpad code ---
 _scratchpad_model = os.environ.get("ANTON_SCRATCHPAD_MODEL", "")
 if _scratchpad_model:
@@ -599,6 +607,19 @@ if _scratchpad_model:
         _llm_model = _scratchpad_model
 
         _LLM_HEARTBEAT_INTERVAL = 10  # seconds between heartbeats during LLM calls
+
+        # The host's search provider for web_search() on a model without native
+        # search (ENG-6076).
+        _external_search = None
+        if _search_key:
+            from anton.core.tools.web_tools import SEARCH_PROVIDERS as _SEARCH_PROVIDERS
+            from anton.core.tools.web_tools import ExternalSearch as _ExternalSearch
+
+            if os.environ.get(SEARCH_PROVIDER_ENV) in _SEARCH_PROVIDERS:
+                _external_search = _ExternalSearch(
+                    os.environ[SEARCH_PROVIDER_ENV], _search_key, os.environ.get(SEARCH_BASE_URL_ENV) or None,
+                    allow_private=os.environ.get(SEARCH_PRIVATE_ENV) == "allowed",
+                )
 
         async def _run_with_heartbeat(coro):
             """Run an async coroutine while emitting progress heartbeats.
@@ -907,6 +928,9 @@ if _scratchpad_model:
             """
             available = _llm_provider.native_web_tools()
             if "web_search" not in available:
+                found = _external_web_search(query)
+                if found is not None:
+                    return found
                 return (
                     "web_search is unavailable: the configured LLM "
                     "provider/endpoint does not expose a native web search tool. "
@@ -933,6 +957,31 @@ if _scratchpad_model:
                 )
             _send_web_sources(query, getattr(response, "web_sources", ()))
             return response.content
+
+        def _external_web_search(query):
+            """The host's own search provider's results for ``query`` as text, or
+            None when the host configured none (ENG-6076). Never raises, as
+            web_search() never does: a failure comes back as text starting
+            "Web search failed", which no results block starts with."""
+            if _external_search is None:
+                return None
+            try:
+                from anton.core.llm.web_sources import web_sources_event
+                from anton.core.tools.web_tools import external_search
+
+                found = _llm_asyncio.run(_run_with_heartbeat(external_search(_external_search, str(query), 5)))
+            except Exception as exc:
+                # The type only: a message could carry the provider's URL.
+                return f"Web search failed: {type(exc).__name__}. The search provider could not be reached."
+            if found is None:
+                return None
+            if not found.served:
+                # "No results for query: ..." as is; anything else is the provider's error.
+                return found.text if found.text.startswith("No results") else f"Web search failed: {found.text}"
+            _send_web_sources(query, [
+                event for event in [web_sources_event(tool_use_id=None, query=query, sources=found.hits)] if event
+            ])
+            return found.text
 
         def _send_web_sources(query, events):
             """Tell the host which pages the search found, so it shows them under
