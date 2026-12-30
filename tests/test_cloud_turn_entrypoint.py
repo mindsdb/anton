@@ -261,6 +261,21 @@ def test_the_browser_line_carries_the_session_only_through_the_wire_clock(monkey
     assert {"kind": "browser", "session_id": "t-1"} in clocked
 
 
+def test_the_browser_line_carries_show_only_when_the_tool_asks_for_it():
+    from anton.core.llm.provider import StreamBrowserSession
+
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamBrowserSession(session_id="t-1")
+            yield StreamBrowserSession(session_id="t-1", show=True)
+
+    events = _drive(_S())
+    assert [e for e in events if e.get("kind") == "browser"] == [
+        {"kind": "browser", "session_id": "t-1"},
+        {"kind": "browser", "session_id": "t-1", "show": True},
+    ]
+
+
 def test_web_sources_go_on_the_wire_in_order_with_the_steps():
     """ENG-6076: cowork shows them under the step whose id they carry."""
     from anton.core.llm.provider import StreamWebSources

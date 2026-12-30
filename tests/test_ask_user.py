@@ -64,7 +64,7 @@ def test_default_value_matching_an_option_passes():
         _choice(prompt="   "),
         _choice(options=()),
         _choice(options=(AskOption(value="pg", label="postgres"),)),
-        _choice(options=tuple(AskOption(value=f"v{i}", label=f"l{i}") for i in range(11))),
+        _choice(options=tuple(AskOption(value=f"v{i}", label=f"l{i}") for i in range(21))),
         _choice(options=(AskOption(value="pg", label="a"), AskOption(value="pg", label="b"))),
         _choice(options=(AskOption(value="", label="a"), AskOption(value="b", label="b"))),
         _choice(select="several"),
@@ -72,7 +72,7 @@ def test_default_value_matching_an_option_passes():
     ],
     ids=[
         "empty-prompt", "blank-prompt", "no-options", "one-option",
-        "eleven-options", "duplicate-values", "empty-value", "bad-select",
+        "too-many-options", "duplicate-values", "empty-value", "bad-select",
         "default-not-an-option",
     ],
 )

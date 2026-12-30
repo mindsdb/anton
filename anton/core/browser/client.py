@@ -24,6 +24,7 @@ from anton.core.browser.models import (
     ErrorBody,
     Fragment,
     HeldStep,
+    OpenedSession,
     Page,
     SavedTab,
     SavedTabAnswer,
@@ -176,11 +177,12 @@ class BrowserClient:
                 f"the browser's answer to {method} {path} is not the expected shape ({exc.error_count()} problems)",
             ) from exc
 
-    async def open_session(self, *, session_id: str, url: str | None = None) -> None:
+    async def open_session(self, *, session_id: str, url: str | None = None) -> bool:
+        """Whether the host knew the session: it then may keep its page and skip ``url``."""
         body: dict = {"session_id": session_id}
         if url:
             body["url"] = url
-        await self._request("POST", "/sessions", json=body)
+        return (await self._read(OpenedSession, "POST", "/sessions", json=body)).resumed
 
     async def page(self, *, session_id: str, max_text: int = 3000) -> Page:
         return await self._read(Page, "GET", f"/sessions/{quote(session_id)}/page", params={"max_text": max_text})
@@ -234,13 +236,14 @@ class BrowserClient:
     async def hand_to_person(self, *, session_id: str, reason: str, wait_for: WaitFor | None = None) -> Control:
         """Give the browser to the person. While they hold it the host refuses
         the agent's actions and page reads, and shows them it's their turn.
-        Only the person hands it back, with Done in the browser; the agent
-        never asks for it back.
+        The person hands it back, with Done in the browser, or the host does
+        it for them; the agent never asks for it back.
 
         ``wait_for`` names what the person is there to do. A host that
         watches for it says so in its answer (``watching``) and hands the
         browser back by itself, as the person's Done, once they did it and
-        left the page alone for a few seconds."""
+        left the page alone for a few seconds. With ``changes_untouched`` it
+        hands back once the page changed while the person did nothing."""
         body: dict = {"holder": "human", "reason": cut_reason(reason)}
         if wait_for is not None:
             body["wait_for"] = wait_for.model_dump(exclude_none=True)

@@ -12,6 +12,8 @@ from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_FILENAME,
     CELL_IMAGES_MARKER,
+    CELL_VIDEOS_MARKER,
+    CELL_AUDIO_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
     CELL_USER_TEXT_MARKER,
@@ -21,6 +23,9 @@ from anton.core.backends.wire import (
     EXPLAINABILITY_QUERIES_NAME,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
+    VIDEO_MARKER,
+    VIDEO_MODEL_ENV,
+    AUDIO_MARKER,
     INTERNET_RESEARCH_ENV,
     MISSING_MODULE_HINT,
     USAGE_MARKER,
@@ -414,10 +419,10 @@ def _encode_values(payload: dict) -> tuple[dict, list]:
     return blobs, dropped
 
 
-def _write_snapshot(blobs: dict, tmp_path: str) -> None:
-    """Serialise the snapshot envelope to `tmp_path`, aborting past the size cap."""
+def _write_snapshot(blobs: dict, fd: int) -> None:
+    """Serialise the snapshot envelope to the temp file open at `fd`, aborting past the size cap."""
     envelope = (_SNAPSHOT_MAGIC, _SNAPSHOT_VERSION, blobs, _DS_ENV_NAMES)
-    with open(tmp_path, "wb") as f:
+    with os.fdopen(fd, "wb") as f:
         # _CappedWriter still guards the envelope overhead on top of the value bytes
         # already counted in `_encode_values`.
         dill.dump(envelope, _CappedWriter(f, SESSION_MAX_BYTES))
@@ -427,11 +432,16 @@ def _dump_namespace(ns: dict) -> str | None:
     if not PERSIST_SESSION or not SESSION_PATH:
         return None
     payload = _snapshot_payload(ns)
-    # Include the pid: a pad can briefly overlap with its own replacement, and two
-    # writers sharing one .tmp would corrupt each other's snapshot.
-    tmp_path = f"{SESSION_PATH}.{os.getpid()}.tmp"
+    # The temp's name is new for each write (`<snapshot>.<random>.tmp`, made
+    # 0600 with O_EXCL and O_NOFOLLOW): a pad can briefly overlap with its own
+    # replacement, and two writers sharing one temp would corrupt each other's
+    # snapshot. Nothing at a fixed name, such as a link, is written through or
+    # moved over the snapshot, which the next pad loads as code.
+    tmp_path: str | None = None
 
     def _discard_tmp() -> None:
+        if tmp_path is None:
+            return
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -443,7 +453,11 @@ def _dump_namespace(ns: dict) -> str | None:
         # by the inactivity watchdog mid-cell), so writing straight to SESSION_PATH
         # would eventually leave a torn pickle that the next process fails to load.
         # os.replace is atomic within a filesystem.
-        _write_snapshot(blobs, tmp_path)
+        candidate = f"{SESSION_PATH}.{os.urandom(8).hex()}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(candidate, flags, 0o600)
+        tmp_path = candidate
+        _write_snapshot(blobs, fd)
         os.replace(tmp_path, SESSION_PATH)
     except _TooBig:
         _discard_tmp()
@@ -484,6 +498,14 @@ _cell_trace = None
 # Taken under the lock: a cell can call the helper from several threads at once.
 _cell_images = {"made": 0, "allowed": None, "spend_limit": False}
 _cell_images_lock = threading.Lock()
+# The turn's video allowance for the running cell (CELL_VIDEOS_MARKER): clips
+# and seconds generate_video() may still use. "clips" None: not offered this cell.
+_cell_videos = {"clips": None, "seconds": 0, "spend_limit": False, "cell_seconds": None}
+_cell_videos_lock = threading.Lock()
+# The turn's audio allowance for the running cell (CELL_AUDIO_MARKER): calls
+# generate_music(), generate_sfx() and speak() may still make. None: not offered.
+_cell_audio = {"calls": None, "spend_limit": False, "cell_seconds": None}
+_cell_audio_lock = threading.Lock()
 
 # The host's search key (ENG-6076) leaves the environment at boot, so cell code
 # and the processes it starts never see it; web_search() keeps it below.
@@ -1171,9 +1193,290 @@ if _scratchpad_model:
                 raise
             return str(saved.resolve())
 
+
+        def _send_video_event(record):
+            with _wire_lock:
+                _real_stdout.write(VIDEO_MARKER + " " + json.dumps(record) + "\n")
+                _real_stdout.flush()
+
+        def generate_video(prompt, *, seconds=None, ratio=None, mode="new", reference_images=None,
+                           reference_videos=None, reference_audios=None, previous_video=None,
+                           moderation=None, resolution=None, path=None, timeout=None):
+            """Generate one video clip with the configured video model, save it, return its path.
+
+            ``seconds`` 4-30; ``ratio`` 16:9, 9:16, 4:3, 3:4, 1:1 or 21:9 (720p,
+            24 fps, H.264 with audio). Left out, ``seconds``, ``ratio``,
+            ``resolution`` and ``moderation`` take the provider's defaults (10 s, 16:9, 720p).
+            ``mode``: "new"; "continue" with ``previous_video`` (the clip returned
+            is only the new part); "edit" with ``reference_videos``. References
+            are files (project-relative, absolute or in an artifact folder) or
+            https URLs, sent as given; the prompt tags them @Image1, @Video1,
+            @Audio1 in order. Saved to ``path`` (.mp4) or as an artifact of its
+            own. Polls for up to ``timeout`` seconds (a clip takes 1-4 minutes); by
+            default until 60 s before the cell's own time limit, so a slow job is
+            reported (it may still finish and be billed) rather than the cell killed.
+            Raises with a message to relay (a rejection carries the provider's
+            own words); refused before any request when the turn's clips or
+            seconds are used up.
+            """
+            import logging as _logging
+
+            from anton.core.llm import images as _images
+            from anton.core.llm import videos as _videos
+
+            # Each poll would otherwise log a request line into the cell's output.
+            _logging.getLogger("httpx2").setLevel(_logging.WARNING)
+            if _scratchpad_provider_name not in ("openai", "openai-compatible") or not _images.is_mindshub_endpoint(
+                _llm_flavor, _llm_base_url
+            ):
+                raise RuntimeError("generate_video() needs a MindsHub connection for this scratchpad's model.")
+            if os.environ.get(WEB_SEARCH_ENV) == "off":
+                raise RuntimeError(
+                    "generate_video() is off because your organization has zero data retention, "
+                    "which video generation is not covered by."
+                )
+            model = (os.environ.get(VIDEO_MODEL_ENV) or "").strip()
+            if not model or _cell_videos["clips"] is None:
+                raise RuntimeError(
+                    "generate_video() is not available in this conversation: no video model is set in Settings."
+                )
+            # What the call leaves out goes unsent, for the API's defaults; the allowance
+            # counts a length left out as the API's default.
+            seconds = None if seconds is None else _videos.normalize_seconds(seconds)
+            ratio = None if ratio is None else _videos.normalize_ratio(ratio)
+            counted = seconds if seconds is not None else _videos.API_DEFAULT_SECONDS
+
+            def _ref(value, kind):
+                text = os.fspath(value) if isinstance(value, os.PathLike) else str(value)
+                if text.startswith(("https://", "http://")):
+                    return text
+                return _videos.data_uri(_pad_path(text), kind=kind)
+
+            def _many(values):
+                if values is None:
+                    return []
+                return [values] if isinstance(values, (str, os.PathLike)) else list(values)
+
+            body = _videos.build_request(
+                model=model,
+                prompt=prompt,
+                seconds=seconds,
+                ratio=ratio,
+                mode=mode,
+                reference_images=[_ref(v, "image") for v in _many(reference_images)],
+                reference_videos=[_ref(v, "video") for v in _many(reference_videos)],
+                reference_audios=[_ref(v, "audio") for v in _many(reference_audios)],
+                previous_video=_ref(previous_video, "video") if previous_video else None,
+                moderation=moderation,
+                resolution=resolution,
+            )
+            target = _writable_target(path, "generate_video", (".mp4",)) if path else None
+            # Reserved before the request and kept once the provider accepts the
+            # job (it may bill from then on); released if it never does.
+            with _cell_videos_lock:
+                clips_left, seconds_left = _cell_videos["clips"] or 0, _cell_videos["seconds"] or 0
+                if clips_left < 1 or seconds_left < counted:
+                    why = (
+                        "this turn reached its spend limit" if _cell_videos["spend_limit"]
+                        else f"this turn has {clips_left} clip(s) and {seconds_left} s of video left "
+                        "(ANTON_MAX_VIDEO_CLIPS_PER_TURN / ANTON_MAX_VIDEO_SECONDS_PER_TURN)"
+                    )
+                    raise RuntimeError(
+                        f"generate_video() refused: {why}, so no request was sent. Use the clips made so far, "
+                        "shorten the clip, or ask the user before making more."
+                    )
+                _cell_videos["clips"] = clips_left - 1
+                _cell_videos["seconds"] = seconds_left - counted
+            if timeout is None:
+                cell = _cell_videos.get("cell_seconds") or 900
+                timeout = max(30, cell - 60)
+            accepted = {"done": False}
+
+            def _on_accepted(job):
+                accepted["done"] = True
+                _send_video_event({"event": "sent", "seconds": counted})
+
+            def _on_poll(status):
+                pct = status.get("progress")
+                progress(f"video {status.get('status', '?')}" + (f" {pct}%" if isinstance(pct, (int, float)) else ""))
+
+            try:
+                result = _videos.generate_video(
+                    body,
+                    base_url=_llm_base_url,
+                    api_key=_current_llm_api_key() or _llm_provider_kwargs.get("api_key"),
+                    verify=_llm_ssl_verify,
+                    timeout=float(timeout),
+                    on_accepted=_on_accepted,
+                    on_poll=_on_poll,
+                )
+            except BaseException:
+                if not accepted["done"]:
+                    with _cell_videos_lock:
+                        _cell_videos["clips"] = (_cell_videos["clips"] or 0) + 1
+                        _cell_videos["seconds"] = (_cell_videos["seconds"] or 0) + counted
+                raise
+            return _save_generated(result.data, target or _new_artifact_file(prompt, ".mp4", "Generated video"))
+
+        def _new_artifact_file(prompt, suffix, what):
+            """The primary file's path in a new `mixed` artifact of its own, recorded on this turn."""
+            from pathlib import Path
+
+            from anton.core.artifacts.staging import pad_artifact_store
+            from anton.core.llm import images as _images
+
+            store = pad_artifact_store(os.environ, workspace=_resolved_workspace() or os.getcwd())
+            stem, title = _images.file_stem(None, prompt), _images.image_title(None, prompt)
+            artifact = store.create(
+                name=title,
+                description=(f"{what}: " + prompt)[:500],
+                type="mixed",
+                primary=f"{stem}{suffix}",
+            )
+            conversation = getattr(_cell_trace, "session_id", None)
+            if conversation:
+                turn = getattr(_cell_trace, "turn_id", None)
+                store.record_turn(
+                    artifact.slug, conversation_id=str(conversation), conversation_title=None,
+                    turn_index=turn if isinstance(turn, int) else 0, summary=f"{what}: {title}",
+                    files_touched=[],
+                )
+            return Path(store.folder_for(artifact.slug)) / f"{stem}{suffix}"
+
+        def _save_generated(data, target):
+            """Write ``data`` to ``target`` (a taken name gets "-2", "-3", ...) and return its absolute path."""
+            target.parent.mkdir(parents=True, exist_ok=True)
+            n, final = 2, target
+            while final.exists():
+                final = target.with_name(f"{target.stem}-{n}{target.suffix}")
+                n += 1
+            final.write_bytes(data)
+            return str(final.resolve())
+
+        def _writable_target(path, helper, suffixes):
+            """``path`` mapped like the other helpers' paths, refused outside the workspace and the
+            artifact folders, with an extension other than ``suffixes``, or in a read-only folder."""
+            from anton.core.artifacts.staging import folder_is_read_only
+
+            target = _pad_path(path)
+            if target.suffix.lower() not in suffixes:
+                raise ValueError(f"{helper}() saves {'/'.join(suffixes)}; pass a path ending in one of them")
+            roots = [r for r in (_resolved_workspace() or os.getcwd(), os.environ.get(ARTIFACTS_ROOT_ENV),
+                                 os.environ.get(ARTIFACTS_STAGING_ENV)) if r]
+            real = os.path.realpath(target)
+            if not any(real == os.path.realpath(r) or real.startswith(os.path.realpath(r) + os.sep) for r in roots):
+                raise ValueError(f"{helper}() saves inside the project or its artifacts only, not {target}")
+            parent = target.parent
+            while not parent.exists() and parent != parent.parent:
+                parent = parent.parent
+            if folder_is_read_only(parent):
+                raise RuntimeError(f"{helper}() refused: {parent} is read-only for you in this turn, so no "
+                                   "request was sent. Nothing was written.")
+            return target
+
+        def _send_audio_event(kind):
+            with _wire_lock:
+                _real_stdout.write(AUDIO_MARKER + " " + json.dumps({"event": "sent", "kind": kind}) + "\n")
+                _real_stdout.flush()
+
+        def _audio_call(kind, helper, body_args, path, label):
+            """One audio call: gate, reserve one of the turn's calls, request, save. Returns the path."""
+            from anton.core.llm import audio as _audio
+            from anton.core.llm import images as _images
+
+            if _scratchpad_provider_name not in ("openai", "openai-compatible") or not _images.is_mindshub_endpoint(
+                _llm_flavor, _llm_base_url
+            ):
+                raise RuntimeError(f"{helper}() needs a MindsHub connection for this scratchpad's model.")
+            if os.environ.get(WEB_SEARCH_ENV) == "off":
+                raise RuntimeError(f"{helper}() is off because your organization has zero data retention, "
+                                   "which generated audio is not covered by.")
+            profile = _audio.profile_from_env(os.environ)
+            model = profile.get(_audio.KINDS[kind][0])
+            if not model or _cell_audio["calls"] is None:
+                raise RuntimeError(f"{helper}() is not available in this conversation: its model is not set in "
+                                   "Settings. Use the built-in synth instead.")
+            if kind == "voiceover" and not body_args.get("voice"):
+                body_args["voice"] = profile.get("voiceover_voice")
+            body = _audio.build_request(kind, model=model, **body_args)
+            target = _writable_target(path, helper, _audio.SUFFIXES) if path else None
+            with _cell_audio_lock:
+                left = _cell_audio["calls"] or 0
+                if left < 1:
+                    why = ("this turn reached its spend limit" if _cell_audio["spend_limit"]
+                           else "this turn's audio calls are used up (ANTON_MAX_AUDIO_CALLS_PER_TURN)")
+                    raise RuntimeError(f"{helper}() refused: {why}, so no request was sent. Use what was made, "
+                                       "the built-in synth, or ask the user before making more.")
+                _cell_audio["calls"] = left - 1
+            try:
+                data = _audio.generate_audio(
+                    kind, body, base_url=_llm_base_url,
+                    api_key=_current_llm_api_key() or _llm_provider_kwargs.get("api_key"),
+                    verify=_llm_ssl_verify, timeout=float(max(30, (_cell_audio["cell_seconds"] or 300) - 30)),
+                )
+            except BaseException as exc:
+                # Refunded only when nothing was sent or the provider clearly refused;
+                # otherwise MindsHub keeps the charge reserved, so the call stays spent.
+                if isinstance(exc, _audio.AudioGenerationError) and not exc.billed:
+                    with _cell_audio_lock:
+                        _cell_audio["calls"] = (_cell_audio["calls"] or 0) + 1
+                else:
+                    _send_audio_event(kind)
+                raise
+            _send_audio_event(kind)
+            suffix = _audio.audio_suffix(data)
+            if target is None:
+                target = _new_artifact_file(body.get("prompt") or body.get("input"), suffix, label)
+            return _save_generated(data, target.with_suffix(suffix))
+
+        def generate_music(prompt, seconds, *, instrumental=True, path=None):
+            """Generate one music track with the configured music model, save it, return its path.
+
+            ``prompt`` describes mood, genre, tempo and instruments (never an artist
+            or a song); ``seconds`` 3-90 (longer times out). Saved to ``path``
+            (.mp3/.wav/.ogg/.flac, in the project or an artifact folder; the extension
+            follows what the provider sent) or as an artifact of its own. Raises with a message to
+            relay; refused before any request once the turn's audio calls are used up.
+            """
+            return _audio_call("music", "generate_music",
+                               {"prompt": prompt, "seconds": seconds, "instrumental": instrumental},
+                               path, "Generated music")
+
+        def generate_sfx(prompt, seconds, *, path=None):
+            """Generate one sound effect (``seconds`` 0.5-30) with the configured model; saved like generate_music()."""
+            return _audio_call("sfx", "generate_sfx", {"prompt": prompt, "seconds": seconds}, path,
+                               "Generated sound effect")
+
+        def speak(text, voice=None, *, path=None, speed=None):
+            """Speak ``text`` (at most 1000 characters: one line or two of a script) with the configured
+            voice-over model, save it, return its path. ``voice`` is an id from list_voices(), else the
+            person's default voice; ``speed`` 0.7-1.2. Saved like generate_music()."""
+            return _audio_call("voiceover", "speak", {"text": text, "voice": voice, "speed": speed}, path,
+                               "Voice-over")
+
+        _voices_cache = []
+
+        def list_voices():
+            """The voices speak() takes: [{id, name, description, language, preview_url}]. Free; cached."""
+            from anton.core.llm import audio as _audio
+
+            if _cell_audio["calls"] is None or not _audio.profile_from_env(os.environ).get("audio_voiceover_model"):
+                raise RuntimeError("list_voices() is not available in this conversation: no voice-over model is set.")
+            if not _voices_cache:
+                _voices_cache.extend(_audio.list_voices(
+                    base_url=_llm_base_url, api_key=_current_llm_api_key() or _llm_provider_kwargs.get("api_key"),
+                    verify=_llm_ssl_verify,
+                ))
+            return [dict(v) for v in _voices_cache]
+
         _inject_helper("get_llm", get_llm)
         _inject_helper("agentic_loop", agentic_loop)
         _inject_helper("generate_image", generate_image)
+        _inject_helper("generate_video", generate_video)
+        _inject_helper("generate_music", generate_music)
+        _inject_helper("generate_sfx", generate_sfx)
+        _inject_helper("speak", speak)
+        _inject_helper("list_voices", list_voices)
         # A stub rather than no name: a NameError would read as a missing package.
         if os.environ.get(INTERNET_RESEARCH_ENV) == "off":
             _web_search_helper = _web_search_off
@@ -2432,6 +2735,29 @@ while True:
         lines.pop(0)
         _cell_shows_text = _cell_token is not None
 
+    _cell_audio_allowance = None
+    if lines and lines[0].startswith(CELL_AUDIO_MARKER + " {"):
+        try:
+            _audio_line = json.loads(lines.pop(0)[len(CELL_AUDIO_MARKER):])
+            _a_calls, _a_cell = _audio_line.get("calls"), _audio_line.get("cell_seconds")
+            if isinstance(_a_calls, int) and not isinstance(_a_calls, bool):
+                _cell_audio_allowance = (max(0, _a_calls), _audio_line.get("spend_limit") is True,
+                                         _a_cell if isinstance(_a_cell, int) and _a_cell > 0 else None)
+        except (ValueError, AttributeError):
+            _cell_audio_allowance = None
+
+    _cell_video_allowance = None
+    if lines and lines[0].startswith(CELL_VIDEOS_MARKER + " {"):
+        try:
+            _videos_line = json.loads(lines.pop(0)[len(CELL_VIDEOS_MARKER):])
+            _v_clips, _v_seconds = _videos_line.get("clips"), _videos_line.get("seconds")
+            if all(isinstance(v, int) and not isinstance(v, bool) for v in (_v_clips, _v_seconds)):
+                _v_cell = _videos_line.get("cell_seconds")
+                _cell_video_allowance = (max(0, _v_clips), max(0, _v_seconds), _videos_line.get("spend_limit") is True,
+                                         _v_cell if isinstance(_v_cell, int) and _v_cell > 0 else None)
+        except (ValueError, AttributeError):
+            _cell_video_allowance = None
+
     _cell_image_allowance = None
     _cell_spend_limit = False
     if lines and lines[0].startswith(CELL_IMAGES_MARKER + " {"):
@@ -2487,6 +2813,35 @@ while True:
         with _wire_lock:
             _cell_user_text["token"] = _cell_token if _cell_shows_text else None
             _cell_user_text["left"] = USER_TEXT_MAX
+        with _cell_videos_lock:
+            if _cell_video_allowance is None:
+                _cell_videos.update(clips=None, seconds=0, spend_limit=False, cell_seconds=None)
+            else:
+                _cell_videos.update(clips=_cell_video_allowance[0], seconds=_cell_video_allowance[1],
+                                    spend_limit=_cell_video_allowance[2], cell_seconds=_cell_video_allowance[3])
+        _video_helper = _INJECTED_HELPERS.get("generate_video")
+        if _video_helper is not None:
+            if _cell_video_allowance is None:
+                if namespace.get("generate_video") is _video_helper:
+                    del namespace["generate_video"]
+            else:
+                namespace.setdefault("generate_video", _video_helper)
+        with _cell_audio_lock:
+            _a = _cell_audio_allowance or (None, False, None)
+            _cell_audio.update(calls=_a[0], spend_limit=_a[1], cell_seconds=_a[2])
+        # Each audio helper is bound only while the host offers audio and its own model is set.
+        from anton.core.llm.audio import profile_from_env as _audio_profile_from_env
+
+        _audio_models = _audio_profile_from_env(os.environ) if _cell_audio_allowance is not None else {}
+        for _name, _key in (("generate_music", "audio_music_model"), ("generate_sfx", "audio_sfx_model"),
+                            ("speak", "audio_voiceover_model"), ("list_voices", "audio_voiceover_model")):
+            _helper = _INJECTED_HELPERS.get(_name)
+            if _helper is None:
+                continue
+            if _audio_models.get(_key):
+                namespace.setdefault(_name, _helper)
+            elif namespace.get(_name) is _helper:
+                del namespace[_name]
         # Bound only while the host offers it this turn; an agent's own binding of the name stays.
         _image_helper = _INJECTED_HELPERS.get("generate_image")
         if _image_helper is not None:

@@ -93,8 +93,10 @@ class ScratchpadManager:
         classify_enabled: bool = True,
         scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
+        video_model: str | None = None,
         artifact_staging_root: Path | None = None,
         preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
+        audio_profile: dict | None = None,
         external_search: ExternalSearch | None = None,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
@@ -140,6 +142,13 @@ class ScratchpadManager:
         # pad to resolve it itself (`anton.core.llm.images.resolve_image_model`).
         self._image_model = image_model.strip() if isinstance(image_model, str) and image_model.strip() else None
         self._factory_takes_image_model = self._probe_factory_kwarg(runtime_factory, "image_model")
+        # The video model the pads' generate_video() asks for (ENG-6075); None
+        # leaves the helper withheld unless the pad's env names one.
+        self._video_model = video_model.strip() if isinstance(video_model, str) and video_model.strip() else None
+        self._factory_takes_video_model = self._probe_factory_kwarg(runtime_factory, "video_model")
+        # The audio models and default voice (ENG-6108), the pads' generate_music(), generate_sfx() and speak().
+        self._audio_profile = dict(audio_profile or {})
+        self._factory_takes_audio_profile = self._probe_factory_kwarg(runtime_factory, "audio_profile")
         self._artifact_staging_root = artifact_staging_root
         self._factory_takes_artifact_staging_root = self._probe_factory_kwarg(
             runtime_factory, "artifact_staging_root"
@@ -153,6 +162,10 @@ class ScratchpadManager:
         self.pads_offer_images = self._factory_names_kwarg(runtime_factory, "image_model")
         # The same runtime is the one whose `execute_streaming` takes `user_text`.
         self.pads_show_user_text = self.pads_offer_images
+        # Only a runtime that names `video_model` speaks the pad's video protocol.
+        self.pads_offer_videos = self._factory_names_kwarg(runtime_factory, "video_model")
+        # And only one that names `audio_profile` speaks its audio protocol.
+        self.pads_offer_audio = self._factory_names_kwarg(runtime_factory, "audio_profile")
         global _warned_no_internet_research_kwarg
         if (not internet_research_enabled and not self._factory_takes_internet_research
                 and not _warned_no_internet_research_kwarg):
@@ -466,6 +479,16 @@ class ScratchpadManager:
                 **(
                     {"image_model": self._image_model}
                     if self._factory_takes_image_model and self._image_model is not None
+                    else {}
+                ),
+                **(
+                    {"video_model": self._video_model}
+                    if self._factory_takes_video_model and self._video_model is not None
+                    else {}
+                ),
+                **(
+                    {"audio_profile": self._audio_profile}
+                    if self._factory_takes_audio_profile and self._audio_profile
                     else {}
                 ),
                 **(

@@ -4714,7 +4714,7 @@ def build_ask_request(tc_input: dict, timeout_s: "int | None"):
 
 _ASK_USER_UNAVAILABLE = (
     "Interactive questions are unavailable here, or the question was malformed "
-    "(it needs 2-10 options with unique values). Ask in plain text instead and "
+    "(it needs 2-20 options with unique values). Ask in plain text instead and "
     "end your turn."
 )
 _ASK_USER_LIMIT = (
