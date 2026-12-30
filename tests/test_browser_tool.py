@@ -1443,12 +1443,13 @@ async def test_show_with_a_url_navigates_records_the_visit_and_returns_the_page(
     assert PAGE["title"] in result.content
 
 
-@pytest.mark.parametrize("action", ["open", "show"])
-async def test_a_url_on_a_session_an_earlier_turn_left_open_navigates_there(action):
+@pytest.mark.parametrize("call", [{"action": "open"}, {"action": "show"}, {"action": "run", "goal": "read the top story"}])
+async def test_a_url_on_a_session_an_earlier_turn_left_open_navigates_there(call, fake_jev):
     host = FakeHost()
     host.resumed = True
     session = make_session(host)
-    result = await browser_tool.handle_browser(session, {"action": action, "url": "https://www.cnn.com/"})
+    fake_jev.queue.append(jev_answers("done"))
+    result = await browser_tool.handle_browser(session, {**call, "url": "https://www.cnn.com/"})
     assert result.ok is True
     assert host.posted("/action") == [{"action": "navigate", "url": "https://www.cnn.com/", "include_page": False}]
     assert session.events[0] == StreamBrowserSession(session_id=SID)
