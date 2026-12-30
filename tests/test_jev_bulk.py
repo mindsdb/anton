@@ -74,7 +74,7 @@ async def test_each_text_rides_in_its_own_question_and_the_state_holds_only_the_
 
     assert [jev.choice_result(d)["label"] for d in results] == ["Billing", "Support", "Billing"]
     (body,) = seen
-    assert body["model"] == jev.CLASSIFY_MODEL
+    assert body["model"] == jev.JEV_MODEL
     assert body["state"] == jev.BATCH_STATE
     assert [q["instructions"] for q in body["questions"].values()] == [
         "Which?\n\nText:\nan invoice", "Which?\n\nText:\na login error", 'Which?\n\nText:\n{"title": "late invoice"}',
