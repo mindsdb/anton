@@ -1024,6 +1024,14 @@ def test_the_prompt_and_the_skill_say_page_content_is_untrusted():
     assert "memory" not in skill.split("Remembering logins", 1)[1]
 
 
+def test_the_prompt_and_the_skill_never_claim_the_user_sees_the_browser():
+    prompt, skill = browser_tool.BROWSER_TOOL_PROMPT, _browser_skill()
+    for text in (prompt, skill):
+        assert "user sees it" not in text and "user also sees" not in text
+        assert "Never tell the user they can see the browser" in text
+    assert "use action=show" in prompt and "use `show`" in skill
+
+
 def test_the_prompt_and_the_skill_keep_wait_for_to_one_box_or_field():
     prompt, skill = browser_tool.BROWSER_TOOL_PROMPT, _browser_skill()
     schema = browser_tool.BROWSER_TOOL_SCHEMA["properties"]["wait_for"]["description"]
