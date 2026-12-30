@@ -995,7 +995,7 @@ SELECT_PATH_TOOL_PICK_ONLY = replace(
 ASK_USER_TOOL = ToolDef(
     name="ask_user",
     description=(
-        "Ask one question with 2-10 options (`select='many'` for multi-select) and get "
+        "Ask one question with 2-20 options (`select='many'` for multi-select) and get "
         "the answer in the same turn. Returns `answered` (`values`/`text`), `cancelled`, "
         "`timeout`, or `error`. On cancelled/timeout, do not re-ask or assume: end your "
         "turn and note it is open. On error, ask in text and end your turn."
@@ -1012,7 +1012,7 @@ ASK_USER_TOOL = ToolDef(
             "options": {
                 "type": "array",
                 "minItems": 2,
-                "maxItems": 10,
+                "maxItems": 20,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -1022,7 +1022,7 @@ ASK_USER_TOOL = ToolDef(
                     },
                     "required": ["value"],
                 },
-                "description": "2-10 choices.",
+                "description": "2-20 choices.",
             },
             "select": {
                 "type": "string",

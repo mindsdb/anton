@@ -537,3 +537,11 @@ async def test_a_time_anchor_reaches_jev_with_its_scenes():
     plain = FakeJev(answer("edit", 0.97))
     await route(plain)
     assert "time_scope" not in plain.body()["state"]
+
+
+async def test_a_sound_track_anchor_goes_to_the_agent_without_asking_jev():
+    # ENG-6108: re-speaking a line or a new music track needs the scratchpad.
+    jev = FakeJev(answer("edit", 0.99))
+    decision = await route(jev, "Voice-over, 0:12–0:20\nwarmer", anchor={"kind": "time", "start": 12, "end": 20,
+                                                                        "track": "voice"})
+    assert (decision.route, decision.reason) == ("agent", "audio_track") and jev.requests == []

@@ -44,6 +44,7 @@ from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_IMAGES_MARKER,
     CELL_VIDEOS_MARKER,
+    CELL_AUDIO_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
     CELL_USER_TEXT_MARKER,
@@ -54,6 +55,7 @@ from anton.core.backends.wire import (
     IMAGE_MODEL_ENV,
     VIDEO_MARKER,
     VIDEO_MODEL_ENV,
+    AUDIO_MARKER,
     INSTALL_END_MARKER,
     INSTALL_START_MARKER,
     CLASSIFY_ENV,
@@ -82,6 +84,9 @@ from anton.core.backends.wire import (
 )
 from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.llm.images import current_turn_images
+from anton.core.llm.audio import PROFILE_KEYS as AUDIO_PROFILE_KEYS
+from anton.core.llm.audio import current_turn_audio
+from anton.core.llm.audio import profile_env_name as audio_profile_env_name
 from anton.core.llm.videos import PROFILE_KEYS as VIDEO_PROFILE_KEYS
 from anton.core.llm.videos import current_turn_videos
 from anton.core.llm.videos import profile_env_name as video_profile_env_name
@@ -208,6 +213,23 @@ def _record_pad_video(raw: str) -> None:
         budget.take(seconds)
     except Exception:
         logger.warning("could not count a scratchpad video call", exc_info=True)
+
+
+def _record_pad_audio(raw: str) -> None:
+    """Count one pad audio call that made audio against the running turn's allowance."""
+    budget = current_turn_audio()
+    if budget is None:
+        return
+    try:
+        sent = json.loads(raw)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(sent, dict) or sent.get("event") != "sent":
+        return
+    try:
+        budget.take()
+    except Exception:
+        logger.warning("could not count a scratchpad audio call", exc_info=True)
 
 
 def _pad_web_sources(raw: str) -> StreamWebSources | None:
@@ -723,6 +745,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         image_model: str | None = None,
         video_model: str | None = None,
         video_profile: dict | None = None,
+        audio_profile: dict | None = None,
         inherit_server_env: bool = False,
         seatbelt_sandbox: SeatbeltSandbox | None = None,
         artifact_staging_root: Path | None = None,
@@ -786,6 +809,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # Its profile ({duration, ratio, resolution, moderation}): the helper's
         # defaults; a key left out falls back to the host's ANTON_VIDEO_*.
         self._video_profile: dict = dict(video_profile or {})
+        # The audio models and default voice (ENG-6108), keyed by
+        # anton.core.llm.audio.PROFILE_KEYS; a key left out falls back to the host's ANTON_<KEY>.
+        self._audio_profile: dict = dict(audio_profile or {})
         # The session's staging folder; None reads it from this process's environment.
         self._artifact_staging_root: Path | None = artifact_staging_root
         # The hosts the pad's report_tools.check() allows; None is the default policy.
@@ -1616,6 +1642,12 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 env[video_profile_env_name(key)] = value
             else:
                 env.pop(video_profile_env_name(key), None)
+        for key in AUDIO_PROFILE_KEYS:
+            value = str(self._audio_profile.get(key) or env.get(audio_profile_env_name(key, pad=False)) or "").strip()
+            if value:
+                env[audio_profile_env_name(key)] = value
+            else:
+                env.pop(audio_profile_env_name(key), None)
         # A cloud pod mounts the project's artifacts folder outside the
         # workspace (anton.cloud_turn.session._ARTIFACTS_ROOT_ENV); elsewhere
         # the pad finds it under the workspace.
@@ -2145,6 +2177,14 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             if (clips == 0 or seconds == 0) and videos.spend_limited():
                 vline["spend_limit"] = True
             payload = f"{CELL_VIDEOS_MARKER} {json.dumps(vline)}\n" + payload
+        # The turn's remaining audio calls; without them the pad withholds its audio helpers.
+        audio = current_turn_audio()
+        audio_left = audio.allowance() if audio is not None else None
+        if audio_left is not None:
+            aline = {"calls": audio_left, "cell_seconds": int(compute_timeouts(estimated_seconds)[0])}
+            if audio_left == 0 and audio.spend_limited():
+                aline["spend_limit"] = True
+            payload = f"{CELL_AUDIO_MARKER} {json.dumps(aline)}\n" + payload
         # A child process the cell starts shares the pad's stdout, so only the
         # result block under this cell's own token is its result (`CELL_TOKEN_MARKER`).
         token = secrets.token_hex(16)
@@ -2528,6 +2568,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
             if line.startswith(VIDEO_MARKER):
                 _record_pad_video(line[len(VIDEO_MARKER):])
+                continue
+
+            if line.startswith(AUDIO_MARKER):
+                _record_pad_audio(line[len(AUDIO_MARKER):])
                 continue
 
             if line.startswith(WEB_SOURCES_MARKER):
@@ -2932,6 +2976,7 @@ def local_scratchpad_runtime_factory(
     image_model: str | None = None,
     video_model: str | None = None,
     video_profile: dict | None = None,
+    audio_profile: dict | None = None,
     inherit_server_env: bool = False,
     seatbelt_sandbox: SeatbeltSandbox | None = None,
     artifact_staging_root: Path | None = None,
@@ -2960,6 +3005,7 @@ def local_scratchpad_runtime_factory(
         image_model=image_model,
         video_model=video_model,
         video_profile=video_profile,
+        audio_profile=audio_profile,
         inherit_server_env=inherit_server_env,
         seatbelt_sandbox=seatbelt_sandbox,
         artifact_staging_root=artifact_staging_root,

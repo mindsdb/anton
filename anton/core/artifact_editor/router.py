@@ -489,7 +489,8 @@ async def route_request(
     :func:`reply.answer_request`. Off, nothing sent or returned changes.
     ``anchor`` (ENG-6072): the part of a video the message is scoped to,
     ``{"kind": "time", "start", "end"?, "scenes": [...]}``; Jev reads it with
-    the request. Never raises.
+    the request. One that names a ``track`` (music, voice, sfx; ENG-6108) goes
+    to the agent. Never raises.
     """
     started = time.monotonic()
 
@@ -508,6 +509,9 @@ async def route_request(
             return done("agent", 0.0, "empty_artifact")
         if _only_pdfs(files):
             return done("agent", 0.0, "pdf_only")
+        if isinstance(anchor, dict) and anchor.get("track"):
+            # A sound change (ENG-6108) needs the scratchpad's audio helpers and ffmpeg.
+            return done("agent", 1.0, "audio_track")
         if not base_url or not api_key:
             return done("agent", 0.0, "router_disabled")
 

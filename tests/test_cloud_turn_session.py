@@ -482,6 +482,20 @@ def test_llm_block_video_model_and_profile_applied(tmp_path, monkeypatch):
     assert cfg.settings.video_model is None and cfg.settings.video_ratio is None
 
 
+def test_llm_block_audio_models_and_voice_applied(tmp_path, monkeypatch):
+    # ENG-6108: `audio_models` by role and the remembered voice (both left out under ZDR).
+    for k in ("MUSIC_MODEL", "SOUND_EFFECTS_MODEL", "VOICEOVER_MODEL", "VOICEOVER_VOICE", "VOICEOVER_VOICE_NAME"):
+        monkeypatch.delenv(f"ANTON_{k}", raising=False)
+    base = {"provider": "minds-cloud", "api_key": "mdb_turnkey", "base_url": "https://api.mindshub.ai/v1"}
+    _, cfg = _build(tmp_path, monkeypatch, llm={
+        **base, "audio_models": {"music": "eleven-music-v2-5", "voiceover": "eleven-voiceover"},
+        "voiceover_voice": {"id": "voiceA", "name": "Ava"},
+    })
+    s = cfg.settings
+    assert (s.music_model, s.sound_effects_model, s.voiceover_model, s.voiceover_voice, s.voiceover_voice_name) == (
+        "eleven-music-v2-5", None, "eleven-voiceover", "voiceA", "Ava")
+
+
 def test_cloud_session_without_llm_block_falls_back_to_env(tmp_path, monkeypatch):
     # Back-compat: no llm block on the request means env-based settings, same
     # as before this request field existed. Hermetic env: earlier tests that

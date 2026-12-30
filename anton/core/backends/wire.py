@@ -66,6 +66,13 @@ VIDEO_MODEL_ENV = "ANTON_SCRATCHPAD_VIDEO_MODEL"
 CELL_VIDEOS_MARKER = "__ANTON_CELL_VIDEOS__"
 # Pad to host, one line per accepted video job: {"event": "sent", "seconds": s}.
 VIDEO_MARKER = "__ANTON_VIDEO__"
+# Optional cell line, host to pad (ENG-6108): {"calls": n, "cell_seconds": s}, the
+# audio calls generate_music(), generate_sfx() and speak() may still make this
+# turn. Absent, those helpers are not offered. Their models come in as
+# ANTON_SCRATCHPAD_AUDIO_*_MODEL (anton.core.llm.audio.PROFILE_KEYS).
+CELL_AUDIO_MARKER = "__ANTON_CELL_AUDIO__"
+# Pad to host, one line per audio call that made audio: {"event": "sent", "kind": k}.
+AUDIO_MARKER = "__ANTON_AUDIO__"
 # Pad to host, one line per web_search() call that found pages (ENG-6076):
 # {"query", "sources": [{"url", "title", "snippet", "published_date"}],
 # "cited_urls"}. The host shows them as the cell's sources; the model never
@@ -179,7 +186,8 @@ MISSING_MODULE_HINT = (
 INJECTED_HELPER_NAMES = frozenset(
     {
         "get_llm", "agentic_loop", "classify", "classify_yes_no", "web_search",
-        "generate_image", "generate_video", "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
+        "generate_image", "generate_video", "generate_music", "generate_sfx", "speak", "list_voices",
+        "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
         "sample", "print_to_user",
     }
 )

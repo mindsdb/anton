@@ -14,7 +14,7 @@ the LLM drives like a notebook. The code lives in `anton/core/backends/`:
 | `local.py` | `LocalScratchpadRuntime` — per-name venv + subprocess (the CLI default) |
 | `remote.py` | `RemoteScratchpadRuntime` — same ABC, delegates execution over REST + SSE |
 | `manager.py` | `ScratchpadManager` — lifecycle of named runtimes |
-| `scratchpad_boot.py` | The boot script that runs *inside* the subprocess: REPL loop, `get_llm()`, `progress()`, `sample()`, `agentic_loop()`, `web_search()`, `generate_image()`, `generate_video()`, `print_to_user()` |
+| `scratchpad_boot.py` | The boot script that runs *inside* the subprocess: REPL loop, `get_llm()`, `progress()`, `sample()`, `agentic_loop()`, `web_search()`, `generate_image()`, `generate_video()`, `generate_music()`, `generate_sfx()`, `speak()`, `list_voices()`, `print_to_user()` |
 | `user_text.py` | What `print_to_user()` sends, on the host: cleaned, scrubbed, capped, and as a chat message |
 | `wire.py` | Protocol markers (cell delimiter, progress marker, result delimiters) |
 | `sandbox.py` | `CellSandbox`, the per-session Landlock policy, and the launcher call each spawn goes through when a policy is set |
@@ -561,6 +561,14 @@ turn offers it, and held to the turn's remaining clips and seconds
 with each cell as `__ANTON_CELL_VIDEOS__ {"clips", "seconds"}`; the pad answers
 one `__ANTON_VIDEO__ {"event": "sent", "seconds"}` line per job the provider
 accepted),
+`generate_music(prompt, seconds, instrumental, path)`, `generate_sfx(prompt, seconds, path)`,
+`speak(text, voice, path, speed)` and `list_voices()` (ENG-6108, `anton.core.llm.audio`:
+synchronous `POST /v1/audio/music`, `/v1/audio/sound-effects`, `/v1/audio/speech` and
+`GET /v1/audio/voices` on the coding endpoint and key; each audio helper bound only with its
+model in `ANTON_SCRATCHPAD_AUDIO_*_MODEL`, gated like `generate_video()`, saving inside the
+project or its artifacts only, `speak()` at most 1000 characters; held to
+`ANTON_MAX_AUDIO_CALLS_PER_TURN`, sent as `__ANTON_CELL_AUDIO__ {"calls", "cell_seconds"}`
+and answered with one `__ANTON_AUDIO__ {"event": "sent", "kind"}` per call that made audio),
 `progress(message)` (inactivity-timer reset), `sample(var)` (type-aware
 variable inspection), and `print_to_user(text, format)` (shows text to the
 user; see "Text for the user" above).

@@ -672,4 +672,8 @@ def test_the_promo_video_intake_card_is_a_valid_ask_user_question():
     card = json.loads(re.search(r"```json\n(.*?)```", md, re.S)[1])
     request = build_ask_request(card, timeout_s=None)
     assert request is not None and validate_request(request)
-    assert request.options[0].value == "default" and request.allow_custom
+    assert request.select == "many" and request.allow_custom
+    # One compact form (ENG-6108): every option named by its row, the rows in order.
+    rows = [o.value.split(":", 1)[0] for o in request.options]
+    assert list(dict.fromkeys(rows)) == ["length", "look", "shape", "sound", "music"]
+    assert [o.value for o in request.options if o.value.startswith("length:")][0] == "length:30"
