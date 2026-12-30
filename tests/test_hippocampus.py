@@ -554,6 +554,144 @@ class TestWriterLock:
         assert written is False
         assert hc._lessons_path.read_text() == before
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    def test_a_rewrite_writes_through_no_link_at_a_temp_name(self, tmp_path):
+        """The rewrite went to ``lessons.md.tmp`` through whatever held that name, then moved that name over lessons.md."""
+        memory = tmp_path / "memory"
+        hc = Hippocampus(memory)
+        hc.encode_lesson("first", topic="t")
+        elsewhere = tmp_path / "elsewhere.md"
+        elsewhere.write_text("not a lesson\n")
+        (memory / "lessons.md.tmp").symlink_to(elsewhere)
+        before = hc._lessons_path.read_text()
+
+        written = hc.rewrite_if_unchanged(
+            hc._lessons_path, "# Lessons\n", read=lambda p: p.read_text(), snapshot=before
+        )
+
+        assert written is True
+        assert elsewhere.read_text() == "not a lesson\n"
+        assert not hc._lessons_path.is_symlink()
+        assert hc._lessons_path.read_text() == "# Lessons\n"
+
+    @pytest.mark.parametrize("held", ["dangling", "existing"])
+    def test_a_save_takes_no_lock_through_a_link_at_the_lock_name(self, tmp_path, held):
+        """The lock was opened by its fixed name, ``lessons.md.lock``, following whatever held it.
+
+        A link another account planted there, in a memory folder a host left
+        open to it, made a file where the link points, and let that account
+        lock its own file to hold back the user's memory writes.
+        """
+        memory = tmp_path / "memory"
+        hc = Hippocampus(memory)
+        hc.encode_lesson("first", topic="t")
+        before = hc._lessons_path.read_text()
+        target = tmp_path / "made-by-the-lock"
+        if held == "existing":
+            target.write_text("theirs\n")
+        (memory / writer_lock_name("lessons.md")).unlink()
+        (memory / writer_lock_name("lessons.md")).symlink_to(target)
+
+        with pytest.raises(OSError):
+            hc.encode_lesson("second", topic="t")
+
+        assert target.exists() is (held == "existing")
+        if held == "existing":
+            assert target.read_text() == "theirs\n"
+        assert hc._lessons_path.read_text() == before
+
+    def test_a_save_takes_no_lock_on_a_fifo_at_the_lock_name(self, tmp_path):
+        """A FIFO at the lock's name is refused at once, not waited on for a reader."""
+        import os
+
+        memory = tmp_path / "memory"
+        memory.mkdir()
+        os.mkfifo(memory / writer_lock_name("lessons.md"))
+        hc = Hippocampus(memory)
+        done = threading.Event()
+        raised: list[BaseException] = []
+
+        def save():
+            try:
+                hc.encode_lesson("first", topic="t")
+            except OSError as exc:
+                raised.append(exc)
+            done.set()
+
+        threading.Thread(target=save, daemon=True).start()
+
+        assert done.wait(5), "the save waited on the FIFO"
+        assert raised
+        assert not hc._lessons_path.exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX FIFOs")
+    def test_a_save_refuses_a_fifo_at_the_lock_name_even_when_the_fifo_has_a_reader(self, tmp_path):
+        """With a reader on the FIFO, its open for writing succeeds, so only the regular-file check stands between the save and the FIFO."""
+        import errno
+        import os
+
+        memory = tmp_path / "memory"
+        memory.mkdir()
+        lock = memory / writer_lock_name("lessons.md")
+        os.mkfifo(lock)
+        reader = os.open(lock, os.O_RDWR | os.O_NONBLOCK)
+        hc = Hippocampus(memory)
+        try:
+            with pytest.raises(OSError) as raised:
+                hc.encode_lesson("first", topic="t")
+        finally:
+            os.close(reader)
+
+        assert raised.value.errno == errno.EINVAL
+        assert "not a regular file" in raised.value.strerror
+        assert raised.value.filename == str(lock)
+        assert not hc._lessons_path.exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX FIFOs")
+    def test_a_lock_that_cannot_be_opened_is_named_by_its_path(self, tmp_path):
+        """The lock opens in the folder's descriptor, so the kernel's error named only ``lessons.md.lock``, not which folder holds it."""
+        import errno
+        import os
+
+        memory = tmp_path / "memory"
+        memory.mkdir()
+        lock = memory / writer_lock_name("lessons.md")
+        # No reader, so the open for writing fails with ENXIO.
+        os.mkfifo(lock)
+        hc = Hippocampus(memory)
+
+        with pytest.raises(OSError) as raised:
+            hc.encode_lesson("first", topic="t")
+
+        assert raised.value.errno == errno.ENXIO
+        assert raised.value.filename == str(lock)
+
+    def test_a_rewrite_keeps_the_mode_an_append_gives_the_file(self, tmp_path):
+        """A rewrite made the memory file 0600, where an append makes it with the umask's mode.
+
+        A host that leaves its workspace unprivate, under umask 002 in a
+        folder its operator shares with a group, kept the file readable to
+        that group until the first rewrite. In a folder anton made private,
+        the folder's own 0700 keeps other accounts out.
+        """
+        import os
+        import stat
+
+        old = os.umask(0o002)
+        try:
+            hc = Hippocampus(tmp_path / "memory")
+            hc.encode_lesson("first", topic="t")
+            appended = stat.S_IMODE(hc._lessons_path.stat().st_mode)
+            written = hc.rewrite_if_unchanged(
+                hc._lessons_path, "# Lessons\n", read=lambda p: p.read_text(), snapshot=hc._lessons_path.read_text()
+            )
+        finally:
+            os.umask(old)
+
+        assert written is True
+        assert appended == 0o664
+        assert stat.S_IMODE(hc._lessons_path.stat().st_mode) == 0o664
+
     def test_an_append_from_another_process_lands_after_the_rewrite(self, tmp_path):
         """Global memory is shared by every Anton process on the machine, so the
         competing writer is a separate process, not a thread."""
