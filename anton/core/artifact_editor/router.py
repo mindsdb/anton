@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from anton.core.llm.jev import decisions_available, decisions_config
+from anton.core.llm.jev import JEV_MODEL, decisions_available, decisions_config
 
 __all__ = [
     "ACCEPT_P",
@@ -438,7 +438,7 @@ async def route_request(
     kind: str,
     base_url: str,
     api_key: str,
-    model: str | None = "jev-1.13.0",
+    model: str | None = JEV_MODEL,
     timeout_s: float = 3.0,
     http=None,
     name: str = "",

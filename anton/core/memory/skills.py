@@ -16,7 +16,7 @@ Each skill lives at `~/.anton/skills/<label>/` as a directory:
 
 A second, read-only root ships inside the package (`builtin_skills/` next to
 this module) for skills every install must carry from the first session (e.g.
-the backend/fullstack and HTML-dashboard contracts). Built-ins appear in
+the backend/fullstack contract). Built-ins appear in
 listings and `recall_skill` lookups like user skills; a user skill with the
 same label shadows the built-in (logged), and an unreadable user dir falls
 back to the built-in.

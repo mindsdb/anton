@@ -124,10 +124,21 @@ Events written back on stdout (JSONL):
       Answered by `host_tool_progress` and `host_tool_result` stdin lines
       (below). The controller relays it as a `turn_step` (step
       "host_tool_call"). The host runs each call_id at most once.
-  {"kind": "browser", "session_id": "..."}  - the browser tool opened (or
-      reopened) the person's browser session. cowork shows the browser beside
-      the chat, with a viewer link it mints with the person's own credential.
-      The line carries no link and no key.
+  {"kind": "browser", "session_id": "...", "show": true}  - the browser tool
+      opened (or reopened) the person's browser session. cowork shows the
+      browser beside the chat, with a viewer link it mints with the person's
+      own credential. The line carries no link and no key. `show` is present
+      only when true: the agent asks cowork to open the browser pane now.
+  {"kind": "web_sources", "tool_use_id", "query", "sources": [{"url", "title",
+   "snippet", "published_date"}], "cited_urls": [...]}  - ENG-6076: pages a
+      search found (`StreamWebSources`), for cowork to show under the step that
+      searched. `tool_use_id` is the tool call or scratchpad cell that searched,
+      or the provider's own search id for a native search inside a model call;
+      null when unknown. At most 10 sources, snippets at most 300 characters;
+      `cited_urls` are the URLs the model's text cited. Never rate limited,
+      sent in order with the step events. The controller relays it as a
+      `turn_step` (step "web_sources") once it lists the kind; an older
+      controller or cowork-server drops it, and nothing else changes.
   {"kind": "turn_completed", "artifacts_touched": [slug, ...]}  - terminal
       success. `artifacts_touched` (ARTIFACTS_TOUCHED_KEY) is the sorted
       folder names of the artifacts this turn created or updated through its
