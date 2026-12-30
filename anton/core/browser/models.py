@@ -253,7 +253,8 @@ class Control(_Answer):
     #: The host watches for what the hand-over waits for (``WaitFor``) and
     #: hands the browser back by itself, as the person's Done, once it
     #: happened. False from a host that doesn't say: only Done ends that
-    #: hand-over.
+    #: hand-over. Also false for ``changes_untouched``, which ends at the
+    #: person's first act.
     watching: bool = False
     #: True only on the record of a hand-back by ``WaitFor(page="changes_untouched")``:
     #: the page changed while the person never acted. ``by`` still says person.
