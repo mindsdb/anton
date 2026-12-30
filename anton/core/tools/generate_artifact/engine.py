@@ -48,12 +48,6 @@ from .prompts import (
     HTML_APP_DEFAULT_PRIMARY,
     build_api_spec_instruction,
     build_api_spec_prompt,
-    build_backend_kickoff,
-    build_backend_system_prompt,
-    build_frontend_kickoff,
-    build_frontend_system_prompt,
-    build_subagent_system_prompt,
-    build_user_kickoff,
 )
 
 if TYPE_CHECKING:

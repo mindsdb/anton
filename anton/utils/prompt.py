@@ -13,18 +13,10 @@ from prompt_toolkit.styles import Style as PTStyle
 from rich.console import Console
 
 
-SECRET_PATTERNS = ("KEY", "TOKEN", "SECRET", "PAT", "PASSWORD")
-
-
 def mask_secret(value: str, *, keep: int = 4) -> str:
     if len(value) <= keep * 2:
         return "*" * max(len(value), 3)
     return f"{value[:keep]}...{value[-keep:]}"
-
-
-def is_secret_key(key: str) -> bool:
-    upper = key.upper()
-    return any(p in upper for p in SECRET_PATTERNS)
 
 
 def _pin_input_window_height(session: PromptSession) -> None:

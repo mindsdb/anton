@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import re
 import unicodedata
 from pathlib import Path
@@ -44,8 +43,6 @@ from anton.core.tools.registry import ToolOutcome
 if TYPE_CHECKING:
     from anton.core.artifact_editor.editor import Outcome
     from anton.core.session import ChatSession
-
-_log = logging.getLogger(__name__)
 
 EDITOR_ENV_VAR = "ANTON_ARTIFACT_EDITOR"
 ROLE_ENV_VAR = "ANTON_ARTIFACT_EDITOR_ROLE"

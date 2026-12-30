@@ -1,7 +1,7 @@
 """A hard truncation inside a tool loop keeps the latest tool round.
 
-`plan_stream_with_recovery` and `plan_with_recovery` hard-truncate history
-after a second context overflow, then retry the planning call. In a tool loop
+`plan_stream_with_recovery` hard-truncates history after a second context
+overflow, then retries the planning call. In a tool loop
 the last messages are all tool rows: an assistant tool_use, then the user
 tool_result that answers it. `hard_truncate_history` puts its placeholder, a
 user message, first and keeps a leading tool_use right after it. The retried
@@ -16,17 +16,12 @@ Completions and Responses checks run on its translations.
 
 from __future__ import annotations
 
-import copy
-from unittest.mock import AsyncMock
 
 import pytest
 
 from anton.core.llm.openai import _translate_messages, _translate_messages_to_responses_input
 from anton.core.llm.provider import (
-    ContextOverflowError,
-    LLMResponse,
     StreamContextCompacted,
-    Usage,
     context_window,
 )
 from anton.core.session import ChatSession, ChatSessionConfig
@@ -263,29 +258,6 @@ async def test_a_result_stubbed_right_after_a_summary_is_read_once(cut):
         (role, tid) for tid in TOOL_IDS for role in ("assistant", "user")
     ]
     assert "call the tool again" in _result_content(messages=session.turn_messages(), tid="toolu_3")
-
-
-async def test_the_non_streaming_retry_after_a_hard_truncation_is_a_valid_request():
-    llm = make_mock_llm()
-    session = ChatSession(ChatSessionConfig(
-        llm_client=llm, initial_history=_tool_loop("toolu_1", "toolu_2", "toolu_3"),
-    ))
-    session._summarize_history = AsyncMock(return_value=False)
-    requests: list[list[dict]] = []
-
-    async def plan(messages, **kwargs):
-        requests.append(copy.deepcopy(messages))
-        if len(requests) < 3:
-            raise ContextOverflowError("too long")
-        return LLMResponse(content=ANSWER, usage=Usage(input_tokens=100), stop_reason="end_turn")
-
-    llm.plan = plan
-    await session.plan_with_recovery(system="system")
-
-    retried = requests[-1]
-    assert retried[0]["content"].startswith(PLACEHOLDER_PREFIX)
-    assert _provider_violations(retried) == _VALID
-    assert _tool_rows(retried)[-2:] == [("assistant", "toolu_3"), ("user", "toolu_3")]
 
 
 # ── hard_truncate_history on its own ─────────────────────────────────────────

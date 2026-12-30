@@ -33,7 +33,7 @@ class TestManagerAccessors:
         assert make_manager(tmp_path).workspace_path == tmp_path
 
 
-from anton.core.utils.scratchpad import build_workspace_discovery_context
+from anton.core.utils.scratchpad import render_workspace_discovery, workspace_discovery_names
 
 
 def seed_agent_pads(mgr: ScratchpadManager, names: list[str]) -> None:
@@ -46,7 +46,7 @@ class TestDiscoveryBlock:
         empty_root = tmp_path / "root"
         empty_root.mkdir()
         mgr = make_manager(empty_root)
-        assert build_workspace_discovery_context(mgr) == ""
+        assert render_workspace_discovery(workspace_discovery_names(mgr)) == ""
 
     def test_pads_and_root_listing(self, tmp_path):
         (tmp_path / "campaign_engine.py").write_text("x")
@@ -55,7 +55,7 @@ class TestDiscoveryBlock:
         (tmp_path / ".env").write_text("PLACEHOLDER=1")  # hidden: excluded
         mgr = make_manager(tmp_path)
         seed_agent_pads(mgr, ["catanah"])
-        block = build_workspace_discovery_context(mgr)
+        block = render_workspace_discovery(workspace_discovery_names(mgr))
         assert "Workspace state when this conversation started:" in block
         assert "catanah" in block
         assert "campaign_engine.py" in block
@@ -65,13 +65,13 @@ class TestDiscoveryBlock:
     def test_live_state_does_not_change_block_and_system_pads_hidden(self, tmp_path):
         mgr = make_manager(tmp_path)
         seed_agent_pads(mgr, ["catanah"])
-        idle = build_workspace_discovery_context(mgr)
+        idle = render_workspace_discovery(workspace_discovery_names(mgr))
         # Simulate live pads: one agent-recorded, one system-created. A pad
         # being live used to add "(active)", which flipped between turns and
         # re-wrote the conversation cache; the block must not depend on it.
         mgr._pads["catanah"] = object()
         mgr._pads["artifact-slug-pad"] = object()
-        live = build_workspace_discovery_context(mgr)
+        live = render_workspace_discovery(workspace_discovery_names(mgr))
         assert "catanah" in live
         assert "(active)" not in live
         assert "artifact-slug-pad" not in live
@@ -88,17 +88,17 @@ class TestDiscoveryBlock:
         assert path is not None
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"stub")
-        block = build_workspace_discovery_context(mgr)
+        block = render_workspace_discovery(workspace_discovery_names(mgr))
         assert "Scratchpads for this conversation: campaign —" in block
         assert "snapshot" not in block
-        assert build_workspace_discovery_context(mgr) == block
+        assert render_workspace_discovery(workspace_discovery_names(mgr)) == block
 
     def test_caps_and_remainders(self, tmp_path):
         for i in range(35):
             (tmp_path / f"file{i:02d}.txt").write_text("x")
         mgr = make_manager(tmp_path)
         seed_agent_pads(mgr, [f"pad{i:02d}" for i in range(12)])
-        block = build_workspace_discovery_context(mgr)
+        block = render_workspace_discovery(workspace_discovery_names(mgr))
         assert "… and 2 more" in block   # 12 pads, cap 10
         assert "… and 5 more" in block   # 35 files, cap 30
 
@@ -112,7 +112,7 @@ class TestDiscoveryBlock:
             "scandir",
             lambda path: (_ for _ in ()).throw(PermissionError()),
         )
-        block = build_workspace_discovery_context(mgr)
+        block = render_workspace_discovery(workspace_discovery_names(mgr))
         assert "catanah" in block
         assert "Project root" not in block
 

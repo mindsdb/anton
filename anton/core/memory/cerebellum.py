@@ -235,10 +235,6 @@ class Cerebellum:
         self._queue_for_confirmation = queue_for_confirmation
         # Cells observed since the last flush. Indexed by insertion order.
         self._buffered: list[Cell] = []
-        # Optional intent capture from pre-execute. Today we just trust the
-        # cell that arrives at post_execute, but pre_execute is also a
-        # natural place to clear stale buffers from prior cancelled turns.
-        self._pre_count: int = 0
 
     # ── observer hooks ─────────────────────────────────────────────
 
@@ -251,7 +247,6 @@ class Cerebellum:
         cell.description, which post_execute will see again), but the
         hook exists so future expansions can do real forward-model work.
         """
-        self._pre_count += 1
 
     async def on_post_execute(self, cell: Cell) -> None:
         """Called by the dispatcher right after a cell finishes executing.
@@ -314,7 +309,6 @@ class Cerebellum:
         automatic memory passes are off.
         """
         self._buffered.clear()
-        self._pre_count = 0
 
     @property
     def buffered_count(self) -> int:

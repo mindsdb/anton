@@ -218,10 +218,6 @@ def _first_line_note(lines: Sequence[str], offset: int) -> str:
     return ""
 
 
-def _lines_of(text: str) -> list[str]:
-    return _split(text)[0]
-
-
 def _split(text: str) -> tuple[list[str], int]:
     """The patch's lines, and how many leading lines an outer fence took off
     (to report line numbers of the patch as written)."""

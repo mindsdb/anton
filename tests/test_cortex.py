@@ -1129,7 +1129,7 @@ class TestCompactRulesFile:
         assert len(hc.get_rules()) == 11
 
     async def test_entries_under_an_unknown_heading_are_not_lost(self, dirs):
-        """`save_rules` only writes three headings, so a fourth must be folded
+        """`_save_rules_unlocked` only writes three headings, so a fourth must be folded
         into one of them rather than silently dropped on rebuild."""
         hc = self._rules(dirs, 8)
         hc._rules_path.write_text(

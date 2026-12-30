@@ -235,7 +235,7 @@ class TurnCost:
     # for every other terminal that did not retry.
     retry_terminal_reason: str = ""
     # WHAT kind of provider failure ended the turn — a closed vocabulary
-    # (`PROVIDER_FAILURE_KINDS`), NOT the raw exception `code` (ENG-1361).
+    # (`provider_failure_kind`), NOT the raw exception `code` (ENG-1361).
     # `code` selects the client's card and mixes cardinalities (`http_503`
     # beside `connection_error`), so it is unfit for a groupable analytics
     # dimension. Empty when the failure was not a provider failure.

@@ -11,7 +11,6 @@ import dataclasses
 import inspect
 import json
 import logging
-import re
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
@@ -726,12 +725,10 @@ def _project_rules(session) -> str:
     """The workspace's anton.md as the `Project rules` section, or "".
 
     Read with `read_anton_md_user_text` (no template boilerplate), not
-    `build_anton_md_context`: that one frames
-    the file for the main agent ("Project Context") and records the read for
-    `anton_md_modified_since_last_read`. In tests the session is an
-    `AsyncMock`, whose call returns a coroutine, closed here as in
-    `_public_data_sources_skill`. A session without a workspace (the bench,
-    some tests) has no project rules.
+    `build_anton_md_context`: that one frames the file for the main agent
+    ("Project Context"). In tests the session is an `AsyncMock`, whose call
+    returns a coroutine, closed here as in `_public_data_sources_skill`. A
+    session without a workspace (the bench, some tests) has no project rules.
     """
     read = getattr(getattr(session, "_workspace", None), "read_anton_md_user_text", None)
     if read is None:
@@ -1059,11 +1056,6 @@ def _frontend_entry(state: GenState, written: list[str]) -> Path | None:
         if p.is_file():
             return p
     return None
-
-
-def _read_frontend_html(state: GenState, written: list[str]) -> str | None:
-    entry = _frontend_entry(state, written)
-    return entry.read_text(encoding="utf-8") if entry is not None else None
 
 
 def _adopt_entry_as_primary(state: GenState, entry_file: Path) -> None:

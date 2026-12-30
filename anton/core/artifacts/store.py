@@ -334,12 +334,6 @@ class ArtifactStore:
         _, anchor, folder = self._io_paths(slug)
         return anchor, folder
 
-    def metadata_path(self, slug: str) -> Path:
-        return self.folder_for(slug) / METADATA_FILENAME
-
-    def readme_path(self, slug: str) -> Path:
-        return self.folder_for(slug) / README_FILENAME
-
     # ── Slug uniqueness ─────────────────────────────────────────
 
     def _taken(self, slug: str) -> bool:
@@ -718,20 +712,6 @@ class ArtifactStore:
         artifact.updatedAt = _utc_now()
         self._save_unless_read_only(artifact)
         return artifact
-
-    def render_readme(self, slug: str) -> str | None:
-        """Re-render README.md from the current metadata. Returns the
-        rendered text, or None when the slug is missing."""
-        artifact = self.read_metadata(slug)
-        if artifact is None:
-            return None
-        text = self._render_readme_text(artifact)
-        if self.is_read_only(artifact.slug):
-            return text
-        root, folder = self._io_folder(artifact.slug)
-        with _ignore_read_only(artifact.slug, README_FILENAME):
-            replace_text_nofollow(root, folder / README_FILENAME, text)
-        return text
 
     # ── Internals ───────────────────────────────────────────────
 

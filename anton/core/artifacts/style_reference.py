@@ -53,11 +53,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import TYPE_CHECKING
-from urllib.parse import unquote, unquote_to_bytes, urljoin, urlparse
-
-if TYPE_CHECKING:
-    from anton.core.session import ChatSession
+from urllib.parse import unquote_to_bytes, urljoin, urlparse
 
 _log = logging.getLogger(__name__)
 

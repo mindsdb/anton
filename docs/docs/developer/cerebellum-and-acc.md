@@ -36,7 +36,7 @@ sub-loops. Both build the preliminary cell with `preliminary_cell`:
 ```
 streaming exec or handle_scratchpad (orchestration layer)
   ├─ build prelim Cell from tool input
-  ├─ FIRE pre-execute observers ──→ Cerebellum.on_pre_execute (counter)
+  ├─ FIRE pre-execute observers ──→ Cerebellum.on_pre_execute (no-op)
   ├─ pad.execute(code, ...)        (pure execution — runtime never sees observers)
   ├─ FIRE post-execute observers ─→ Cerebellum.on_post_execute (buffer if errored)
   └─ return formatted result
@@ -79,7 +79,7 @@ engram and get pruned by the same compaction loop.
 
 | Method | Purpose |
 |---|---|
-| `on_pre_execute(cell)` | Pre-execute hook. Counter only in v1. |
+| `on_pre_execute(cell)` | Pre-execute hook. Does nothing in v1. |
 | `on_post_execute(cell)` | Cheap path skips clean cells; errored/warning cells get buffered. |
 | `flush()` | Batched diff pass on buffered cells, encode via Cortex, clear buffer. |
 | `reset()` | Drop the buffer without encoding (turn cancelled mid-flight). |

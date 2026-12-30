@@ -195,15 +195,3 @@ class DatasourceRegistry:
 
     def all_engines(self) -> list[DatasourceEngine]:
         return sorted(self._engines.values(), key=lambda e: e.display_name)
-
-    def derive_name(
-        self, engine_def: DatasourceEngine, credentials: dict[str, str]
-    ) -> str:
-        """Derive a default connection name from name_from field(s)."""
-        name_from = engine_def.name_from
-        if not name_from:
-            return ""
-        if isinstance(name_from, str):
-            return credentials.get(name_from, "")
-        parts = [credentials.get(f, "") for f in name_from if credentials.get(f)]
-        return "_".join(parts)

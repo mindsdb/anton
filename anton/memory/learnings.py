@@ -49,35 +49,6 @@ class LearningStore:
         }
         self._write_index(index)
 
-    def find_relevant(self, task: str, limit: int = 3) -> list[dict]:
-        index = self._read_index()
-        if not index:
-            return []
-
-        task_words = set(task.lower().split())
-
-        scored: list[tuple[float, str, dict]] = []
-        for slug, entry in index.items():
-            summary_words = set(entry.get("summary", "").lower().split())
-            topic_words = set(entry.get("topic", "").lower().split())
-            all_words = summary_words | topic_words
-            overlap = len(task_words & all_words)
-            if overlap > 0:
-                scored.append((overlap, slug, entry))
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-
-        results = []
-        for _score, slug, entry in scored[:limit]:
-            file_path = self._learnings_dir / f"{slug}.md"
-            content = file_path.read_text() if file_path.exists() else ""
-            results.append({
-                "topic": entry.get("topic", slug),
-                "summary": entry.get("summary", ""),
-                "content": content,
-            })
-        return results
-
     def list_all(self) -> list[dict]:
         index = self._read_index()
         return [

@@ -242,15 +242,15 @@ def test_draft_brief_instruction_asks_for_a_lead_in_sentence():
     """The brief used to land on the user
     with zero framing — just headers. The model must open with one
     sentence explaining what follows, in the reply's own language."""
-    assert "lead-in" in brief._DRAFT_BRIEF_INSTRUCTION.lower()
-    assert "in the user language" in brief._DRAFT_BRIEF_INSTRUCTION.lower()
+    assert "lead-in" in brief.draft_brief_instruction(False).lower()
+    assert "in the user language" in brief.draft_brief_instruction(False).lower()
 
 
 def test_draft_brief_instruction_forbids_process_meta_commentary():
     """Live-testing feedback: a redo of an existing artifact leaked
     "recreating X, but going through the PRD step" into Goal — process
     narration, not what the artifact is for."""
-    lowered = brief._DRAFT_BRIEF_INSTRUCTION.lower()
+    lowered = brief.draft_brief_instruction(False).lower()
     assert "redo" in lowered or "regeneration" in lowered
     assert "generation tool" in lowered or "prd workflow" in lowered
 
@@ -259,21 +259,21 @@ def test_draft_brief_instruction_forbids_technical_detail():
     """Live-testing feedback: the brief is for a non-technical user and
     must not carry CSS clamp() values, hex colors, or similar — that
     belongs only in the full PRD after acceptance."""
-    assert "hex" in brief._DRAFT_BRIEF_INSTRUCTION.lower()
-    assert "css" in brief._DRAFT_BRIEF_INSTRUCTION.lower()
+    assert "hex" in brief.draft_brief_instruction(False).lower()
+    assert "css" in brief.draft_brief_instruction(False).lower()
 
 
 def test_draft_brief_instruction_asks_data_model_to_skip_negatives():
     """Live-testing feedback: the brief listed "no APIs, no fetch, no DB"
     for a clock with no external data — negatives nobody asked about."""
-    assert "not used" in brief._DRAFT_BRIEF_INSTRUCTION.lower()
+    assert "not used" in brief.draft_brief_instruction(False).lower()
 
 
 def test_draft_brief_instruction_asks_for_a_closing_continue_line():
     """The brief used to end abruptly on
     "1. Accept / 2. Cancel" with no framing sentence. The model must add a
     closing line, in-language, asking whether to continue."""
-    lowered = brief._DRAFT_BRIEF_INSTRUCTION.lower()
+    lowered = brief.draft_brief_instruction(False).lower()
     assert "closing line" in lowered
 
 
@@ -284,7 +284,7 @@ def test_draft_brief_instruction_forbids_describing_the_input_affordance():
     there is no Enter to press). Naming a key, a button or an option number
     is therefore both redundant on one host and wrong on the other, so the
     instruction must not ask the model for one."""
-    lowered = brief._DRAFT_BRIEF_INSTRUCTION.lower()
+    lowered = brief.draft_brief_instruction(False).lower()
     assert "press enter" not in lowered
     assert "do not describe how to answer" in lowered
 
@@ -293,7 +293,7 @@ def test_draft_brief_instruction_routes_assumptions_and_open_points_to_their_own
     """Seen live: the brief showed gathering's assumptions as
     requirements and dropped both open points, so the user accepted a
     brief that hid what was decided for them."""
-    text = brief._DRAFT_BRIEF_INSTRUCTION
+    text = brief.draft_brief_instruction(False)
     assert "what the gathering step recorded above" in text
     # The brief step must not invite the call (see test_discovery_prompts).
     assert "finish_gathering" not in text
@@ -307,14 +307,14 @@ def test_draft_brief_instruction_routes_assumptions_and_open_points_to_their_own
 def test_draft_brief_instruction_says_continuing_accepts_the_defaults():
     """Accept is the default answer, so a question without a default is a
     question nobody answers. The brief has to say what continuing means."""
-    lowered = brief._DRAFT_BRIEF_INSTRUCTION.lower()
+    lowered = brief.draft_brief_instruction(False).lower()
     assert "if the user continues, the proposals and the defaults above are used" in lowered
 
 
 def test_draft_brief_instruction_carries_no_example_that_can_leak():
     """Seen live: "the device's system clock" from the old Data
     model example surfaced verbatim in a brief for a card game."""
-    lowered = brief._DRAFT_BRIEF_INSTRUCTION.lower()
+    lowered = brief.draft_brief_instruction(False).lower()
     assert "system clock" not in lowered
     assert "clock face" not in lowered
 
@@ -323,7 +323,7 @@ def test_draft_brief_instruction_pins_the_language_to_the_step_header():
     """"The same language as the user request" made the model answer an
     all-English request in Russian or Spanish. The brief follows the
     language the step header names, which the calling agent states."""
-    text = brief._DRAFT_BRIEF_INSTRUCTION
+    text = brief.draft_brief_instruction(False)
     assert "in the user language" in text
     assert "same language as the user request" not in text
 
@@ -335,7 +335,7 @@ def test_draft_brief_instruction_writes_the_section_headings_in_the_user_languag
     "translate": replaying recorded English briefs on gpt-5.6-luna, "translate
     the section names above" next to an inferred language switched 12 of 45
     briefs to Spanish or Russian, and the same sentence without it none."""
-    text = brief._DRAFT_BRIEF_INSTRUCTION
+    text = brief.draft_brief_instruction(False)
     assert "section headings" in text
     assert "in the user language, including the section names above" in text
     assert "translat" not in text.lower()
@@ -361,7 +361,7 @@ async def test_show_and_confirm_defaults_to_accept_on_a_bare_enter(monkeypatch):
 
 async def test_show_and_confirm_requests_compact_rendering(monkeypatch):
     """The brief already ends with its own "continue, or changes?" line
-    (see _DRAFT_BRIEF_INSTRUCTION) — the numbered Accept/Cancel list and
+    (see draft_brief_instruction) — the numbered Accept/Cancel list and
     the elicitor's descriptive caption would just repeat it."""
     seen_requests = []
 

@@ -249,9 +249,8 @@ class TestContextCompaction:
 
     async def test_failed_compaction_emits_no_event_and_closes_gate(self):
         """A failed/no-op compaction (returns False) must not emit
-        StreamContextCompacted and must leave _compacted_this_turn False —
-        reverting the `if compacted:` guards to unconditional breaks this. It
-        also counts the failure so the proactive check won't re-fire every round."""
+        StreamContextCompacted — reverting the `if compacted:` guards to
+        unconditional breaks this. It also counts the failure so the proactive check won't re-fire every round."""
         async def _plan_stream(**kwargs):
             yield StreamComplete(
                 response=LLMResponse(content="Done", usage=Usage(context_pressure=0.9))
@@ -266,7 +265,6 @@ class TestContextCompaction:
 
         assert session._summarize_history.call_count == 1
         assert not any(isinstance(e, StreamContextCompacted) for e in events)
-        assert session._compacted_this_turn is False
         assert session._compaction_failures_this_turn == 1
 
     async def test_failed_compaction_overflow_plus_proactive_bounded(self):

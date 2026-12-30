@@ -17,7 +17,7 @@ import pytest
 from pydantic import ValidationError
 
 from anton.core.artifacts import ArtifactStore
-from anton.core.artifacts.internal_files import INLINE_STATE_FILENAME, NON_CONTENT_NAMES
+from anton.core.artifacts.internal_files import INLINE_STATE_FILENAME, METADATA_FILENAME, NON_CONTENT_NAMES
 from anton.core.artifacts.listing import FIELDS, SUMMARY_FIELDS, STATE_INLINE_MAX_BYTES, render_listing
 from anton.core.artifacts.models import Artifact
 from anton.core.llm.prompt_builder import (
@@ -81,7 +81,7 @@ def test_display_rejects_other_values(bad):
 def test_store_writes_display_into_metadata_json(tmp_path: Path):
     store = ArtifactStore(tmp_path)
     artifact = store.create(name="Chart", description="d", type="html-app", display="inline")
-    on_disk = json.loads(store.metadata_path(artifact.slug).read_text(encoding="utf-8"))
+    on_disk = json.loads((store.folder_for(artifact.slug) / METADATA_FILENAME).read_text(encoding="utf-8"))
     assert on_disk["display"] == "inline"
     assert store.open(artifact.slug).display == "inline"
 
@@ -404,7 +404,7 @@ _SHIPPED_SKILLS = Path(__file__).parents[1] / "anton/core/memory/builtin_skills"
 def test_store_writes_widget_and_turns_it_inline_in_place(tmp_path: Path):
     store = ArtifactStore(tmp_path)
     artifact = store.create(name="Pick people", description="d", type="html-app", display="widget")
-    assert json.loads(store.metadata_path(artifact.slug).read_text(encoding="utf-8"))["display"] == "widget"
+    assert json.loads((store.folder_for(artifact.slug) / METADATA_FILENAME).read_text(encoding="utf-8"))["display"] == "widget"
     kept = store.update(artifact.slug, display="inline")
     assert (kept.slug, kept.id, kept.display) == (artifact.slug, artifact.id, "inline")
 

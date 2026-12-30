@@ -73,14 +73,6 @@ class PackageFinding:
         return f"file will not open as saved: {self.detail}"
 
 
-def lint_pptx(path: Path) -> list[PackageFinding] | None:
-    return lint_ooxml(path, "pptx")
-
-
-def lint_docx(path: Path) -> list[PackageFinding] | None:
-    return lint_ooxml(path, "docx")
-
-
 def lint_ooxml(path: Path, kind: str) -> list[PackageFinding] | None:
     """Check `path` is a well-formed OOXML package of `kind`.
 

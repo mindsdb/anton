@@ -610,17 +610,17 @@ def test_html_app_default_primary_is_shared():
     assert orchestrator.HTML_APP_DEFAULT_PRIMARY == "index.html"
 
 
-def test_read_frontend_html_prefers_primary_among_written(tmp_path: Path):
+def test_frontend_entry_prefers_primary_among_written(tmp_path: Path):
     """Among what was written, primary takes priority."""
     st = _state(tmp_path, artifact_type="html-app", is_fullstack=False)
     st.primary = "report.html"
     (tmp_path / "extra.html").write_text("<body>extra</body>")
     (tmp_path / "report.html").write_text("<body>target</body>")
-    html = orchestrator._read_frontend_html(st, ["extra.html", "report.html"])
+    html = orchestrator._frontend_entry(st, ["extra.html", "report.html"]).read_text(encoding="utf-8")
     assert html == "<body>target</body>"
 
 
-def test_read_frontend_html_ignores_files_this_run_did_not_write(tmp_path: Path):
+def test_frontend_entry_ignores_files_this_run_did_not_write(tmp_path: Path):
     """primary is the expectation, written is the fact; the fact must be verified.
 
     An easy regression to introduce: make primary (or its default) candidate #1
@@ -631,7 +631,7 @@ def test_read_frontend_html_ignores_files_this_run_did_not_write(tmp_path: Path)
     st.primary = None  # the agent set no primary — create_artifact allows that
     (tmp_path / "index.html").write_text("<body>stale from a previous run</body>")
     (tmp_path / "report.html").write_text("<body>written now</body>")
-    html = orchestrator._read_frontend_html(st, ["report.html"])
+    html = orchestrator._frontend_entry(st, ["report.html"]).read_text(encoding="utf-8")
     assert html == "<body>written now</body>"
 
 
@@ -645,7 +645,7 @@ def test_fullstack_entry_ignores_a_static_index_this_run_did_not_write(tmp_path:
     (tmp_path / "static" / "app.js").write_text("// fresh")
 
     assert orchestrator._frontend_entry(st, ["static/app.js"]) is None
-    assert orchestrator._read_frontend_html(st, ["static/index.html"]) == "<body>stale</body>"
+    assert orchestrator._frontend_entry(st, ["static/index.html"]).read_text(encoding="utf-8") == "<body>stale</body>"
 
 
 def test_fullstack_entry_is_none_when_the_written_file_is_gone(tmp_path: Path):

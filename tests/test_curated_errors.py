@@ -22,7 +22,6 @@ from anton.chat import ChatSession
 from anton.core.llm import provider as provider_mod
 from anton.core.llm.provider import (
     CURATED_PROVIDER_ERRORS,
-    PROVIDER_FAILURE_KINDS,
     ContentTooLargeError,
     ContentValidationError,
     AllowanceExhaustedError,
@@ -51,6 +50,16 @@ from anton.core.llm.provider import (
 )
 from anton.core.session import ChatSessionConfig
 from tests.conftest import make_mock_llm
+
+# The closed set of values `provider_failure_kind` may return.
+PROVIDER_FAILURE_KINDS = frozenset({
+    "overload_signal",     # the provider SAID it was overloaded / erroring
+    "rate_limit",          # velocity 429 — waiting is the remedy
+    "http_5xx",            # request-time 5xx status
+    "connection_failure",  # never reached it, or the connection dropped
+    "bad_response",        # a 200 whose body was unusable
+    "no_output",           # the call sent nothing for its whole idle deadline
+})
 
 
 def _session() -> ChatSession:

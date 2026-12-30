@@ -341,8 +341,6 @@ def _gathering_instruction(
     )
 
 
-_GATHERING_INSTRUCTION = _gathering_instruction(False)
-
 _REDRAW_CORRECTION = (
     "\n\nThe user has already seen a brief and asked for a change; the "
     "correction is in this call's updated understanding. Redraw the brief "

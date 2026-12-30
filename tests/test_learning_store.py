@@ -47,39 +47,6 @@ class TestRecord:
         assert topic_file.exists()
 
 
-class TestFindRelevant:
-    async def test_returns_matches_by_keyword_overlap(self, store):
-        await store.record("file_ops", "Reading files safely", "File read operations")
-        await store.record("network", "HTTP request patterns", "Network HTTP patterns")
-
-        results = store.find_relevant("read a file", limit=3)
-        assert len(results) >= 1
-        # file_ops should match due to "file" overlap
-        topics = [r["topic"] for r in results]
-        assert "file_ops" in topics
-
-    async def test_returns_empty_for_no_matches(self, store):
-        await store.record("file_ops", "Reading files safely", "File read operations")
-
-        results = store.find_relevant("quantum computing", limit=3)
-        assert results == []
-
-    async def test_limits_results(self, store):
-        await store.record("topic_a", "Content a about files", "Files summary a")
-        await store.record("topic_b", "Content b about files", "Files summary b")
-        await store.record("topic_c", "Content c about files", "Files summary c")
-
-        results = store.find_relevant("files", limit=2)
-        assert len(results) <= 2
-
-    async def test_includes_full_content(self, store):
-        await store.record("file_ops", "Detailed learning content here", "File operations")
-
-        results = store.find_relevant("file operations")
-        assert len(results) == 1
-        assert "Detailed learning content here" in results[0]["content"]
-
-
 class TestListAll:
     async def test_returns_all_topics(self, store):
         await store.record("file_ops", "Content 1", "Summary 1")

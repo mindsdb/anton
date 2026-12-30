@@ -117,29 +117,6 @@ def _categorical_distinct(value, record_keys):
     return enumerations
 
 
-def contract(value, depth=0):
-    """Describe the shape, small values and sample rows without repeating a dataset."""
-    if depth > 6:
-        return {"type": type(value).__name__}
-    if isinstance(value, dict):
-        return {k: contract(v, depth + 1) for k, v in value.items()}
-    if isinstance(value, list):
-        if len(value) <= 8:
-            return [contract(v, depth + 1) for v in value]
-        result = {"array_length": len(value), "sample": [contract(v, depth + 1) for v in value[:2]]}
-        if all(isinstance(v, dict) for v in value):
-            result["record_keys"] = list(dict.fromkeys(k for v in value for k in v))
-            # Column descriptors and other small enumerations need their names
-            # as well as their schema. Numeric measures and free-text remain sampled.
-            enumerations = _categorical_distinct(value, result["record_keys"])
-            if enumerations:
-                result["distinct_values"] = enumerations
-        return result
-    if isinstance(value, str) and len(value) > 800:
-        return {"string_length": len(value), "sample": value[:160]}
-    return value
-
-
 def _number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 

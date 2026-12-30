@@ -382,31 +382,6 @@ class ChatSystemPromptBuilder:
 
         return static_section, custom_section
 
-    def _build_procedural_memory_section(
-        self,
-        skill_store: "SkillStore | None",
-        *,
-        direct_generation: bool = False,
-        fullstack_offered: bool = True,
-        direct_reports: bool = True,
-        internet_research: bool = True,
-        reading_files_offered: bool = True,
-        chart_blocks: bool = False,
-    ) -> str:
-        """Build the '## Procedural memory' section listing available skills."""
-        static_section, custom_section = self._build_procedural_memory_sections(
-            skill_store,
-            direct_generation=direct_generation,
-            fullstack_offered=fullstack_offered,
-            direct_reports=direct_reports,
-            internet_research=internet_research,
-            reading_files_offered=reading_files_offered,
-            chart_blocks=chart_blocks,
-        )
-        if static_section and custom_section:
-            return f"{static_section}\n\n{custom_section}"
-        return static_section or custom_section
-
     def _build_visualizations_section(
         self,
         *,

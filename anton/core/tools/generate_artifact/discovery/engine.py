@@ -9,8 +9,6 @@ idea — but with a different, smaller tool set and a control tool
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from anton.core.utils.scratchpad import CELL_NOT_RUN_REASONS, scratchpad_action
 
 from .. import sub_tools as protocol
@@ -18,10 +16,6 @@ from ..state import known_data_usable
 from . import prompts, sub_tools
 from .notes import known_data_sources, render_gathering_notes, source_key, string_list
 from .state import PrdState, gathering_question_budget
-
-if TYPE_CHECKING:
-    from anton.chat_session import ChatSession
-
 
 # Same order of magnitude as generate_artifact's MAX_ROUNDS=20: the loop also
 # spends rounds on scratchpad/web_search/web_fetch calls, not just on

@@ -2886,11 +2886,6 @@ class ChatSession:
             ExplainabilityStore(config.workspace.base) if config.workspace is not None else None
         )
         self._active_explainability: ExplainabilityCollector | None = None
-        # Per-turn guard: set to True by the recovery helpers or the
-        # proactive pressure check after they summarize history; reset
-        # at the start of each turn. Prevents double-summarization when
-        # the post-recovery response still reports high pressure.
-        self._compacted_this_turn = False
         # Failed proactive compactions this turn. Past `_MAX_COMPACTION_FAILURES`
         # none is attempted until the next turn.
         self._compaction_failures_this_turn = 0
@@ -4358,8 +4353,7 @@ class ChatSession:
         user message.
 
         Returns True only if history was actually replaced, so callers don't
-        set `_compacted_this_turn` or emit a StreamContextCompacted event for a
-        compaction that didn't happen. A failed summarization returns False,
+        emit a StreamContextCompacted event for a compaction that didn't happen. A failed summarization returns False,
         and proactive callers count it in `_compaction_failures_this_turn` so it
         isn't re-attempted every round. Too little history to fold returns None,
         which leaves a later round free to try once the history has grown.
@@ -5073,64 +5067,6 @@ class ChatSession:
         # later in this session can map a count back onto the seed.
         self._last_compaction = None
         self._compaction_sealed = True
-
-    async def plan_with_recovery(
-        self,
-        *,
-        system: str,
-        tools: list[dict] | None = None,
-        max_tokens: int | None = None,
-        messages_factory: Callable[[], list[dict]] | None = None,
-    ):
-        """Call _llm.plan with three-tier ContextOverflowError recovery.
-
-        Attempts, in order: normal → summarize+compact → hard-truncate.
-        A fourth overflow propagates to the caller.
-
-        `messages_factory` is re-invoked before each attempt so callers
-        that build synthetic message lists (e.g. verification with an
-        appended prompt) see the latest post-compaction history.
-        """
-        factory = messages_factory if messages_factory is not None else (lambda: self._history)
-        # Defensive pre-flight — log a warning if the message list
-        # would violate the role-alternation invariant that every
-        # major chat API expects (strict on Anthropic / Mistral /
-        # most OpenAI-compatible relays; soft-required on OpenAI for
-        # output quality). Should never fire now that every append
-        # routes through `_append_history`; catches future code paths
-        # that forget the helper.
-        def factory_validated():
-            msgs = factory()
-            self._validate_history_for_provider(msgs)
-            return msgs
-
-        kwargs: dict = {"system": system}
-        if tools is not None:
-            kwargs["tools"] = tools
-        if max_tokens is not None:
-            kwargs["max_tokens"] = max_tokens
-        # Native web tools are a per-session capability — forward to every
-        # planning call automatically so callers don't have to remember.
-        if self._native_web_tools:
-            kwargs["native_web_tools"] = self._native_web_tools
-
-        try:
-            return await self._llm.plan(messages=factory_validated(), **kwargs)
-        except ContextOverflowError:
-            pass
-
-        compacted = await self._summarize_history(last_resort=True)
-        self._compact_scratchpads()
-        if compacted:
-            self._compacted_this_turn = True
-            self._last_compaction_round = self._turn_tool_rounds
-        try:
-            return await self._llm.plan(messages=factory_validated(), **kwargs)
-        except ContextOverflowError:
-            pass
-
-        self.hard_truncate_history()
-        return await self._llm.plan(messages=factory_validated(), **kwargs)
 
     def _turn_has_datasources(self) -> bool | None:
         """Whether this turn has data sources, for the router's trace header.
@@ -6319,12 +6255,16 @@ class ChatSession:
         allow_native_web_tools: bool = True,
         book_filter: bool = True,
     ) -> AsyncIterator[StreamEvent]:
-        """Streaming analogue of plan_with_recovery.
+        """Stream a planning call, recovering from ContextOverflowError.
 
         Yields all events from the underlying plan_stream call. On
         ContextOverflowError, yields StreamContextCompacted, shrinks
         history (summarize+compact, then hard-truncate on a repeat
         overflow), and restarts the stream. A fourth overflow propagates.
+
+        `messages_factory` is re-invoked before each attempt so callers
+        that build synthetic message lists (e.g. verification with an
+        appended prompt) see the latest post-compaction history.
 
         ``allow_native_web_tools=False`` suppresses the session's native web
         tools for this call. Default True, so every agent-loop caller is
@@ -6342,8 +6282,13 @@ class ChatSession:
         about the answer.
         """
         factory = messages_factory if messages_factory is not None else (lambda: self._history)
-        # Same defensive pre-flight as plan_with_recovery — see the
-        # comment there for the why.
+        # Defensive pre-flight — log a warning if the message list
+        # would violate the role-alternation invariant that every
+        # major chat API expects (strict on Anthropic / Mistral /
+        # most OpenAI-compatible relays; soft-required on OpenAI for
+        # output quality). Should never fire now that every append
+        # routes through `_append_history`; catches future code paths
+        # that forget the helper.
         def factory_validated():
             msgs = factory()
             self._validate_history_for_provider(msgs)
@@ -6372,7 +6317,6 @@ class ChatSession:
         compacted = await self._summarize_history(last_resort=True)
         self._compact_scratchpads()
         if compacted:
-            self._compacted_this_turn = True
             self._last_compaction_round = self._turn_tool_rounds
             yield StreamContextCompacted(
                 message="Context was getting long — older history has been summarized."
@@ -7120,7 +7064,6 @@ class ChatSession:
         self._round_cap_continued_rounds = 0
         self._turn_tool_rounds = 0
         self._repeated_calls = RepeatedCalls()
-        self._compacted_this_turn = False
         self._compaction_failures_this_turn = 0
         self._last_compaction_round = None
         self._turn_continuations = 0
@@ -8078,7 +8021,6 @@ class ChatSession:
         self._compact_scratchpads()
         self._last_compaction_round = self._turn_tool_rounds
         if compacted:
-            self._compacted_this_turn = True
             yield StreamContextCompacted(
                 message="Context was getting long — older history has been summarized."
             )

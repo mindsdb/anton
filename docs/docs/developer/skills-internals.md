@@ -100,7 +100,7 @@ v2/v3 feature — v1 deliberately uses manual curation.
 
 ## Retrieval: prompt section + `recall_skill`
 
-On every turn, the prompt builder (`_build_procedural_memory_section` in
+On every turn, the prompt builder (`_build_procedural_memory_sections` in
 `anton/core/llm/prompt_builder.py`) injects a compact
 `## Procedural memory (skills available)` section: one line per skill —
 `` `label` — description `` — built from `SkillStore.list_summaries()` without

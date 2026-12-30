@@ -12,16 +12,6 @@ from typing import Any, Protocol, runtime_checkable
 logger = logging.getLogger(__name__)
 
 
-# Sentinel used in modify-flow round-trips. The renderer fetches the
-# stored record, gets this string in every secret-shaped slot, pre-
-# fills the form with it, and on submit any field whose value is
-# still this exact sentinel means "leave the existing vault value
-# alone" — distinct from an empty string, which means "explicitly
-# clear this field". Importers should reference the constant rather
-# than re-typing the literal so the two ends stay in sync.
-ANTON_VAULT_KEEP = "__anton_vault_keep__"
-
-
 # Keys we treat as secret when the on-disk record predates the
 # `secure_keys` schema. Conservative on purpose — over-masking a
 # benign field is harmless (the modify form just asks the user to
@@ -84,60 +74,6 @@ def withheld_fields(record: dict[str, Any] | None) -> list[str]:
 def _sanitize(value: str) -> str:
     """Strip characters unsafe for file names, keep alphanumeric, dash, underscore."""
     return re.sub(r"[^\w\-]", "_", value).strip("_")
-
-
-def resolve_modify_merge(
-    vault: "DataVault",
-    engine: str,
-    name: str,
-    incoming: dict[str, str],
-    *,
-    spec_secret_keys: list[str] | None = None,
-) -> tuple[dict[str, str], list[str]]:
-    """Apply the modify-flow sentinel merge.
-
-    Renderer pre-fills the form with values from a prior `read_record`
-    call; secret slots come back as `ANTON_VAULT_KEEP`. On submit, any
-    field whose value is *still* the sentinel means "keep the existing
-    vault value" — distinct from an empty string, which means
-    "explicitly clear".
-
-    Returns:
-      merged_credentials — `incoming` with sentinel slots resolved
-        against the existing record. Sentinel entries with no prior
-        value are dropped (defensive: prevents the literal sentinel
-        from ever landing on disk).
-      secure_keys — the union of (a) the prior record's `secure_keys`
-        list, (b) the spec-marked secret fields supplied by the
-        caller, and (c) the heuristic applied to the merged key set.
-        Union-only — once a key is known-secret we never demote it.
-
-    Pure no-op for create paths: there's no prior record so no
-    sentinels can survive, and the secure-key set is computed from
-    spec + heuristic alone. Callers can use this on every save
-    without branching on create-vs-modify.
-    """
-    prior = vault.read_record(engine, name) if name else None
-    prior_fields = (prior or {}).get("fields") or {}
-    prior_secure = (prior or {}).get("secure_keys")
-
-    merged: dict[str, str] = {}
-    for key, value in incoming.items():
-        if value == ANTON_VAULT_KEEP:
-            if key in prior_fields:
-                merged[key] = prior_fields[key]
-            # If there's no prior value the sentinel is meaningless —
-            # drop the field rather than persist the literal string.
-            continue
-        merged[key] = value
-
-    heuristic_secret = {k for k in merged.keys() if is_secret_key(k, secure_keys=None)}
-    secure_keys = sorted({
-        *(prior_secure or []),
-        *(spec_secret_keys or []),
-        *heuristic_secret,
-    })
-    return merged, secure_keys
 
 
 def _sweep_ds_env_vars() -> None:

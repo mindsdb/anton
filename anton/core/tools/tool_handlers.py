@@ -21,7 +21,6 @@ from anton.core.artifacts.staging import (
     artifact_staging_root_of,
     folder_is_read_only,
     map_pad_path,
-    staged_folder,
 )
 from anton.core.artifacts.page_copies import FULLSTACK_TYPES as _FULLSTACK_TYPES
 from anton.core.artifacts.page_copies import display_name as _display_name

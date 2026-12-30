@@ -1155,9 +1155,3 @@ def rank(elements: list[Element], goal: str, inputs: dict | None = None) -> list
         return (-(2 * len(words & own) + len(words & around)), el.offscreen, index)
 
     return [el for _, el in sorted(enumerate(elements), key=score)]
-
-
-def shortlist(elements: list[Element], goal: str, inputs: dict | None = None, size: int = SHORTLIST_SIZE) -> list[Element]:
-    """The ``size`` elements most likely to matter for the goal, best first
-    (``candidates``, then ``rank``)."""
-    return rank(candidates(elements), goal, inputs)[:size]

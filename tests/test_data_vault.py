@@ -10,10 +10,8 @@ from pathlib import Path
 import pytest
 
 from anton.core.datasources.data_vault import (
-    ANTON_VAULT_KEEP,
     LocalDataVault,
     is_secret_key,
-    resolve_modify_merge,
 )
 
 
@@ -23,13 +21,6 @@ def vault(tmp_path: Path) -> LocalDataVault:
 
 
 # ─── Sentinel constant ───────────────────────────────────────────────────────
-
-
-def test_sentinel_constant_is_stable() -> None:
-    """The constant is part of the modify-flow contract — server +
-    renderer reference it. A drift here is a wire-protocol break,
-    so pin the value as a regression check."""
-    assert ANTON_VAULT_KEEP == "__anton_vault_keep__"
 
 
 # ─── Heuristic ───────────────────────────────────────────────────────────────
@@ -158,100 +149,6 @@ def test_load_unchanged_when_secure_keys_present(vault: LocalDataVault) -> None:
     )
     fields = vault.load("postgres", "prod")
     assert fields == {"host": "db.x", "password": "p"}
-
-
-# ─── resolve_modify_merge ───────────────────────────────────────────────────
-
-
-def test_resolve_modify_merge_creates_when_no_prior(vault: LocalDataVault) -> None:
-    """No prior record → no sentinel resolution required, but spec +
-    heuristic still classify the secret-key set."""
-    merged, secure_keys = resolve_modify_merge(
-        vault, "postgres", "prod",
-        {"host": "db.x", "password": "p"},
-        spec_secret_keys=["password"],
-    )
-    assert merged == {"host": "db.x", "password": "p"}
-    assert secure_keys == ["password"]
-
-
-def test_resolve_modify_merge_replaces_sentinel_with_existing(vault: LocalDataVault) -> None:
-    """The sentinel means 'keep existing'. Other fields update normally."""
-    vault.save(
-        "postgres", "prod",
-        {"host": "db.x", "password": "saved"},
-        secure_keys=["password"],
-    )
-    merged, secure_keys = resolve_modify_merge(
-        vault, "postgres", "prod",
-        {"host": "db.y", "password": ANTON_VAULT_KEEP},
-        spec_secret_keys=["password"],
-    )
-    # host changed; password kept from prior record.
-    assert merged == {"host": "db.y", "password": "saved"}
-    assert "password" in secure_keys
-
-
-def test_resolve_modify_merge_drops_orphan_sentinels(vault: LocalDataVault) -> None:
-    """Sentinel for a field with no prior value → field is dropped.
-    Belt-and-suspenders: prevents the literal sentinel string from
-    ever landing on disk if a renderer regression sends one through."""
-    merged, _ = resolve_modify_merge(
-        vault, "postgres", "fresh",
-        {"host": "db.x", "ghost_field": ANTON_VAULT_KEEP},
-        spec_secret_keys=[],
-    )
-    assert merged == {"host": "db.x"}
-    assert "ghost_field" not in merged
-
-
-def test_resolve_modify_merge_distinguishes_clear_from_keep(vault: LocalDataVault) -> None:
-    """Empty string ≠ sentinel. Empty = explicit clear."""
-    vault.save(
-        "postgres", "prod",
-        {"host": "db.x", "password": "saved"},
-        secure_keys=["password"],
-    )
-    merged, _ = resolve_modify_merge(
-        vault, "postgres", "prod",
-        {"host": "db.x", "password": ""},  # explicit clear
-        spec_secret_keys=["password"],
-    )
-    assert merged == {"host": "db.x", "password": ""}
-
-
-def test_resolve_modify_merge_unions_secure_keys(vault: LocalDataVault) -> None:
-    """secure_keys = prior ∪ spec ∪ heuristic. Once secret, always secret."""
-    vault.save(
-        "postgres", "prod",
-        {"host": "db.x", "old_secret": "s"},
-        secure_keys=["old_secret"],
-    )
-    merged, secure_keys = resolve_modify_merge(
-        vault, "postgres", "prod",
-        {"host": "db.x", "old_secret": ANTON_VAULT_KEEP, "new_token": "t"},
-        spec_secret_keys=["new_token"],
-    )
-    # Prior record marked old_secret → keep it. Spec marks new_token →
-    # add it. Heuristic also fires on `new_token` (token substring) and
-    # would have caught it anyway. Net union: both names present.
-    assert "old_secret" in secure_keys
-    assert "new_token" in secure_keys
-    assert merged["old_secret"] == "s"
-    assert merged["new_token"] == "t"
-
-
-def test_resolve_modify_merge_heuristic_picks_up_unknown_secrets(vault: LocalDataVault) -> None:
-    """Custom engines / agent-driven flows can invent fields not in
-    any spec. The heuristic must classify those without help."""
-    merged, secure_keys = resolve_modify_merge(
-        vault, "custom", "x",
-        {"host": "db.x", "weird_password": "p"},
-        spec_secret_keys=None,
-    )
-    assert merged == {"host": "db.x", "weird_password": "p"}
-    assert "weird_password" in secure_keys
-    assert "host" not in secure_keys
 
 
 class TestEnvForFiltersBookkeepingFields:

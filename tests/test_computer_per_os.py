@@ -52,9 +52,7 @@ def test_a_mac_sees_the_same_prompts_byte_for_byte(platform):
     assert tool.input_schema == GOLDEN["input_schema"]
     assert computer_tool.planner_prompt(platform) == GOLDEN["planner_prompt"]
     assert computer_tool._refused(ComputerError(403, "permission_missing", "no"), platform).content == GOLDEN["permission_missing"]
-    # The module constants and the no-argument builder are a Mac's too.
-    assert computer_tool.PLANNER_PROMPT == GOLDEN["planner_prompt"]
-    assert computer_tool.COMPUTER_TOOL_PROMPT == GOLDEN["tool_prompt"]
+    # The no-argument builder is a Mac's too.
     assert computer_tool.build_computer_tool().prompt == GOLDEN["tool_prompt"]
 
 

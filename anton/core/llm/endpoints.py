@@ -66,10 +66,6 @@ ENDPOINT_THIRD_PARTY = "third-party"
 #: Unrecognised provider. Absent beats wrong: a value here would be a guess.
 ENDPOINT_UNKNOWN = ""
 
-VALID_ENDPOINT_CLASSES = frozenset(
-    {ENDPOINT_LOCAL, ENDPOINT_MINDSHUB, ENDPOINT_THIRD_PARTY}
-)
-
 # Registrable domains we serve the gateway from. `mdb.ai` is the legacy host
 # and still live. Matched as an exact host or a dot-delimited subdomain —
 # never as a substring, which `mindshub.ai.attacker.example` would satisfy.
