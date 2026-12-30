@@ -2943,6 +2943,89 @@ async def test_hand_to_user_without_an_elicitor_tells_the_model_to_wait():
     assert host.control_changes == ["human"]
 
 
+# ── loading pages ──────────────────────────────────────────────────────────
+
+LOADING = {"url": "https://mail.example/", "title": "GoMail", "elements": [], "text": "Loading your inbox..."}
+LOADED = {
+    "url": "https://mail.example/", "title": "GoMail",
+    "elements": [{"id": 1, "role": "button", "name": "Sign in"}], "text": "Welcome to GoMail",
+}
+#: One read, then one per poll of the whole wait.
+WHOLE_WAIT = 1 + round(browser_tool.LOADING_WAIT_S / browser_tool.LOADING_POLL_S)
+
+
+@pytest.fixture
+def no_loading_sleep(monkeypatch):
+    """The same number of polls as the real wait, without its seconds."""
+    monkeypatch.setattr(browser_tool, "LOADING_POLL_S", 0.001)
+    monkeypatch.setattr(browser_tool, "LOADING_WAIT_S", 0.001 * (WHOLE_WAIT - 1))
+
+
+def page_reads(host: FakeHost) -> int:
+    return sum(1 for method, path, _, _ in host.calls if method == "GET" and path.endswith("/page"))
+
+
+def test_only_an_empty_web_page_with_a_few_words_is_loading():
+    assert browser_tool._loading(model(LOADING))
+    assert not browser_tool._loading(model(LOADED))
+    assert not browser_tool._loading(model(PAGE))
+    assert not browser_tool._loading(model({"url": "about:blank", "title": "", "elements": [], "text": ""}))
+    assert not browser_tool._loading(model({**LOADING, "text": "x" * browser_tool.LOADING_TEXT_CHARS}))
+    check = {"url": "https://x.com/cdn-cgi/challenge-platform/h/b", "title": "", "elements": [], "text": ""}
+    assert not browser_tool._loading(model(check))
+    with_dialog = {**LOADING, "dialog": {"title": "Cookies", "modal": True}}
+    assert not browser_tool._loading(model(with_dialog))
+
+
+async def test_run_decides_on_the_page_once_it_loaded(fake_jev, no_loading_sleep):
+    host = FakeHost(pages=[LOADING, LOADING, LOADED])
+    session = make_session(host)
+    fake_jev.queue.append(jev_answers("done"))
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "open my mail"})
+    assert "Jev reports the goal is done" in result.content and "Sign in" in result.content
+    assert "Sign in" in json.dumps(fake_jev.calls[0]["state"])
+    assert page_reads(host) == 3
+
+
+@pytest.mark.parametrize("shown", [PAGE, {"url": "about:blank", "title": "", "elements": [], "text": ""}])
+async def test_a_page_that_is_not_loading_is_read_once(no_loading_sleep, shown):
+    host = FakeHost(pages=[shown])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    assert page_reads(host) == 1
+
+
+async def test_a_loading_page_is_waited_for_once_per_address(no_loading_sleep):
+    host = FakeHost(pages=[LOADING])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    assert page_reads(host) == WHOLE_WAIT
+    await browser_tool.handle_browser(session, {"action": "page"})
+    assert page_reads(host) == WHOLE_WAIT + 1
+
+
+async def test_a_hand_over_from_a_loading_read_whose_page_loaded_shows_it_instead(no_loading_sleep, done_in_the_browser):
+    host = FakeHost(pages=[LOADING] * WHOLE_WAIT + [LOADED])
+    session = make_session(host, elicitor=FakeElicitor())
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    assert result.ok is True
+    assert result.content.startswith("The page finished loading after you read it. Decide again from this page.")
+    assert "Sign in" in result.content
+    assert host.posted("/control") == [] and done_in_the_browser.requests == []
+    assert session._browser_state.page.elements
+
+
+async def test_a_hand_over_on_a_page_still_loading_is_refused(no_loading_sleep, done_in_the_browser):
+    host = FakeHost(pages=[LOADING])
+    session = make_session(host, elicitor=FakeElicitor())
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    assert result.ok is False and result.reason == "browser_bad_input"
+    assert "The page is still loading and has nothing for the user to do." in result.content
+    assert host.posted("/control") == [] and done_in_the_browser.requests == []
+
+
 
 
 # ── hand-overs that wait for what the user does ────────────────────────────

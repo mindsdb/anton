@@ -114,6 +114,12 @@ DEFAULT_MAX_STEPS = 15
 #: A step that leaves the page unchanged this many times in a row ends the run.
 MAX_STALLS = 2
 SCROLL_PX = 700
+#: A web page with no elements and less text than this, and no human check
+#: or dialog, is still loading (a splash, a spinner).
+LOADING_TEXT_CHARS = 300
+#: A loading page is read again every LOADING_POLL_S, for up to LOADING_WAIT_S.
+LOADING_WAIT_S = 10.0
+LOADING_POLL_S = 1.0
 
 ACTIONS = (
     "open", "run", "page", "act", "screenshot", "inspect", "hand_to_user", "note_login",
@@ -379,6 +385,8 @@ class _BrowserState:
     #: Addresses where the user finished a human check; their widget may stay
     #: on the page, and it is never handed over again there.
     checked_urls: set[str] = field(default_factory=set)
+    #: Addresses a loading page was already waited for: never waited for again.
+    loading_waited: set[str] = field(default_factory=set)
     #: The browser tool ran in the current turn: the turn's end tidies only then.
     used: bool = False
     #: Pages a run kept on its way (``collect``): {url, title, text}, handed to
@@ -832,10 +840,42 @@ async def _do_open(session: "ChatSession", tc_input: dict) -> str:
     return f"{lead}\n\n{_show(state, page, full=True)}"
 
 
+def _loading(page: Page) -> bool:
+    """A web page that shows nothing to act on yet: no elements, a few words
+    at most, and no human check or dialog."""
+    return (
+        urlparse(page.url).scheme in ("http", "https")
+        and not page.elements
+        and len(page.text.strip()) < LOADING_TEXT_CHARS
+        and not page.challenges
+        and page.dialog is None
+        and not human_check(page)
+    )
+
+
+async def _past_loading(session: "ChatSession", page: Page) -> Page:
+    """``page``, or what it shows once loaded: a loading page is read again
+    until it loads or LOADING_WAIT_S passes, once per address. Returns the
+    last page read."""
+    state = _state(session)
+    if not _loading(page) or page.url in state.loading_waited:
+        return page
+    state.loading_waited.add(page.url)
+    started = asyncio.get_running_loop().time()
+    for _ in range(round(LOADING_WAIT_S / LOADING_POLL_S)):
+        await asyncio.sleep(LOADING_POLL_S)
+        page = await state.client.page(session_id=state.session_id)
+        if not _loading(page):
+            break
+    seconds = asyncio.get_running_loop().time() - started
+    _track(session, "browser_loading_wait", outcome="loading" if _loading(page) else "loaded", s=f"{seconds:.1f}")
+    return page
+
+
 async def _do_page(session: "ChatSession", tc_input: dict) -> str:
     state = _state(session)
     await _ensure_open(session)
-    page = await state.client.page(session_id=state.session_id)
+    page = await _past_loading(session, await state.client.page(session_id=state.session_id))
     return await _unless_human_check(session, page) or _show(state, page, full=True)
 
 
@@ -2038,8 +2078,20 @@ async def _after_hand_over(
 
 
 async def _do_hand_to_user(session: "ChatSession", tc_input: dict) -> str:
+    state = _state(session)
     reason = (tc_input.get("reason") or "").strip() or "This step needs you."
-    waited = _wait_for(_state(session), tc_input.get("wait_for"))
+    waited = _wait_for(state, tc_input.get("wait_for"))
+    if state.page is not None and _loading(state.page):
+        # The model read a loading page: the person would get nothing to do,
+        # and a page that loads in their hands looks like their own change.
+        await _ensure_open(session)
+        page = await _past_loading(session, await state.client.page(session_id=state.session_id))
+        if _loading(page):
+            raise ValueError(
+                "The page is still loading and has nothing for the user to do. "
+                "Read it again in a moment instead of handing over."
+            )
+        return f"The page finished loading after you read it. Decide again from this page.\n\n{_show(state, page, full=True)}"
     if waited is not None:
         _track(session, "browser_hand_over_waits", state=waited.wait_for.state)
     answer = await _hand_over(session, reason=reason, wait_for=waited.wait_for if waited is not None else None)
@@ -2228,6 +2280,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
         _record(state, "navigate", url_before=before, url_after=page.url)
 
     if mode != "on":
+        page = await _past_loading(session, page)
         checked = await _unless_human_check(session, page)
         if checked is not None:
             return checked
@@ -2245,6 +2298,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
     acted = 0
     try:
         while acted < max_steps:
+            page = await _past_loading(session, page)
             checked = await _unless_human_check(session, page)
             if checked is not None:
                 return f"{checked}\n\n{_take_kept(state)}{_steps_taken(taken)}"
