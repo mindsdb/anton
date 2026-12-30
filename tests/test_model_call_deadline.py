@@ -168,6 +168,21 @@ async def test_a_dropped_tools_report_is_not_output():
     _assert_deadline_error(exc, elapsed, role="planning")
 
 
+async def test_a_web_sources_report_is_not_output():
+    """Display only (ENG-6076): a host that ignores it sees the deadline it saw before."""
+    from anton.core.llm.provider import StreamWebSources
+
+    async def _reports_then_silent(**_kwargs):
+        yield StreamWebSources(tool_use_id="srvtoolu_1", query="q",
+                               sources=[{"url": "https://a.example", "title": "", "snippet": "",
+                                         "published_date": None}])
+        await asyncio.Event().wait()
+
+    client = _client(_ScriptedProvider(stream_events=_reports_then_silent))
+    exc, elapsed = await _outcome(_drain(client.plan_stream(system="s", messages=[])))
+    _assert_deadline_error(exc, elapsed, role="planning")
+
+
 async def test_a_stream_silent_after_some_output_is_cut_too():
     """The deadline restarts on output, so a stream that writes and then goes
     quiet is cut one deadline after its last event. Its connection was alive
