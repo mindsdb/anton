@@ -52,11 +52,9 @@ REFERENCE_TYPES = {
 MODES = ("new", "continue", "edit")
 MODERATION = ("auto", "low")
 RESOLUTIONS = ("720p",)
-#: A clip's length when neither the call nor the profile names one.
-DEFAULT_SECONDS = 10
-#: The person's video profile. The pad reads ANTON_SCRATCHPAD_VIDEO_<KEY> (a sandbox
-#: passes only ANTON_SCRATCHPAD_*), then the ANTON_VIDEO_<KEY> a host lays in itself.
-PROFILE_KEYS = ("duration", "ratio", "resolution", "moderation")
+#: The length inference makes when a call names none (it also defaults to 16:9 and 720p);
+#: only counted against the turn's seconds, never sent.
+API_DEFAULT_SECONDS = 10
 
 POLL_SECONDS = 15.0
 DEFAULT_TIMEOUT_SECONDS = 600.0
@@ -152,33 +150,6 @@ def normalize_seconds(value: object) -> int:
     return seconds
 
 
-def profile_env_name(key: str, *, pad: bool = True) -> str:
-    """``ANTON_SCRATCHPAD_VIDEO_RATIO`` (pad) or ``ANTON_VIDEO_RATIO`` for a profile key."""
-    return ("ANTON_SCRATCHPAD_VIDEO_" if pad else "ANTON_VIDEO_") + key.upper()
-
-
-def profile_from_env(env) -> dict[str, Any]:
-    """The video profile an environment names: ``{duration, ratio, resolution,
-    moderation}``, each left out when unset or not one the API takes."""
-    profile: dict[str, Any] = {}
-    for key in PROFILE_KEYS:
-        raw = str(env.get(profile_env_name(key)) or env.get(profile_env_name(key, pad=False)) or "").strip()
-        if not raw:
-            continue
-        try:
-            if key == "duration":
-                profile[key] = normalize_seconds(raw)
-            elif key == "ratio":
-                profile[key] = normalize_ratio(raw)
-            elif key == "resolution" and raw in RESOLUTIONS:
-                profile[key] = raw
-            elif key == "moderation" and raw in MODERATION:
-                profile[key] = raw
-        except ValueError:
-            continue
-    return profile
-
-
 def data_uri(path: str | Path, *, kind: str) -> str:
     """A file as a base64 data URI, refusing what is too large or not of `kind` (image/video/audio)."""
     p = Path(path)
@@ -200,8 +171,8 @@ def build_request(
     *,
     model: str,
     prompt: str,
-    seconds: int,
-    ratio: str,
+    seconds: int | None = None,
+    ratio: str | None = None,
     mode: str = "new",
     reference_images: list[str] | None = None,
     reference_videos: list[str] | None = None,
@@ -211,7 +182,8 @@ def build_request(
     resolution: str | None = None,
 ) -> dict[str, Any]:
     """The JSON body of ``POST /v1/videos``; references are data URIs or URLs. The length
-    goes as both ``seconds`` and ``duration`` (the API takes either). `mode` only checks
+    goes as both ``seconds`` and ``duration`` (the API takes either); a length, ratio,
+    resolution or moderation left out is left to the API's defaults. `mode` only checks
     the inputs fit: "continue" needs `previous_video`, "edit" a reference video."""
     if not isinstance(model, str) or not model.strip():
         raise ValueError("no video model is configured")
@@ -236,8 +208,11 @@ def build_request(
         raise ValueError("mode='edit' needs a reference video (refer to it as @Video1 in the prompt)")
     if mode == "new" and previous_video:
         raise ValueError("previous_video is for mode='continue'")
-    body: dict[str, Any] = {"model": model.strip(), "prompt": prompt, "seconds": seconds, "duration": seconds,
-                            "ratio": ratio}
+    body: dict[str, Any] = {"model": model.strip(), "prompt": prompt}
+    if seconds is not None:
+        body["seconds"] = body["duration"] = normalize_seconds(seconds)
+    if ratio is not None:
+        body["ratio"] = normalize_ratio(ratio)
     for key, value, allowed in (("resolution", resolution, RESOLUTIONS), ("moderation", moderation, MODERATION)):
         if value is not None:
             if value not in allowed:
@@ -366,7 +341,7 @@ def generate_video(
             raise VideoGenerationError(f"The clip {job_id} came back but is not an MP4.", code="no_video", billed=True)
     seconds = float(status.get("seconds") or body.get("seconds") or 0)
     return GeneratedVideo(data=data, id=str(job_id), model=str(status.get("model") or model), seconds=seconds,
-                          ratio=str(body.get("ratio")), status=status)
+                          ratio=str(body.get("ratio") or ""), status=status)
 
 
 def video_offer_note(model: str, clips: int, seconds: int) -> str:

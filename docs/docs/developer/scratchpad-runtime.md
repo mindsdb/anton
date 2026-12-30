@@ -552,9 +552,9 @@ MindsHub videos API on the coding endpoint and key, `anton.core.llm.videos`:
 `GET /v1/videos/{id}/content`; references are sent as given, as data URIs or
 URLs; saved to `path` or as a `mixed` artifact of its own, returning the MP4's
 absolute path. Its model is `ANTON_SCRATCHPAD_VIDEO_MODEL` (the session's
-video model or `ANTON_VIDEO_MODEL`, no default) and arguments left out take
-the profile in `ANTON_SCRATCHPAD_VIDEO_DURATION` / `_RATIO` / `_RESOLUTION` /
-`_MODERATION` (then the host's `ANTON_VIDEO_*`). Local runtime on a MindsHub
+video model or `ANTON_VIDEO_MODEL`, no default); a length, ratio, resolution
+or moderation left out is not sent, so the API's defaults apply (10 s, 16:9,
+720p), and a length left out counts as 10 s against the allowance. Local runtime on a MindsHub
 coding connection only, never under zero data retention, bound only while the
 turn offers it, and held to the turn's remaining clips and seconds
 (`ANTON_MAX_VIDEO_CLIPS_PER_TURN`, `ANTON_MAX_VIDEO_SECONDS_PER_TURN`), sent

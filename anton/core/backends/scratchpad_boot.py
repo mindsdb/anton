@@ -1197,7 +1197,7 @@ if _scratchpad_model:
 
             ``seconds`` 4-30; ``ratio`` 16:9, 9:16, 4:3, 3:4, 1:1 or 21:9 (720p,
             24 fps, H.264 with audio). Left out, ``seconds``, ``ratio``,
-            ``resolution`` and ``moderation`` take the person's video settings.
+            ``resolution`` and ``moderation`` take the provider's defaults (10 s, 16:9, 720p).
             ``mode``: "new"; "continue" with ``previous_video`` (the clip returned
             is only the new part); "edit" with ``reference_videos``. References
             are files (project-relative, absolute or in an artifact folder) or
@@ -1231,15 +1231,11 @@ if _scratchpad_model:
                 raise RuntimeError(
                     "generate_video() is not available in this conversation: no video model is set in Settings."
                 )
-            # The person's video profile fills what the call leaves open.
-            profile = _videos.profile_from_env(os.environ)
-            seconds = _videos.normalize_seconds(profile.get("duration", _videos.DEFAULT_SECONDS)
-                                                if seconds is None else seconds)
-            ratio = _videos.normalize_ratio(profile.get("ratio", "16:9") if ratio is None else ratio)
-            if moderation is None:
-                moderation = profile.get("moderation")
-            if resolution is None:
-                resolution = profile.get("resolution")
+            # What the call leaves out goes unsent, for the API's defaults; the allowance
+            # counts a length left out as the API's default.
+            seconds = None if seconds is None else _videos.normalize_seconds(seconds)
+            ratio = None if ratio is None else _videos.normalize_ratio(ratio)
+            counted = seconds if seconds is not None else _videos.API_DEFAULT_SECONDS
 
             def _ref(value, kind):
                 text = os.fspath(value) if isinstance(value, os.PathLike) else str(value)
@@ -1270,7 +1266,7 @@ if _scratchpad_model:
             # job (it may bill from then on); released if it never does.
             with _cell_videos_lock:
                 clips_left, seconds_left = _cell_videos["clips"] or 0, _cell_videos["seconds"] or 0
-                if clips_left < 1 or seconds_left < seconds:
+                if clips_left < 1 or seconds_left < counted:
                     why = (
                         "this turn reached its spend limit" if _cell_videos["spend_limit"]
                         else f"this turn has {clips_left} clip(s) and {seconds_left} s of video left "
@@ -1281,7 +1277,7 @@ if _scratchpad_model:
                         "shorten the clip, or ask the user before making more."
                     )
                 _cell_videos["clips"] = clips_left - 1
-                _cell_videos["seconds"] = seconds_left - seconds
+                _cell_videos["seconds"] = seconds_left - counted
             if timeout is None:
                 cell = _cell_videos.get("cell_seconds") or 900
                 timeout = max(30, cell - 60)
@@ -1289,7 +1285,7 @@ if _scratchpad_model:
 
             def _on_accepted(job):
                 accepted["done"] = True
-                _send_video_event({"event": "sent", "seconds": seconds})
+                _send_video_event({"event": "sent", "seconds": counted})
 
             def _on_poll(status):
                 pct = status.get("progress")
@@ -1309,7 +1305,7 @@ if _scratchpad_model:
                 if not accepted["done"]:
                     with _cell_videos_lock:
                         _cell_videos["clips"] = (_cell_videos["clips"] or 0) + 1
-                        _cell_videos["seconds"] = (_cell_videos["seconds"] or 0) + seconds
+                        _cell_videos["seconds"] = (_cell_videos["seconds"] or 0) + counted
                 raise
             return _save_generated(result.data, target or _new_artifact_file(prompt, ".mp4", "Generated video"))
 

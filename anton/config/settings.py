@@ -104,13 +104,6 @@ class AntonSettings(CoreSettings):
     # asks for (ANTON_VIDEO_MODEL), on the MindsHub videos API of the coding
     # endpoint. No default: unset, the helper is not offered.
     video_model: str | None = None
-    # The video profile (ENG-6075): generate_video()'s defaults when a call
-    # names none (ANTON_VIDEO_DURATION, _RATIO, _RESOLUTION, _MODERATION). The
-    # host's settings fill them; unset, the pad's own defaults apply.
-    video_duration: int | None = None
-    video_ratio: str | None = None
-    video_resolution: str | None = None
-    video_moderation: str | None = None
     # Generated audio (ENG-6108): the models the scratchpad's generate_music(),
     # generate_sfx() and speak() ask for, on the MindsHub audio API of the coding
     # endpoint, and the remembered voice (id and name). No defaults: unset, a helper

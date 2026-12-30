@@ -51,11 +51,14 @@ def test_the_request_body_follows_the_contract():
     assert body == {"model": "muse-video-2.0", "prompt": "a paper plane over a city", "seconds": 6, "duration": 6,
                     "ratio": "16:9", "reference_images": ["data:image/png;base64,AAAA"], "moderation": "low"}
     assert _body(resolution="720p")["resolution"] == "720p"
+    # Left out, the length, shape, resolution and moderation go unsent: the API's defaults apply.
+    assert v.build_request(model="muse-video-2.0", prompt="a plane") == {"model": "muse-video-2.0", "prompt": "a plane"}
+    assert _body(ratio="9/16")["ratio"] == "9:16"
     cont = _body(mode="continue", previous_video="data:video/mp4;base64,AAAA")
     assert cont["previous_video"].startswith("data:video/mp4")
     for bad in (dict(mode="continue"), dict(mode="edit"), dict(model=""), dict(prompt=" "),
                 dict(reference_images=["x"] * 21), dict(reference_videos=["x"] * 6), dict(moderation="none"),
-                dict(resolution="4k")):
+                dict(resolution="4k"), dict(seconds=31), dict(ratio="2:1")):
         with pytest.raises(ValueError):
             _body(**bad)
     assert v.normalize_ratio("9/16") == "9:16"
@@ -80,20 +83,10 @@ def test_references_are_the_types_and_size_the_api_takes(tmp_path, monkeypatch):
     _body(reference_images=[big])
     with pytest.raises(ValueError, match="shorter or smaller"):
         _body(reference_images=[big, big])
-    assert v.DEFAULT_SECONDS == 10
+    assert v.API_DEFAULT_SECONDS == 10
 
 
-def test_the_profile_comes_from_the_pads_names_then_the_hosts():
-    env = {"ANTON_SCRATCHPAD_VIDEO_DURATION": "6", "ANTON_VIDEO_DURATION": "12", "ANTON_VIDEO_RATIO": "9:16",
-           "ANTON_VIDEO_RESOLUTION": "720p", "ANTON_VIDEO_MODERATION": "low"}
-    assert v.profile_from_env(env) == {"duration": 6, "ratio": "9:16", "resolution": "720p", "moderation": "low"}
-    # What the API would refuse is left out, so the pad's own default applies.
-    bad = {"ANTON_VIDEO_DURATION": "90", "ANTON_VIDEO_RATIO": "2:1", "ANTON_VIDEO_RESOLUTION": "4k",
-           "ANTON_VIDEO_MODERATION": "off"}
-    assert v.profile_from_env(bad) == {} and v.profile_from_env({}) == {}
-
-
-async def test_the_manager_hands_the_profile_to_the_pad(tmp_path):
+async def test_the_manager_hands_the_video_model_to_the_pad(tmp_path):
     from anton.core.backends.manager import ScratchpadManager
 
     seen: dict = {}
@@ -108,10 +101,9 @@ async def test_the_manager_hands_the_profile_to_the_pad(tmp_path):
     manager = ScratchpadManager(
         factory, coding_provider="openai-compatible", coding_model="m", coding_api_key="k",
         coding_base_url="https://llm.example.com/v1", workspace_path=tmp_path, video_model="muse-video-2.0",
-        video_profile={"duration": 6, "ratio": "1:1"},
     )
     await manager.get_or_create("main")
-    assert seen["video_model"] == "muse-video-2.0" and seen["video_profile"] == {"duration": 6, "ratio": "1:1"}
+    assert seen["video_model"] == "muse-video-2.0"
 
 
 def test_a_job_is_polled_until_done_and_downloaded():
@@ -233,7 +225,7 @@ class _Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(("POST", self.path, body))
         # Already done, so the helper never waits a poll interval.
-        self._send(json.dumps({"id": "vid_9", "status": "completed", "seconds": body["seconds"]}).encode(),
+        self._send(json.dumps({"id": "vid_9", "status": "completed", "seconds": body.get("seconds", 10)}).encode(),
                    "application/json")
 
     def do_GET(self) -> None:
@@ -277,14 +269,12 @@ def _turn(clips: int = 3, seconds: int = 30) -> Iterator[_Turn]:
 @pytest.fixture
 def host_env(monkeypatch):
     for name in ("ANTON_MINDS_API_KEY", "ANTON_MINDS_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTON_VIDEO_MODEL",
-                 "ANTON_SCRATCHPAD_VIDEO_MODEL", "ANTON_CLOUD_ARTIFACTS_ROOT", "ANTON_CLOUD_WORKSPACE_PATH",
-                 *(f"ANTON_{pad}VIDEO_{key.upper()}" for pad in ("", "SCRATCHPAD_") for key in v.PROFILE_KEYS)):
+                 "ANTON_SCRATCHPAD_VIDEO_MODEL", "ANTON_CLOUD_ARTIFACTS_ROOT", "ANTON_CLOUD_WORKSPACE_PATH"):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
 
 
-def _pad(gateway: _Gateway, workspace: Path, *, video_model: str | None, zdr: bool = False,
-         video_profile: dict | None = None):
+def _pad(gateway: _Gateway, workspace: Path, *, video_model: str | None, zdr: bool = False):
     from anton.core.backends.local import LocalScratchpadRuntime
 
     return LocalScratchpadRuntime(
@@ -296,18 +286,15 @@ def _pad(gateway: _Gateway, workspace: Path, *, video_model: str | None, zdr: bo
         coding_flavor="minds-passthrough",  # the stub stands in for MindsHub
         workspace_path=workspace,
         video_model=video_model,
-        video_profile=video_profile,
         scratchpad_web_search_enabled=not zdr,
     )
 
 
 @pytest.mark.slow
-async def test_the_pad_helper_saves_the_clip_counts_it_and_takes_the_profile(tmp_path, host_env):
+async def test_the_pad_helper_saves_the_clip_counts_it_and_leaves_defaults_to_the_api(tmp_path, host_env):
     (tmp_path / "ref.mp4").write_bytes(_MP4)
-    host_env.setenv("ANTON_VIDEO_MODERATION", "low")  # the host's, for a key the session's profile leaves out
     with _serving() as gateway, _turn() as turn:
-        pad = _pad(gateway, tmp_path, video_model="muse-video-2.0",
-                   video_profile={"duration": 5, "ratio": "1:1", "resolution": "720p"})
+        pad = _pad(gateway, tmp_path, video_model="muse-video-2.0")
         await pad.start()
         try:
             cell = await pad.execute(
@@ -328,14 +315,14 @@ async def test_the_pad_helper_saves_the_clip_counts_it_and_takes_the_profile(tmp
     meta = json.loads((second.parent / "metadata.json").read_text())
     assert (meta["type"], meta["primary"]) == ("mixed", second.name)
     posts = [r for r in gateway.requests if r[0] == "POST"]
-    assert [p[2]["seconds"] for p in posts] == [6, 5] and posts[0][2]["model"] == "muse-video-2.0"
+    assert posts[0][2]["seconds"] == 6 and posts[0][2]["model"] == "muse-video-2.0"
     assert posts[0][1] == "/v1/videos"
     # A reference goes as given, not conformed.
     assert posts[1][2]["reference_videos"] == ["data:video/mp4;base64," + base64.b64encode(_MP4).decode()]
-    assert turn.taken == [6, 5]
-    # What the call leaves open comes from the profile.
-    assert {k: posts[1][2][k] for k in ("seconds", "duration", "ratio", "resolution", "moderation")} == {
-        "seconds": 5, "duration": 5, "ratio": "1:1", "resolution": "720p", "moderation": "low"}
+    # A length left out counts as the API's default, 10 s.
+    assert turn.taken == [6, 10]
+    # What the call leaves out is not sent: the API's defaults apply.
+    assert not {"seconds", "duration", "ratio", "resolution", "moderation"} & set(posts[1][2])
     assert posts[0][2]["ratio"] == "9:16"
 
 

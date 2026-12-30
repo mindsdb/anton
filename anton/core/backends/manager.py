@@ -96,7 +96,6 @@ class ScratchpadManager:
         video_model: str | None = None,
         artifact_staging_root: Path | None = None,
         preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
-        video_profile: dict | None = None,
         audio_profile: dict | None = None,
         external_search: ExternalSearch | None = None,
     ) -> None:
@@ -147,9 +146,6 @@ class ScratchpadManager:
         # leaves the helper withheld unless the pad's env names one.
         self._video_model = video_model.strip() if isinstance(video_model, str) and video_model.strip() else None
         self._factory_takes_video_model = self._probe_factory_kwarg(runtime_factory, "video_model")
-        # Its profile (duration, ratio, resolution, moderation), the helper's defaults.
-        self._video_profile = dict(video_profile or {})
-        self._factory_takes_video_profile = self._probe_factory_kwarg(runtime_factory, "video_profile")
         # The audio models and default voice (ENG-6108), the pads' generate_music(), generate_sfx() and speak().
         self._audio_profile = dict(audio_profile or {})
         self._factory_takes_audio_profile = self._probe_factory_kwarg(runtime_factory, "audio_profile")
@@ -488,11 +484,6 @@ class ScratchpadManager:
                 **(
                     {"video_model": self._video_model}
                     if self._factory_takes_video_model and self._video_model is not None
-                    else {}
-                ),
-                **(
-                    {"video_profile": self._video_profile}
-                    if self._factory_takes_video_profile and self._video_profile
                     else {}
                 ),
                 **(

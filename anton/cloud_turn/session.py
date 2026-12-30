@@ -1071,12 +1071,6 @@ def build_cloud_chat_session(
         # The user's video model (ENG-6075). Without it generate_video() is not offered.
         if llm.get("video_model"):
             settings_kwargs["video_model"] = llm["video_model"]
-            # Its profile, the defaults of a clip the call leaves open.
-            profile = llm.get("video_profile")
-            if isinstance(profile, dict):
-                for key in ("duration", "ratio", "resolution", "moderation"):
-                    if profile.get(key) not in (None, ""):
-                        settings_kwargs[f"video_{key}"] = profile[key]
         # The audio models and remembered voice (ENG-6108); the server leaves both out under ZDR.
         from anton.core.llm.audio import CLOUD_ROLES, SETTINGS_FIELDS
 

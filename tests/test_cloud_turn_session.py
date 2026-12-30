@@ -465,21 +465,14 @@ def test_llm_block_image_model_applied(tmp_path, monkeypatch, block, expected):
     assert cfg.settings.image_model == expected
 
 
-def test_llm_block_video_model_and_profile_applied(tmp_path, monkeypatch):
-    # ENG-6075: the host sends the profile only with a model (never under ZDR).
-    for k in ("MODEL", "DURATION", "RATIO", "RESOLUTION", "MODERATION"):
-        monkeypatch.delenv(f"ANTON_VIDEO_{k}", raising=False)
+def test_llm_block_video_model_applied(tmp_path, monkeypatch):
+    # ENG-6075: the host sends the video model (never under ZDR); length and shape are per clip.
+    monkeypatch.delenv("ANTON_VIDEO_MODEL", raising=False)
     base = {"provider": "minds-cloud", "api_key": "mdb_turnkey", "base_url": "https://api.mindshub.ai/v1"}
-    _, cfg = _build(tmp_path, monkeypatch, llm={
-        **base, "video_model": "muse-video-2.0",
-        "video_profile": {"duration": 6, "ratio": "9:16", "resolution": "720p", "moderation": "low"},
-    })
-    s = cfg.settings
-    assert (s.video_model, s.video_duration, s.video_ratio, s.video_resolution, s.video_moderation) == (
-        "muse-video-2.0", 6, "9:16", "720p", "low")
-    # A profile without a model is not applied.
-    _, cfg = _build(tmp_path, monkeypatch, llm={**base, "video_profile": {"ratio": "9:16"}})
-    assert cfg.settings.video_model is None and cfg.settings.video_ratio is None
+    _, cfg = _build(tmp_path, monkeypatch, llm={**base, "video_model": "muse-video-2.0"})
+    assert cfg.settings.video_model == "muse-video-2.0"
+    _, cfg = _build(tmp_path, monkeypatch, llm=base)
+    assert cfg.settings.video_model is None
 
 
 def test_llm_block_audio_models_and_voice_applied(tmp_path, monkeypatch):
