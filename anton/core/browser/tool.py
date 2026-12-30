@@ -541,6 +541,8 @@ async def _jev(session: "ChatSession", *, jev_state: dict, questions: dict):
     browser = _state(session)
     if browser.jev_refused:
         return None
+    from anton.core.llm import jev
+
     connection = _mindshub_connection(session)
     if own is not None or proxy is not None:
         # The turn key, which the host checks and maps to the organization.
@@ -558,10 +560,9 @@ async def _jev(session: "ChatSession", *, jev_state: dict, questions: dict):
         if not api_key:
             return None
         base_url, url = connection.base_url, ""
-        model = _setting(session, "verifier_jev_model", "jev-1.13.0")
+        model = _setting(session, "verifier_jev_model", jev.JEV_MODEL)
         # Same TLS setting as the provider, e.g. behind an intercepting proxy.
         verify = connection.ssl_verify is not False
-    from anton.core.llm import jev
 
     timeout_s = float(_setting(session, "browser_jev_timeout_s", 4.0))
     if browser.jev_http is None:

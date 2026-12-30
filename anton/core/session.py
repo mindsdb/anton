@@ -2348,7 +2348,7 @@ class ChatSession:
         self._verify_min_tool_rounds = s.verify_min_tool_rounds
         # getattr: hosts may pass settings objects that predate these fields.
         self._jev_enabled = getattr(s, "verifier_jev", "on") == "on"
-        self._jev_model = getattr(s, "verifier_jev_model", "jev-1.13.0")
+        self._jev_model = getattr(s, "verifier_jev_model", _jev.JEV_MODEL)
         self._jev_timeout_s = getattr(s, "verifier_jev_timeout_s", 2.0)
         self._jev_min_p = getattr(s, "verifier_jev_min_p", 0.8)
         # Created on first use and reused, so later checks skip the TLS handshake.
