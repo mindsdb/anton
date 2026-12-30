@@ -801,7 +801,7 @@ def _with_session_hosts(session, skill):
     root = getattr(getattr(session, "_skill_store", None), "builtin_root", None)
     if root is None or skill.declarative_md != _shipped_body(str(root), skill.label):
         return skill
-    # Static hosts for both skills: a hand-built page, fullstack frontend included, is checked against them.
+    # Static hosts: a hand-built page, fullstack frontend included, is checked against them.
     return dataclasses.replace(skill, declarative_md=fill_hosts(skill.declarative_md, preview_policy_of(session)))
 
 

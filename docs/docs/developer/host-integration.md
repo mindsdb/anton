@@ -9,7 +9,7 @@ This page is for developers of a program that runs Anton as a library or through
 
 ## Skills the host supplies
 
-Anton's prompts and tools name two skills it does not ship: `cowork-product` (facts about the product) and `inline-pages` (how to write a page shown inside a reply). A host puts them in a folder listed in the `skills_extra_roots` setting, or in the turn's skills block for a cloud turn. Where one is missing, Anton never names it. `inline-pages` also needs the host to set `inline_visuals`; without it, the skill stays hidden.
+Anton's prompts and tools name three skills it does not ship: `cowork-product` (facts about the product), `inline-pages` (how to write a page shown inside a reply) and `build-html-dashboard` (how to write any page by hand). A host puts them in a folder listed in the `skills_extra_roots` setting, or in the turn's skills block for a cloud turn. Where one is missing, Anton's prompts and tools never name it. The built-in `build-fullstack-backend` skill does name `build-html-dashboard`, with short defaults to use when it is missing. `inline-pages` also needs the host to set `inline_visuals`; without it, the skill stays hidden.
 
 ## Self-hosted product identity
 

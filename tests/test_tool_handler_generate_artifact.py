@@ -1379,14 +1379,11 @@ def test_no_rule_forbids_the_repair_and_each_names_the_one_path():
     from anton.core.llm import prompts
     from anton.core.tools.tool_defs import GENERATE_ARTIFACT_TOOL
 
-    skill = Path(__file__).resolve().parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    frontmatter = skill.read_text(encoding="utf-8").split("---")[1]
     rules = {
         "tool": GENERATE_ARTIFACT_TOOL.description,
         "artifacts": prompts.ARTIFACTS_PROMPT,
         "html": prompts.VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
         "markdown": prompts.VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
-        "skill": frontmatter,
     }
     for name, text in rules.items():
         flat = " ".join(text.split())
