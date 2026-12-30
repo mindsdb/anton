@@ -30,6 +30,7 @@ import html
 import ipaddress
 import logging
 import os
+import re
 import socket
 import ssl
 import time
@@ -40,6 +41,7 @@ from urllib.parse import urlparse
 
 import httpx2 as httpx
 
+from anton.core.llm.web_sources import web_sources_event
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
 
@@ -117,6 +119,9 @@ class _SearchResult:
 
     text: str
     served: bool  # True only when real hits were returned
+    # The hits as {"url", "title", "snippet", "published_date"}, for the host
+    # to show as sources (ENG-6076). Not what the model reads.
+    hits: tuple[dict, ...] = ()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -255,6 +260,7 @@ async def _search_exa(query: str, api_key: str, max_results: int) -> _SearchResu
         # Tier 3: the search ran and found nothing. Not a tool failure.
         return _SearchResult(f"No results for query: {query!r}", served=False)
     lines = [f"Web search results for: {query!r} (Exa, {len(results)} hits)\n"]
+    hits = []
     for i, r in enumerate(results, 1):
         title = r.get("title") or r.get("url") or "(untitled)"
         url = r.get("url") or ""
@@ -264,7 +270,9 @@ async def _search_exa(query: str, api_key: str, max_results: int) -> _SearchResu
         lines.append(f"{i}. **{title}**\n   {url}")
         if snippet:
             lines.append(f"   {snippet}")
-    return _SearchResult("\n".join(lines), served=True)
+        hits.append({"url": url, "title": r.get("title") or "", "snippet": snippet,
+                     "published_date": r.get("publishedDate")})
+    return _SearchResult("\n".join(lines), served=True, hits=tuple(hits))
 
 
 async def _search_brave(query: str, api_key: str, max_results: int) -> _SearchResult:
@@ -287,6 +295,7 @@ async def _search_brave(query: str, api_key: str, max_results: int) -> _SearchRe
         # Tier 3: the search ran and found nothing. Not a tool failure.
         return _SearchResult(f"No results for query: {query!r}", served=False)
     lines = [f"Web search results for: {query!r} (Brave, {len(web)} hits)\n"]
+    hits = []
     for i, r in enumerate(web, 1):
         title = r.get("title") or r.get("url") or "(untitled)"
         url = r.get("url") or ""
@@ -294,7 +303,11 @@ async def _search_brave(query: str, api_key: str, max_results: int) -> _SearchRe
         lines.append(f"{i}. **{title}**\n   {url}")
         if snippet:
             lines.append(f"   {snippet}")
-    return _SearchResult("\n".join(lines), served=True)
+        # Brave marks query terms in descriptions with <strong>.
+        hits.append({"url": url, "title": r.get("title") or "",
+                     "snippet": html.unescape(re.sub(r"<[^>]*>", "", snippet)),
+                     "published_date": r.get("page_age")})
+    return _SearchResult("\n".join(lines), served=True, hits=tuple(hits))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -570,7 +583,11 @@ async def handle_web_search_fallback(
         found = await _search_brave(query, settings.brave_api_key, max_results)
     else:
         return _NO_PROVIDER_MSG
-    return ToolOutcome(content=found.text, ok=True if found.served else None)
+    return ToolOutcome(
+        content=found.text,
+        ok=True if found.served else None,
+        web_sources=web_sources_event(tool_use_id=None, query=query, sources=found.hits),
+    )
 
 
 async def handle_web_fetch_fallback(

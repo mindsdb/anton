@@ -57,6 +57,12 @@ from .provider import (
     raise_on_empty_response,
     ensure_replayable_tool_call,
 )
+from .web_sources import (
+    WebSourcesCollector,
+    chat_annotations_cite,
+    responses_output_sources,
+    responses_search_call,
+)
 
 if TYPE_CHECKING:
     from .images import GeneratedImage, ReferenceImage
@@ -1975,6 +1981,11 @@ class OpenAIProvider(LLMProvider):
 
         content_text = message.content or ""
         tool_calls: list[ToolCall] = []
+        # Display only (ENG-6076): the pages the answer cites, which the
+        # MindsHub passthrough reports as `annotations` in the url_citation shape.
+        web_sources = WebSourcesCollector()
+        chat_annotations_cite(web_sources, getattr(message, "annotations", None))
+        web_sources.finish()
 
         if message.tool_calls:
             for tc in message.tool_calls:
@@ -2023,6 +2034,7 @@ class OpenAIProvider(LLMProvider):
             stop_reason=choice.finish_reason,
             model=getattr(response, "model", None),
             dropped_web_tools=dropped_web_tools,
+            web_sources=tuple(web_sources.events),
         )
 
     async def stream(
@@ -2114,6 +2126,9 @@ class OpenAIProvider(LLMProvider):
 
         # Track tool call deltas by index
         tc_state: dict[int, dict] = {}
+        # Display only (ENG-6076): pages the answer cites, from `annotations`
+        # on a delta, yielded once the text is complete.
+        web_sources = WebSourcesCollector()
 
         # True once the 200 stream has been established. Anything that fails
         # AFTER this point is mid-stream: the SDK's retry wrapper already
@@ -2172,6 +2187,8 @@ class OpenAIProvider(LLMProvider):
                 )
                 if isinstance(reasoning_delta, str) and reasoning_delta:
                     yield StreamReasoningDelta(text=reasoning_delta)
+
+                chat_annotations_cite(web_sources, getattr(delta, "annotations", None))
 
                 # Tool call deltas
                 if delta.tool_calls:
@@ -2342,6 +2359,10 @@ class OpenAIProvider(LLMProvider):
                     provider="The model provider", code="truncated_stream",
                     session_backoff=False, model=model,
                 )
+
+        cited = web_sources.finish()
+        if cited is not None:
+            yield cited
 
         yield StreamComplete(
             response=LLMResponse(
@@ -2578,6 +2599,9 @@ class OpenAIProvider(LLMProvider):
         # Map output_index → in-flight function-call state. Responses API uses
         # a per-output_index stable handle for streaming arguments.
         fc_state: dict[int, dict] = {}
+        # Display only (ENG-6076): web_search_call items as they finish, then
+        # the url_citation annotations on the final response.
+        web_sources = WebSourcesCollector()
 
         # See the chat-completions path: True once the 200 stream is established;
         # a failure after this is mid-stream and was never SDK-retried (ENG-673).
@@ -2627,6 +2651,13 @@ class OpenAIProvider(LLMProvider):
                         if call_id and name:
                             fc_state[idx]["started"] = True
                             yield StreamToolUseStart(id=call_id, name=name)
+
+                elif etype == "response.output_item.done":
+                    item = getattr(event, "item", None)
+                    if getattr(item, "type", None) == "web_search_call":
+                        found = responses_search_call(web_sources, item)
+                        if found is not None:
+                            yield found
 
                 # Function-call argument deltas
                 elif etype == "response.function_call_arguments.delta":
@@ -2688,6 +2719,10 @@ class OpenAIProvider(LLMProvider):
                             output_tokens = getattr(usage, "output_tokens", 0) or 0
                         stop_reason = _responses_stop_reason(final_response)
                         served_model = getattr(final_response, "model", None) or served_model
+                        for found in responses_output_sources(
+                            web_sources, getattr(final_response, "output", None),
+                        ):
+                            yield found
 
                 # A failed response and a stream `error` event both arrive as
                 # ordinary events (the SDK only raises on a top-level `error`
@@ -2816,6 +2851,10 @@ class OpenAIProvider(LLMProvider):
                     session_backoff=False, model=model,
                 )
 
+        cited = web_sources.finish()
+        if cited is not None:
+            yield cited
+
         yield StreamComplete(
             response=LLMResponse(
                 content=content_text,
@@ -2895,7 +2934,8 @@ def _parse_response_object(response, model: str) -> LLMResponse:
                 parse_error=parse_error, repaired=repaired,
             )))
         # Other item types (web_search_call, reasoning, etc.) are skipped —
-        # the model's output_text already incorporates their effects.
+        # the model's output_text already incorporates their effects. Their
+        # sources are read below for display only (ENG-6076).
 
     if getattr(response, "status", None) == "failed":
         body = _responses_error_body(getattr(response, "error", None))
@@ -2914,12 +2954,16 @@ def _parse_response_object(response, model: str) -> LLMResponse:
         content=content_text, tool_calls=tool_calls, stop_reason=status, model=model,
     )
 
+    web_sources = WebSourcesCollector()
+    responses_output_sources(web_sources, getattr(response, "output", None))
+    web_sources.finish()
     return LLMResponse(
         content=content_text,
         tool_calls=tool_calls,
         usage=_responses_usage(response, model),
         stop_reason=status,
         model=getattr(response, "model", None),
+        web_sources=tuple(web_sources.events),
     )
 
 

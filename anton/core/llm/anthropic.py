@@ -41,6 +41,7 @@ from .provider import (
     mindshub_model_restriction,
     raise_on_empty_response,
 )
+from .web_sources import WebSourcesCollector, anthropic_cite, anthropic_search_results, field_of
 
 logger = logging.getLogger(__name__)
 
@@ -413,10 +414,17 @@ class AnthropicProvider(LLMProvider):
 
         content_text = ""
         tool_calls: list[ToolCall] = []
+        # Display only (ENG-6076): the pages a native search found, for the host.
+        web_sources = WebSourcesCollector()
 
         for block in response.content:
             if block.type == "text":
                 content_text += block.text
+                anthropic_cite(web_sources, getattr(block, "citations", None))
+            elif block.type == "server_tool_use":
+                web_sources.query(getattr(block, "id", None), field_of(getattr(block, "input", None), "query"))
+            elif block.type == "web_search_tool_result":
+                web_sources.results(getattr(block, "tool_use_id", None), anthropic_search_results(block))
             elif block.type == "tool_use":
                 # Anthropic's reader has no empty-id BUFFER path — a missing
                 # `content_block_start` appends nothing at all — but `block.id`
@@ -456,12 +464,14 @@ class AnthropicProvider(LLMProvider):
             stop_reason=response.stop_reason, provider="Anthropic", model=model,
         )
 
+        web_sources.finish()
         return LLMResponse(
             content=content_text,
             tool_calls=tool_calls,
             usage=usage,
             stop_reason=response.stop_reason,
             model=getattr(response, "model", None),
+            web_sources=tuple(web_sources.events),
         )
 
     async def stream(
@@ -515,6 +525,9 @@ class AnthropicProvider(LLMProvider):
 
         # Track content blocks by index for tool correlation
         blocks: dict[int, dict] = {}
+        # Display only (ENG-6076): the pages a native search found, yielded
+        # as StreamWebSources when they arrive, citations once the text ends.
+        web_sources = WebSourcesCollector()
 
         # True once the 200 stream has been established. Anything that fails
         # AFTER this point is mid-stream: the SDK's retry wrapper already
@@ -570,8 +583,21 @@ class AnthropicProvider(LLMProvider):
                             # set above when the call has an effort)
                             # — the model's own reasoning, not the final answer.
                             blocks[idx] = {"type": "thinking"}
+                        elif block.type == "server_tool_use":
+                            # A native search; its input (the query) streams
+                            # like a tool's. Never a step of its own here.
+                            blocks[idx] = {"type": "server_tool_use", "id": getattr(block, "id", None),
+                                           "input": getattr(block, "input", None), "json_parts": []}
                         else:
                             blocks[idx] = {"type": "text"}
+                            if block.type == "web_search_tool_result":
+                                found = web_sources.results(
+                                    getattr(block, "tool_use_id", None), anthropic_search_results(block),
+                                )
+                                if found is not None:
+                                    yield found
+                            else:
+                                anthropic_cite(web_sources, getattr(block, "citations", None))
 
                     elif event.type == "content_block_delta":
                         idx = event.index
@@ -586,6 +612,10 @@ class AnthropicProvider(LLMProvider):
                                 yield StreamToolUseDelta(
                                     id=info["id"], json_delta=delta.partial_json
                                 )
+                            elif info.get("type") == "server_tool_use":
+                                info["json_parts"].append(delta.partial_json)
+                        elif delta.type == "citations_delta":
+                            anthropic_cite(web_sources, getattr(delta, "citation", None))
                         elif delta.type == "thinking_delta":
                             yield StreamReasoningDelta(text=delta.thinking)
                         # signature_delta carries only a verification signature
@@ -611,6 +641,10 @@ class AnthropicProvider(LLMProvider):
                             # with no Start is a worse event stream than neither.
                             if info.get("started"):
                                 yield StreamToolUseEnd(id=info["id"])
+                        elif info.get("type") == "server_tool_use":
+                            raw_json = "".join(info["json_parts"])
+                            search_input = safe_parse_tool_input(raw_json)[0] if raw_json else info["input"]
+                            web_sources.query(info["id"], field_of(search_input, "query"))
 
                     elif event.type == "message_delta":
                         stop_reason = event.delta.stop_reason
@@ -672,6 +706,10 @@ class AnthropicProvider(LLMProvider):
                     provider="Anthropic", code="truncated_stream",
                     session_backoff=False, model=model,
                 )
+
+        cited = web_sources.finish()
+        if cited is not None:
+            yield cited
 
         yield StreamComplete(
             response=LLMResponse(

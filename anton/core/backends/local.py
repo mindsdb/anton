@@ -70,6 +70,7 @@ from anton.core.backends.wire import (
     USAGE_MARKER,
     USAGE_MARKER_ENV,
     USER_TEXT_MARKER,
+    WEB_SOURCES_MARKER,
     result_markers,
 )
 from anton.core.llm.endpoints import mindshub_url_over_https
@@ -77,11 +78,13 @@ from anton.core.llm.images import current_turn_images
 from anton.core.llm.provider import (
     USAGE_LOG_ENV,
     Usage,
+    StreamWebSources,
     log_usage_record,
     scratchpad_usage_record,
     usage_log_enabled,
 )
 from anton.core.llm.tracing import get_trace_context, trace_context_to_json
+from anton.core.llm.web_sources import web_sources_event
 from anton.core.settings import CoreSettings
 from anton.utils.datasources import (
     exact_secret_prefix_at_end,
@@ -167,6 +170,34 @@ def _record_pad_image(raw: str) -> None:
     except Exception:
         # The books must never fail the cell they count.
         logger.warning("could not book a scratchpad image call", exc_info=True)
+
+
+def _pad_web_sources(raw: str) -> StreamWebSources | None:
+    """The pages a cell's web_search() found, from its `WEB_SOURCES_MARKER` line, or None.
+
+    The line comes from a process running cell code, so every field is checked
+    and scrubbed like the cell's printed text; a source whose URL the scrub
+    would change is left out. The session sets the cell's tool_use id.
+    """
+    try:
+        sent = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(sent, dict):
+        return None
+
+    def scrubbed(value: object) -> object:
+        return scrub_output(value) if isinstance(value, str) else value
+
+    sources = [
+        {key: scrubbed(source.get(key)) for key in ("url", "title", "snippet", "published_date")}
+        for source in sent.get("sources") or []
+        if isinstance(source, dict) and isinstance(source.get("url"), str)
+        and scrub_output(source["url"]) == source["url"]
+    ] if isinstance(sent.get("sources"), list) else []
+    cited = sent.get("cited_urls")
+    cited = [url for url in cited if isinstance(url, str) and scrub_output(url) == url] if isinstance(cited, list) else []
+    return web_sources_event(tool_use_id=None, query=scrubbed(sent.get("query")), sources=sources, cited_urls=cited)
 
 
 def _salvage_tail(chunks: list[str], dropped: bool) -> str:
@@ -2055,7 +2086,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 inactivity_timeout=inactivity_timeout,
                 user_text=shown,
             ):
-                if isinstance(item, (str, UserText)):
+                if isinstance(item, (str, UserText, StreamWebSources)):
                     yield item
                 else:
                     result_data = item
@@ -2393,6 +2424,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
             if line.startswith(IMAGE_MARKER):
                 _record_pad_image(line[len(IMAGE_MARKER):])
+                continue
+
+            if line.startswith(WEB_SOURCES_MARKER):
+                try:
+                    found = _pad_web_sources(line[len(WEB_SOURCES_MARKER):])
+                except Exception:
+                    # Display only: never fail the cell over it.
+                    logger.warning("unreadable scratchpad web sources line (%d chars)", len(line))
+                    found = None
+                if found is not None:
+                    yield found
                 continue
 
             if line.startswith(USAGE_MARKER) and usage_log_enabled():

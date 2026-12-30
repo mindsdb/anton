@@ -26,6 +26,7 @@ from anton.core.backends.wire import (
     USAGE_MARKER,
     USAGE_MARKER_ENV,
     WEB_SEARCH_ENV,
+    WEB_SOURCES_MARKER,
     cell_stopped_at,
     heal_surrogate_source,
     result_markers,
@@ -923,7 +924,23 @@ if _scratchpad_model:
                     "answer needs current web information, tell the user web search is "
                     "unavailable; never present remembered facts as search results."
                 )
+            _send_web_sources(query, getattr(response, "web_sources", ()))
             return response.content
+
+        def _send_web_sources(query, events):
+            """Tell the host which pages the search found, so it shows them under
+            this cell (ENG-6076). Display only, and it never fails the call."""
+            try:
+                from anton.core.llm.web_sources import merge_web_sources, web_sources_wire
+
+                found = merge_web_sources(events or (), tool_use_id=None, query=query)
+                if found is None:
+                    return
+                with _wire_lock:
+                    _real_stdout.write(WEB_SOURCES_MARKER + " " + json.dumps(web_sources_wire(found)) + "\n")
+                    _real_stdout.flush()
+            except Exception:
+                pass
 
         def _web_search_off(query, *, max_tokens=4096):
             """Raise: this session answers from the connected data only."""
