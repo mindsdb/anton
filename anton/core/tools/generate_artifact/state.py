@@ -516,7 +516,8 @@ class GenState:
     unverified_sources: list[str] = field(default_factory=list)
     # Declared sources that only the `known_data` mark verified. A new
     # iteration that brings no `known_data` puts them back in
-    # `unverified_sources`: nothing else vouches for them.
+    # `unverified_sources`: nothing else vouches for them. One that is in both
+    # lists is read first, and stands on the mark only when that fails.
     known_data_verified: list[str] = field(default_factory=list)
     # Gathering marked a source `known_data`, also beside cells that read
     # others: the data file may lack its rows. Not persisted.

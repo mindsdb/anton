@@ -41,7 +41,8 @@ keeps the normal static and browser checks. It has three parts:
    data or was given `known_data`, the writer is told that those values win. A page that
    shows them and never reads the previous data goes without it, so a later edit does not
    bring the old rows back. The result names each source that a cell read, or a scratchpad
-   named in `known_data` holds, and no file does. Later edits repeat that until it is saved.
+   named in `known_data` holds, and no file does. A repeat of the same request goes on naming
+   it until it is saved, passed in full or no longer used; a new request starts afresh.
    A page that never reads `window.ARTIFACT_DATA` although the data has more rows than the
    writer was shown is sent back once, then kept with a warning. Slide decks are exempt, and
    so is a page whose previous data may be out of date.

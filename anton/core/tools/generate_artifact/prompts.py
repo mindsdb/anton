@@ -1684,18 +1684,21 @@ def build_fetch_data_system_prompt(
     user_language: str = "",
     read_only: bool = False,
     saves_page_data: bool = False,
+    keeps_file: bool = False,
 ) -> str:
     """The fetch node's system prompt. `read_only` is true when write
     approval is on, so the write gate refuses a builder cell that would need
     the user's approval (`hold_unapproved_write`). `saves_page_data` is true
-    for an html-app: its page gets the rows this step saves."""
+    for an html-app: its page gets the rows this step saves. `keeps_file` is
+    `page_data.file_in_use`."""
     if saves_page_data:
         goal = (
             "run Python that reads ALL the rows and fields of the required data the page shows (query the "
             "DB, call the API, read the file), calculates the requested figures from them, and saves both "
             f"as one JSON document to `{artifact_path / OBSERVED_DATA_FILENAME}`: the pipeline puts that "
-            "file into the page, in place of all the data the page had. If the file exists, keep what it "
-            "holds for sources this step does not read. Use `json.dumps(..., allow_nan=False)`, save no "
+            "file into the page, in place of all the data the page had. "
+            + ("Keep what the file holds for sources this step does not read. " if keeps_file else "")
+            + "Use `json.dumps(..., allow_nan=False)`, save no "
             "credentials, and print only the shape, types and row counts."
         )
     else:

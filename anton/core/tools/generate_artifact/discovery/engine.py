@@ -136,7 +136,7 @@ def _complete_gathering(state, inp):
 
 
 def _data_to_save(
-    state, inp, *, handoff_before: tuple | None, execs_before: int, last_round: bool,
+    state, inp, *, handoff_before: tuple | None, execs_before: int, skipped_before: int, last_round: bool,
 ) -> str | None:
     """Send gathering back once when it read data and saved none: the page
     would be built from what the model copies by hand. The second finish
@@ -148,7 +148,7 @@ def _data_to_save(
     if not problem:
         state.unsaved_sources = []
         return None
-    final = last_round or state.data_save_requested or bool(state.skipped_steps)
+    final = last_round or state.data_save_requested or len(state.skipped_steps) > skipped_before
     unsaved = page_data.unsaved_sources(
         state, inp, ran=len(state.scratchpad_execs) > execs_before,
     )
@@ -179,6 +179,8 @@ async def _run_gathering_rounds(
     # `budget` already subtracts every question asked so far through
     # `session.question_count`, so count only the ones asked in this call.
     questions_asked = 0
+    # A call that continues the run brings the steps the last one skipped.
+    skipped_before = len(state.skipped_steps)
 
     for round_idx in range(max_rounds):
         if state.winding_down():
@@ -274,7 +276,7 @@ async def _run_gathering_rounds(
                 _complete_gathering(state, inp)
                 reason = _data_to_save(
                     state, inp, handoff_before=handoff_before, execs_before=execs_before,
-                    last_round=round_idx == max_rounds - 1,
+                    skipped_before=skipped_before, last_round=round_idx == max_rounds - 1,
                 )
                 if reason is not None:
                     state.trace_log.tool_rejected(node=step, tool=name, reason=reason)

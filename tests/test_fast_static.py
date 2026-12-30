@@ -415,7 +415,7 @@ async def test_a_refused_static_exec_on_an_edit_builds_from_the_known_data_not_t
     assert observed_data.previous_data((tmp_path / "index.html").read_text()) == {}
     writer = model.await_args_list[3].kwargs
     assert "Caller-provided data: site,qty\nToronto,4\nAustin,7" in writer["messages"][0]["content"]
-    assert "This data may be older than what this run read or was given" in writer["messages"][0]["content"]
+    assert "may be older than what this run read or was given" in writer["system"]
     assert "observed-data.json" not in state.internal_files
 
 

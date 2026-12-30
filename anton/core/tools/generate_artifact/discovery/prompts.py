@@ -164,6 +164,8 @@ def build_call_kickoff(state: PrdState, *, include_connections: bool = True) -> 
     in the cached system prompt), the redundant connections section is omitted
     from this per-artifact user message.
     """
+    from .. import page_data
+
     connections = datasources_or_none(state) if include_connections else ""
     pads = (state.scratchpads_context or "").strip()
     data_file = state.artifact_path / "observed-data.json"
@@ -180,7 +182,7 @@ def build_call_kickoff(state: PrdState, *, include_connections: bool = True) -> 
         f"Artifact folder: {state.artifact_path}\n"
         f"Observed data file: {data_file}"
         + (" (exists; what you save replaces all the data the page has, so carry over what it still shows)"
-           if data_file.exists() else "")
+           if page_data.file_in_use(state) else "")
         + "\n\n"
         f"## User request\n{state.user_request}\n\n"
         f"## Agent's understanding\n{state.agent_understanding}\n\n"

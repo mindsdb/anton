@@ -331,8 +331,7 @@ async def redraw_brief(state: PrdState) -> None:
         # costs a fetch, not a page built without its rows.
         state.known_data_verified = [
             s for s in declared
-            if s not in state.unverified_sources
-            and (source_key(s) in covered or s in by_known_data)
+            if source_key(s) in marked or (s in by_known_data and s not in state.unverified_sources)
         ]
         if declared:
             state.unsaved_sources = [

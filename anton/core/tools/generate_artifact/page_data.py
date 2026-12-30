@@ -39,35 +39,42 @@ READ_RULES = (
     "when it has one known match; list the names it lacks instead of guessing positions."
 )
 OLDER_RULES = (
-    "\nThis data may be older than what this run read or was given, or lack a part of it{sources}. Where the "
-    "caller-provided data or the observed output shown to you holds newer or missing values, write those into "
-    "the page and take everything else from this data. When they replace all of it, do not read "
-    "window.ARTIFACT_DATA at all: the host then leaves this data out of the page."
+    "\nException: the data at window.ARTIFACT_DATA may be older than what this run read or was given, or lack a "
+    "part of it{sources}. Where the caller-provided data or the observed output shown to you holds newer or "
+    "missing values, write those into the page or program and take everything else from window.ARTIFACT_DATA. "
+    "When they replace all of it, do not read window.ARTIFACT_DATA at all: the host then leaves it out of the page."
 )
 NOT_SAVED_WARNING = (
     "The page builder did not get these sources as saved data, so the page's figures for them are only as "
     "complete as what it was shown. Check the page against the source: "
 )
 
-_SCRATCHPAD_NAMED = re.compile(r"\bscratchpad|\bpad\s+`|\bcells?\s*\[?\d", re.IGNORECASE)
+# "scratchpad", "pad `x`", "variable `x`", "cell [3]" or "cell 3 of `x`", but not "battery cell 4".
+_SCRATCHPAD_NAMED = re.compile(
+    r"\bscratchpad|\bin pad\b|\b(?:pad|variables?)\s+`|\bcells?\s*(?:\[\d|\d+\s+(?:of|in)\s+`)", re.IGNORECASE)
 UNNAMED_SOURCE = "the data read in scratchpad cells"
+_PASTED_IN_FULL = ". A source whose rows `known_data` wrote out in full needs no check."
 _LOST_FILE = "the data file an earlier call saved"
 _UNREAD_WARNING = "The page does not read the data saved for it"
 
 
 @dataclass(frozen=True)
 class PageData:
-    """What the host may bind into one page. `may_be_older` is true when this
-    run read or was given something `data` may not hold."""
+    """What the host may bind into one page. `older_rules` is set when this run
+    read or was given something `data` may not hold."""
 
     data: dict[str, Any] = field(default_factory=dict)
     contract: str = ""
-    may_be_older: bool = False
+    older_rules: str = ""
+
+    @property
+    def may_be_older(self) -> bool:
+        return bool(self.older_rules)
 
     @property
     def rules(self) -> str:
         """What the writer is told about the bound data, beside its contract."""
-        return READ_RULES if self.data else ""
+        return READ_RULES + self.older_rules if self.data else ""
 
     def bound_in(self, code: str) -> dict[str, Any]:
         """The data that goes into the page written as `code`. A page that shows
@@ -122,6 +129,16 @@ def handoff_id(state) -> str:
     return current if saved_now(state) or current == state.saved_handoff else ""
 
 
+def file_in_use(state) -> bool:
+    """Whether `observed-data.json` holds data of this run or of the page being
+    edited, so that a new save has to keep it. Otherwise it is left from
+    before the page showed newer rows, and would bring the old ones back."""
+    if not (state.artifact_path / OBSERVED_DATA_FILENAME).exists():
+        return False
+    page = existing_page(state, state.artifact_path / (state.primary or "index.html"))
+    return bool(handoff_id(state)) or observed_data.strip_binding(page) != page
+
+
 def file_is_current(state) -> bool:
     """Whether the run's hand-off was saved with this call's `known_data` at hand."""
     return bool(handoff_id(state)) and (
@@ -173,7 +190,9 @@ def save_request(state, sources: list[str], problem: str) -> str:
         f"Not finished: the page takes its rows from `{state.artifact_path / OBSERVED_DATA_FILENAME}`, and "
         f"no valid data was saved there for: {', '.join(sources)}. {problem} Run one cell that writes the "
         "complete rows and the calculated figures to that file (JSON, no credentials), then finish again. "
-        "If every row and value the page shows is written out in the known data itself, finish again as "
+        + ("What you save replaces all the data the page has: keep the rows of the file that it still shows. "
+           if file_in_use(state) else "")
+        + "If every row and value the page shows is written out in the known data itself, finish again as "
         "before. If the page shows nothing your cells read from a source, finish without that source in "
         "`data_sources`."
     )
@@ -206,7 +225,8 @@ def collect(state, existing: str) -> PageData:
     if state.saved_handoff and not saved and not restored:
         missing += (_LOST_FILE,)
     if missing:
-        state.verify_warnings.append(NOT_SAVED_WARNING + ", ".join(missing))
+        state.verify_warnings.append(
+            NOT_SAVED_WARNING + ", ".join(missing) + (_PASTED_IN_FULL if (state.known_data or "").strip() else ""))
     # Data refreshed by the dashboard refresh skill sits under the page's old key;
     # the unchanged hand-off vouches for it, so the rebuild keeps it.
     trusted = None
@@ -229,9 +249,8 @@ def collect(state, existing: str) -> PageData:
         may_be_older = bool(data) and bool(
             missing or state.scratchpad_execs or web or (state.known_data or "").strip()
         )
-    if may_be_older:
-        contract += OLDER_RULES.format(sources=": " + ", ".join(missing) if missing else "")
-    return PageData(data=data, contract=contract, may_be_older=may_be_older)
+    older_rules = OLDER_RULES.format(sources=": " + ", ".join(missing) if missing else "") if may_be_older else ""
+    return PageData(data=data, contract=contract, older_rules=older_rules)
 
 
 def drop_unread_files(state, page: PageData, code: str) -> None:
@@ -246,6 +265,8 @@ def drop_unread_files(state, page: PageData, code: str) -> None:
         for rel in data_paths(observed_data.DATA_FILE_NAME):
             if (path := sub_tools._sandboxed_path(state.artifact_path, rel)) is not None:
                 path.unlink(missing_ok=True)
+            if rel in state.files_written:
+                state.files_written.remove(rel)
 
 
 def data_warnings(warnings) -> tuple[str, ...]:

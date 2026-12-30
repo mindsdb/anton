@@ -127,6 +127,7 @@ async def _fetch_data_sample(*, state: GenState, required_text: str = "") -> Fet
                 user_language=state.user_language,
                 read_only=isinstance(getattr(state.session, "_write_gate", None), WriteGate),
                 saves_page_data=settled_artifact_type(state) == "html-app",
+                keeps_file=page_data.file_in_use(state),
             ),
             kickoff=prompts.build_fetch_data_kickoff(state, required_text),
             artifact_path=state.artifact_path,
@@ -334,6 +335,23 @@ def _data_stop(*, state: GenState, reasoning: str, required: RequiredData | None
 
 # Unlabelled, like the specs below: the router reads each call's own prompt, as before.
 async def _data_phase(state: GenState) -> str | None:
+    """Run the data loop. A source marked `known_data` whose text also names a
+    scratchpad goes through it to get its rows saved. When the loop cannot
+    read one, the text may still hold every row: the build goes on, and the
+    result names the source."""
+    error = await _data_loop(state)
+    pending = list(state.unverified_sources)
+    if (error is None or not pending or not known_data_usable(state)
+            or not set(pending) <= set(state.known_data_verified)):
+        return error
+    state.record("data_check", "known_data_stands_in", error)
+    state.error = None
+    state.unsaved_sources += [s for s in pending if s not in state.unsaved_sources]
+    _mark_data_covered(state)
+    return None
+
+
+async def _data_loop(state: GenState) -> str | None:
     """The emergency data loop: define -> can-fetch -> fetch, bounded.
 
     `is_data_enough` used to stand in front of this as an LLM call. It is

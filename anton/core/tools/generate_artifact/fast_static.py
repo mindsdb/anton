@@ -536,7 +536,10 @@ async def run(state):
     # with the deck rules, without a round trip that answers USE_HTML_WRITER.
     deck = is_presentation_request(state.user_request, state.agent_understanding)
     # A site's look to follow (ENG-5524) is CSS the component runtime cannot take.
-    components = bool(bound_data) and not deck and state.style_reference is None
+    # A program that went without older data holds its own rows and stays a program.
+    program = component_page.existing_program(existing)
+    holds_rows = not bound_data and program is not None and "ARTIFACT_DATA" not in program
+    components = (bool(bound_data) or holds_rows) and not deck and state.style_reference is None
     # Its files go into the artifact before the page that names them is written.
     style.stage(state)
     # One catalog style, the top-ranked one when nothing fixed it (ENG-5738).
@@ -547,7 +550,7 @@ async def run(state):
     if not components:
         design.stage_logo(state)
     existing_html = existing
-    if components and (program := component_page.existing_program(existing)):
+    if components and program:
         existing = "Existing presentation program (preserve correct views and interactions):\n" + program
     known_data_for_writer = state.known_data or ""
     if (bound_data and not page.may_be_older and not state.known_data_marked
@@ -619,6 +622,12 @@ async def run(state):
         "D3 maps take routeMotion:true and globes take autoRotate:true with an optional "
         "rotationSpeed between -4 and 4. Motion respects the reader's reduced-motion setting."
     )
+    component_system += page.older_rules
+    if holds_rows:
+        component_system += (
+            "\nException: this page has no window.ARTIFACT_DATA. The existing program holds the rows: keep "
+            "them, and write new values into the program."
+        )
     component_system += "\n\n" + geography_guidance(preview) + (
         "\nFor component output, satisfy this geography guidance through the supported map/globe "
         "sections in CoworkPage(config). The runtime owns atlas loading and geographic rendering; "

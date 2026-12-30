@@ -674,9 +674,14 @@ def _put_back_sources(state, restored: dict[str, list[str]]) -> None:
     again, so it needs what `_restore` brought back. What that gathering
     saved, or read without saving, stays true."""
     from . import page_data
+    from .state import settled_artifact_type
 
+    if settled_artifact_type(state) != "html-app":
+        return
     unsaved = list(state.unsaved_sources)
-    if not page_data.saved_now(state):
+    if page_data.saved_now(state):
+        restored = {**restored, "unverified_sources": []}
+    else:
         unsaved += [s for s in restored["unsaved_sources"] if s not in unsaved]
     for name, sources in restored.items():
         setattr(state, name, list(sources))
@@ -706,7 +711,7 @@ def _restore(state, stored, *, entry: str = "") -> None:
         state.saved_handoff = stored.data_handoff
         state.saved_known_data = stored.data_handoff_known_data
 
-    # Every entry: an edit of a page whose rows were never saved shows them still.
+    # Also for a new iteration: it starts from the page that shows those rows.
     state.unsaved_sources = list(stored.unsaved_sources)
     state.brief = stored.brief_markdown
     state.data_notes = stored.data_notes
