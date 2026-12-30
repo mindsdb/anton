@@ -29,6 +29,7 @@ from anton.core.backends.wire import (
     WEB_SOURCES_MARKER,
     SEARCH_API_KEY_ENV,
     SEARCH_BASE_URL_ENV,
+    SEARCH_PRIVATE_ENV,
     SEARCH_PROVIDER_ENV,
     cell_stopped_at,
     heal_surrogate_source,
@@ -603,12 +604,15 @@ if _scratchpad_model:
         # The host's search provider for web_search() on a model without native
         # search (ENG-6076).
         _external_search = None
-        if os.environ.get(SEARCH_PROVIDER_ENV) in ("exa", "brave") and _search_key:
+        if _search_key:
+            from anton.core.tools.web_tools import SEARCH_PROVIDERS as _SEARCH_PROVIDERS
             from anton.core.tools.web_tools import ExternalSearch as _ExternalSearch
 
-            _external_search = _ExternalSearch(
-                os.environ[SEARCH_PROVIDER_ENV], _search_key, os.environ.get(SEARCH_BASE_URL_ENV) or None,
-            )
+            if os.environ.get(SEARCH_PROVIDER_ENV) in _SEARCH_PROVIDERS:
+                _external_search = _ExternalSearch(
+                    os.environ[SEARCH_PROVIDER_ENV], _search_key, os.environ.get(SEARCH_BASE_URL_ENV) or None,
+                    allow_private=os.environ.get(SEARCH_PRIVATE_ENV) == "allowed",
+                )
 
         async def _run_with_heartbeat(coro):
             """Run an async coroutine while emitting progress heartbeats.
@@ -949,21 +953,24 @@ if _scratchpad_model:
 
         def _external_web_search(query):
             """The host's own search provider's results for ``query`` as text, or
-            None when the host configured none (ENG-6076)."""
+            None when the host configured none (ENG-6076). Never raises, as
+            web_search() never does: a failure comes back as text starting
+            "Web search failed", which no results block starts with."""
             if _external_search is None:
                 return None
-            from anton.core.llm.web_sources import web_sources_event
-            from anton.core.tools.web_tools import external_search
-
             try:
-                found = _llm_asyncio.run(external_search(_external_search, str(query), 5))
+                from anton.core.llm.web_sources import web_sources_event
+                from anton.core.tools.web_tools import external_search
+
+                found = _llm_asyncio.run(_run_with_heartbeat(external_search(_external_search, str(query), 5)))
             except Exception as exc:
                 # The type only: a message could carry the provider's URL.
-                raise RuntimeError(
-                    f"web_search() could not reach the configured search provider ({type(exc).__name__})."
-                ) from None
+                return f"Web search failed: {type(exc).__name__}. The search provider could not be reached."
             if found is None:
                 return None
+            if not found.served:
+                # "No results for query: ..." as is; anything else is the provider's error.
+                return found.text if found.text.startswith("No results") else f"Web search failed: {found.text}"
             _send_web_sources(query, [
                 event for event in [web_sources_event(tool_use_id=None, query=query, sources=found.hits)] if event
             ])

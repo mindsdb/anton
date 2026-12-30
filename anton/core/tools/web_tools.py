@@ -36,7 +36,7 @@ import ssl
 import time
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 import httpx2 as httpx
@@ -238,24 +238,48 @@ def _check_url_ssrf(url: str) -> str | None:
     return None
 
 
-def exa_search_endpoint(base_url: object) -> str:
-    """The ``/search`` endpoint under an Exa-compatible ``base_url`` (ENG-6076).
+def exa_base_url(value: object) -> str:
+    """``value`` as an Exa-compatible base URL, without a trailing slash (ENG-6076).
 
-    Exa's own endpoint when ``base_url`` is unset or is not an http(s) URL with
-    a host, so an unset or bad setting behaves exactly as before.
+    Exa's own when ``value`` is unset or is not an http(s) URL with a host, so
+    an unset or bad setting behaves exactly as before. The one check of the
+    `exa_base_url` setting, used by the setting itself and by every search.
     """
-    if not isinstance(base_url, str) or not base_url.strip():
-        return EXA_SEARCH_ENDPOINT
-    base = base_url.strip().rstrip("/")
+    if not isinstance(value, str) or not value.strip():
+        return EXA_DEFAULT_BASE_URL
+    base = value.strip().rstrip("/")
     try:
         parsed = urlparse(base)
         ok = parsed.scheme in ("http", "https") and bool(parsed.hostname)
     except ValueError:
         ok = False
     if not ok:
-        logger.warning("exa_base_url is not an http(s) URL; using Exa's own endpoint")
-        return EXA_SEARCH_ENDPOINT
-    return f"{base}/search"
+        logger.warning("exa_base_url is not an http(s) URL; using Exa's own")
+        return EXA_DEFAULT_BASE_URL
+    return base
+
+
+def exa_search_endpoint(base_url: object) -> str:
+    """The ``/search`` endpoint under an Exa-compatible ``base_url``."""
+    return f"{exa_base_url(base_url)}/search"
+
+
+_MALFORMED_REPLY = "{provider} search failed: the search server's reply was not the expected JSON."
+
+
+def _json_reply(resp: Any) -> dict | None:
+    """The reply's JSON object, or None when it is not one (a compatible server
+    can answer anything)."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _dict_items(value: Any) -> list[dict]:
+    """The objects in a reply's list of results; nothing for anything else."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
 async def _search_exa(
@@ -277,9 +301,11 @@ async def _search_exa(
             return _SearchResult(
                 f"Exa search failed ({resp.status_code}): {resp.text[:500]}", served=False
             )
-        data = resp.json()
+        data = _json_reply(resp)
+    if data is None:
+        return _SearchResult(_MALFORMED_REPLY.format(provider="Exa"), served=False)
 
-    results = data.get("results") or []
+    results = _dict_items(data.get("results"))
     if not results:
         # Tier 3: the search ran and found nothing. Not a tool failure.
         return _SearchResult(f"No results for query: {query!r}", served=False)
@@ -312,9 +338,11 @@ async def _search_brave(query: str, api_key: str, max_results: int) -> _SearchRe
             return _SearchResult(
                 f"Brave search failed ({resp.status_code}): {resp.text[:500]}", served=False
             )
-        data = resp.json()
+        data = _json_reply(resp)
+    if data is None or not isinstance(data.get("web") or {}, dict):
+        return _SearchResult(_MALFORMED_REPLY.format(provider="Brave"), served=False)
 
-    web = (data.get("web") or {}).get("results") or []
+    web = _dict_items((data.get("web") or {}).get("results"))
     if not web:
         # Tier 3: the search ran and found nothing. Not a tool failure.
         return _SearchResult(f"No results for query: {query!r}", served=False)
@@ -569,36 +597,73 @@ def has_search_credential(settings: object) -> bool:
     return False
 
 
+SearchProvider = Literal["exa", "brave"]
+SEARCH_PROVIDER_EXA: SearchProvider = "exa"
+SEARCH_PROVIDER_BRAVE: SearchProvider = "brave"
+SEARCH_PROVIDERS: tuple[SearchProvider, ...] = (SEARCH_PROVIDER_EXA, SEARCH_PROVIDER_BRAVE)
+#: How each provider's key shows in scrubbed output: its setting's env name.
+SEARCH_KEY_LABELS: dict[str, str] = {
+    SEARCH_PROVIDER_EXA: "ANTON_EXA_API_KEY",
+    SEARCH_PROVIDER_BRAVE: "ANTON_BRAVE_API_KEY",
+}
+
+
 @dataclass(frozen=True)
 class ExternalSearch:
     """The search provider a host configured for endpoints without native web
-    search (ENG-6076): ``"exa"`` (Exa or an Exa-compatible server at
-    ``base_url``) or ``"brave"``. ``api_key`` is a secret: never logged, and
-    scrubbed from what the model reads."""
+    search (ENG-6076): Exa (or an Exa-compatible server at ``base_url``) or
+    Brave. ``api_key`` is a secret: never logged, and scrubbed from what the
+    model reads. ``allow_private`` lets ``base_url`` name a private or local
+    address, which only the person's own machine (desktop, CLI) allows."""
 
-    provider: str
+    provider: SearchProvider
     api_key: str = field(repr=False)
     base_url: str | None = None
+    allow_private: bool = False
 
 
-def external_search_config(settings: object) -> ExternalSearch | None:
+def external_search_config(settings: object, *, allow_private: bool = False) -> ExternalSearch | None:
     """The configured provider in ``settings``, or None (as ``has_search_credential``)."""
     if not has_search_credential(settings):
         return None
     provider = (getattr(settings, "external_search_provider", None) or "").lower()
-    if provider == "exa":
-        base_url = getattr(settings, "exa_base_url", None)
-        return ExternalSearch("exa", settings.exa_api_key, base_url if isinstance(base_url, str) else None)
-    return ExternalSearch("brave", settings.brave_api_key)
+    if provider == SEARCH_PROVIDER_EXA:
+        base_url = exa_base_url(getattr(settings, "exa_base_url", None))
+        return ExternalSearch(
+            SEARCH_PROVIDER_EXA, settings.exa_api_key,
+            None if base_url == EXA_DEFAULT_BASE_URL else base_url, allow_private,
+        )
+    return ExternalSearch(SEARCH_PROVIDER_BRAVE, settings.brave_api_key, None, allow_private)
+
+
+def private_search_allowed(surface: object) -> bool:
+    """Whether a session on ``surface`` may search a private or local address:
+    only on the person's own machine (desktop, CLI). A server, or an unknown
+    surface, checks."""
+    from anton.core.llm.tracing import SURFACE_CLI, SURFACE_DESKTOP
+
+    return surface in (SURFACE_DESKTOP, SURFACE_CLI)
 
 
 async def external_search(config: ExternalSearch | None, query: str, max_results: int) -> _SearchResult | None:
-    """Run ``query`` on ``config``'s provider; None when there is none."""
+    """Run ``query`` on ``config``'s provider; None when there is none.
+
+    A custom ``base_url`` is checked against private and internal addresses
+    first (``_check_url_ssrf``) unless ``config.allow_private``.
+    """
     if config is None:
         return None
-    if config.provider == "exa":
+    if config.provider == SEARCH_PROVIDER_EXA:
+        if config.base_url and not config.allow_private:
+            try:
+                blocked = await asyncio.to_thread(_check_url_ssrf, config.base_url)
+            except _TransientFetchError as exc:
+                blocked = str(exc)
+            if blocked:
+                return _SearchResult(f"Exa search failed: the configured search server was refused. {blocked}",
+                                     served=False)
         return await _search_exa(query, config.api_key, max_results, config.base_url)
-    if config.provider == "brave":
+    if config.provider == SEARCH_PROVIDER_BRAVE:
         return await _search_brave(query, config.api_key, max_results)
     return None
 
@@ -634,7 +699,10 @@ async def handle_web_search_fallback(
     if not has_search_credential(settings):
         return _NO_PROVIDER_MSG
 
-    found = await external_search(external_search_config(settings), query, max_results)
+    found = await external_search(
+        external_search_config(settings, allow_private=private_search_allowed(getattr(session, "_surface", None))),
+        query, max_results,
+    )
     if found is None:
         return _NO_PROVIDER_MSG
     return ToolOutcome(

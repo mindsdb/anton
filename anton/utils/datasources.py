@@ -12,7 +12,7 @@ import shutil
 import urllib.parse
 import uuid
 import yaml
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -209,17 +209,38 @@ _PROVIDER_SECRET_VARS: tuple[str, ...] = (
     "ANTON_BRAVE_API_KEY",
 )
 
-# Provider keys a host passed as settings rather than in this process's
-# environment (a key read from a .env file, or set by the host), labeled by
-# their setting's env name. The search key reaches the scratchpad's env
-# (ENG-6076), so cell output could print it.
-_registered_provider_secrets: dict[str, str] = {}
+# Provider keys a session handed to its scratchpad that this process's
+# environment may not hold (a key read from a .env file, or set by the host):
+# value -> (label, sessions holding it). The search key reaches the pad's env
+# (ENG-6076), so cell output could print it. Held while a session that passed
+# it is open, so a key removed later stops changing other sessions' output.
+_registered_provider_secrets: dict[str, tuple[str, int]] = {}
+# Shorter keys are not registered: the cut-edge helpers would trim ordinary
+# text that happens to start one.
+_REGISTERED_SECRET_MIN_LENGTH = 16
 
 
-def register_provider_secret(label: str, value: str | None) -> None:
-    """Hide ``value`` from all scrubbed output from now on, shown as ``[label]``."""
-    if value and len(value) > _SHORT_SECRET_MAX:
-        _registered_provider_secrets[value] = label
+def register_provider_secret(label: str, value: str | None) -> Callable[[], None]:
+    """Hide ``value`` from scrubbed output, shown as ``[label]``, until the
+    returned release is called (once per registration; repeat calls do nothing)."""
+    if not value or len(value) < _REGISTERED_SECRET_MIN_LENGTH:
+        return lambda: None
+    known_label, count = _registered_provider_secrets.get(value, (label, 0))
+    _registered_provider_secrets[value] = (known_label, count + 1)
+    released = False
+
+    def release() -> None:
+        nonlocal released
+        if released:
+            return
+        released = True
+        held_label, held = _registered_provider_secrets.get(value, (label, 0))
+        if held <= 1:
+            _registered_provider_secrets.pop(value, None)
+        else:
+            _registered_provider_secrets[value] = (held_label, held - 1)
+
+    return release
 
 # Well-known provider key formats — scrubbed by shape so a key is redacted even
 # when it didn't come from one of our env vars (e.g. the model already emitted
@@ -775,7 +796,7 @@ def _exact_secrets() -> list[_ExactSecret]:
         value = os.environ.get(key, "")
         if len(value) > _SHORT_SECRET_MAX:
             secrets.append(_ExactSecret(key, value))
-    secrets += [_ExactSecret(label, value) for value, label in _registered_provider_secrets.items()]
+    secrets += [_ExactSecret(label, value) for value, (label, _held) in _registered_provider_secrets.items()]
     live = {secret.value for secret in secrets}
     secrets += [
         secret for value, secret in (_held_exact_secrets.get() or {}).items()

@@ -2675,19 +2675,25 @@ class ChatSession:
         # The host's own search provider (Exa, an Exa-compatible server, or
         # Brave), for the fallback tool and the pad's web_search() on a model
         # without native search (ENG-6076). Its key is scrubbed from all output.
-        from anton.core.tools.web_tools import external_search_config
+        from anton.core.tools.web_tools import SEARCH_KEY_LABELS, external_search_config, private_search_allowed
         from anton.utils.datasources import register_provider_secret
 
-        external_search = external_search_config(self._settings)
-        pad_search = None
-        if external_search is not None:
-            # The fallback tool reads the settings; only a pad whose model
-            # has no native search gets the provider, and with it the key.
-            pad_search = external_search if not _has_native_web_search(coding_provider) else None
-            register_provider_secret(
-                "ANTON_EXA_API_KEY" if external_search.provider == "exa" else "ANTON_BRAVE_API_KEY",
-                external_search.api_key,
-            )
+        external_search = external_search_config(
+            self._settings, allow_private=private_search_allowed(self._surface),
+        )
+        # The fallback tool reads the settings; only a pad whose model has no
+        # native search gets the provider, and with it the key, which is then
+        # scrubbed from all output until this session closes.
+        pad_search = (
+            external_search
+            if external_search is not None and not _has_native_web_search(coding_provider)
+            else None
+        )
+        self._release_search_secret = (
+            register_provider_secret(SEARCH_KEY_LABELS[pad_search.provider], pad_search.api_key)
+            if pad_search is not None
+            else None
+        )
         self._scratchpads = ScratchpadManager(
             runtime_factory=config.runtime_factory,
             coding_provider=coding_conn.provider,
@@ -4260,6 +4266,10 @@ class ChatSession:
 
     async def close(self) -> None:
         """Clean up scratchpads and other resources."""
+        release_search_secret = getattr(self, "_release_search_secret", None)
+        if release_search_secret is not None:
+            # Its pads are closing; later sessions' output no longer hides it.
+            release_search_secret()
         try:
             await self._reap_tracked_backends()
             await self._scratchpads.close_all()

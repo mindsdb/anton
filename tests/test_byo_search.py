@@ -84,6 +84,9 @@ def test_the_config_comes_from_the_settings_and_hides_its_key():
         _env_file=None, external_search_provider="exa", exa_api_key=KEY, exa_base_url="https://s.example",
     ))
     assert exa == ExternalSearch("exa", KEY, "https://s.example")
+    # Exa's own URL is no custom server.
+    default = external_search_config(AntonSettings(_env_file=None, external_search_provider="exa", exa_api_key=KEY))
+    assert default.base_url is None and not default.allow_private
     assert KEY not in repr(exa)
     brave = external_search_config(SimpleNamespace(external_search_provider="brave", brave_api_key=KEY))
     assert brave == ExternalSearch("brave", KEY)
@@ -125,7 +128,7 @@ def _exa_server(results=None):
 
 async def test_the_fallback_tool_searches_the_configured_base_url():
     with _exa_server() as server:
-        session = SimpleNamespace(_settings=AntonSettings(
+        session = SimpleNamespace(_surface="desktop", _settings=AntonSettings(
             _env_file=None, external_search_provider="exa", exa_api_key=KEY, exa_base_url=server.url,
         ))
         outcome = await web_tools.handle_web_search_fallback(session, {"query": "mars rover"})
@@ -195,7 +198,7 @@ async def _run_pad(tmp_path, search, *, extra_kwargs=None):
 @pytest.mark.slow
 async def test_a_pad_without_native_search_uses_the_configured_provider(tmp_path):
     with _exa_server() as server:
-        items = await _run_pad(tmp_path, ExternalSearch("exa", KEY, server.url))
+        items = await _run_pad(tmp_path, ExternalSearch("exa", KEY, server.url, allow_private=True))
     cell = items[-1]
     assert cell.error is None, cell.error
     assert "Web search results for: 'latest mars rover news' (Exa, 1 hits)" in cell.stdout
@@ -296,5 +299,131 @@ async def test_a_pad_whose_model_searches_natively_gets_no_key(tmp_path):
     session = _session(tmp_path, settings, native={"web_search", "web_fetch"})
     try:
         assert session._scratchpads._external_search is None
+    finally:
+        await session.close()
+
+
+# ── review fixes ────────────────────────────────────────────────────────────
+
+
+@contextmanager
+def _raw_server(body: bytes):
+    seen: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}", seen=seen)
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.parametrize("body", [b"<html>not json</html>", b"[1, 2]", b'{"results": "nope"}', b'{"results": [1, "x"]}'])
+async def test_a_malformed_reply_is_an_error_result_not_a_raise(body):
+    with _raw_server(body) as server:
+        session = SimpleNamespace(_surface="desktop", _settings=AntonSettings(
+            _env_file=None, external_search_provider="exa", exa_api_key=KEY, exa_base_url=server.url,
+        ))
+        outcome = await web_tools.handle_web_search_fallback(session, {"query": "q"})
+    assert server.seen == ["/search"]
+    assert outcome.ok is None and outcome.web_sources is None
+    assert outcome.content in (
+        "Exa search failed: the search server's reply was not the expected JSON.", "No results for query: 'q'",
+    )
+
+
+@pytest.mark.parametrize("surface", [None, "web"])
+async def test_off_the_persons_own_machine_a_private_base_url_is_refused(surface):
+    with _exa_server() as server:
+        session = SimpleNamespace(_surface=surface, _settings=AntonSettings(
+            _env_file=None, external_search_provider="exa", exa_api_key=KEY, exa_base_url=server.url,
+        ))
+        outcome = await web_tools.handle_web_search_fallback(session, {"query": "q"})
+    assert server.seen == []
+    assert outcome.content.startswith("Exa search failed: the configured search server was refused.")
+    assert outcome.ok is None
+
+
+@pytest.mark.slow
+async def test_a_pad_refuses_a_private_base_url_off_the_persons_machine(tmp_path):
+    with _exa_server() as server:
+        items = await _run_pad(tmp_path, ExternalSearch("exa", KEY, server.url))
+    cell = items[-1]
+    assert cell.error is None, cell.error
+    assert cell.stdout.splitlines()[0][1:].startswith(
+        "Web search failed: Exa search failed: the configured search server was refused.")
+    assert server.seen == []
+    assert not any(isinstance(item, StreamWebSources) for item in items)
+
+
+@pytest.mark.slow
+async def test_a_pad_whose_provider_cannot_be_reached_returns_a_failure_text(tmp_path):
+    # Nothing listens on port 9.
+    items = await _run_pad(tmp_path, ExternalSearch("exa", KEY, "http://127.0.0.1:9", allow_private=True))
+    cell = items[-1]
+    assert cell.error is None, cell.error
+    first = cell.stdout.splitlines()[0]
+    assert first[1:].startswith("Web search failed: ") and "could not be reached" in first and KEY not in first
+
+
+async def test_a_released_key_leaves_later_sessions_output_as_a_fresh_process_would(tmp_path):
+    from anton.utils.datasources import exact_secret_prefix_at_end, longest_exact_secret
+
+    text = f"the key is {KEY} and the end is {KEY[:12]}"
+    fresh = (scrub_output(text), exact_secret_prefix_at_end(text), longest_exact_secret())
+
+    with_provider = _session(tmp_path, AntonSettings(_env_file=None, external_search_provider="exa", exa_api_key=KEY))
+    try:
+        assert KEY not in scrub_output(text)
+    finally:
+        await with_provider.close()
+    await with_provider.close()  # a second close releases nothing more
+
+    without = _session(tmp_path, AntonSettings(_env_file=None))
+    try:
+        assert (scrub_output(text), exact_secret_prefix_at_end(text), longest_exact_secret()) == fresh
+    finally:
+        await without.close()
+
+
+async def test_two_sessions_sharing_a_key_keep_it_hidden_until_both_close(tmp_path):
+    settings = AntonSettings(_env_file=None, external_search_provider="exa", exa_api_key=KEY)
+    first, second = _session(tmp_path, settings), _session(tmp_path, settings)
+    await first.close()
+    try:
+        assert KEY not in scrub_output(KEY)
+    finally:
+        await second.close()
+    assert scrub_output(KEY) == KEY
+
+
+def test_a_short_key_is_not_registered():
+    from anton.utils import datasources
+
+    release = datasources.register_provider_secret("ANTON_EXA_API_KEY", "short-key-123")
+    assert datasources._registered_provider_secrets == {}
+    release()
+
+
+async def test_a_pad_whose_model_searches_natively_registers_nothing(tmp_path):
+    from anton.utils import datasources
+
+    session = _session(tmp_path, AntonSettings(_env_file=None, external_search_provider="exa", exa_api_key=KEY),
+                       native={"web_search"})
+    try:
+        assert datasources._registered_provider_secrets == {}
     finally:
         await session.close()

@@ -59,6 +59,7 @@ from anton.core.backends.wire import (
     WEB_SEARCH_ENV,
     SEARCH_API_KEY_ENV,
     SEARCH_BASE_URL_ENV,
+    SEARCH_PRIVATE_ENV,
     SEARCH_PROVIDER_ENV,
     LAST_OUTPUT_NAME,
     MAX_OUTPUT,
@@ -88,9 +89,6 @@ from anton.core.llm.provider import (
 )
 from anton.core.llm.tracing import get_trace_context, trace_context_to_json
 from anton.core.llm.web_sources import MAX_CITED_URLS, MAX_WEB_SOURCES, web_sources_event
-
-if TYPE_CHECKING:
-    from anton.core.tools.web_tools import ExternalSearch
 from anton.core.settings import CoreSettings
 from anton.utils.datasources import (
     exact_secret_prefix_at_end,
@@ -108,6 +106,9 @@ from anton.utils.nofollow import (
     unlink_matching_nofollow,
     write_text_nofollow,
 )
+
+if TYPE_CHECKING:
+    from anton.core.tools.web_tools import ExternalSearch
 
 logger = logging.getLogger(__name__)
 
@@ -1605,6 +1606,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             (SEARCH_PROVIDER_ENV, search.provider if search else None),
             (SEARCH_API_KEY_ENV, search.api_key if search else None),
             (SEARCH_BASE_URL_ENV, search.base_url if search else None),
+            (SEARCH_PRIVATE_ENV, "allowed" if search and search.allow_private else None),
         ):
             if value:
                 env[name] = value

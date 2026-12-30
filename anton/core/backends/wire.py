@@ -46,6 +46,9 @@ WEB_SEARCH_ENV = "ANTON_SCRATCHPAD_WEB_SEARCH_HELPER"
 SEARCH_PROVIDER_ENV = "ANTON_SCRATCHPAD_SEARCH_PROVIDER"
 SEARCH_API_KEY_ENV = "ANTON_SCRATCHPAD_SEARCH_API_KEY"
 SEARCH_BASE_URL_ENV = "ANTON_SCRATCHPAD_SEARCH_BASE_URL"
+# "allowed" when that base URL may be a private or local address (the person's
+# own machine); otherwise the pad checks it as the host's fallback tool does.
+SEARCH_PRIVATE_ENV = "ANTON_SCRATCHPAD_SEARCH_PRIVATE"
 # The image model the pad's generate_image() asks for (ENG-4024). Unset: the
 # pad resolves it itself, from ANTON_IMAGE_MODEL or the MindsHub catalogue.
 IMAGE_MODEL_ENV = "ANTON_SCRATCHPAD_IMAGE_MODEL"
