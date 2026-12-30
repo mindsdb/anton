@@ -15,8 +15,9 @@ import threading
 import time
 from dataclasses import dataclass
 
-# The Jev version every anton caller uses: the verifier, browser tab tidy,
-# the quick-edit router and the scratchpad's classify helpers.
+# The Jev version every anton caller uses: the completion verifier, the browser
+# (run steps and their risk rating, the signed-in check, tab tidy), the
+# quick-edit router and the scratchpad's classify helpers.
 JEV_MODEL = "jev-1.16.0"
 
 STATUSES = ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK")
