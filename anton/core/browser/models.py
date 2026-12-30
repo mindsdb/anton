@@ -238,10 +238,11 @@ class Control(_Answer):
 
     ``seq`` rises by one with every change. ``by`` says who made the change:
     the agent hands the browser to the person (``holder`` human, ``by``
-    agent), and only the person hands it back, with Done in the browser
-    (``holder`` agent, ``by`` person), or a host that watches does it for
-    them (``watching``). A host refuses an API request for ``holder`` agent
-    with 403 ``person_only``.
+    agent), and the person hands it back, with Done in the browser
+    (``holder`` agent, ``by`` person), or a host that watches what the
+    hand-over waits for (``WaitFor``) does it for them, recorded the same
+    way. A host refuses an API request for ``holder`` agent with 403
+    ``person_only``.
     """
 
     holder: Literal["agent", "human"]
@@ -253,27 +254,37 @@ class Control(_Answer):
     #: The host watches for what the hand-over waits for (``WaitFor``) and
     #: hands the browser back by itself, as the person's Done, once it
     #: happened. False from a host that doesn't say: only Done ends that
-    #: hand-over.
+    #: hand-over. Also false for ``changes_untouched``, which ends at the
+    #: person's first act.
     watching: bool = False
+    #: True only on the record of a hand-back by ``WaitFor(page="changes_untouched")``:
+    #: the page changed while the person never acted. ``by`` still says person.
+    untouched: bool = False
 
 
 class WaitFor(BaseModel):
     """What a hand-over waits for, ``wait_for`` in ``POST
     /sessions/{id}/control``: one element checked or filled (``element`` and
-    ``state``), or the page changing (``page``). It never carries a value."""
+    ``state``), or the page changing (``page``). It never carries a value.
+
+    ``page="changes_untouched"``: the host hands back once the page changed
+    and settled, and only if the person has not clicked or typed since the
+    hand-over. Once they did, only Done ends it."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     element: int | None = None
     state: Literal["checked", "filled"] | None = None
-    page: Literal["changes"] | None = None
+    page: Literal["changes", "changes_untouched"] | None = None
 
     @model_validator(mode="after")
     def _element_and_state_or_page(self) -> WaitFor:
         on_element = self.element is not None and self.state is not None and self.page is None
         on_page = self.page is not None and self.element is None and self.state is None
         if not (on_element or on_page):
-            raise ValueError('wait_for is {"element": N, "state": "checked" or "filled"} or {"page": "changes"}')
+            raise ValueError(
+                'wait_for is {"element": N, "state": "checked" or "filled"} or {"page": "changes" or "changes_untouched"}'
+            )
         return self
 
 
