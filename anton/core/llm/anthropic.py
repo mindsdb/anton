@@ -421,7 +421,7 @@ class AnthropicProvider(LLMProvider):
             if block.type == "text":
                 content_text += block.text
                 anthropic_cite(web_sources, getattr(block, "citations", None))
-            elif block.type == "server_tool_use":
+            elif block.type == "server_tool_use" and getattr(block, "name", None) == "web_search":
                 web_sources.query(getattr(block, "id", None), field_of(getattr(block, "input", None), "query"))
             elif block.type == "web_search_tool_result":
                 web_sources.results(getattr(block, "tool_use_id", None), anthropic_search_results(block))
@@ -583,9 +583,10 @@ class AnthropicProvider(LLMProvider):
                             # set above when the call has an effort)
                             # — the model's own reasoning, not the final answer.
                             blocks[idx] = {"type": "thinking"}
-                        elif block.type == "server_tool_use":
+                        elif block.type == "server_tool_use" and getattr(block, "name", None) == "web_search":
                             # A native search; its input (the query) streams
-                            # like a tool's. Never a step of its own here.
+                            # like a tool's. Never a step of its own here. A
+                            # native web_fetch is not a search, and stays text.
                             blocks[idx] = {"type": "server_tool_use", "id": getattr(block, "id", None),
                                            "input": getattr(block, "input", None), "json_parts": []}
                         else:

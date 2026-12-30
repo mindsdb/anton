@@ -619,3 +619,126 @@ async def test_a_host_that_ignores_the_event_sees_the_same_turn(tmp_path):
 
     assert shape(e for e in with_sources if not isinstance(e, StreamWebSources)) == shape(without)
     assert requests_with == requests_without and history_with == history_without
+
+
+# ── review hardening ─────────────────────────────────────────────────────────
+
+
+def test_urls_lose_their_user_info_and_text_loses_bidi_controls():
+    event = web_sources_event(
+        tool_use_id="t", query="mars‮rover",
+        sources=[{"url": "https://user:secret@nasa.gov/rover?q=1", "title": "Rov⁦er⁩ news",
+                  "snippet": "a‪b"}],
+        cited_urls=["https://user@esa.int/mars", "https://nasa.gov/‮x"],
+    )
+    assert event.sources == [{"url": "https://nasa.gov/rover?q=1", "title": "Rover news", "snippet": "ab",
+                              "published_date": None}]
+    assert event.query == "marsrover"
+    assert event.cited_urls == ["https://esa.int/mars"]
+
+
+def test_a_non_ascii_url_is_percent_encoded_and_a_long_one_dropped():
+    event = web_sources_event(tool_use_id=None, query=None, sources=[
+        {"url": "https://example.com/café"}, {"url": "https://example.com/" + "a" * 2000},
+    ])
+    assert [s["url"] for s in event.sources] == ["https://example.com/caf%C3%A9"]
+
+
+def _worst(text_char):
+    url = "https://example.com/" + "a" * 1000
+    return web_sources_event(
+        tool_use_id="t" * 300, query=text_char * 5000,
+        sources=[{"url": f"{url}{i:04d}", "title": text_char * 5000, "snippet": text_char * 5000,
+                  "published_date": text_char * 500} for i in range(50)],
+        cited_urls=[f"{url}{i:04d}x" for i in range(100)],
+    )
+
+
+@pytest.mark.parametrize("text_char", ["a", "é", "\U0001f600"])
+def test_the_worst_case_event_fits_well_under_a_wire_line(text_char):
+    from anton.core.llm.web_sources import MAX_WEB_SOURCES_JSON
+
+    event = _worst(text_char)
+    line = json.dumps({"kind": "web_sources", **web_sources_wire(event)})
+    assert len(line.encode()) <= MAX_WEB_SOURCES_JSON + 100 < 48 * 1024
+    assert len(event.sources) >= 1
+    if text_char == "a":
+        # Plain text keeps everything the caps allow.
+        assert len(event.sources) == MAX_WEB_SOURCES
+
+
+def test_a_huge_marker_line_is_refused_and_a_capped_one_is_scrubbed_after_the_cut(monkeypatch):
+    from anton.core.backends import local
+
+    assert _pad_web_sources(json.dumps({"sources": [{"url": "https://a.example", "title": "x" * 20_000_000}]})) is None
+    scrubbed: list[int] = []
+
+    def scrub(text):
+        scrubbed.append(len(text))
+        return text
+
+    monkeypatch.setattr(local, "scrub_output", scrub)
+    line = json.dumps({"query": "q" * 2000, "sources": [
+        {"url": f"https://a.example/{i}", "title": "t" * 1000, "snippet": "s" * 1000} for i in range(30)]})
+    assert len(line) < 64 * 1024
+    back = _pad_web_sources(line)
+    assert len(back.sources) == MAX_WEB_SOURCES
+    assert max(scrubbed) <= 500  # the cut query; titles and snippets were cut to 300 first
+    assert len(scrubbed) <= 1 + MAX_WEB_SOURCES * 5
+
+
+async def test_a_native_fetch_is_not_the_step_citations_attach_to(endpoint, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", endpoint.url)
+    endpoint.replies.append(("json", {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-test",
+        "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 20},
+        "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_search", "name": "web_search", "input": {"query": "rover"}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_search", "content": _PAGES},
+            {"type": "server_tool_use", "id": "srvtoolu_fetch", "name": "web_fetch",
+             "input": {"url": "https://nasa.gov/rover"}},
+            {"type": "text", "text": _ANSWER, "citations": [_CITATION]},
+        ],
+    }))
+    response = await AnthropicProvider(api_key="k").complete(
+        model="claude-test", system="s", messages=[{"role": "user", "content": "news?"}],
+        native_web_tools={"web_search", "web_fetch"},
+    )
+    assert [(e.tool_use_id, e.query) for e in response.web_sources] == [
+        ("srvtoolu_search", "rover"), ("srvtoolu_search", "rover"),
+    ]
+
+
+async def test_a_streamed_native_fetch_is_not_the_step_either(endpoint, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", endpoint.url)
+    usage = {"input_tokens": 10, "output_tokens": 1}
+    endpoint.replies.append(("sse", _sse(
+        {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant",
+                                              "model": "claude-test", "content": [], "stop_reason": None,
+                                              "stop_sequence": None, "usage": usage}},
+        {"type": "content_block_start", "index": 0,
+         "content_block": {"type": "server_tool_use", "id": "srvtoolu_search", "name": "web_search", "input": {}}},
+        {"type": "content_block_delta", "index": 0,
+         "delta": {"type": "input_json_delta", "partial_json": '{"query": "rover"}'}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1,
+         "content_block": {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_search", "content": _PAGES}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2,
+         "content_block": {"type": "server_tool_use", "id": "srvtoolu_fetch", "name": "web_fetch", "input": {}}},
+        {"type": "content_block_delta", "index": 2,
+         "delta": {"type": "input_json_delta", "partial_json": '{"url": "https://nasa.gov/rover"}'}},
+        {"type": "content_block_stop", "index": 2},
+        {"type": "content_block_start", "index": 3, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 3, "delta": {"type": "citations_delta", "citation": _CITATION}},
+        {"type": "content_block_delta", "index": 3, "delta": {"type": "text_delta", "text": _ANSWER}},
+        {"type": "content_block_stop", "index": 3},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+         "usage": {"output_tokens": 20}},
+        {"type": "message_stop"},
+    )))
+    events = [e async for e in AnthropicProvider(api_key="k").stream(
+        model="claude-test", system="s", messages=[{"role": "user", "content": "news?"}],
+        native_web_tools={"web_search", "web_fetch"},
+    )]
+    assert [e.tool_use_id for e in events if isinstance(e, StreamWebSources)] == ["srvtoolu_search"] * 2

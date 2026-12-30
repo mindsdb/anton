@@ -15,8 +15,10 @@ failed model call.
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import re
+from urllib.parse import quote, urlsplit, urlunsplit
 from collections.abc import Callable, Iterable
 from typing import Any, TypeVar
 
@@ -27,11 +29,21 @@ logger = logging.getLogger(__name__)
 MAX_WEB_SOURCES = 10
 MAX_WEB_SOURCE_SNIPPET = 300
 # Text the model cites can name many pages; the event keeps a bounded list.
-MAX_CITED_URLS = 50
-_MAX_TITLE = 300
-_MAX_QUERY = 500
-_MAX_URL = 2048
+MAX_CITED_URLS = 20
+MAX_WEB_SOURCE_TITLE = 300
+MAX_WEB_SOURCE_QUERY = 500
+MAX_WEB_SOURCE_URL = 1024
+# The most one event's JSON may take, well under the 64 KB a wire line may
+# carry (cloud pod, scratchpad marker). The caps above keep an ASCII event
+# within it; JSON-escaped non-ASCII text could double that, so past this budget
+# the last cited URLs, then the last sources, are left out.
+MAX_WEB_SOURCES_JSON = 40 * 1024
+# What an URL keeps unescaped: printable ASCII. The rest is percent-encoded, so
+# an URL's JSON is as long as the URL.
+_URL_SAFE = "".join(chr(code) for code in range(33, 127))
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+# Bidirectional overrides and isolates, which can make a title read as something else.
+_BIDI = re.compile(r"[\u202a-\u202e\u2066-\u2069]+")
 _SPACE = re.compile(r"\s+")
 
 
@@ -45,18 +57,32 @@ def field_of(obj: Any, name: str) -> Any:
 def _text(value: Any, limit: int) -> str:
     if not isinstance(value, str):
         return ""
-    value = _SPACE.sub(" ", _CONTROL.sub(" ", value)).strip()
+    # Cut long input first, so a huge value costs no more than a short one.
+    value = value[: limit * 4]
+    value = _SPACE.sub(" ", _CONTROL.sub(" ", _BIDI.sub("", value))).strip()
     return value if len(value) <= limit else value[: limit - 1].rstrip() + "…"
 
 
 def _url(value: Any) -> str | None:
-    if not isinstance(value, str):
+    """``value`` as an http(s) URL without user info (``https://u:p@host`` → ``https://host``), or None."""
+    if not isinstance(value, str) or len(value) > MAX_WEB_SOURCE_URL * 4:
         return None
     value = value.strip()
-    if len(value) > _MAX_URL or not value.lower().startswith(("https://", "http://")):
+    if not value.lower().startswith(("https://", "http://")):
         return None
-    if _CONTROL.search(value) or " " in value:
+    if _CONTROL.search(value) or _BIDI.search(value) or " " in value:
         return None
+    value = quote(value, safe=_URL_SAFE)
+    if len(value) > MAX_WEB_SOURCE_URL:
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if not parts.hostname:
+        return None
+    if "@" in parts.netloc:
+        value = urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
     return value
 
 
@@ -68,7 +94,7 @@ def web_source(url: Any, title: Any = "", snippet: Any = "", published_date: Any
     date = _text(published_date, 64) or None
     return {
         "url": clean,
-        "title": _text(title, _MAX_TITLE),
+        "title": _text(title, MAX_WEB_SOURCE_TITLE),
         "snippet": _text(snippet, MAX_WEB_SOURCE_SNIPPET),
         "published_date": date,
     }
@@ -112,12 +138,15 @@ def web_sources_event(
         if not kept and not cited:
             return None
         step = tool_use_id if isinstance(tool_use_id, str) and tool_use_id else None
-        return StreamWebSources(
-            tool_use_id=step,
-            query=_text(query, _MAX_QUERY) or None,
+        event = StreamWebSources(
+            tool_use_id=step[:256] if step else None,
+            query=_text(query, MAX_WEB_SOURCE_QUERY) or None,
             sources=list(kept.values()),
             cited_urls=cited,
         )
+        while len(json.dumps(web_sources_wire(event))) > MAX_WEB_SOURCES_JSON:
+            (event.cited_urls or event.sources).pop()
+        return event if event.sources or event.cited_urls else None
     except Exception:
         logger.debug("could not build a web sources event", exc_info=True)
         return None
@@ -163,6 +192,8 @@ class WebSourcesCollector:
         self.events: list[StreamWebSources] = []
 
     def query(self, search_id: Any, query: Any) -> None:
+        """Note a web search and what it looked for. Only searches: a fetch's
+        id must not become the step its citations attach to."""
         try:
             if isinstance(search_id, str) and search_id:
                 self._last_search = search_id

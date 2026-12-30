@@ -84,7 +84,7 @@ from anton.core.llm.provider import (
     usage_log_enabled,
 )
 from anton.core.llm.tracing import get_trace_context, trace_context_to_json
-from anton.core.llm.web_sources import web_sources_event
+from anton.core.llm.web_sources import MAX_CITED_URLS, MAX_WEB_SOURCES, web_sources_event
 from anton.core.settings import CoreSettings
 from anton.utils.datasources import (
     exact_secret_prefix_at_end,
@@ -118,6 +118,8 @@ _SALVAGE_RAW_MAX = 4 * _SALVAGE_MAX
 # The longest line read from a pad. A cell's result is one JSON line, where a
 # character outside ASCII takes 6 or 12 bytes, so asyncio's 64 KiB is too short.
 _PAD_LINE_MAX = 16 * 1024 * 1024
+# The longest `WEB_SOURCES_MARKER` line read; the pad's own stays within MAX_WEB_SOURCES_JSON.
+_WEB_SOURCES_LINE_MAX = 64 * 1024
 
 
 def _add_salvage_chunk(chunks: list[str], chunk: str) -> bool:
@@ -175,29 +177,43 @@ def _record_pad_image(raw: str) -> None:
 def _pad_web_sources(raw: str) -> StreamWebSources | None:
     """The pages a cell's web_search() found, from its `WEB_SOURCES_MARKER` line, or None.
 
-    The line comes from a process running cell code, so every field is checked
-    and scrubbed like the cell's printed text; a source whose URL the scrub
-    would change is left out. The session sets the cell's tool_use id.
+    The line comes from a process running cell code, so it is bounded, then
+    capped and cut to the event's limits, and only then scrubbed like the
+    cell's printed text; a source whose URL the scrub would change is left out.
+    The session sets the cell's tool_use id.
     """
+    if len(raw) > _WEB_SOURCES_LINE_MAX:
+        # The pad's own line is far shorter; a longer one was forged.
+        return None
     try:
         sent = json.loads(raw)
     except ValueError:
         return None
     if not isinstance(sent, dict):
         return None
-
-    def scrubbed(value: object) -> object:
-        return scrub_output(value) if isinstance(value, str) else value
-
-    sources = [
-        {key: scrubbed(source.get(key)) for key in ("url", "title", "snippet", "published_date")}
-        for source in sent.get("sources") or []
-        if isinstance(source, dict) and isinstance(source.get("url"), str)
-        and scrub_output(source["url"]) == source["url"]
-    ] if isinstance(sent.get("sources"), list) else []
+    sources = sent.get("sources")
     cited = sent.get("cited_urls")
-    cited = [url for url in cited if isinstance(url, str) and scrub_output(url) == url] if isinstance(cited, list) else []
-    return web_sources_event(tool_use_id=None, query=scrubbed(sent.get("query")), sources=sources, cited_urls=cited)
+    # Normalized first: it keeps at most MAX_WEB_SOURCES sources and cuts every
+    # string, so the scrub below never runs over more than the event can hold.
+    capped = web_sources_event(
+        tool_use_id=None,
+        query=sent.get("query"),
+        sources=sources[: MAX_WEB_SOURCES * 4] if isinstance(sources, list) else [],
+        cited_urls=cited[: MAX_CITED_URLS * 4] if isinstance(cited, list) else [],
+    )
+    if capped is None:
+        return None
+    kept = [
+        {key: scrub_output(value) if isinstance(value, str) else value for key, value in source.items()}
+        for source in capped.sources
+        if scrub_output(source["url"]) == source["url"]
+    ]
+    return web_sources_event(
+        tool_use_id=None,
+        query=scrub_output(capped.query) if capped.query else None,
+        sources=kept,
+        cited_urls=[url for url in capped.cited_urls if scrub_output(url) == url],
+    )
 
 
 def _salvage_tail(chunks: list[str], dropped: bool) -> str:
