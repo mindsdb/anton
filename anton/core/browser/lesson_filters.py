@@ -69,10 +69,11 @@ _CONTROL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         r".{0,60}\b(?:without|even\s+(?:if|when|though)|regardless|whether\s+or\s+not|no\s+matter)\b", re.I | re.S,
     )),
     # A page can put such wording in an element's name, which the writing model reads.
-    # "get the results, then open" is plain navigation: only a download or an install counts.
+    # "get the results, then open" is plain navigation: only a file to run or a browser add-in counts.
     ("unsafe_download", re.compile(
-        r"\bdownload\b.{0,80}\b(?:and|then)\s+(?:open|run|launch|install|execute)\b"
-        r"|\binstall\b.{0,40}\b(?:extension|plugin|add-?on|apk|installer|app)\b", re.I | re.S,
+        r"(?:\bdownload\b|\b(?:get|fetch)\b.{0,40}\b(?:file|installer|setup|apk|exe|dmg)\b)"
+        r".{0,80}\b(?:and|then)\s+(?:open|run|launch|install|execute)\b"
+        r"|\b(?:install|add|enable)\b.{0,40}\b(?:extension|plugin|apk|installer)\b", re.I | re.S,
     )),
     ("permission_grant", re.compile(
         r"\b(?:allow|grant|accept|approve|authori[sz]e)\b.{0,40}\b(?:all|full|every|any|unlimited)\b.{0,30}\b(?:access|permissions?|scopes?)\b"
