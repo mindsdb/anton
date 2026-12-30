@@ -1076,9 +1076,14 @@ def test_a_recursion_or_a_rebuilt_command_is_read_in_well_under_a_second(earlier
     itself, which every check repeats, while a first check also parses each
     earlier cell once, a cost that grows only with their size."""
     find_cell_writes(code=code, earlier=_earlier(earlier), snapshots=(snap,))
-    started = time.perf_counter()
-    writes = find_cell_writes(code=code, earlier=_earlier(earlier), snapshots=(snap,))
-    assert time.perf_counter() - started < 1
+    # The fastest of three reads: a blowup is slow on every read, while one
+    # slow read on a busy CI runner is noise.
+    fastest = float("inf")
+    for _ in range(3):
+        started = time.perf_counter()
+        writes = find_cell_writes(code=code, earlier=_earlier(earlier), snapshots=(snap,))
+        fastest = min(fastest, time.perf_counter() - started)
+    assert fastest < 1
     assert writes.unchecked is (card == "unchecked")
     assert writes.needs_approval() is (card != "none")
 
