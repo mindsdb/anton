@@ -71,9 +71,11 @@ APPROVAL_KIND = "approval"
 MAX_QUESTIONS_PER_TURN = 8
 
 # One option is nothing to choose; thirty buttons is a UI failure and the
-# model should narrow the question instead.
+# model should narrow the question instead. Twenty leaves room for one compact
+# form whose options are named by row (`length:30`, `shape:16:9`; ENG-6108),
+# which cowork draws as rows and older clients as a list.
 MIN_OPTIONS = 2
-MAX_OPTIONS = 10
+MAX_OPTIONS = 20
 # A host-built approval card (`ApprovalRequest`) may offer more: room for
 # fifteen of a person's apps plus Cancel.
 MAX_APPROVAL_OPTIONS = 16

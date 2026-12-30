@@ -100,6 +100,21 @@ class AntonSettings(CoreSettings):
     # on MindsHub, the alias its catalogue marks `default_for: ["image"]`; else
     # `anton.core.llm.images.DEFAULT_IMAGE_MODEL`.
     image_model: str | None = None
+    # Video role (ENG-6075): the model the scratchpad's `generate_video()`
+    # asks for (ANTON_VIDEO_MODEL), on the MindsHub videos API of the coding
+    # endpoint. No default: unset, the helper is not offered.
+    video_model: str | None = None
+    # Generated audio (ENG-6108): the models the scratchpad's generate_music(),
+    # generate_sfx() and speak() ask for, on the MindsHub audio API of the coding
+    # endpoint, and the remembered voice (id and name). No defaults: unset, a helper
+    # is not offered. A host may give them as ANTON_AUDIO_MUSIC_MODEL, _SFX_MODEL,
+    # _VOICEOVER_MODEL and ANTON_VOICEOVER_VOICE, _VOICE_NAME instead
+    # (anton.core.llm.audio.PROFILE_KEYS).
+    music_model: str | None = None
+    sound_effects_model: str | None = None
+    voiceover_model: str | None = None
+    voiceover_voice: str | None = None
+    voiceover_voice_name: str | None = None
 
     max_tokens: int = 8192  # max output tokens per LLM call
 
