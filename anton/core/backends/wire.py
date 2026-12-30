@@ -57,6 +57,11 @@ VIDEO_MODEL_ENV = "ANTON_SCRATCHPAD_VIDEO_MODEL"
 CELL_VIDEOS_MARKER = "__ANTON_CELL_VIDEOS__"
 # Pad to host, one line per accepted video job: {"event": "sent", "seconds": s}.
 VIDEO_MARKER = "__ANTON_VIDEO__"
+# Pad to host, one line per web_search() call that found pages (ENG-6076):
+# {"query", "sources": [{"url", "title", "snippet", "published_date"}],
+# "cited_urls"}. The host shows them as the cell's sources; the model never
+# reads the line.
+WEB_SOURCES_MARKER = "__ANTON_WEB_SOURCES__"
 # Optional cell line, host to pad: {"allowed": true} when the text a cell passes
 # to print_to_user() reaches the user. Absent, the helper prints it instead.
 CELL_USER_TEXT_MARKER = "__ANTON_CELL_USER_TEXT__"

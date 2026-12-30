@@ -249,6 +249,10 @@ class LLMResponse:
     model: str | None = None
     #: Native web tools the MindsHub gateway dropped from this request (`web_search`, `web_fetch`).
     dropped_web_tools: frozenset[str] = frozenset()
+    #: The web sources the provider's native search reported for this call, as
+    #: `StreamWebSources` events (a streamed call yields them instead). Read by
+    #: the scratchpad's web_search(), which reports them to the host.
+    web_sources: tuple[StreamWebSources, ...] = ()
 
 
 @dataclass
@@ -415,6 +419,30 @@ class StreamWebToolsDropped:
 
 
 @dataclass
+class StreamWebSources:
+    """Web pages a search found, for hosts that show them as sources.
+
+    ``tool_use_id`` is the step that searched: the call of the fallback
+    ``web_search`` tool, the scratchpad cell that called ``web_search()``, or
+    the provider's own id for a native search inside a model call (Anthropic's
+    ``server_tool_use`` id, OpenAI's ``web_search_call`` id); None when the
+    provider names no search. Each source is ``{"url", "title", "snippet",
+    "published_date"}``, at most ``MAX_WEB_SOURCES`` per event, snippets at
+    most ``MAX_WEB_SOURCE_SNIPPET`` characters. ``cited_urls`` are the URLs the
+    model's text cited (native citations or annotations), possibly empty.
+
+    Display only: the model never sees it, and a host that doesn't know it
+    ignores it. Build one with ``anton.core.llm.web_sources.web_sources_event``,
+    which normalizes the fields and never raises.
+    """
+
+    tool_use_id: str | None
+    query: str | None
+    sources: list[dict]
+    cited_urls: list[str] = field(default_factory=list)
+
+
+@dataclass
 class StreamTurnEnded:
     """Last event of a turn that handed back before finishing.
 
@@ -440,6 +468,7 @@ StreamEvent = (
     | StreamBrowserSession
     | StreamServedModels
     | StreamWebToolsDropped
+    | StreamWebSources
     | StreamTurnEnded
 )
 

@@ -136,6 +136,7 @@ from anton.core.llm.provider import (
     StreamToolResult,
     StreamServedModels,
     StreamTurnEnded,
+    StreamWebSources,
     StreamWebToolsDropped,
     StructuredOutputError,
     TokenLimitExceeded,
@@ -8553,6 +8554,10 @@ class ChatSession:
                                             )
                                         elif isinstance(item, UserText):
                                             user_texts.append(item)
+                                        elif isinstance(item, StreamWebSources):
+                                            # What the cell's web_search() found,
+                                            # under this cell's step (ENG-6076).
+                                            yield replace(item, tool_use_id=tc.id)
                                         elif isinstance(item, Cell):
                                             cell = item
                                 finally:
@@ -8744,6 +8749,11 @@ class ChatSession:
                                 # generator's finally.
                                 while not self.emitter.empty():
                                     yield self.emitter.get_nowait()
+                                _found = getattr(_outcome, "web_sources", None)
+                                if isinstance(_found, StreamWebSources):
+                                    # The pages a search tool found, under
+                                    # this call's step (ENG-6076).
+                                    yield replace(_found, tool_use_id=tc.id)
                                 result_text = _outcome.content
                                 tool_ok = _outcome.ok
                                 tool_reason = _outcome.reason

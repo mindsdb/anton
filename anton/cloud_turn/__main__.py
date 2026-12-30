@@ -301,8 +301,10 @@ async def _stream_turn(
         StreamToolUseStart,
         StreamServedModels,
         StreamTurnEnded,
+        StreamWebSources,
         WindowAllowanceExhaustedError,
     )
+    from anton.core.llm.web_sources import web_sources_wire
 
     builder = session_builder or build_cloud_chat_session
     session = None
@@ -460,6 +462,9 @@ async def _stream_turn(
                 wire({"kind": "tool_result", "id": event.id, "name": event.name,
                       "action": event.action,
                       "content": _clip_result_content(event.content or "")})
+            elif isinstance(event, StreamWebSources):
+                # cowork shows them under the step that searched (ENG-6076).
+                wire({"kind": "web_sources", **web_sources_wire(event)})
             elif isinstance(event, StreamBrowserSession):
                 # cowork shows the browser beside the chat.
                 logger.info("browser session opened: %s", event.session_id)
