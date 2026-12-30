@@ -238,10 +238,11 @@ class Control(_Answer):
 
     ``seq`` rises by one with every change. ``by`` says who made the change:
     the agent hands the browser to the person (``holder`` human, ``by``
-    agent), and only the person hands it back, with Done in the browser
-    (``holder`` agent, ``by`` person), or a host that watches does it for
-    them (``watching``). A host refuses an API request for ``holder`` agent
-    with 403 ``person_only``.
+    agent), and the person hands it back, with Done in the browser
+    (``holder`` agent, ``by`` person), or a host that watches what the
+    hand-over waits for (``WaitFor``) does it for them, recorded the same
+    way. A host refuses an API request for ``holder`` agent with 403
+    ``person_only``.
     """
 
     holder: Literal["agent", "human"]
