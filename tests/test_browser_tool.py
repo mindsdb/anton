@@ -120,6 +120,8 @@ class FakeHost:
         #: Answers to POST inspect, in order: a fragment, or a response. With
         #: none left the host answers 404 not_found, as one without inspect.
         self.inspects: list[dict | httpx.Response] = []
+        #: The session is already open on the host, as an earlier cloud turn left it.
+        self.resumed = False
 
     def page(self):
         self.shown = self.pages[0] if len(self.pages) == 1 else self.pages.pop(0)
@@ -137,6 +139,8 @@ class FakeHost:
         self.calls.append((request.method, path, body, request.headers.get("authorization", "")))
         self.timeouts.append(request.extensions["timeout"]["read"])
         if path == "/sessions" and request.method == "POST":
+            if self.resumed:
+                return httpx.Response(200, json={"session_id": body["session_id"], "resumed": True, "url": self.shown["url"]})
             return httpx.Response(201, json={"session_id": body["session_id"], "url": "about:blank"})
         if path.endswith("/control") and request.method == "POST":
             if body["holder"] != "human":
@@ -1024,6 +1028,14 @@ def test_the_prompt_and_the_skill_say_page_content_is_untrusted():
     assert "memory" not in skill.split("Remembering logins", 1)[1]
 
 
+def test_the_prompt_and_the_skill_never_claim_the_user_sees_the_browser():
+    prompt, skill = browser_tool.BROWSER_TOOL_PROMPT, _browser_skill()
+    for text in (prompt, skill):
+        assert "user sees it" not in text and "user also sees" not in text
+        assert "Never tell the user they can see the browser" in text
+    assert "use action=show" in prompt and "use `show`" in skill
+
+
 def test_the_prompt_and_the_skill_keep_wait_for_to_one_box_or_field():
     prompt, skill = browser_tool.BROWSER_TOOL_PROMPT, _browser_skill()
     schema = browser_tool.BROWSER_TOOL_SCHEMA["properties"]["wait_for"]["description"]
@@ -1398,6 +1410,65 @@ async def test_open_announces_the_session_only_and_lists_sites(fake_jev):
     await browser_tool.handle_browser(session, {"action": "page"})
     assert len(session.events) == 1
     assert not any("_embed" in path for _, path, *_ in host.calls)
+
+
+async def test_open_says_the_app_may_keep_the_browser_hidden():
+    session = make_session(FakeHost())
+    result = await browser_tool.handle_browser(session, {"action": "open"})
+    assert result.content.startswith("The browser is open. The app may keep it hidden from the user until it needs them.")
+    assert "can see it" not in result.content
+
+
+async def test_show_opens_a_closed_browser_then_asks_the_host_to_show_it_on_every_call():
+    host = FakeHost()
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "show"})
+    assert result.ok is True
+    assert result.content.startswith("Asked the app to show the browser beside the chat.")
+    assert session.events == [StreamBrowserSession(session_id=SID), StreamBrowserSession(session_id=SID, show=True)]
+    assert host.calls[0][:2] == ("POST", "/sessions")
+
+    await browser_tool.handle_browser(session, {"action": "show"})
+    assert session.events[2:] == [StreamBrowserSession(session_id=SID, show=True)]
+
+
+async def test_show_with_a_url_navigates_records_the_visit_and_returns_the_page(tmp_path):
+    host = FakeHost()
+    session = make_session(host)
+    session._browser_state.site_lessons = SiteLessonsConfig(dir=tmp_path)
+    await browser_tool.handle_browser(session, {"action": "open"})
+    result = await browser_tool.handle_browser(session, {"action": "show", "url": "https://shop.example/"})
+    assert any(c[2] == {"action": "navigate", "url": "https://shop.example/", "include_page": False} for c in host.calls)
+    assert [s.action for s in session._browser_state.step_log][-1] == "navigate"
+    assert PAGE["title"] in result.content
+
+
+@pytest.mark.parametrize("call", [{"action": "open"}, {"action": "show"}, {"action": "run", "goal": "read the top story"}])
+async def test_a_url_on_a_session_an_earlier_turn_left_open_navigates_there(call, fake_jev):
+    host = FakeHost()
+    host.resumed = True
+    session = make_session(host)
+    fake_jev.queue.append(jev_answers("done"))
+    result = await browser_tool.handle_browser(session, {**call, "url": "https://www.cnn.com/"})
+    assert result.ok is True
+    assert host.posted("/action") == [{"action": "navigate", "url": "https://www.cnn.com/", "include_page": False}]
+    assert session.events[0] == StreamBrowserSession(session_id=SID)
+
+
+async def test_a_new_session_opens_on_its_url_with_no_second_load():
+    host = FakeHost()
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "show", "url": "https://www.cnn.com/"})
+    assert host.posted("/sessions") == [{"session_id": SID, "url": "https://www.cnn.com/"}]
+    assert host.posted("/action") == []
+
+
+async def test_a_resumed_session_with_no_url_stays_on_its_page():
+    host = FakeHost()
+    host.resumed = True
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "show"})
+    assert host.posted("/action") == []
 
 
 async def test_a_failed_open_announces_nothing_and_the_next_call_opens_once():
@@ -2580,6 +2651,18 @@ async def test_run_stops_at_sign_in_walls(fake_jev):
     assert "Call action=hand_to_user" in result.content
 
 
+async def test_run_takes_a_needs_user_pick_only_above_the_threshold(fake_jev):
+    session = make_session(FakeHost())
+    fake_jev.queue.append(jev_answers("needs_user", action_p=0.39, needs_user=0.75))
+    unsure = await browser_tool.handle_browser(session, {"action": "run", "goal": "open my mail"})
+    assert "Not sure of the next step" in unsure.content
+    assert "needs the user" not in unsure.content
+
+    fake_jev.queue.append(jev_answers("needs_user", action_p=0.9, needs_user=0.75))
+    sure = await browser_tool.handle_browser(session, {"action": "run", "goal": "open my mail"})
+    assert "Call action=hand_to_user" in sure.content
+
+
 async def test_run_stops_when_steps_change_nothing(fake_jev):
     session = make_session(FakeHost())
     fake_jev.queue += [jev_answers("scroll_down")] * 3
@@ -2886,6 +2969,8 @@ async def test_endings_other_than_done_leave_the_browser_with_the_user(elicit_an
     result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
     assert result.ok is True
     assert "The browser stays with the user until they click Done in it" in result.content
+    # An older host or a repeat hand-over is not watched: nothing promises the browser comes back by itself.
+    assert "page changes" not in result.content
     assert "End your turn and wait" in result.content
     assert [b["holder"] for b in host.posted("/control")] == ["human"]
 
@@ -2929,6 +3014,99 @@ async def test_hand_to_user_without_an_elicitor_tells_the_model_to_wait():
     result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
     assert "end your turn and wait" in result.content and "stays with the user" in result.content
     assert host.control_changes == ["human"]
+
+
+# ── loading pages ──────────────────────────────────────────────────────────
+
+LOADING = {"url": "https://mail.example/", "title": "GoMail", "elements": [], "text": "Loading your inbox..."}
+LOADED = {
+    "url": "https://mail.example/", "title": "GoMail",
+    "elements": [{"id": 1, "role": "button", "name": "Sign in"}], "text": "Welcome to GoMail",
+}
+#: One read, then one per poll of the whole wait.
+WHOLE_WAIT = 1 + round(browser_tool.LOADING_WAIT_S / browser_tool.LOADING_POLL_S)
+
+
+@pytest.fixture
+def no_loading_sleep(monkeypatch):
+    """The same number of polls as the real wait, without its seconds."""
+    monkeypatch.setattr(browser_tool, "LOADING_POLL_S", 0.001)
+    monkeypatch.setattr(browser_tool, "LOADING_WAIT_S", 0.001 * (WHOLE_WAIT - 1))
+
+
+def page_reads(host: FakeHost) -> int:
+    return sum(1 for method, path, _, _ in host.calls if method == "GET" and path.endswith("/page"))
+
+
+def test_only_an_empty_web_page_with_a_few_words_is_loading():
+    assert browser_tool._loading(model(LOADING))
+    assert not browser_tool._loading(model(LOADED))
+    assert not browser_tool._loading(model(PAGE))
+    assert not browser_tool._loading(model({"url": "about:blank", "title": "", "elements": [], "text": ""}))
+    assert not browser_tool._loading(model({**LOADING, "text": "x" * browser_tool.LOADING_TEXT_CHARS}))
+    check = {"url": "https://x.com/cdn-cgi/challenge-platform/h/b", "title": "", "elements": [], "text": ""}
+    assert not browser_tool._loading(model(check))
+    with_dialog = {**LOADING, "dialog": {"title": "Cookies", "modal": True}}
+    assert not browser_tool._loading(model(with_dialog))
+
+
+async def test_run_decides_on_the_page_once_it_loaded(fake_jev, no_loading_sleep):
+    host = FakeHost(pages=[LOADING, LOADING, LOADED])
+    session = make_session(host)
+    fake_jev.queue.append(jev_answers("done"))
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "open my mail"})
+    assert "Jev reports the goal is done" in result.content and "Sign in" in result.content
+    assert "Sign in" in json.dumps(fake_jev.calls[0]["state"])
+    assert page_reads(host) == 3
+
+
+async def test_open_shows_the_page_once_it_loaded(no_loading_sleep):
+    host = FakeHost(pages=[LOADING, LOADED])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "open", "url": "https://mail.example/"})
+    assert "Sign in" in result.content
+    assert session._browser_state.page.elements
+
+
+@pytest.mark.parametrize("shown", [PAGE, {"url": "about:blank", "title": "", "elements": [], "text": ""}])
+async def test_a_page_that_is_not_loading_is_read_once(no_loading_sleep, shown):
+    host = FakeHost(pages=[shown])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    assert page_reads(host) == 1
+
+
+async def test_a_loading_page_is_waited_for_once_per_address(no_loading_sleep):
+    host = FakeHost(pages=[LOADING])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    assert page_reads(host) == WHOLE_WAIT
+    await browser_tool.handle_browser(session, {"action": "page"})
+    assert page_reads(host) == WHOLE_WAIT + 1
+
+
+async def test_a_hand_over_from_a_loading_read_whose_page_loaded_shows_it_instead(no_loading_sleep, done_in_the_browser):
+    host = FakeHost(pages=[LOADING] * WHOLE_WAIT + [LOADED])
+    session = make_session(host, elicitor=FakeElicitor())
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    assert result.ok is True
+    assert result.content.startswith("The page finished loading after you read it. Decide again from this page.")
+    assert "Sign in" in result.content
+    assert host.posted("/control") == [] and done_in_the_browser.requests == []
+    assert session._browser_state.page.elements
+
+
+async def test_a_hand_over_on_a_page_still_loading_is_refused(no_loading_sleep, done_in_the_browser):
+    host = FakeHost(pages=[LOADING])
+    session = make_session(host, elicitor=FakeElicitor())
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    assert result.ok is False and result.reason == "browser_bad_input"
+    assert "The page is still loading and has nothing for the user to do, so don't hand it over." in result.content
+    # A read right after it would not wait again, so the answer says to wait rather than read at once.
+    assert '{"action": "wait", "ms": 5000}' in result.content and "Read it again in a moment" not in result.content
+    assert host.posted("/control") == [] and done_in_the_browser.requests == []
 
 
 
@@ -3019,12 +3197,14 @@ async def test_a_hand_over_waiting_for_a_checkbox_continues_once_the_browser_com
     assert ("browser_hand_over_waits", {"state": "checked"}) in sent_events
 
 
-async def test_a_hand_over_without_wait_for_promises_only_done(done_in_the_browser):
+async def test_a_hand_over_without_wait_for_waits_for_an_untouched_change_and_promises_only_done(done_in_the_browser):
     host = FakeHost(pages=[POLICY])
     host.done_after_hand_over = True
     session = make_session(host, elicitor=FakeElicitor())
     await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in to United"})
-    assert host.posted("/control") == [{"holder": "human", "reason": "Sign in to United"}]
+    assert host.posted("/control") == [
+        {"holder": "human", "reason": "Sign in to United", "wait_for": {"page": "changes_untouched"}},
+    ]
     assert done_in_the_browser.requests[0].prompt == f"Your turn on www.united.com: Sign in to United\n\n{HAND_BACK_WITH_DONE}"
 
 
@@ -3255,7 +3435,8 @@ async def test_a_box_whose_state_the_page_read_doesnt_show_cant_be_waited_on(don
     assert host.posted("/control") == []
 
 
-async def test_a_host_without_wait_for_still_takes_the_hand_over(done_in_the_browser):
+@pytest.mark.parametrize("wait_for", [{"element": 12, "state": "checked"}, None])
+async def test_a_host_without_wait_for_still_takes_the_hand_over(done_in_the_browser, wait_for):
     host = FakeHost(pages=[POLICY])
     host.done_after_hand_over = True
     session = make_session(host, elicitor=FakeElicitor())
@@ -3270,12 +3451,89 @@ async def test_a_host_without_wait_for_still_takes_the_hand_over(done_in_the_bro
 
     answer_with(session, handler)
     await read(session, host, POLICY)
-    result = await browser_tool.handle_browser(session, {
-        "action": "hand_to_user", "reason": "Check it", "wait_for": {"element": 12, "state": "checked"},
-    })
+    call = {"action": "hand_to_user", "reason": "Check it"}
+    if wait_for is not None:
+        call["wait_for"] = wait_for
+    result = await browser_tool.handle_browser(session, call)
     assert "The user finished in the browser." in result.content
+    assert host.posted("/refused-control")[0]["wait_for"] == (wait_for or {"page": "changes_untouched"})
     assert host.posted("/control") == [{"holder": "human", "reason": "Check it"}]
     assert done_in_the_browser.requests[0].prompt == f"Your turn on www.united.com: Check it\n\n{HAND_BACK_WITH_DONE}"
+
+
+def handed_back_untouched_after(host: FakeHost, session, polls: int, *, then: dict) -> None:
+    """The host hands the browser back by itself at the ``polls``-th read of
+    the session, because the page changed while the person did nothing."""
+    seen = {"n": 0}
+    original = host.handler
+
+    def handler(request):
+        if request.url.path == f"/browser/sessions/{SID}" and request.method == "GET" and host.control["holder"] == "human":
+            seen["n"] += 1
+            if seen["n"] == polls:
+                host.pages = [then]
+                host.set_control("agent", "", "person")
+                host.control["untouched"] = True
+        return original(request)
+
+    answer_with(session, handler)
+
+
+async def test_a_page_that_changed_untouched_brings_the_browser_back_with_the_new_page(fake_jev, done_in_the_browser):
+    host = FakeHost(pages=[SIGN_IN])
+    session = make_session(host, elicitor=FakeElicitor())
+    handed_back_untouched_after(host, session, 2, then=POLICY)
+    await read(session, host, SIGN_IN)
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    assert result.ok is True
+    assert result.content.startswith(
+        "The page changed before the user did anything, so the browser is back with you. "
+        "Check whether the page still needs them.\n\n"
+    )
+    assert "unaccompanied minor policy" in result.content
+    assert "The user finished in the browser." not in result.content
+    # Nobody signed in, so no sign-in is asked about or noted.
+    assert fake_jev.calls == [] and host.sites == []
+    retired = [e for e in session.events if isinstance(e, StreamAskUserAnswered)]
+    assert len(retired) == 1 and retired[0].answer.values == ("done",)
+    assert done_in_the_browser.requests[0].prompt.endswith(HAND_BACK_WITH_DONE)
+
+
+async def test_a_second_hand_over_where_the_page_changed_untouched_waits_for_done(done_in_the_browser):
+    host = FakeHost(pages=[SIGN_IN])
+    session = make_session(host, elicitor=FakeElicitor())
+    handed_back_untouched_after(host, session, 2, then=SIGN_IN)
+    await read(session, host, SIGN_IN)
+    await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    host.done_after_hand_over = True
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    assert "The user finished in the browser." in result.content
+    assert [b.get("wait_for") for b in host.posted("/control")] == [{"page": "changes_untouched"}, None]
+
+
+async def test_a_page_that_changed_untouched_to_a_human_check_hands_the_check_over(fake_jev, done_in_the_browser):
+    host = FakeHost(pages=[SIGN_IN])
+    session = make_session(host, elicitor=FakeElicitor())
+    seen = {"n": 0}
+    original = host.handler
+
+    def handler(request):
+        if request.url.path == f"/browser/sessions/{SID}" and request.method == "GET" and host.control["holder"] == "human":
+            seen["n"] += 1
+            if seen["n"] == 2:
+                # The page redirected to a check by itself; the person then solves it.
+                host.pages = [CHALLENGE, PAGE]
+                host.set_control("agent", "", "person")
+                host.control["untouched"] = True
+                host.done_after_hand_over = True
+        return original(request)
+
+    answer_with(session, handler)
+    await read(session, host, SIGN_IN)
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
+    assert result.content.startswith("The page changed before the user did anything")
+    assert "claude.ai showed a human check (Cloudflare)" in result.content
+    assert [b.get("wait_for") for b in host.posted("/control")] == [{"page": "changes_untouched"}, {"page": "changes"}]
 
 
 # ── human checks ───────────────────────────────────────────────────────────
@@ -3819,6 +4077,23 @@ async def test_after_a_turn_jev_closes_a_browser_the_task_is_done_with(fake_jev)
     state = fake_jev.calls[0]["state"]
     assert state["task_request"].startswith("Find the cheapest flight") and "TAP at $212" in state["final_answer"]
     assert set(fake_jev.calls[0]["questions"]) == {"browser"}
+    assert any(c[0] == "DELETE" and c[1] == f"/sessions/{SID}" for c in host.calls)
+
+
+async def test_after_a_turn_that_showed_the_browser_nothing_closes_until_a_later_turn(fake_jev):
+    host = FakeHost()
+    session = turn_session(host)
+    await browser_tool.handle_browser(session, {"action": "show"})
+    await browser_tool.tidy_after_turn(session)
+    assert fake_jev.calls == []
+    assert not any(c[0] == "DELETE" for c in host.calls)
+
+    # The next turn browses without showing: its tidy-up may close.
+    session._browser_state.used = False
+    await browser_tool.handle_browser(session, {"action": "page"})
+    session._tidy_browser = True
+    fake_jev.queue.append(tidy_answers("close"))
+    await browser_tool.tidy_after_turn(session)
     assert any(c[0] == "DELETE" and c[1] == f"/sessions/{SID}" for c in host.calls)
 
 

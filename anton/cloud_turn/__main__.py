@@ -482,7 +482,10 @@ async def _stream_turn(
             elif isinstance(event, StreamBrowserSession):
                 # cowork shows the browser beside the chat.
                 logger.info("browser session opened: %s", event.session_id)
-                wire({"kind": "browser", "session_id": event.session_id})
+                line = {"kind": "browser", "session_id": event.session_id}
+                if event.show:
+                    line["show"] = True
+                wire(line)
             elif isinstance(event, StreamContextCompacted):
                 logger.debug("Context compacted", extra={"event": "context_compacted"})
                 wire({"kind": "compacted", "message": event.message})

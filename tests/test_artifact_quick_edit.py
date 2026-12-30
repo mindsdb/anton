@@ -258,6 +258,18 @@ async def test_without_history_the_request_is_the_message(app):
     assert texts(llm.calls[0]["messages"])[-1].endswith("REQUEST:\nmake the heading navy")
 
 
+async def test_a_time_anchor_scopes_the_request_to_its_scenes(app):
+    # ENG-6072: the host sends the anchor (with the scenes it covers) to an
+    # anton whose run_quick_edit takes `anchor`.
+    llm = ScriptedLLM([reply(diff(COLOR_PATCH))])
+    anchor = {"kind": "time", "start": 12.4, "end": 15.0,
+              "scenes": [{"id": "s3", "start": 12.0, "end": 16.0, "label": "Features"}]}
+    await quick(app, llm, message="At 0:12–0:15 (scene: Features)\nbrighter", anchor=anchor)
+    request = texts(llm.calls[0]["messages"])[-1]
+    assert '"id": "s3"' in request and '"start": 12.4' in request
+    assert "keep every other scene and its timing as it is" in request
+
+
 async def test_a_model_crash_fails_and_restores(app):
     before = digest(app)
     llm = ScriptedLLM([reply(diff(COLOR_PATCH, complete=False)), RuntimeError("provider exploded")])

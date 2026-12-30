@@ -1094,6 +1094,21 @@ def build_cloud_chat_session(
         # MindsHub catalogue's `image` default.
         if llm.get("image_model"):
             settings_kwargs["image_model"] = llm["image_model"]
+        # The user's video model (ENG-6075). Without it generate_video() is not offered.
+        if llm.get("video_model"):
+            settings_kwargs["video_model"] = llm["video_model"]
+        # The audio models and remembered voice (ENG-6108); the server leaves both out under ZDR.
+        from anton.core.llm.audio import CLOUD_ROLES, SETTINGS_FIELDS
+
+        models = llm.get("audio_models")
+        if isinstance(models, dict):
+            for key, role in CLOUD_ROLES.items():
+                if isinstance(models.get(role), str) and models[role].strip():
+                    settings_kwargs[SETTINGS_FIELDS[key]] = models[role].strip()
+        voice = llm.get("voiceover_voice")
+        if isinstance(voice, dict) and voice.get("id"):
+            settings_kwargs["voiceover_voice"] = str(voice["id"])
+            settings_kwargs["voiceover_voice_name"] = str(voice.get("name") or voice["id"])
     settings = AntonSettings(**settings_kwargs)
     # Cloud turns do not inherit the desktop Minds datasource configuration. A
     # short-lived LLM key alone must never advertise or enable the static-key

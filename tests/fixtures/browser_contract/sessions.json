@@ -1,5 +1,5 @@
 {
-  "description": "Opening the browser session for a conversation. Anton sends the session id and, optionally, the first address, and discards the answer. Both hosts answer the same shape: 201 for a new session, 200 with resumed true for one that already exists, and url null before a page loads.",
+  "description": "Opening the browser session for a conversation. Anton sends the session id and, optionally, the first address. Both hosts answer the same shape: 201 for a new session, 200 with resumed true for one that already exists, and url null before a page loads. A resumed session may keep its page and skip the address, so Anton reads resumed and then navigates to the address itself.",
   "examples": {
     "open a session": {
       "where": "POST /sessions",
