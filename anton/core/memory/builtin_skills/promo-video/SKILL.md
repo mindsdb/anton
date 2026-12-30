@@ -307,13 +307,13 @@ Animate per style in `draw` (fade up, pop, slow fade, `text.slice(0, n)` typewri
 
 ## Sound
 
-Make what the intake picked, as stems in `work/audio/`. On a missing helper, a refusal or a used-up allowance, say so once and use the synth (or drop the voice); never retry a refusal.
+Make what the intake picked, as stems in `work/audio/`. On a missing helper, a refusal or a used-up allowance, say so once and use the synth; never retry a refusal. If `speak()` fails, tell the person the video has no voice-over and why, before delivering: never ship it silently without one.
 
 - **Generated music:** one instrumental track as long as the video (90 s at most), `generate_music(prompt, duration, path=str(work / "audio" / "music.mp3"))`, prompted from the preset's music column and the brand's tone. "Simple tune" is the synth.
 - **Voice-over:** one `speak()` per script line, its own file, 0.3 s into its scene. A line too long for its scene gets fewer words, not more speed (at most 1.15). Keep `lines` as `[{start, end, text, file}]`, `end` from `probe(file)["duration"]`.
 - **Effects:** subtle: one soft whoosh (`generate_sfx("soft airy whoosh", 1)` or the synth's) reused at each cut, a click on filmed clicks, a closing hit on the end card.
 
-`lay()` places clips on silence as one stem; `mix()` levels the stems into the soundtrack:
+`lay()` places clips on silence as one stem; `mix()` levels each stem, keeps the voice about 10 dB over the music, ducks the music under it and makes the soundtrack:
 
 ```python
 def lay(clips, out, duration):                    # clips: [(start_s, file)]
@@ -323,17 +323,21 @@ def lay(clips, out, duration):                    # clips: [(start_s, file)]
     ff(*args, "-filter_complex", ";".join(filt) + ";" + "".join(f"[a{i}]" for i in range(len(clips)))
        + f"amix=inputs={len(clips)}:normalize=0,apad,atrim=0:{duration}[o]", "-map", "[o]", out)
 
-def mix(out, duration, stems, volume=None):       # stems: {"music": f, "voice": f, "sfx": f}, any subset
-    volume = {"music": 0.8, "voice": 1.0, "sfx": 0.5, **(volume or {})}; args, filt, names = [], [], list(stems)
+def mix(out, duration, stems, volume=None):       # stems and volume keyed like the sidecar: music, voiceover, sfx
+    volume = {"music": 0.8, "voiceover": 1.0, "sfx": 0.5, **(volume or {})}; args, filt, names = [], [], list(stems)
+    level = {"music": -26 if "voiceover" in stems else -16, "voiceover": -16, "sfx": -24}    # LUFS before volume
     for i, k in enumerate(names):
         args += ["-i", stems[k]]
-        filt.append(f"[{i}:a]aresample=44100,aformat=channel_layouts=stereo,apad,atrim=0:{duration},volume={volume[k]}[{k}]")
-    if "music" in stems and "voice" in stems:     # duck the music under the voice
-        filt.append("[voice]asplit[v0][key];[music][key]sidechaincompress=threshold=0.05:ratio=6:release=400[m0]")
-        names = [{"music": "m0", "voice": "v0"}.get(k, k) for k in names]
+        filt.append(f"[{i}:a]loudnorm=I={level[k]}:TP=-2,aresample=44100,aformat=channel_layouts=stereo,"
+                    f"apad,atrim=0:{duration},volume={volume[k]}[{k}]")
+    if "music" in stems and "voiceover" in stems:   # duck the music a further ~8 dB while the voice speaks
+        filt.append("[voiceover]asplit[v0][key];[music][key]sidechaincompress=threshold=0.02:ratio=8:attack=10:release=350[m0]")
+        names = [{"music": "m0", "voiceover": "v0"}.get(k, k) for k in names]
     filt.append("".join(f"[{k}]" for k in names) + f"amix=inputs={len(names)}:normalize=0,loudnorm=I=-14:TP=-2[a]")
     ff(*args, "-filter_complex", ";".join(filt), "-map", "[a]", "-ar", 44100, out)
 ```
+
+The soundtrack is `mix(work / "audio" / "mix.wav", duration, {"music": ..., "voiceover": work / "audio" / "voice.wav", "sfx": ...})` with the stems the video has; compose with it.
 
 The synth: write the bed and the cues into one buffer, level it, and save it as WAV.
 

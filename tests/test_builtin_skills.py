@@ -1,6 +1,7 @@
 """Built-in packaged skills: shipped content, store integration, hint-label drift."""
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -679,3 +680,59 @@ def test_the_promo_video_intake_card_is_a_valid_ask_user_question():
     assert [o.value for o in request.options if o.value.startswith("length:")][0] == "length:30"
     # The sidecar's size is the {width, height} object the server and cowork read.
     assert '"size": {"width": width, "height": height}' in md
+
+
+def _promo_audio_recipes() -> dict:
+    """The promo-video skill's audio functions, taken from its code blocks as the agent copies them."""
+    import ast
+    import shutil
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        imageio_ffmpeg = pytest.importorskip("imageio_ffmpeg")
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    pytest.importorskip("numpy")
+    md = (Path(skills_mod.__file__).parent / "builtin_skills" / "promo-video" / "SKILL.md").read_text()
+    wanted = {"ff", "tone", "noise", "lowpass", "put", "hz", "bed", "impact", "write_wav", "lay", "mix"}
+    ns: dict = {"FF": ffmpeg}
+    exec("import json, math, re, subprocess, wave\nimport numpy as np\nfrom pathlib import Path\nSR = 44100", ns)
+    for block in re.findall(r"```python\n(.*?)```", md, re.S):
+        for node in ast.parse(block).body:
+            if isinstance(node, ast.FunctionDef) and node.name in wanted:
+                exec(ast.get_source_segment(block, node), ns)
+    assert wanted <= set(ns), wanted - set(ns)
+    return ns
+
+
+@pytest.mark.slow
+def test_the_promo_mix_keeps_the_voice_over_audible_over_music(tmp_path):
+    # Owner report (ENG-6108): voice-over inaudible with music on. Speech arrives about 8 dB under
+    # the synth bed, and the end card's impact lands on the last line; the mix must still carry it.
+    import numpy as np
+
+    ns = _promo_audio_recipes()
+    sr, duration = ns["SR"], 9.0
+    music = ns["bed"](duration, bpm=96)
+    ns["put"](music, 6.0, ns["impact"]())
+    ns["write_wav"](tmp_path / "music.wav", music)
+    lines, t = [], np.arange(int(1.6 * sr)) / sr
+    for k in range(3):   # speech-like: a voiced harmonic tone with syllable-rate bursts, quiet like TTS output
+        speech = sum(np.sin(2 * np.pi * (140 + 15 * k) * h * t) / h for h in range(1, 12))
+        speech *= (0.5 + 0.5 * np.sin(2 * np.pi * 4 * t)) ** 2
+        ns["write_wav"](tmp_path / f"line{k}.wav", speech, -24.0)
+        lines.append((0.3 + 3 * k, tmp_path / f"line{k}.wav"))
+    ns["lay"](lines, tmp_path / "voice.wav", duration)
+    ns["mix"](tmp_path / "mix.wav", duration, {"music": tmp_path / "music.wav", "voiceover": tmp_path / "voice.wav"})
+
+    def pcm(path):
+        raw = subprocess.run([ns["FF"], "-hide_banner", "-loglevel", "error", "-i", str(path), "-f", "f32le",
+                              "-ac", "1", "-ar", str(sr), "-"], capture_output=True, check=True).stdout
+        return np.frombuffer(raw, "<f4").astype(np.float64)
+
+    final, voice = pcm(tmp_path / "mix.wav"), pcm(tmp_path / "voice.wav")
+    for start, _ in lines:   # the voice's share of the final mix in each line's window
+        i, j = int(start * sr), int((start + 1.6) * sr)
+        y, v = final[i:j], voice[i:j]
+        gain = (v @ y) / (v @ v)
+        rest = y - gain * v
+        assert 10 * np.log10(((gain * v) ** 2).sum() / (rest ** 2).sum()) > 6, f"voice buried at {start} s"
