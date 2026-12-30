@@ -87,6 +87,9 @@ from anton.core.llm.prompt_builder import (
     SystemPromptContext,
     renders_chart_blocks,
 )
+from anton.core.browser.lesson_store import FileLessonStorage
+from anton.core.browser.lesson_writer import write_site_lessons
+from anton.core.browser.step_log import LessonJob, user_texts
 from anton.core.memory.acc import AnteriorCingulate
 from anton.core.root_cause import RootCauseLedger
 from anton.core.root_cause import classify as classify_root_cause
@@ -129,6 +132,7 @@ from anton.core.llm.provider import (
     StreamToolResult,
     StreamServedModels,
     StreamTurnEnded,
+    StreamWebSources,
     StreamWebToolsDropped,
     StructuredOutputError,
     TokenLimitExceeded,
@@ -479,7 +483,7 @@ if TYPE_CHECKING:
     from rich.console import Console
     from anton.context.self_awareness import SelfAwarenessContext
     from anton.chat_ui import EscapeWatcher
-    from anton.core.browser.config import BrowserConfig
+    from anton.core.browser.config import BrowserConfig, SiteLessonsConfig
     from anton.core.computer.config import ComputerConfig
     from anton.core.artifacts.live_app_slots import LiveAppHost
     from anton.core.backends.appcontainer import AppContainerSandbox
@@ -2045,6 +2049,15 @@ def _validated_account_id(value: str | None) -> str | None:
         return None
 
 
+def _has_native_web_search(provider: object) -> bool:
+    """Whether ``provider`` searches the web itself; True when it can't be told,
+    so a provider's key is never handed out on a guess."""
+    try:
+        return "web_search" in set(provider.native_web_tools())
+    except Exception:
+        return True
+
+
 @dataclass
 class ChatSessionConfig:
     """All construction parameters for a ChatSession.
@@ -2269,6 +2282,9 @@ class ChatSessionConfig:
     # registered. None means no computer tool, and nothing falls back to
     # settings or the environment.
     computer: "ComputerConfig | None" = None
+    # Per-site lessons the browser tool shows and learns, for the desktop
+    # host's user. None (cloud, CLI) reads and writes no lessons.
+    site_lessons: "SiteLessonsConfig | None" = None
     # Asks the user's open preview of an artifact whether it runs (ENG-4207):
     # `await preview_checker(artifact_slug, timeout_s)` returns the host's
     # answer, `{"status": "passed" | "failed" | "unavailable", "errors": [...],
@@ -2489,6 +2505,8 @@ class ChatSession:
         self._computer_state = None
         self._turn_user_text: str | None = None
         self._tidy_browser = False
+        self._site_lessons_config = config.site_lessons
+        self._site_lessons_job = None
         self._data_vault = config.data_vault
         self._has_datasources_hint = config.has_datasources
         self._connector_usage_notes = config.connector_usage_notes
@@ -2678,6 +2696,28 @@ class ChatSession:
             and classify_base_url(coding_conn.base_url or "") == ENDPOINT_MINDSHUB
         )
         self._scratchpad_web_search_enabled = getattr(s, "scratchpad_web_search", "on") == "on"
+        # The host's own search provider (Exa, an Exa-compatible server, or
+        # Brave), for the fallback tool and the pad's web_search() on a model
+        # without native search (ENG-6076). Its key is scrubbed from all output.
+        from anton.core.tools.web_tools import SEARCH_KEY_LABELS, external_search_config, private_search_allowed
+        from anton.utils.datasources import register_provider_secret
+
+        external_search = external_search_config(
+            self._settings, allow_private=private_search_allowed(self._surface),
+        )
+        # The fallback tool reads the settings; only a pad whose model has no
+        # native search gets the provider, and with it the key, which is then
+        # scrubbed from all output until this session closes.
+        pad_search = (
+            external_search
+            if external_search is not None and not _has_native_web_search(coding_provider)
+            else None
+        )
+        self._release_search_secret = (
+            register_provider_secret(SEARCH_KEY_LABELS[pad_search.provider], pad_search.api_key)
+            if pad_search is not None
+            else None
+        )
         self._scratchpads = ScratchpadManager(
             runtime_factory=config.runtime_factory,
             coding_provider=coding_conn.provider,
@@ -2705,6 +2745,7 @@ class ChatSession:
             image_model=_named_model(getattr(self._llm, "image_model", None)),
             artifact_staging_root=config.artifact_staging_root,
             preview_policy=self.preview_policy,
+            external_search=pad_search,
         )
         # Sandboxed without live apps, nothing starts an app backend, so the
         # artifact tools and the prompt offer html-apps only.
@@ -4268,6 +4309,10 @@ class ChatSession:
         A worktree backend that won't stop raises from here, once the pads are
         closed and the chat's Windows worktree profile is released.
         """
+        release_search_secret = getattr(self, "_release_search_secret", None)
+        if release_search_secret is not None:
+            # Its pads are closing; later sessions' output no longer hides it.
+            release_search_secret()
         try:
             try:
                 await self._reap_tracked_backends()
@@ -7817,8 +7862,16 @@ class ChatSession:
                 browser is not None and browser.used and not _turn_raised
                 and _turn_cost_books.ended_by == "completed"
             )
+            self._site_lessons_job = None
             if browser is not None:
+                # A Stop raises into the turn, and its wasted steps are worth
+                # the most: it learns, and starts the writer here, since the
+                # end-of-turn work below never runs for it.
+                stopped = isinstance(_turn_exc, (GeneratorExit, asyncio.CancelledError))
+                self._site_lessons_job = self._lesson_job(browser, raised=_turn_raised and not stopped)
                 browser.used = False
+                if stopped:
+                    self._schedule_site_lessons(_turn_trace)
             if _turn_raised and usage_log_enabled():
                 # A turn that raised starts no end-of-turn work, so it is done now.
                 log_background_done(_turn_trace)
@@ -7862,6 +7915,24 @@ class ChatSession:
         if _turn_cost_books.ended_by not in ("completed", "cancelled", "error"):
             yield StreamTurnEnded(ended_by=_turn_cost_books.ended_by)
 
+    def _lesson_job(self, browser, *, raised: bool) -> LessonJob | None:
+        """What the site lessons writer needs from this turn, and a clean step
+        log for the next one. Every ending learns but a turn that failed."""
+        steps = getattr(browser, "step_log", None)
+        if steps is None:
+            return None
+        job = None
+        config = getattr(browser, "site_lessons", None)
+        if browser.used and steps and config is not None and not raised:
+            job = LessonJob(
+                steps=list(steps), user_texts=user_texts(self._history, _NOTE_PREFIXES, _COMPACTED_MARKER), config=config,
+                run_inputs=list(browser.run_inputs),
+            )
+        steps.clear()
+        browser.lesson_sites_shown.clear()
+        browser.run_inputs.clear()
+        return job
+
     def _start_background_work(self, user_input: str | list[dict], trace: TraceContext) -> None:
         """Schedule the end-of-turn memory passes of the turn `trace` names; none blocks the reply."""
         # Identity extraction (Default Mode Network — every 5 turns)
@@ -7887,6 +7958,21 @@ class ChatSession:
         # immediately while supervised error learning runs in the background.
         self._schedule_cerebellum_flush(trace)
         self._schedule_acc_flush()
+        self._schedule_site_lessons(trace)
+
+    def _schedule_site_lessons(self, trace: TraceContext | None) -> None:
+        """Start the site lessons writer for the turn's job. Site lessons have
+        their own setting, apart from memory."""
+        job, self._site_lessons_job = self._site_lessons_job, None
+        if job is None or not job.config.write:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # An abandoned turn finalized with no loop: learning is best-effort.
+            logger.info("site lessons skipped: no event loop")
+            return
+        self._spawn_background(write_site_lessons(job, FileLessonStorage(job.config.dir), self._llm), trace)
 
     def _turn_max_tokens(self) -> int:
         """Output-token budget the turn's planning calls actually run with.
@@ -8535,6 +8621,10 @@ class ChatSession:
                                             )
                                         elif isinstance(item, UserText):
                                             user_texts.append(item)
+                                        elif isinstance(item, StreamWebSources):
+                                            # What the cell's web_search() found,
+                                            # under this cell's step (ENG-6076).
+                                            yield replace(item, tool_use_id=tc.id)
                                         elif isinstance(item, Cell):
                                             cell = item
                                 finally:
@@ -8726,6 +8816,11 @@ class ChatSession:
                                 # generator's finally.
                                 while not self.emitter.empty():
                                     yield self.emitter.get_nowait()
+                                _found = getattr(_outcome, "web_sources", None)
+                                if isinstance(_found, StreamWebSources):
+                                    # The pages a search tool found, under
+                                    # this call's step (ENG-6076).
+                                    yield replace(_found, tool_use_id=tc.id)
                                 result_text = _outcome.content
                                 tool_ok = _outcome.ok
                                 tool_reason = _outcome.reason

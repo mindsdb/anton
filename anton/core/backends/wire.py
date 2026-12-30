@@ -48,6 +48,15 @@ CLASSIFY_ENV = "ANTON_SCRATCHPAD_CLASSIFY"
 # then raises. Other internet access from the pad stays allowed. Named apart from
 # the `scratchpad_web_search` setting's env, which a nested Anton would inherit.
 WEB_SEARCH_ENV = "ANTON_SCRATCHPAD_WEB_SEARCH_HELPER"
+# The search provider the host configured for a model without native web
+# search (ENG-6076): "exa" or "brave", its key, and an Exa-compatible base URL.
+# Set only when one is configured; the pad's web_search() then searches there.
+SEARCH_PROVIDER_ENV = "ANTON_SCRATCHPAD_SEARCH_PROVIDER"
+SEARCH_API_KEY_ENV = "ANTON_SCRATCHPAD_SEARCH_API_KEY"
+SEARCH_BASE_URL_ENV = "ANTON_SCRATCHPAD_SEARCH_BASE_URL"
+# "allowed" when that base URL may be a private or local address (the person's
+# own machine); otherwise the pad checks it as the host's fallback tool does.
+SEARCH_PRIVATE_ENV = "ANTON_SCRATCHPAD_SEARCH_PRIVATE"
 # The image model the pad's generate_image() asks for (ENG-4024). Unset: the
 # pad resolves it itself, from ANTON_IMAGE_MODEL or the MindsHub catalogue.
 IMAGE_MODEL_ENV = "ANTON_SCRATCHPAD_IMAGE_MODEL"
@@ -57,6 +66,11 @@ CELL_IMAGES_MARKER = "__ANTON_CELL_IMAGES__"
 # Pad to host, one line per image call: {"event": "sent"} as its request goes
 # out, then {"event": "usage", "model", ...counts} once it is billed.
 IMAGE_MARKER = "__ANTON_IMAGE__"
+# Pad to host, one line per web_search() call that found pages (ENG-6076):
+# {"query", "sources": [{"url", "title", "snippet", "published_date"}],
+# "cited_urls"}. The host shows them as the cell's sources; the model never
+# reads the line.
+WEB_SOURCES_MARKER = "__ANTON_WEB_SOURCES__"
 # Optional cell line, host to pad: {"allowed": true} when the text a cell passes
 # to print_to_user() reaches the user. Absent, the helper prints it instead.
 CELL_USER_TEXT_MARKER = "__ANTON_CELL_USER_TEXT__"

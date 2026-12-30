@@ -4,7 +4,7 @@ import inspect
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from anton.core.llm.provider import StreamTaskProgress, StreamToolResult
+from anton.core.llm.provider import StreamTaskProgress, StreamToolResult, StreamWebSources
 from anton.core.tools.progress import ToolProgress, renders_tool_messages
 
 if TYPE_CHECKING:
@@ -38,12 +38,17 @@ class ToolOutcome:
 
     ``question`` is the question nobody answered, set when ``reason`` is one
     of ``UNANSWERED_QUESTION_REASONS``; the turn ends on a line naming it.
+
+    ``web_sources`` is the pages a search tool found, for the host to show
+    (ENG-6076); the session sends it with the call's tool_use id. The model
+    reads ``content`` only.
     """
 
     content: str | list[dict]
     ok: bool | None = None
     reason: str = field(default="")
     question: str = ""
+    web_sources: StreamWebSources | None = None
 
 
 class ToolRegistry:
