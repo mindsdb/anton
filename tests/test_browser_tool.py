@@ -3024,7 +3024,9 @@ async def test_a_hand_over_on_a_page_still_loading_is_refused(no_loading_sleep, 
     await browser_tool.handle_browser(session, {"action": "page"})
     result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
     assert result.ok is False and result.reason == "browser_bad_input"
-    assert "The page is still loading and has nothing for the user to do." in result.content
+    assert "The page is still loading and has nothing for the user to do, so don't hand it over." in result.content
+    # A read right after it would not wait again, so the answer says to wait rather than read at once.
+    assert '{"action": "wait", "ms": 5000}' in result.content and "Read it again in a moment" not in result.content
     assert host.posted("/control") == [] and done_in_the_browser.requests == []
 
 

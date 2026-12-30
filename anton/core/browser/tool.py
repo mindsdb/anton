@@ -2116,9 +2116,11 @@ async def _do_hand_to_user(session: "ChatSession", tc_input: dict) -> str:
         await _ensure_open(session)
         page = await _past_loading(session, await state.client.page(session_id=state.session_id))
         if _loading(page):
+            # A read right after this doesn't wait again, so the model is told to wait itself.
             raise ValueError(
-                "The page is still loading and has nothing for the user to do. "
-                "Read it again in a moment instead of handing over."
+                "The page is still loading and has nothing for the user to do, so don't hand it over. "
+                'If it should still load, take a wait step with action=act ({"action": "wait", "ms": 5000}) '
+                "and read the page again. If it never loads, tell the user the page didn't load."
             )
         return f"The page finished loading after you read it. Decide again from this page.\n\n{_show(state, page, full=True)}"
     if waited is not None:
