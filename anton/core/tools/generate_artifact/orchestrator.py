@@ -35,7 +35,6 @@ from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
 from anton.core.artifacts.deck_fit import is_component_page, looks_like_deck, settle_deck_fit
-from anton.core.artifacts.data_files import data_paths
 from anton.core.artifacts.presentation_guidance import is_presentation_request
 from anton.core.artifacts.page_checker import app_checker, page_checker_of
 from anton.core.artifacts.preview_policy import preview_policy_of
@@ -388,6 +387,9 @@ async def _data_phase(state: GenState) -> str | None:
             # this call already read data.
             pending = list(state.unverified_sources)
             if not pending or known_data_usable(state) or fetched_ok:
+                if not fetched_ok and not page_data.known_data_holds_values(state):
+                    # The known data may only say where these rows are.
+                    state.unsaved_sources += [s for s in pending if s not in state.unsaved_sources]
                 state.record("define_required_data", "nothing_missing", required.reasoning)
                 _mark_data_covered(state)
                 return None
@@ -1234,8 +1236,8 @@ async def _gen_verify_frontend(
         state.step_started("verify_frontend", attempt=attempt)
         entry_file = _frontend_entry(state, result["files_written"])
         unbound = ""
-        if entry_file is not None and (page.data or page.replaced):
-            unbound = await asyncio.to_thread(_bind_page_data, state, entry_file, page.data)
+        if entry_file is not None and page.data:
+            unbound = await asyncio.to_thread(_bind_page_data, state, entry_file, page)
         if entry_file is not None and not state.is_fullstack:
             # Off the event loop, like the browser check below: the page and
             # each asset can be megabytes, and every conversation in the
@@ -1325,11 +1327,7 @@ async def _gen_verify_frontend(
             # A full-stack app's too: one registered as a page keeps the
             # page's "index.html", which names nothing beside static/.
             _adopt_entry_as_primary(state, entry_file)
-            if page.replaced and not page.data:
-                # Not published with the page. Only now: a failed build puts the old page back.
-                for rel in data_paths(observed_data.DATA_FILE_NAME):
-                    if (old := sub_tools._sandboxed_path(state.artifact_path, rel)) is not None:
-                        old.unlink(missing_ok=True)
+            page_data.drop_unread_files(state, page, html)
             state.record("verify_frontend", "ok", "; ".join(verdict.warnings))
             state.verify_warnings.extend(f"frontend: {w}" for w in verdict.warnings)
             # Compared with the site it should look like, and repaired once
@@ -1836,11 +1834,12 @@ def _stage_attachments(state: GenState) -> None:
         )
 
 
-def _bind_page_data(state: GenState, entry_file: Path, data: dict) -> str:
+def _bind_page_data(state: GenState, entry_file: Path, page: page_data.PageData) -> str:
     """Put the gathered data into the html-app page the generator wrote, before
-    its checks; with no `data`, take out what an edited page still binds. Written the way `_embed_attachments` writes, for the same
-    reasons. Returns why the data is not in the page, or "": unlike an asset,
-    a page without its data is not worth checking."""
+    its checks, or take it out of a page that goes without it
+    (`PageData.bound_in`). Written the way `_embed_attachments` writes, for
+    the same reasons. Returns why the data is not in the page, or "": unlike
+    an asset, a page without its data is not worth checking."""
     policy = read_policy_of(getattr(state.session, "_scratchpads", None))
     as_files = multi_file_artifacts_enabled(state.session)
     try:
@@ -1850,7 +1849,8 @@ def _bind_page_data(state: GenState, entry_file: Path, data: dict) -> str:
         if not re.search(r"<(?:html|head)\b", html, re.IGNORECASE):
             # Both tags are optional in HTML, and `bind` needs one of them.
             html = re.sub(r"\A\s*(?:<!doctype[^>]*>)?", r"\g<0><head></head>", html, flags=re.IGNORECASE)
-        found = places.index(data) if places.needed(html) else None
+        data = page.bound_in(html)
+        found = places.index(data) if data and places.needed(html) else None
         bound = observed_data.bind(html, data, found, as_files=as_files)
         with state.page_lock:
             if state.abandoned.is_set():

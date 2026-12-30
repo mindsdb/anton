@@ -30,18 +30,18 @@ keeps the normal static and browser checks. It has three parts:
    `complete_static_artifact`, which the host accepts only after the cell succeeds and
    writes a fresh, credential-free `observed-data.json`.
    `finish_gathering` needs the same file when a cell read data or `known_data` names a
-   scratchpad: without it the call is sent back once. If the second call saves nothing
-   either, the build goes on and its result warns that the figures need checking.
+   scratchpad, even beside pasted rows, which may be only the first ones. Without it the
+   call is sent back once. If the second call saves nothing either, the build goes on and
+   its result warns that the figures need checking.
 2. If discovery settles on `html-app`, the writer builds the page. The host embeds the
    handoff verbatim at `window.ARTIFACT_DATA`; the model writes only presentation code.
    The host binds only a handoff written by this call, or by an earlier call of the same
    unfinished run, never an earlier build's.
-   An edit without a new handoff keeps the page's previous data, unless discovery verified
-   its sources from the rows the agent passed in `known_data`. Then the page binds none of
-   the earlier data, and the writer builds the page from those rows.
-   When the call also read data or was given `known_data`, the writer is told that those
-   values win over the page's previous data. The result names each source that a cell read
-   and no file holds.
+   An edit without a new handoff keeps the page's previous data. When the call also read
+   data or was given `known_data`, the writer is told that those values win. A page that
+   shows them and never reads the previous data goes without it, so a later edit does not
+   bring the old rows back. The result names each source that a cell read, or a scratchpad
+   named in `known_data` holds, and no file does. Later edits repeat that until it is saved.
    A page that never reads `window.ARTIFACT_DATA` although the data has more rows than the
    writer was shown is sent back once, then kept with a warning. Slide decks are exempt, and
    so is a page whose previous data may be out of date.

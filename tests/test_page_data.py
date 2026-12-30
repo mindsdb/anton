@@ -4,6 +4,7 @@ builders bind it, and a page that ignores it is sent back once."""
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -77,7 +78,7 @@ def _continued(folder: Path, *, entry: str = cp.ENTRY_CONFIRM, **over) -> GenSta
     return state
 
 
-async def _gather(state: GenState, monkeypatch, *rounds, cells=()) -> list[str]:
+async def _gather(state: GenState, monkeypatch, *rounds, cells=(), run=discovery.run_gathering_loop) -> list[str]:
     """Run gathering over scripted rounds; `cells` are what each scratchpad
     call does to the folder. Returns the text of every tool result."""
     cells = iter(cells)
@@ -91,7 +92,7 @@ async def _gather(state: GenState, monkeypatch, *rounds, cells=()) -> list[str]:
     steps = iter(rounds)
     model = AsyncMock(side_effect=lambda **kwargs: next(steps))
     state.session._llm = StreamingLLM(plan=model, code=model)
-    await discovery.run_gathering_loop(state)
+    await run(state)
     assert next(steps, None) is None, "a scripted round was not used"
     return [str(block["content"]) for message in state.messages if isinstance(message["content"], list)
             for block in message["content"] if block.get("type") == "tool_result"]
@@ -165,24 +166,50 @@ async def test_values_pasted_in_known_data_need_no_file(tmp_path, monkeypatch):
 _TABLE = "Id,Value\nCO-1,5\nCO-2,6"
 
 
-@pytest.mark.parametrize("known_data, unsaved", [
-    (POINTER, ["orders"]),
-    ("- 169 rows, 3 statuses\n- from pad `main`\n- total 42", ["orders"]),
-    ("Scratchpad `main`:\norders: id, date, amount\nsites: id, name, city\nreturns: id, date, reason", ["orders"]),
-    ("Cells [3], [4] and [5] of scratchpad `main` hold the 169 orders.", ["orders"]),
-    (f"From scratchpad `main`, cell 2:\n{_TABLE}", []),
-    ("From scratchpad `main`:\nName,City\nAnna,Oslo\nBo,Rome", []),
-    ('From scratchpad `main`: [{"Id": "CO-1"}, {"Id": "CO-2"}, {"Id": "CO-3"}]', []),
-], ids=["pointer", "description", "columns", "cells", "csv", "words-only", "json"])
-async def test_rows_pasted_next_to_a_scratchpads_name_are_accepted_on_the_second_finish(
-    tmp_path, monkeypatch, known_data, unsaved,
-):
-    """The first rows of a table look like all of it, so the call is sent back
-    either way; the result warns only when no rows were pasted."""
+@pytest.mark.parametrize("known_data", [
+    POINTER,
+    "The rows are in the scratchpads main and aux.",
+    "See scratchpad_main, variable frames",
+    "169 rows in variable `frames` (cell 3 of `main`)",
+    f"First rows, from scratchpad `main`:\n{_TABLE}",
+], ids=["pointer", "plural", "joined", "cell", "first-rows"])
+async def test_known_data_that_names_a_scratchpad_is_asked_for_once_and_then_reported(tmp_path, monkeypatch, known_data):
+    """The first rows of a table look like all of it, so no text beside a scratchpad's name counts as the data."""
     state = _state(tmp_path, known_data=known_data)
     results = await _gather(state, monkeypatch, _finish(mark="known_data"), _finish(mark="known_data"))
     assert "Not finished" in results[0]
-    assert state.gathering_complete and state.unsaved_sources == unsaved
+    assert state.gathering_complete and state.unsaved_sources == ["orders"]
+
+
+@pytest.mark.parametrize("known_data, asked", [(_TABLE, False), (POINTER, True)], ids=["rows", "pointer"])
+async def test_rows_passed_later_settle_a_source_that_was_never_saved(tmp_path, monkeypatch, known_data, asked):
+    first = _state(tmp_path, declared_sources=["orders"], unsaved_sources=["orders"], gathering_complete=True)
+    orchestrator._save_checkpoint(first, cp.STAGE_AWAITING_CONFIRMATION)
+    state = _continued(tmp_path, known_data=known_data)
+    results = await _gather(state, monkeypatch, *[_finish(mark="known_data")] * (2 if asked else 1))
+    assert any("Not finished" in r for r in results) is asked
+    assert state.unsaved_sources == (["orders"] if asked else [])
+
+
+@pytest.mark.parametrize("again", [POINTER, POINTER + " Reloaded: now `orders_v2`."], ids=["same", "other"])
+async def test_a_pointer_to_reloaded_rows_is_asked_for(tmp_path, monkeypatch, again):
+    """The file an earlier call saved goes with the text that call had."""
+    _save(tmp_path)
+    first = _state(tmp_path, known_data=POINTER, declared_sources=["orders"], gathering_complete=True)
+    orchestrator._save_checkpoint(first, cp.STAGE_AWAITING_CONFIRMATION)
+    fresh = {"orders": [{"Id": "NEW"}] * 20}
+    rounds = [_finish()] if again == POINTER else [_finish(), _exec(), _finish()]
+    state = _continued(tmp_path, known_data=again)
+    await _gather(state, monkeypatch, *rounds, cells=[lambda folder: _save(folder, fresh)])
+    assert list(page_data.collect(state, "").data.values()) == [ROWS if again == POINTER else fresh]
+
+
+async def test_one_cell_that_saves_and_completes_settles_every_source(tmp_path, monkeypatch):
+    state = _state(tmp_path, unsaved_sources=["orders"], act_first=True)
+    call = _call("scratchpad", action="exec", name="main", code="save()", one_line_description="Save",
+                 complete_static_artifact={"summary": "orders", "data_sources": ["orders"]})
+    await _gather(state, monkeypatch, call, cells=[_save])
+    assert state.gathering_complete and state.unsaved_sources == []
 
 
 async def test_a_source_the_page_does_not_show_can_be_left_out(tmp_path, monkeypatch):
@@ -244,13 +271,6 @@ async def test_a_refused_cell_is_not_asked_for_again(tmp_path, monkeypatch):
     assert state.gathering_complete and state.unsaved_sources == ["orders"]
 
 
-async def test_pasted_rows_accepted_in_the_last_round_give_no_warning(tmp_path, monkeypatch):
-    monkeypatch.setattr(discovery, "MAX_ROUNDS", 1)
-    state = _state(tmp_path, known_data=f"From scratchpad `main`:\n{_TABLE}")
-    await _gather(state, monkeypatch, _finish(mark="known_data"))
-    assert state.gathering_complete and state.unsaved_sources == []
-
-
 async def test_the_last_round_finishes_without_the_file(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "MAX_ROUNDS", 2)
     state = _state(tmp_path)
@@ -263,9 +283,9 @@ def test_a_source_read_from_the_web_needs_no_file(tmp_path):
     state = _state(tmp_path, web_calls=[{"kind": "web_fetch"}])
     state.declared_sources = ["orders"]
     assert web_verified_sources(finish) == {"orders"}
-    assert page_data.unsaved_sources(state, finish, ran=True, final=False) == []
+    assert page_data.unsaved_sources(state, finish, ran=True) == []
     state.web_calls = []
-    assert page_data.unsaved_sources(state, finish, ran=True, final=False) == ["orders"]
+    assert page_data.unsaved_sources(state, finish, ran=True) == ["orders"]
     called = _finish(mark="https://api.example.com/orders, scratchpad main cell 2").tool_calls[0].input
     assert web_verified_sources(called) == set()
 
@@ -376,20 +396,99 @@ async def test_an_edit_keeps_the_data_the_page_already_binds(tmp_path, monkeypat
     assert _bound(tmp_path) == [kept]
 
 
-async def test_an_edit_with_rows_the_caller_passed_drops_the_old_data(tmp_path, monkeypatch):
+async def _build(folder: Path, monkeypatch, builder: str, *scripts, **over) -> tuple[GenState, str]:
+    """Build the page in `folder` from the writer's scripted pages; returns
+    the state and all the text the writers received."""
+    settings = {"multi_file_artifacts": over.pop("multi_file_artifacts", False)}
+    if builder == "pipeline":
+        state = _state(folder, _pipeline_session(**settings), **over)
+        kickoffs = _pipeline(state, monkeypatch, *scripts)
+        assert await orchestrator._gen_verify_frontend(state) is None
+        return state, "".join(kickoffs)
+    bound = observed_data.strip_binding((folder / "index.html").read_text()) != (folder / "index.html").read_text()
+    replies, sent = iter([*[component_page.FALLBACK] * bound, *map(_page, scripts)]), []
+
+    async def stream(**kwargs):
+        sent.append(str(kwargs["messages"]) + kwargs["system"])
+        yield StreamComplete(LLMResponse(content=next(replies)))
+
+    monkeypatch.setattr(fast_static.verifiers, "verify_frontend_live", lambda *a, **kw: BrowserCheck(status="passed"))
+    session = SimpleNamespace(_llm=SimpleNamespace(code_stream=stream), history=[], _settings=SimpleNamespace(**settings))
+    state = _state(folder, session, act_first=True, **over)
+    assert (await fast_static.run(state))["status"] == "generated"
+    return state, "".join(sent)
+
+
+NEW_ROWS = "<script>const rows = [{Id: 'CO-1', Value: 905}, {Id: 'CO-2', Value: 906}];</script>"
+
+
+@pytest.mark.parametrize("builder", ["direct", "pipeline"])
+@pytest.mark.parametrize("brought", [
+    {"known_data": _TABLE, "known_data_verified": ["orders"]},
+    {"known_data": f"From scratchpad `main`:\n{_TABLE}", "unsaved_sources": ["orders"]},
+    {"scratchpad_execs": [{"code": "x"}], "unsaved_sources": ["orders"]},
+    {"web_calls": [{"kind": "web_fetch"}]},
+], ids=["pasted", "beside-a-scratchpad", "cell", "web"])
+async def test_an_edit_after_newer_rows_does_not_bring_the_old_ones_back(tmp_path, monkeypatch, builder, brought):
+    """The page that shows newer rows goes without the old data. Kept in the
+    page, that data would pass for the page's own on the next edit."""
     (tmp_path / "index.html").write_text(observed_data.bind(_page(READS), {observed_data.identity(ROWS): ROWS}))
-    state = _state(tmp_path, _pipeline_session(), known_data=_TABLE, known_data_verified=["orders"])
-    kickoffs = []
-
-    async def edit_in_place(**kwargs):
-        kickoffs.append(str(kwargs["kickoff"]))
-        return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
-
-    monkeypatch.setattr(orchestrator.engine, "_run_loop", edit_in_place)
-    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend_live", lambda *a, **kw: BrowserCheck(status="passed"))
-    assert await orchestrator._gen_verify_frontend(state) is None
-    assert page_data.REPLACED_RULES in kickoffs[0]
+    _, seen = await _build(tmp_path, monkeypatch, builder, NEW_ROWS, declared_sources=["orders"], **brought)
+    assert "do not read window.ARTIFACT_DATA at all" in seen
     assert "CO-19" not in (tmp_path / "index.html").read_text()
+    state, _ = await _build(tmp_path, monkeypatch, builder, NEW_ROWS + "<style>h1{color:blue}</style>")
+    page = (tmp_path / "index.html").read_text()
+    assert "905" in page and "blue" in page and state.verify_warnings == []
+
+
+@pytest.mark.parametrize("older, script, kept", [
+    (True, "ARTIFACT_DATA", True), (True, "ARTIFACT_PLACES", True), (True, "", False), (False, "", True),
+], ids=["read", "places-read", "unread", "unread-but-current"])
+def test_only_older_data_the_page_does_not_read_is_left_out(older, script, kept):
+    page = page_data.PageData(data={"k": ROWS}, may_be_older=older)
+    code = observed_data.bind(_page(f"<script>show(window.{script})</script>"), page.data)
+    assert page.bound_in(code) == (page.data if kept else {})
+
+
+@pytest.mark.parametrize("builder", ["direct", "pipeline"])
+async def test_one_corrected_value_leaves_the_other_rows_in_the_page(tmp_path, monkeypatch, builder):
+    (tmp_path / "index.html").write_text(observed_data.bind(_page(READS), {observed_data.identity(ROWS): ROWS}))
+    fixed = READS + "<script>rows[3].Value = 999;</script>"
+    _, seen = await _build(tmp_path, monkeypatch, builder, fixed, known_data="CO-3 is now 999",
+                           known_data_verified=["orders"], declared_sources=["orders"])
+    assert "20 elements" in seen and "CO-3 is now 999" in seen
+    assert _bound(tmp_path) == [ROWS]
+
+
+@pytest.mark.parametrize("over, whole", [
+    ({"known_data_marked": True}, True), ({"unsaved_sources": ["orders"]}, True), ({}, False),
+], ids=["marked", "not-saved", "all-saved"])
+async def test_rows_the_file_may_lack_reach_the_direct_writer_whole(tmp_path, monkeypatch, over, whole):
+    _save(tmp_path, {"sites": [{"Name": f"S{i}"} for i in range(20)]})
+    (tmp_path / "index.html").write_text(observed_data.bind(_page(READS), {observed_data.identity(ROWS): ROWS}))
+    rows = "Id,Value\n" + "\n".join(f"CO-{i},{i * 7}" for i in range(300))
+    _, seen = await _build(tmp_path, monkeypatch, "direct", READS, known_data=rows, **over)
+    assert ("CO-150,1050" in seen) is whole
+
+
+async def test_a_finish_that_marks_known_data_beside_a_cell_is_remembered(tmp_path, monkeypatch):
+    state = _state(tmp_path, known_data=_TABLE)
+    await _gather(state, monkeypatch, _exec(), _finish(mark="known_data", sources=("orders", "sites")), cells=[_save])
+    assert state.known_data_marked and state.known_data_verified == [] and state.unsaved_sources == []
+
+
+@pytest.mark.parametrize("abandoned", [False, True])
+async def test_the_direct_writer_deletes_the_data_files_its_page_does_not_read(tmp_path, monkeypatch, abandoned):
+    data = {observed_data.identity(ROWS): ROWS}
+    (tmp_path / "index.html").write_text(observed_data.bind(_page(READS), data, as_files=True))
+    (tmp_path / "data").mkdir()
+    for rel, text in observed_data.data_file_texts(data).items():
+        (tmp_path / rel).write_text(text)
+    stop = threading.Event()
+    if abandoned:
+        stop.set()
+    await _build(tmp_path, monkeypatch, "direct", NEW_ROWS, known_data=_TABLE, multi_file_artifacts=True, abandoned=stop)
+    assert len(list((tmp_path / "data").iterdir())) == (2 if abandoned else 0)
 
 
 async def test_replaced_data_files_are_not_published_with_the_page(tmp_path, monkeypatch):
@@ -417,7 +516,7 @@ def test_data_goes_into_a_page_without_html_and_head_tags(tmp_path):
     page = tmp_path / "index.html"
     page.write_text(f"<!doctype html>\n<title>KPI</title><body>{READS}</body>")
     data = {observed_data.identity(ROWS): ROWS}
-    assert orchestrator._bind_page_data(_state(tmp_path, _pipeline_session()), page, data) == ""
+    assert orchestrator._bind_page_data(_state(tmp_path, _pipeline_session()), page, page_data.PageData(data=data)) == ""
     text = page.read_text()
     assert text.startswith("<!doctype html><head>") and _bound(tmp_path) == [ROWS]
     assert text.index("ARTIFACT_DATA") < text.index("<title>")
@@ -601,21 +700,6 @@ def test_a_file_changed_since_the_checkpoint_is_not_the_runs(tmp_path):
     assert page_data.collect(again, "").data == {}
 
 
-@pytest.mark.parametrize("declared, bound", [
-    (["pasted rows"], []), (["pasted rows", "orders"], [ROWS]),
-], ids=["replaces-the-source", "adds-to-it"])
-def test_rows_the_caller_brought_replace_the_file_an_earlier_call_saved(tmp_path, declared, bound):
-    """The correction's redraw re-declares the sources. The saved file stays
-    in use only while one of them is not in the caller's rows."""
-    _save(tmp_path)
-    first = _state(tmp_path, declared_sources=["orders"], gathering_complete=True)
-    orchestrator._save_checkpoint(first, cp.STAGE_AWAITING_CONFIRMATION)
-    again = _state(tmp_path, known_data=_TABLE, handoff_before=static_gathering.fingerprint(tmp_path))
-    engine._restore(again, cp.load(tmp_path), entry=cp.ENTRY_CONFIRM)
-    again.declared_sources, again.known_data_verified = declared, ["pasted rows"]
-    assert list(page_data.collect(again, "").data.values()) == bound
-
-
 @pytest.mark.parametrize("known_data", [POINTER, f"First rows, from scratchpad `main`:\n{_TABLE}"],
                          ids=["pointer", "first-rows"])
 def test_a_correction_that_brings_no_rows_keeps_the_saved_file(tmp_path, known_data):
@@ -626,39 +710,68 @@ def test_a_correction_that_brings_no_rows_keeps_the_saved_file(tmp_path, known_d
     orchestrator._save_checkpoint(first, cp.STAGE_AWAITING_CONFIRMATION)
     page = page_data.collect(_continued(tmp_path, known_data_verified=["orders"]), "")
     assert list(page.data.values()) == [ROWS] and page.must_be_read
-    # The same text typed again in other words.
+    # The same text typed again in other words brings no values.
     page = page_data.collect(_continued(tmp_path, known_data="Now: " + known_data, known_data_verified=["orders"]), "")
-    assert list(page.data.values()) == [ROWS] and page.must_be_read is (known_data == POINTER)
+    assert list(page.data.values()) == [ROWS] and page.must_be_read
 
 
-@pytest.mark.parametrize("known_data, declared, bound", [
-    ("Id,Value\nNEW-1,5\nNEW-2,6", ["orders"], []), ("CO-3 is now 999", ["orders", "sites"], [ROWS]),
-], ids=["all-rows", "one-value"])
-def test_a_third_call_remembers_that_the_known_data_came_after_the_file(tmp_path, known_data, declared, bound):
-    """Call 2 brings the correction and stops, call 3 only continues."""
+@pytest.mark.parametrize("known_data", ["Id,Value\nNEW-1,5\nNEW-2,6", "CO-3 is now 999"], ids=["rows", "one-value"])
+def test_a_third_call_remembers_that_the_known_data_came_after_the_file(tmp_path, known_data):
+    """Call 2 brings the correction and stops, call 3 only continues. The
+    writer sees both, and may leave the file's rows unread."""
     _save(tmp_path)
     first = _state(tmp_path, declared_sources=["orders"], gathering_complete=True)
     orchestrator._save_checkpoint(first, cp.STAGE_AWAITING_CONFIRMATION)
-    second = _continued(tmp_path, known_data=known_data, declared_sources=declared, known_data_verified=["orders"])
+    second = _continued(tmp_path, known_data=known_data, known_data_verified=["orders"])
     orchestrator._save_checkpoint(second, cp.STAGE_PRD_WRITTEN)
     for state in (second, _continued(tmp_path, entry=cp.ENTRY_SPEC)):
         page = page_data.collect(state, "")
-        assert list(page.data.values()) == bound and not page.must_be_read
+        assert list(page.data.values()) == [ROWS] and page.may_be_older and not page.must_be_read
 
 
-async def test_a_source_a_correction_only_points_to_is_reported(tmp_path):
-    _save(tmp_path)
-    first = _state(tmp_path, declared_sources=["orders"], gathering_complete=True)
-    orchestrator._save_checkpoint(first, cp.STAGE_AWAITING_CONFIRMATION)
-    state = _continued(tmp_path, known_data="The returns table (412 rows) is in scratchpad `main`, variable `ret`.")
-    reply = _call("finish_gathering", artifact_type="html-app", summary="s", data_sources=["orders", "returns"],
-                  data_findings=[{"source": "returns", "verified_by": "known_data"}])
+async def _redraw(state: GenState, *sources: str, mark: str) -> None:
+    reply = _call("finish_gathering", artifact_type="html-app", summary="s", data_sources=list(sources),
+                  data_findings=[{"source": mark, "verified_by": "known_data"}])
     reply.content = "A brief"
     model = AsyncMock(return_value=reply)
     state.session._llm = StreamingLLM(plan=model, code=model)
     await redraw_brief(state)
-    assert state.unsaved_sources == ["returns"]
-    assert "lack a part of it: returns" in page_data.collect(state, "").contract
+
+
+@pytest.mark.parametrize("before, now, mark, unverified", [
+    ("", "The returns (412 rows) are in scratchpad `main`, variable `ret`.", "returns", ["returns"]),
+    (POINTER, POINTER + " Reloaded: now `orders_v2`.", "orders", ["orders", "returns"]),
+    (POINTER, POINTER, "orders", ["returns"]),
+    ("", _TABLE, "returns", []),
+], ids=["new-source", "reloaded", "same-text", "rows"])
+async def test_the_data_loop_reads_a_source_a_correction_only_points_to(tmp_path, before, now, mark, unverified):
+    _save(tmp_path)
+    first = _state(tmp_path, known_data=before, declared_sources=["orders"], gathering_complete=True)
+    orchestrator._save_checkpoint(first, cp.STAGE_AWAITING_CONFIRMATION)
+    state = _continued(tmp_path, known_data=now)
+    await _redraw(state, "orders", "returns", mark=mark)
+    assert state.unverified_sources == unverified
+
+
+async def test_a_correction_settles_the_unsaved_sources_it_covers_or_drops(tmp_path):
+    first = _state(tmp_path, declared_sources=["orders", "returns", "sites"], gathering_complete=True,
+                   unsaved_sources=["orders", "returns", "sites"])
+    orchestrator._save_checkpoint(first, cp.STAGE_AWAITING_CONFIRMATION)
+    state = _continued(tmp_path, known_data=_TABLE)
+    await _redraw(state, "orders", "sites", mark="orders")
+    assert state.unsaved_sources == ["sites"]
+
+
+@pytest.mark.parametrize("known_data, unsaved", [(POINTER, ["orders"]), (_TABLE, [])], ids=["pointer", "rows"])
+async def test_the_data_loop_reports_rows_it_took_on_the_models_word(tmp_path, monkeypatch, known_data, unsaved):
+    async def nothing_missing(state, schema, prompt, node):
+        return RequiredData(reasoning="the known data has it", items=[])
+
+    monkeypatch.setattr(orchestrator, "_decide", nothing_missing)
+    state = _state(tmp_path, _pipeline_session(), known_data=known_data, declared_sources=["orders"],
+                   unverified_sources=["orders"], gathering_complete=True)
+    assert await orchestrator._data_phase(state) is None
+    assert state.unsaved_sources == unsaved
 
 
 def test_web_data_read_after_the_file_may_be_newer(tmp_path):
@@ -673,6 +786,13 @@ async def test_a_file_saved_by_a_gathering_that_never_finished_counts(tmp_path, 
     state = _state(tmp_path, unsaved_sources=["orders"])
     await _gather(state, monkeypatch, _exec(), text, cells=[_save])
     assert state.unsaved_sources == []
+
+
+async def test_a_file_saved_only_after_a_nudge_counts(tmp_path, monkeypatch):
+    text = LLMResponse(content="Done.", usage=Usage(input_tokens=1, output_tokens=1))
+    state = _state(tmp_path, act_first=True)
+    await _gather(state, monkeypatch, _exec(), text, _exec(), cells=[None, _save], run=fast_static.prepare)
+    assert state.gathering_complete and state.unsaved_sources == []
 
 
 def test_a_file_that_changed_between_two_calls_is_reported(tmp_path):
@@ -718,8 +838,8 @@ async def test_a_file_from_an_earlier_turn_is_not_this_calls_data(tmp_path, monk
     assert seen == [{}]
 
 
-@pytest.mark.parametrize("declines_in", ["prepare", "run"])
-async def test_a_resumed_run_keeps_its_sources_when_the_direct_writer_gives_up(tmp_path, monkeypatch, declines_in):
+@pytest.mark.parametrize("declines_in, saves", [("prepare", False), ("run", False), ("run", True)])
+async def test_a_resumed_run_keeps_its_sources_when_the_direct_writer_gives_up(tmp_path, monkeypatch, declines_in, saves):
     """The resumed run does not gather again, so what the first call recorded
     about its sources must survive the direct writer's own gathering."""
     first = _state(tmp_path, known_data=_TABLE, declared_sources=["orders", "sites"], gathering_complete=True,
@@ -731,6 +851,8 @@ async def test_a_resumed_run_keeps_its_sources_when_the_direct_writer_gives_up(t
         assert state.entry == cp.ENTRY_GENERATE
         fast_static.reset_discovery(state)
         state.declared_sources, state.unsaved_sources = ["other"], ["refreshed"]
+        if saves:
+            _save(tmp_path)
         return declines_in == "run"
 
     async def pipeline(state, *, entry):
@@ -748,7 +870,7 @@ async def test_a_resumed_run_keeps_its_sources_when_the_direct_writer_gives_up(t
         user_request=first.user_request, agent_understanding=first.agent_understanding,
     )
     assert seen == {"entry": cp.ENTRY_GENERATE, "declared": ["orders", "sites"], "verified": ["orders"],
-                    "unsaved": ["refreshed", "sites"]}
+                    "unsaved": ["refreshed"] if saves else ["refreshed", "sites"]}
 
 
 def test_collecting_twice_warns_once(tmp_path):
@@ -759,11 +881,13 @@ def test_collecting_twice_warns_once(tmp_path):
     assert state.verify_warnings == [page_data.NOT_SAVED_WARNING + "orders"]
 
 
-def test_a_continued_run_still_warns_about_unsaved_data(tmp_path):
+@pytest.mark.parametrize("entry", [cp.ENTRY_CONFIRM, cp.ENTRY_NEW_ITERATION])
+def test_the_next_call_still_warns_about_unsaved_data(tmp_path, entry):
+    """A new iteration starts from the page that shows those figures."""
     first = _state(tmp_path)
     first.unsaved_sources = ["orders"]
     orchestrator._save_checkpoint(first, cp.STAGE_AWAITING_CONFIRMATION)
     again = _state(tmp_path)
-    engine._restore(again, cp.load(tmp_path), entry=cp.ENTRY_CONFIRM)
+    engine._restore(again, cp.load(tmp_path), entry=entry)
     page_data.collect(again, "")
     assert again.verify_warnings == [page_data.NOT_SAVED_WARNING + "orders"]

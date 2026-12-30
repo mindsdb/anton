@@ -523,12 +523,10 @@ async def run(state):
         return "Error: the primary page must be inside the artifact folder."
     existing = page_data.existing_page(state, previous)
     page = page_data.collect(state, existing)
-    bound_data, replaced = page.data, page.replaced
-    from_known_data = bool(state.known_data_verified)
+    bound_data = page.data
     as_files = multi_file_artifacts_enabled(session)
-    if bound_data or replaced:
-        existing = observed_data.strip_binding(existing)
     if bound_data:
+        existing = observed_data.strip_binding(existing)
         contract = page.contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
         # What this run itself read, when the bound data lacks it.
         observed = source_evidence(None, state.messages) if page.may_be_older else ""
@@ -552,7 +550,8 @@ async def run(state):
     if components and (program := component_page.existing_program(existing)):
         existing = "Existing presentation program (preserve correct views and interactions):\n" + program
     known_data_for_writer = state.known_data or ""
-    if bound_data and not page.may_be_older and not from_known_data and len(known_data_for_writer) > MAX_BOUND_KNOWN_DATA_CHARS:
+    if (bound_data and not page.may_be_older and not state.known_data_marked
+            and len(known_data_for_writer) > MAX_BOUND_KNOWN_DATA_CHARS):
         known_data_for_writer = _compact_head_tail(
             known_data_for_writer,
             MAX_BOUND_KNOWN_DATA_CHARS,
@@ -669,10 +668,11 @@ async def run(state):
                 component_page.document(response.content, library_base=preview.library_base)
                 if components else document(response.content)
             )
-            if bound_data:
+            data = page.bound_in(response.content)
+            if data:
                 # Only a page with a map or globe pays for the place lookup
-                found = places.index(bound_data) if places.needed(response.content) else None
-                html = observed_data.bind(html, bound_data, found, checks=components, as_files=as_files)
+                found = places.index(data) if places.needed(response.content) else None
+                html = observed_data.bind(html, data, found, checks=components, as_files=as_files)
             # The host's fit script, not the model's (ENG-5521); taken off a
             # page that is not a deck.
             html = settle_deck_fit(html, not components and (deck or looks_like_deck(html)))
@@ -712,9 +712,9 @@ async def run(state):
             continue
         policy = read_policy_of(getattr(state.session, "_scratchpads", None))
         data_written = []
-        if bound_data and as_files:
+        if data and as_files:
             # The data files first: the page that includes them lands after.
-            for rel, text in observed_data.data_file_texts(bound_data).items():
+            for rel, text in observed_data.data_file_texts(data).items():
                 done = sub_tools.write_file(state.artifact_path, rel, text, policy=policy)
                 if not done.get("ok"):
                     return done["message"]
@@ -763,6 +763,7 @@ async def run(state):
             return BrowserCheckFailed(page=primary, findings=tuple(live.verdict.errors), views=live.views,
                                       screenshot=live.screenshot, error=state.error, comparison=live.comparison,
                                       warnings=page_data.data_warnings(state.verify_warnings))
+        page_data.drop_unread_files(state, page, response.content)
         if live.status == "unverified":
             state.checks_skipped.append(live.reason)
         # Compared with the site it should look like; one repair at most (ENG-5524).

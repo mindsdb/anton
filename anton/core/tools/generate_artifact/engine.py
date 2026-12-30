@@ -704,9 +704,10 @@ def _restore(state, stored, *, entry: str = "") -> None:
     if entry in (cp.ENTRY_CONFIRM, cp.ENTRY_SPEC, cp.ENTRY_GENERATE):
         state.skipped_steps = _saved_skipped_steps(records=stored.skipped_steps)
         state.saved_handoff = stored.data_handoff
-        state.unsaved_sources = list(stored.unsaved_sources)
         state.saved_known_data = stored.data_handoff_known_data
 
+    # Every entry: an edit of a page whose rows were never saved shows them still.
+    state.unsaved_sources = list(stored.unsaved_sources)
     state.brief = stored.brief_markdown
     state.data_notes = stored.data_notes
     state.web_notes = stored.web_notes

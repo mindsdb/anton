@@ -518,6 +518,9 @@ class GenState:
     # iteration that brings no `known_data` puts them back in
     # `unverified_sources`: nothing else vouches for them.
     known_data_verified: list[str] = field(default_factory=list)
+    # Gathering marked a source `known_data`, also beside cells that read
+    # others: the data file may lack its rows. Not persisted.
+    known_data_marked: bool = False
     # Raw material for the deterministic renderers in discovery/notes.py.
     scratchpad_execs: list[dict] = field(default_factory=list)
     # True while the latest scratchpad exec of this gathering failed. A later

@@ -314,12 +314,17 @@ async def redraw_brief(state: PrdState) -> None:
         # loop: after a correction the notes are full of the PREVIOUS
         # gathering's cells, and an emptiness check would read that as
         # "everything is covered".
-        covered = known_data_sources(finish_inp, usable=known_data_usable(state))
+        marked = known_data_sources(finish_inp, usable=known_data_usable(state))
+        # A text that only says where the rows are covers no source: the data
+        # loop reads those, unless the saved file goes with that same text.
+        covered = marked if page_data.known_data_holds_values(state) else set()
+        pointed = marked - covered if not page_data.file_is_current(state) else set()
         still_unverified = set(state.unverified_sources)
         by_known_data = set(state.known_data_verified)
         state.unverified_sources = [
             s for s in declared
-            if (s not in previous or s in still_unverified) and source_key(s) not in covered
+            if (s not in previous or s in still_unverified or source_key(s) in pointed)
+            and source_key(s) not in covered
         ]
         # Marked now or vouched for by the rows on an earlier call. A source
         # some executed code also read may land here too; reading it again
@@ -329,11 +334,9 @@ async def redraw_brief(state: PrdState) -> None:
             if s not in state.unverified_sources
             and (source_key(s) in covered or s in by_known_data)
         ]
-        if not page_data.known_data_holds_values(state):
-            # Marked by a text that only says where the rows are: the build
-            # goes on, and the result says it had no rows for them.
-            state.unsaved_sources += [
-                s for s in state.known_data_verified if s not in previous and s not in state.unsaved_sources
+        if declared:
+            state.unsaved_sources = [
+                s for s in state.unsaved_sources if s in declared and source_key(s) not in covered
             ]
     else:
         state.trace_log.node(

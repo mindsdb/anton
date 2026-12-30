@@ -13,11 +13,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from anton.core.artifacts.data_files import data_paths
 from anton.core.artifacts.internal_files import OBSERVED_DATA_FILENAME
 from anton.core.backends.sandbox import read_policy_of
 from anton.utils.nofollow import read_bytes_nofollow
 
-from . import observed_data, static_gathering
+from . import observed_data, static_gathering, sub_tools
 from .discovery import checkpoint as cp
 from .discovery.notes import known_data_sources, source_key, web_verified_sources
 from .state import known_data_usable
@@ -37,26 +38,18 @@ READ_RULES = (
     "name exactly as in the data (a record's town and region joined as \"town, region\"), "
     "when it has one known match; list the names it lacks instead of guessing positions."
 )
-REPLACED_RULES = (
-    "\nThe existing page read the previous build's data from window.ARTIFACT_DATA. This edit "
-    "replaces that data with the caller-provided data, and the host inserts no "
-    "window.ARTIFACT_DATA: embed the caller-provided data in the page and build every view from it."
-)
 OLDER_RULES = (
     "\nThis data may be older than what this run read or was given, or lack a part of it{sources}. Where the "
-    "caller-provided data or the observed output shown to you holds newer or missing values, use those and "
-    "write them into the page. Take everything else from this data."
+    "caller-provided data or the observed output shown to you holds newer or missing values, write those into "
+    "the page and take everything else from this data. When they replace all of it, do not read "
+    "window.ARTIFACT_DATA at all: the host then leaves this data out of the page."
 )
 NOT_SAVED_WARNING = (
     "The page builder did not get these sources as saved data, so the page's figures for them are only as "
     "complete as what it was shown. Check the page against the source: "
 )
 
-_SCRATCHPAD_NAMED = re.compile(r"\bscratchpad\b|\bpad\s+`", re.IGNORECASE)
-_JSON_RECORD = re.compile(r"\{\s*[\"']|\[\s*\[")
-# A bullet, or a name with a list behind it: "orders: id, date" or "orders (id, date)".
-_LISTING = re.compile(r"\s*(?:[-*\u2022]\s|[\w ./`]*(?::\s|\())")
-_MIN_ROWS = 3
+_SCRATCHPAD_NAMED = re.compile(r"\bscratchpad|\bpad\s+`|\bcells?\s*\[?\d", re.IGNORECASE)
 UNNAMED_SOURCE = "the data read in scratchpad cells"
 _LOST_FILE = "the data file an earlier call saved"
 _UNREAD_WARNING = "The page does not read the data saved for it"
@@ -64,21 +57,25 @@ _UNREAD_WARNING = "The page does not read the data saved for it"
 
 @dataclass(frozen=True)
 class PageData:
-    """What the host binds into one page. `replaced` is true when the page
-    being edited binds data this build must not keep. `may_be_older` is true
-    when this run read or was given something `data` may not hold."""
+    """What the host may bind into one page. `may_be_older` is true when this
+    run read or was given something `data` may not hold."""
 
     data: dict[str, Any] = field(default_factory=dict)
     contract: str = ""
-    replaced: bool = False
     may_be_older: bool = False
 
     @property
     def rules(self) -> str:
         """What the writer is told about the bound data, beside its contract."""
-        if self.data:
-            return READ_RULES
-        return REPLACED_RULES if self.replaced else ""
+        return READ_RULES if self.data else ""
+
+    def bound_in(self, code: str) -> dict[str, Any]:
+        """The data that goes into the page written as `code`. A page that shows
+        newer values and reads none of `data` goes without it: the next edit
+        would take that data for what the page shows."""
+        if self.may_be_older and not re.search("ARTIFACT_(?:DATA|PLACES)", observed_data.strip_binding(code)):
+            return {}
+        return self.data
 
     @property
     def must_be_read(self) -> bool:
@@ -125,51 +122,40 @@ def handoff_id(state) -> str:
     return current if saved_now(state) or current == state.saved_handoff else ""
 
 
-def _names_a_scratchpad(state) -> bool:
-    """Whether `known_data` names a scratchpad, instead of the rows or next to
-    them. Loose on purpose: text that does paste every row costs one extra
-    round, while a pointer taken for the rows leaves the page without data."""
-    return bool(_SCRATCHPAD_NAMED.search(state.known_data or ""))
+def file_is_current(state) -> bool:
+    """Whether the run's hand-off was saved with this call's `known_data` at hand."""
+    return bool(handoff_id(state)) and (
+        saved_now(state) or cp.fingerprint(state.known_data) == state.saved_known_data
+    )
 
 
-def _holds_rows(text: str) -> bool:
-    """Whether `text` contains a table: JSON records, or lines in a row that
-    split into the same number of cells. A list of column names is no table."""
-    if len(_JSON_RECORD.findall(text)) >= _MIN_ROWS:
-        return True
-    lines = [line for line in text.splitlines() if not _LISTING.match(line)]
-    for mark in ",|\t;":
-        cells = [line.count(mark) for line in lines]
-        if any(cells[i] and len(set(cells[i:i + _MIN_ROWS])) == 1 for i in range(len(cells) - _MIN_ROWS + 1)):
-            return True
-    return False
+def known_data_holds_values(state) -> bool:
+    """Whether a source marked `known_data` needs no file. A text that names a
+    scratchpad may hold only the first rows, or none, so its rows have to be
+    saved. Loose on purpose: a full table costs one extra round, while a
+    pointer taken for the rows leaves the page without data."""
+    return known_data_usable(state) and not _SCRATCHPAD_NAMED.search(state.known_data)
 
 
-def known_data_holds_values(state, *, final: bool = True) -> bool:
-    """Whether a source marked `known_data` needs no file. A text that also
-    names a scratchpad may hold only the first rows, so it counts only on the
-    `final` finish, and only when it holds a table at all."""
-    if not known_data_usable(state):
-        return False
-    return not _names_a_scratchpad(state) or (final and _holds_rows(state.known_data))
-
-
-def unsaved_sources(state, inp: dict, *, ran: bool, final: bool) -> list[str]:
+def unsaved_sources(state, inp: dict, *, ran: bool) -> list[str]:
     """The declared sources of an html-app that are in no saved file, for a
     gathering that saved none itself. Without a cell that `ran` in it, these
-    are the ones left from before, unless `known_data` only names a
-    scratchpad. A source read from the web, or marked as coming from
-    `known_data` that holds its values, needs no file. `final` is true when
-    this finish stands, so gathering is not sent back again."""
-    if not ran and (not _names_a_scratchpad(state) or handoff_id(state)):
-        return [s for s in state.unsaved_sources if s in state.declared_sources]
-    if not state.declared_sources:
+    are the ones left from before, unless `known_data` points to rows the
+    file was saved without. A source read from the web, or marked as coming
+    from `known_data` that holds its values, needs no file."""
+    holds_values = known_data_holds_values(state)
+    pointed = known_data_usable(state) and not holds_values and not file_is_current(state)
+    if not ran and not pointed:
+        sources = [s for s in state.unsaved_sources if s in state.declared_sources]
+    elif state.declared_sources:
+        sources = state.declared_sources
+    else:
         # Asked, and still no source named: the page shows nothing the cells read.
         return [] if state.data_save_requested else [UNNAMED_SOURCE]
-    elsewhere = known_data_sources(inp, usable=known_data_holds_values(state, final=final))
+    elsewhere = known_data_sources(inp, usable=holds_values)
     if state.web_calls:
         elsewhere |= web_verified_sources(inp)
-    return [s for s in state.declared_sources if source_key(s) not in elsewhere]
+    return [s for s in sources if source_key(s) not in elsewhere]
 
 
 def save_problem(state, before: "tuple | None") -> str:
@@ -201,15 +187,7 @@ def collect(state, existing: str) -> PageData:
     folder, handoff = state.artifact_path, None
     saved = saved_now(state)
     restored = not saved and bool(handoff_id(state))
-    has_values = known_data_holds_values(state)
-    # The caller's rows stand for every source. Rows beside a scratchpad's
-    # name may be only the first ones, so they replace nothing.
-    replaces = (
-        bool(state.known_data_verified) and has_values and not _names_a_scratchpad(state)
-        and set(state.declared_sources) <= set(state.known_data_verified)
-    )
-    came_later = has_values and cp.fingerprint(state.known_data) != state.saved_known_data
-    if saved or (restored and not (replaces and came_later)):
+    if saved or restored:
         try:
             handoff = observed_data.read_handoff(folder)
             if OBSERVED_DATA_FILENAME not in state.internal_files:
@@ -241,12 +219,10 @@ def collect(state, existing: str) -> PageData:
     file_data = observed_data.read_bound_file(
         folder, existing, policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )
-    replaced = replaces and bool(observed_data.previous_data(existing, trusted, file_data=file_data))
-    data, contract = observed_data.collect(
-        handoff, "" if replaces else existing, trusted, file_data=file_data,
-    )
+    data, contract = observed_data.collect(handoff, existing, trusted, file_data=file_data)
     if handoff is not None:
-        may_be_older = bool(missing) or (restored and bool(came_later or state.web_calls))
+        newer_values = known_data_holds_values(state) and not file_is_current(state)
+        may_be_older = bool(missing) or (restored and bool(newer_values or state.web_calls))
     else:
         # A new iteration still has the notes of the run before it.
         web = state.web_calls or (state.web_notes and state.entry != cp.ENTRY_NEW_ITERATION)
@@ -255,7 +231,21 @@ def collect(state, existing: str) -> PageData:
         )
     if may_be_older:
         contract += OLDER_RULES.format(sources=": " + ", ".join(missing) if missing else "")
-    return PageData(data=data, contract=contract, replaced=replaced, may_be_older=may_be_older)
+    return PageData(data=data, contract=contract, may_be_older=may_be_older)
+
+
+def drop_unread_files(state, page: PageData, code: str) -> None:
+    """Delete the `data/observed.*` files of a page that goes without its data
+    (`PageData.bound_in`). Only once the new page passed its checks: a failed
+    build puts the old page back."""
+    if not page.data or page.bound_in(code):
+        return
+    with state.page_lock:
+        if state.abandoned.is_set():
+            return
+        for rel in data_paths(observed_data.DATA_FILE_NAME):
+            if (path := sub_tools._sandboxed_path(state.artifact_path, rel)) is not None:
+                path.unlink(missing_ok=True)
 
 
 def data_warnings(warnings) -> tuple[str, ...]:
@@ -265,10 +255,10 @@ def data_warnings(warnings) -> tuple[str, ...]:
 
 def section(page: PageData) -> str:
     """The normal pipeline's `## Page data` kickoff section, or ""."""
-    if page.data:
-        return (
-            f"## Page data\n{page.contract}\n{page.rules}\n"
-            "The host embeds this data, whatever the other instructions say about embedding data: run no cell "
-            "for it and do not print or paste it."
-        )
-    return f"## Page data{page.rules}" if page.replaced else ""
+    if not page.data:
+        return ""
+    return (
+        f"## Page data\n{page.contract}\n{page.rules}\n"
+        "The host embeds this data, whatever the other instructions say about embedding data: run no cell "
+        "for it and do not print or paste it."
+    )

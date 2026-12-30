@@ -120,6 +120,7 @@ def _complete_gathering(state, inp):
     # unverified list is what that loop reads, and after a
     # correction it is filled by `redraw_brief`, not here.
     covered = known_data_sources(inp, usable=known_data_usable(state))
+    state.known_data_marked = bool(covered)
     executed = bool(state.scratchpad_execs or state.web_calls)
     state.unverified_sources = (
         []
@@ -149,7 +150,7 @@ def _data_to_save(
         return None
     final = last_round or state.data_save_requested or bool(state.skipped_steps)
     unsaved = page_data.unsaved_sources(
-        state, inp, ran=len(state.scratchpad_execs) > execs_before, final=final,
+        state, inp, ran=len(state.scratchpad_execs) > execs_before,
     )
     if final or not unsaved:
         state.unsaved_sources = unsaved
