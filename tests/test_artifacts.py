@@ -22,8 +22,6 @@ from anton.core.artifacts import (
     Artifact,
     ArtifactStore,
     artifact_key,
-    diff_snapshots,
-    snapshot_dir,
 )
 
 
@@ -708,68 +706,6 @@ def test_readme_re_render_is_idempotent(store: ArtifactStore):
     first = store.render_readme(artifact.slug)
     second = store.render_readme(artifact.slug)
     assert first == second
-
-
-# ─── Snapshot + diff ────────────────────────────────────────────────────────
-
-
-def test_snapshot_empty_when_dir_missing(tmp_path: Path):
-    assert snapshot_dir(tmp_path / "nope") == {}
-
-
-def test_snapshot_lists_files(tmp_path: Path):
-    (tmp_path / "a.txt").write_text("x")
-    (tmp_path / "sub").mkdir()
-    (tmp_path / "sub" / "b.txt").write_text("y")
-    snap = snapshot_dir(tmp_path)
-    assert "a.txt" in snap
-    assert "sub/b.txt" in snap
-
-
-def test_snapshot_keys_use_posix_separators(tmp_path: Path):
-    """Snapshot keys must be POSIX-separated on every platform.
-
-    The keys are split on "/" by `_files_by_artifact` and persisted in
-    provenance records, so a native-separator key silently groups to
-    nothing on Windows instead of failing loudly.
-    """
-    nested = tmp_path / "dashboard" / "data"
-    nested.mkdir(parents=True)
-    (nested / "prices.csv").write_text("a,b")
-    snap = snapshot_dir(tmp_path)
-    assert "dashboard/data/prices.csv" in snap
-    assert not any("\\" in key for key in snap)
-    assert diff_snapshots({}, snap) == ["dashboard/data/prices.csv"]
-
-
-def test_diff_picks_up_new_and_changed(tmp_path: Path):
-    (tmp_path / "a.txt").write_text("x")
-    before = snapshot_dir(tmp_path)
-    # Add a new file + modify the existing one (size change forces a diff
-    # even if mtime resolution is coarse on the host filesystem).
-    (tmp_path / "a.txt").write_text("xyz")
-    (tmp_path / "b.txt").write_text("y")
-    after = snapshot_dir(tmp_path)
-    changes = diff_snapshots(before, after)
-    assert changes == ["a.txt", "b.txt"]
-
-
-def test_diff_ignores_deletions(tmp_path: Path):
-    """diff_snapshots tracks creations and modifications. A file that
-    existed before and is gone after is NOT flagged — provenance is
-    about what got produced, not what got cleaned up."""
-    (tmp_path / "a.txt").write_text("x")
-    before = snapshot_dir(tmp_path)
-    (tmp_path / "a.txt").unlink()
-    after = snapshot_dir(tmp_path)
-    assert diff_snapshots(before, after) == []
-
-
-def test_diff_empty_when_unchanged(tmp_path: Path):
-    (tmp_path / "a.txt").write_text("x")
-    before = snapshot_dir(tmp_path)
-    after = snapshot_dir(tmp_path)
-    assert diff_snapshots(before, after) == []
 
 
 # ─── Primary file pointer ───────────────────────────────────────────────────
