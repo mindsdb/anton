@@ -392,6 +392,15 @@ def runtime_contract(value, path, depth=0, *, compact=False, _seen_schemas=None,
     return [f"{path} = {rendered[:400 if compact else 600]}" + (" [truncated]" if len(rendered) > (400 if compact else 600) else "")]
 
 
+def has_hidden_rows(value):
+    """Whether the data holds a list longer than the two samples its contract shows."""
+    if isinstance(value, dict):
+        return any(has_hidden_rows(v) for v in value.values())
+    if isinstance(value, list):
+        return len(value) > 2 or any(has_hidden_rows(v) for v in value)
+    return False
+
+
 def strip_binding(html):
     # A browser ends a script at </script followed by whitespace, "/" or ">", up to the next ">".
     html = re.sub(r'<script\b(?=[^>]*\bdata-cowork-observed\b)[^>]*>.*?</script\b[^>]*>', "", html,

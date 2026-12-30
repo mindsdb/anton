@@ -39,7 +39,7 @@ from anton.core.artifacts.presentation_guidance import is_presentation_request
 from anton.core.artifacts.page_checker import app_checker, page_checker_of
 from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.artifacts.staging import owned_artifact_roots
-from . import attachments, design, engine, prompts, style, verifiers
+from . import attachments, design, engine, observed_data, page_data, places, prompts, style, sub_tools, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
 from .discovery.notes import (  # noqa: F401  (EXEC_* re-exported: tests import them from here)
@@ -126,6 +126,7 @@ async def _fetch_data_sample(*, state: GenState, required_text: str = "") -> Fet
                 artifact_skills=state.artifact_skills,
                 user_language=state.user_language,
                 read_only=isinstance(getattr(state.session, "_write_gate", None), WriteGate),
+                saves_page_data=settled_artifact_type(state) == "html-app",
             ),
             kickoff=prompts.build_fetch_data_kickoff(state, required_text),
             artifact_path=state.artifact_path,
@@ -1142,6 +1143,12 @@ async def _gen_verify_frontend(
     loop_failures = 0
     verify_failures = 0
     extra = ("\n\n" + extra_context) if extra_context else ""
+    page = page_data.PageData()
+    if not state.is_fullstack:
+        # Before the first attempt, which overwrites the page whose data an edit keeps.
+        existing = state.artifact_path / (state.primary or HTML_APP_DEFAULT_PRIMARY)
+        page = page_data.collect(state, page_data.existing_page(state, existing))
+    data_section = page_data.section(page)
     # The render check's screenshot of the page the previous attempt wrote,
     # when the check failed that page: the next kickoff shows it beside the
     # findings in `extra`. Only from the attempt just before.
@@ -1180,8 +1187,9 @@ async def _gen_verify_frontend(
         if state.is_fullstack:
             kickoff = prompts.build_frontend_kickoff(_spec_context(state), state.api_spec or "{}") + extra
         else:
+            context = "\n\n".join(part for part in (_spec_context(state), data_section) if part)
             kickoff = _kickoff_with_screenshot(
-                state, text=prompts.build_user_kickoff(_spec_context(state)) + extra, screenshot=failed_shot,
+                state, text=prompts.build_user_kickoff(context) + extra, screenshot=failed_shot,
             )
             # The site whose look the page follows, when the call named one (ENG-5524).
             kickoff = style.with_kickoff_image(state, kickoff)
@@ -1214,6 +1222,9 @@ async def _gen_verify_frontend(
 
         state.step_started("verify_frontend", attempt=attempt)
         entry_file = _frontend_entry(state, result["files_written"])
+        unbound = ""
+        if entry_file is not None and (page.data or page.replaced):
+            unbound = await asyncio.to_thread(_bind_page_data, state, entry_file, page.data)
         if entry_file is not None and not state.is_fullstack:
             # Off the event loop, like the browser check below: the page and
             # each asset can be megabytes, and every conversation in the
@@ -1227,6 +1238,8 @@ async def _gen_verify_frontend(
                 "No HTML entry file was written. Write static/index.html "
                 "(or the html-app page)."
             ])
+        elif unbound:
+            verdict = VerifyResult(errors=[f"The host could not put the data into the page: {unbound}"])
         else:
             # In a thread: the static checks scan the whole page, which an
             # embedded asset can grow to tens of megabytes.
@@ -1234,18 +1247,26 @@ async def _gen_verify_frontend(
 
             if not state.is_fullstack:
                 await asyncio.to_thread(_fit_deck, state, entry_file)
+            html = entry_file.read_text(encoding="utf-8")
+            deck = not state.is_fullstack and is_presentation_request(state.user_request, state.agent_understanding)
             verdict = await asyncio.to_thread(
-                verifiers.verify_frontend,
-                entry_file.read_text(encoding="utf-8"), is_fullstack=state.is_fullstack,
+                verifiers.verify_frontend, html, is_fullstack=state.is_fullstack,
                 api_paths=verifiers.contract_paths(
                     verifiers.contract_operations(state.api_spec)
                 ) if state.is_fullstack else None,
                 live_app=state.is_fullstack and _runs_live_apps(state),
-                presentation=not state.is_fullstack
-                and is_presentation_request(state.user_request, state.agent_understanding),
+                presentation=deck,
                 geography=generated_requirement(state, entry_file),
                 policy=preview_policy_of(state.session),
             )
+            # A deck may quote a few figures in its text and read no rows.
+            if page.data and not deck:
+                read = await asyncio.to_thread(
+                    verifiers.verify_reads_page_data, html, page.data,
+                    retry=verify_failures < GEN_VERIFY_MAX_RETRIES,
+                )
+                verdict.errors.extend(read.errors)
+                verdict.warnings.extend(read.warnings)
             if verdict.ok and not state.is_fullstack:
                 # Second gate, only once the text checks pass and only for the
                 # single-file page — see `verify_frontend_live` for why not the
@@ -1799,6 +1820,35 @@ def _stage_attachments(state: GenState) -> None:
         )
 
 
+def _bind_page_data(state: GenState, entry_file: Path, data: dict) -> str:
+    """Put the gathered data into the html-app page the generator wrote, before
+    its checks; with no `data`, take out what an edited page still binds. Written the way `_embed_attachments` writes, for the same
+    reasons. Returns why the data is not in the page, or "": unlike an asset,
+    a page without its data is not worth checking."""
+    policy = read_policy_of(getattr(state.session, "_scratchpads", None))
+    as_files = multi_file_artifacts_enabled(state.session)
+    try:
+        root, folder = artifact_io_paths(state.artifact_path, policy)
+        target = folder.joinpath(*relative_parts(state.artifact_path, entry_file))
+        html = read_text_nofollow(root, target)
+        found = places.index(data) if places.needed(html) else None
+        bound = observed_data.bind(observed_data.strip_binding(html), data, found, as_files=as_files)
+        with state.page_lock:
+            if state.abandoned.is_set():
+                return ""
+            # The data files first: the page that includes them lands after.
+            for rel, text in (observed_data.data_file_texts(data) if data and as_files else {}).items():
+                done = sub_tools.write_file(state.artifact_path, rel, text, policy=policy)
+                if not done.get("ok"):
+                    return done["message"]
+                if done["written"] not in state.files_written:
+                    state.files_written.append(done["written"])
+            write_text_nofollow(root, target, bound)
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    return ""
+
+
 def _embed_attachments(state: GenState, entry_file: Path) -> None:
     """Put each staged asset the html-app page references into the page as a
     `data:` URI (`attachments.embed_assets`), before the page is verified:
@@ -2017,6 +2067,8 @@ def _save_checkpoint(state: GenState, stage: str) -> None:
             known_data=state.known_data,
             known_data_verified=list(state.known_data_verified),
             skipped_steps=[step.model_dump() for step in state.skipped_steps],
+            data_handoff=page_data.handoff_id(state),
+            unsaved_sources=page_data.still_unsaved(state),
         ),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )

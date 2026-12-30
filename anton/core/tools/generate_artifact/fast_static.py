@@ -25,9 +25,8 @@ from anton.core.llm.tracing import in_subpipeline
 from anton.core.llm.prompt_builder import with_session_context
 from anton.core.llm.structured import looks_truncated
 from anton.utils.datasources import scrub_output
-from anton.utils.nofollow import read_bytes_nofollow
 
-from . import attachments, design, style, sub_tools, verifiers
+from . import attachments, design, page_data, style, sub_tools, verifiers
 from .engine import _drain_stream
 from .orchestrator import _finish, _stopped_over_budget
 
@@ -100,13 +99,6 @@ def _needs_places_contract(state, existing: str) -> bool:
     return bool(_GEO_REQUEST_RE.search(request_text))
 
 
-def _existing_page(state, path):
-    try:
-        return read_bytes_nofollow(state.artifact_path, path, limit=8 * 1024 * 1024).decode("utf-8")
-    except (OSError, UnicodeError):
-        return ""
-
-
 def reset_discovery(state):
     """Before the normal pipeline runs: its gathering must not continue or trust this one."""
     state._pipeline_system, state._pipeline_tools = "", None
@@ -127,7 +119,7 @@ def fits(state):
     path = sub_tools._sandboxed_path(state.artifact_path, state.primary or "index.html")
     if path is None:
         return False
-    page = observed_data.strip_binding(_existing_page(state, path))
+    page = observed_data.strip_binding(page_data.existing_page(state, path))
     program = component_page.existing_program(page)
     return len(program if program is not None else page) <= MAX_EXISTING_CHARS
 
@@ -515,7 +507,7 @@ async def prepare(state):
 async def run(state):
     from anton.core.tools.tool_handlers import render_screenshots_refused
 
-    from . import component_page, observed_data, places, static_gathering
+    from . import component_page, observed_data, places
     from .orchestrator import _cell_sandbox
     from .state import BrowserCheckFailed
 
@@ -528,47 +520,15 @@ async def run(state):
     previous = sub_tools._sandboxed_path(state.artifact_path, primary)
     if previous is None:
         return "Error: the primary page must be inside the artifact folder."
-    existing = _existing_page(state, previous)
-    handoff = None
-    # An earlier build's hand-off holds that build's data, not this one's.
-    if static_gathering.fingerprint(state.artifact_path) != state.handoff_before:
-        try:
-            handoff = observed_data.read_handoff(state.artifact_path)
-            state.internal_files.append("observed-data.json")
-            if observed_data.credential_bearing(handoff):
-                handoff = None
-                (state.artifact_path / "observed-data.json").unlink(missing_ok=True)
-                state.verify_warnings.append("The structured source handoff contained credentials and was deleted, not embedded.")
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, RecursionError):
-            state.verify_warnings.append("The structured source handoff could not be read; only observed tool output was used.")
-    # A source the gathering verified by the caller's known data ran no cell
-    # (`_complete_gathering`), so the data the existing page binds is the
-    # previous build's: the edit binds none of it, and the writer builds the
-    # page from the caller's rows.
+    existing = page_data.existing_page(state, previous)
+    page = page_data.collect(state, existing)
+    bound_data, replaced = page.data, page.replaced
     from_known_data = bool(state.known_data_verified)
-    # Data refreshed by the dashboard refresh skill sits under the page's old key;
-    # the unchanged hand-off vouches for it, so the rebuild keeps it.
-    trusted = None
-    if handoff is None:
-        try:
-            trusted = observed_data.read_handoff(state.artifact_path)
-        except (OSError, ValueError, RecursionError):
-            pass
-    # A page bound as files (ENG-5509) keeps its data in data/<name>.json; either form is read back.
-    file_data = observed_data.read_bound_file(
-        state.artifact_path, existing, policy=read_policy_of(getattr(session, "_scratchpads", None)),
-    )
     as_files = multi_file_artifacts_enabled(session)
-    replaced = from_known_data and bool(observed_data.previous_data(existing, trusted, file_data=file_data))
-    bound_data, contract = observed_data.collect(
-        handoff, "" if from_known_data else existing, trusted, file_data=file_data,
-    )
     if bound_data or replaced:
         existing = observed_data.strip_binding(existing)
     if bound_data:
-        evidence = contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
+        evidence = page.contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
     # The component program reads window.ARTIFACT_DATA, so it needs bound data.
     # A deck is never a component page: it goes straight to the HTML writer
     # with the deck rules, without a round trip that answers USE_HTML_WRITER.
@@ -639,27 +599,9 @@ async def run(state):
     if deck:
         system += "\n## Slide presentation\n" + PRESENTATION_GUIDANCE
     if bound_data:
-        system += (
-            "\nThe host inserts all observed JSON verbatim before your scripts run, at "
-            "window.ARTIFACT_DATA. The source contracts name every stable data key and show "
-            "the full shape and sample rows. Read the complete arrays from these keys to "
-            "build the views. The contract shows actual runtime access expressions: an "
-            "ARRAY is the array itself, not an object with a sample/array_length wrapper. "
-            "Descriptive example elements are not extra fields on that runtime value. "
-            "DO NOT transcribe or invent those arrays, include sample rows "
-            "as substitutes, or create a script that assigns ARTIFACT_DATA. Generate only "
-            "the presentation and interaction code around the host-provided values. "
-            "Use compact CSS and DOM rendering rather than repeated row markup. "
-            "For a map, window.ARTIFACT_PLACES[name] gives {lat, lon, name, country} for a place "
-            "name exactly as in the data (a record's town and region joined as \"town, region\"), "
-            "when it has one known match; list the names it lacks instead of guessing positions."
-        )
+        system += page_data.READ_RULES
     if replaced:
-        system += (
-            "\nThe existing page read the previous build's data from window.ARTIFACT_DATA. This edit "
-            "replaces that data with the caller-provided data, and the host inserts no "
-            "window.ARTIFACT_DATA: embed the caller-provided data in the page and build every view from it."
-        )
+        system += page_data.REPLACED_RULES
     html_rules = system
     system = with_session_context(html_rules, design.system_section(state))
     component_system = component_page.SYSTEM + (
@@ -756,6 +698,11 @@ async def run(state):
             )
             if js_errors:
                 verdict.errors.extend(js_errors)
+        # A deck may quote a few figures in its text and read no rows.
+        if not deck:
+            read = verifiers.verify_reads_page_data(response.content, bound_data, retry=attempt == 0)
+            verdict.errors.extend(read.errors)
+            verdict.warnings.extend(read.warnings)
         if not verdict.ok:
             state.record("fast_static_check", "failed", "; ".join(verdict.errors))
             messages += [{"role": "assistant", "content": response.content},

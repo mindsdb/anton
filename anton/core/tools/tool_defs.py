@@ -518,7 +518,9 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                 "description": (
                     "Paste observed rows or values (a few hundred rows at most; a "
                     "description alone does not count) or recalled source access details; "
-                    "name the scratchpad/cell if fetched. A new request does not reuse "
+                    "name the scratchpad/cell if fetched. Every value comes from the user or "
+                    "a tool's output: compute a derived figure (total, difference, share) in a "
+                    "scratchpad cell, never in your head. A new request does not reuse "
                     "it: pass it again."
                 ),
             },

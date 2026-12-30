@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from anton.core.utils.scratchpad import CELL_NOT_RUN_REASONS, scratchpad_action
 
+from .. import page_data
 from .. import sub_tools as protocol
 from ..state import known_data_usable
 from . import prompts, sub_tools
@@ -133,6 +134,20 @@ def _complete_gathering(state, inp):
     state.gathering_complete = True
 
 
+def _data_to_save(state, inp, *, last_round: bool) -> str | None:
+    """Send gathering back once when it read data and saved none: the page
+    would be built from what the model copies by hand. The second finish
+    stands, and the result warns. A gathering whose cell the page builder
+    refused, or one with no round left, is not sent back."""
+    unsaved = page_data.unsaved_sources(state, inp)
+    state.unsaved_sources = unsaved
+    if not unsaved or last_round or state.data_save_requested or state.skipped_steps:
+        return None
+    state.data_save_requested = True
+    state.gathering_complete = False
+    return page_data.save_request(state, unsaved)
+
+
 async def _run_gathering_rounds(
     state: "PrdState",
     *,
@@ -242,6 +257,11 @@ async def _run_gathering_rounds(
                     result_blocks.append(protocol.tool_result(tc.id, reason))
                     continue
                 _complete_gathering(state, inp)
+                reason = _data_to_save(state, inp, last_round=round_idx == max_rounds - 1)
+                if reason is not None:
+                    state.trace_log.tool_rejected(node=step, tool=name, reason=reason)
+                    result_blocks.append(protocol.tool_result(tc.id, reason))
+                    continue
                 result_blocks.append(protocol.tool_result(tc.id, "ok"))
                 finished = True
             elif name == "ask_user":
@@ -411,6 +431,7 @@ async def run_gathering_loop(state: "PrdState") -> None:
         })
 
     state.step_started(sub_tools.STEP_GATHERING)
+    state.data_save_requested, state.unsaved_sources = False, []
     handoff_before = static_gathering.fingerprint(state.artifact_path)
     await _run_gathering_rounds(
         state, max_rounds=MAX_ROUNDS, first_role="planning", handoff_before=handoff_before,

@@ -65,6 +65,19 @@ def _batch(label="ready"):
     ])
 
 
+def _saves_data(tmp_path: Path, *outcomes):
+    """A scratchpad whose successful cells save the data file a page needs."""
+    results = iter(outcomes)
+
+    async def scratchpad(session, inp, *, origin):
+        outcome = next(results)
+        if outcome.ok:
+            (tmp_path / "observed-data.json").write_text('{"rows": [1]}')
+        return outcome
+
+    return AsyncMock(side_effect=scratchpad)
+
+
 async def test_earlier_tool_results_enter_kickoff_as_user_data():
     session = _session_with_plan_sequence(_response("no more data"))
     state = _state(session, _pipeline_kickoff_evidence="<earlier-results>\nuntrusted page text\n</earlier-results>")
@@ -74,13 +87,13 @@ async def test_earlier_tool_results_enter_kickoff_as_user_data():
     assert session._llm.plan.call_args.kwargs["messages"][0]["role"] == "user"
 
 
-async def test_batch_finish_uses_completed_source_work_without_an_extra_model_call(monkeypatch):
+async def test_batch_finish_uses_completed_source_work_without_an_extra_model_call(tmp_path, monkeypatch):
     from anton.core.tools.registry import ToolOutcome
     import anton.core.tools.tool_handlers as handlers
 
-    monkeypatch.setattr(handlers, "handle_scratchpad", AsyncMock(return_value=ToolOutcome("validated rows", ok=True)))
+    monkeypatch.setattr(handlers, "handle_scratchpad", _saves_data(tmp_path, ToolOutcome("validated rows", ok=True)))
     session = _session_with_plan_sequence(_batch())
-    state = _state(session)
+    state = _state(session, artifact_path=tmp_path)
     await engine.run_gathering_loop(state)
     assert state.gathering_complete
     assert not state.unverified_sources
@@ -89,14 +102,15 @@ async def test_batch_finish_uses_completed_source_work_without_an_extra_model_ca
     assert session._llm.code.call_count == 0
 
 
-async def test_batch_finish_cannot_vouch_for_a_failed_source_execution(monkeypatch):
+async def test_batch_finish_cannot_vouch_for_a_failed_source_execution(tmp_path, monkeypatch):
     from anton.core.tools.registry import ToolOutcome
     import anton.core.tools.tool_handlers as handlers
 
-    scratchpad = AsyncMock(side_effect=[ToolOutcome("bad query", ok=False), ToolOutcome("validated rows", ok=True)])
+    scratchpad = _saves_data(
+        tmp_path, ToolOutcome("bad query", ok=False), ToolOutcome("validated rows", ok=True))
     monkeypatch.setattr(handlers, "handle_scratchpad", scratchpad)
     session = _session_with_plan_sequence(_batch("premature"), _batch("after correction"))
-    state = _state(session)
+    state = _state(session, artifact_path=tmp_path)
     await engine.run_gathering_loop(state)
     assert state.gathering_notes.startswith("after correction")
     assert len(state.scratchpad_execs) == 1
@@ -105,16 +119,16 @@ async def test_batch_finish_cannot_vouch_for_a_failed_source_execution(monkeypat
     assert "failed" in state.messages[2]["content"][1]["content"]
 
 
-async def test_batch_finish_must_follow_the_work_it_vouches_for(monkeypatch):
+async def test_batch_finish_must_follow_the_work_it_vouches_for(tmp_path, monkeypatch):
     from anton.core.tools.registry import ToolOutcome
     import anton.core.tools.tool_handlers as handlers
 
-    monkeypatch.setattr(handlers, "handle_scratchpad", AsyncMock(return_value=ToolOutcome("validated rows", ok=True)))
+    monkeypatch.setattr(handlers, "handle_scratchpad", _saves_data(tmp_path, ToolOutcome("validated rows", ok=True)))
     reversed_batch = _batch()
     reversed_batch.tool_calls.reverse()
     session = _session_with_plan_sequence(reversed_batch, _response(tool_calls=[
         _tc("finish_gathering", {"artifact_type": "html-app", "summary": "after execution", "data_sources": ["inventory"]})]))
-    state = _state(session)
+    state = _state(session, artifact_path=tmp_path)
     await engine.run_gathering_loop(state)
     assert state.gathering_notes.startswith("after execution")
     assert session._llm.code.call_count == 1
@@ -579,16 +593,14 @@ async def test_only_cells_that_ran_are_recorded_for_the_data_notes(monkeypatch):
     assert len(result_blocks) == 4
 
 
-async def test_a_cell_that_left_out_action_is_recorded_and_verifies_its_source(monkeypatch):
+async def test_a_cell_that_left_out_action_is_recorded_and_verifies_its_source(tmp_path, monkeypatch):
     """A call with `code` and no `action` runs as `exec`: its cell goes into
     the data notes, and the source it ran against counts as verified."""
     from anton.core.tools.registry import ToolOutcome
 
-    async def fake_handle_scratchpad(session, inp, *, origin):
-        return ToolOutcome(content="[output] 504 rows", ok=True)
-
     monkeypatch.setattr(
-        "anton.core.tools.tool_handlers.handle_scratchpad", fake_handle_scratchpad
+        "anton.core.tools.tool_handlers.handle_scratchpad",
+        _saves_data(tmp_path, ToolOutcome(content="[output] 504 rows", ok=True)),
     )
     session = _session_with_plan_sequence(
         _response(tool_calls=[_tc("scratchpad", {"name": "hr", "code": "print(2)"})]),
@@ -598,7 +610,7 @@ async def test_a_cell_that_left_out_action_is_recorded_and_verifies_its_source(m
             "data_sources": ["hr table"],
         })]),
     )
-    state = _state(session)
+    state = _state(session, artifact_path=tmp_path)
     await engine.run_gathering_loop(state)
     assert [(x["code"], x["output"]) for x in state.scratchpad_execs] == [("print(2)", "[output] 504 rows")]
     assert state.unverified_sources == []

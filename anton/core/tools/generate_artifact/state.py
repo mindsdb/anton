@@ -549,10 +549,19 @@ class GenState:
     # because the page builder only reads. The result names them. Saved in
     # the checkpoint, so a call that continues the run names them too.
     skipped_steps: list[SkippedStep] = field(default_factory=list)
-    # The fast path's `observed-data.json` (`static_gathering.fingerprint`)
-    # before its gathering ran, so `fast_static.run` binds only a hand-off
-    # that gathering wrote. None when there was no file, or no gathering ran.
+    # `observed-data.json` (`static_gathering.fingerprint`) before this call's
+    # gathering ran, so a page binds only a hand-off this call wrote. None
+    # when there was no file, or no gathering ran.
     handoff_before: "tuple | None" = None
+    # `page_data.handoff_id` from the checkpoint of the run this call
+    # continues: that run's hand-off may be bound too.
+    saved_handoff: str = ""
+    # The current gathering was already sent back once to save its data.
+    # Not persisted.
+    data_save_requested: bool = False
+    # Sources gathering read and finished without saving. Persisted: when the
+    # next call builds the page, its result must still warn.
+    unsaved_sources: list[str] = field(default_factory=list)
     # Installed by the entry point. None on the bench harness and in unit
     # tests that construct a state directly, so every read goes through
     # `winding_down()`.

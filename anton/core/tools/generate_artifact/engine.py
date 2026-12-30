@@ -34,7 +34,7 @@ from anton.core.llm.effort import WRITE_BUDGET_BY_EFFORT, client_stream_budget
 from anton.core.llm.structured import looks_truncated
 from anton.core.utils.scratchpad import CELL_NOT_RUN_REASONS, scratchpad_action
 
-from . import sub_tools
+from . import static_gathering, sub_tools
 from .debug_trace import NullTrace
 from .spend import WIND_DOWN_ROUNDS
 from .state import (
@@ -528,6 +528,7 @@ async def generate(
             "; ".join([*(f"{a.name} ({a.kind})" for a in kept), *dropped]),
         )
 
+    state.handoff_before = static_gathering.fingerprint(artifact_path)
     stored = cp.load(artifact_path, policy=read_policy_of(getattr(session, "_scratchpads", None)))
     entry = cp.decide_entry(
         stored, request_fp=cp.request_fingerprint(user_request)
@@ -680,6 +681,8 @@ def _restore(state, stored, *, entry: str = "") -> None:
 
     if entry in (cp.ENTRY_CONFIRM, cp.ENTRY_SPEC, cp.ENTRY_GENERATE):
         state.skipped_steps = _saved_skipped_steps(records=stored.skipped_steps)
+        state.saved_handoff = stored.data_handoff
+        state.unsaved_sources = list(stored.unsaved_sources)
 
     state.brief = stored.brief_markdown
     state.data_notes = stored.data_notes

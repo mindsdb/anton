@@ -405,7 +405,8 @@ def test_the_redraw_asks_for_the_known_data_mark():
 _ACT_FIRST_GATHERING = (
     "Gather the evidence needed to build the ORIGINAL user request. Use the connected source's documented API "
     "and credentials from the catalog. Reuse an existing scratchpad when present. Fetch ALL records/fields "
-    "needed for the views, not just a schema sample or head(). Compute exact requested aggregates with Python. "
+    "needed for the views, not just a schema sample or head(). Compute exact requested aggregates with Python, "
+    "also when their inputs come from the known data; never type a derived figure as a literal. "
     "Save the complete relevant rows and exact calculated figures as canonical observed-data.json in the "
     "artifact folder, with units, filters and time scope; print only a short manifest. Do not print "
     "credentials. Batch independent queries in one cell when practical. A row count or summary does not "
