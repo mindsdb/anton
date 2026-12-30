@@ -2046,10 +2046,9 @@ async def _hand_over(session: "ChatSession", *, reason: str, wait_for: WaitFor |
     return answer
 
 
-_STAYS = (
-    "The browser stays with the user until they click Done in it, or until the page changes before they do "
-    "anything; until then you can't act in it or read the page."
-)
+#: Not every hand-over is watched (an older host, a second one at the same
+#: address), so this never promises the browser comes back by itself.
+_STAYS = "The browser stays with the user until they click Done in it; until then you can't act in it or read the page."
 _UNTOUCHED = (
     "The page changed before the user did anything, so the browser is back with you. "
     "Check whether the page still needs them."

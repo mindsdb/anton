@@ -2898,6 +2898,8 @@ async def test_endings_other_than_done_leave_the_browser_with_the_user(elicit_an
     result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
     assert result.ok is True
     assert "The browser stays with the user until they click Done in it" in result.content
+    # An older host or a repeat hand-over is not watched: nothing promises the browser comes back by itself.
+    assert "page changes" not in result.content
     assert "End your turn and wait" in result.content
     assert [b["holder"] for b in host.posted("/control")] == ["human"]
 
