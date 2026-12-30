@@ -178,7 +178,7 @@ class BrowserClient:
             ) from exc
 
     async def open_session(self, *, session_id: str, url: str | None = None) -> bool:
-        """Whether the session was already open: its host then left ``url`` unloaded."""
+        """Whether the host knew the session: it then may keep its page and skip ``url``."""
         body: dict = {"session_id": session_id}
         if url:
             body["url"] = url

@@ -278,7 +278,7 @@ class WaitFor(BaseModel):
 
 
 class OpenedSession(_Answer):
-    """``POST /sessions``. A resumed session keeps the page it shows and ignores the asked url."""
+    """``POST /sessions``. A resumed session may keep the page it shows and skip the asked url."""
 
     resumed: bool = False
 
