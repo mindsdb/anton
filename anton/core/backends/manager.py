@@ -9,7 +9,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, ScratchpadRuntimeFactory
@@ -17,6 +17,9 @@ from anton.core.backends.sandbox import CellSandbox
 from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
 from anton.utils.nofollow import opened_dir_nofollow, read_text_nofollow, replace_text_nofollow
+
+if TYPE_CHECKING:
+    from anton.core.tools.web_tools import ExternalSearch
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +95,7 @@ class ScratchpadManager:
         image_model: str | None = None,
         artifact_staging_root: Path | None = None,
         preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
+        external_search: ExternalSearch | None = None,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
         self._runtime_factory = runtime_factory
@@ -142,8 +146,13 @@ class ScratchpadManager:
         )
         self._preview_policy = preview_policy
         self._factory_takes_preview_policy = self._probe_factory_kwarg(runtime_factory, "preview_policy")
+        # The host's search provider for web_search() without native search (ENG-6076).
+        self._external_search = external_search
+        self._factory_takes_external_search = self._probe_factory_kwarg(runtime_factory, "external_search")
         # Only a runtime that names `image_model` (the local one) speaks the pad's image protocol.
         self.pads_offer_images = self._factory_names_kwarg(runtime_factory, "image_model")
+        # The same runtime is the one whose `execute_streaming` takes `user_text`.
+        self.pads_show_user_text = self.pads_offer_images
         global _warned_no_internet_research_kwarg
         if (not internet_research_enabled and not self._factory_takes_internet_research
                 and not _warned_no_internet_research_kwarg):
@@ -321,7 +330,8 @@ class ScratchpadManager:
 
         Deliberately NOT derived from `self._pads` or from the snapshot files: both
         include system-created pads (the artifact backend launcher's slug pad), which
-        must never count against the agent. Only names the guard explicitly recorded.
+        must never count against the agent. Only names the guard explicitly recorded,
+        so a pad only `run_command` has used is not here either.
 
         Under a sandbox policy the record is read from the workspace root without
         following a link, as `record_agent_pad` writes it, so a linked folder or
@@ -466,6 +476,12 @@ class ScratchpadManager:
                 **(
                     {"preview_policy": self._preview_policy}
                     if self._factory_takes_preview_policy and self._preview_policy != DEFAULT_PREVIEW_POLICY
+                    else {}
+                ),
+                # Passed only when configured, so a factory that predates it keeps working.
+                **(
+                    {"external_search": self._external_search}
+                    if self._factory_takes_external_search and self._external_search is not None
                     else {}
                 ),
             )

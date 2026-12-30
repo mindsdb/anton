@@ -261,6 +261,44 @@ def test_the_browser_line_carries_the_session_only_through_the_wire_clock(monkey
     assert {"kind": "browser", "session_id": "t-1"} in clocked
 
 
+def test_the_browser_line_carries_show_only_when_the_tool_asks_for_it():
+    from anton.core.llm.provider import StreamBrowserSession
+
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamBrowserSession(session_id="t-1")
+            yield StreamBrowserSession(session_id="t-1", show=True)
+
+    events = _drive(_S())
+    assert [e for e in events if e.get("kind") == "browser"] == [
+        {"kind": "browser", "session_id": "t-1"},
+        {"kind": "browser", "session_id": "t-1", "show": True},
+    ]
+
+
+def test_web_sources_go_on_the_wire_in_order_with_the_steps():
+    """ENG-6076: cowork shows them under the step whose id they carry."""
+    from anton.core.llm.provider import StreamWebSources
+
+    source = {"url": "https://nasa.gov/rover", "title": "Rover news", "snippet": "Sample 30.",
+              "published_date": None}
+
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamToolUseStart(id="t1", name="scratchpad")
+            yield StreamWebSources(tool_use_id="t1", query="mars rover", sources=[source],
+                                   cited_urls=["https://nasa.gov/rover"])
+            yield StreamTextDelta(text="done")
+
+    events = _drive(_S())
+    kinds = [e["kind"] for e in events]
+    assert kinds[:3] == ["tool_start", "web_sources", "delta"]
+    assert events[1] == {"kind": "web_sources", "tool_use_id": "t1", "query": "mars rover",
+                         "sources": [source], "cited_urls": ["https://nasa.gov/rover"]}
+    assert json.loads(json.dumps(events[1])) == events[1]
+    assert events[-1] == {"kind": "turn_completed"}
+
+
 def test_handback_reason_goes_on_the_wire_before_the_terminal():
     class _S(_FakeSession):
         async def turn_stream(self, user_input, **kwargs):

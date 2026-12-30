@@ -14,6 +14,7 @@ from anton.core.backends.wire import (
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CELL_USER_TEXT_MARKER,
     CLASSIFY_ENV,
     ARTIFACTS_ROOT_ENV,
     ARTIFACTS_STAGING_ENV,
@@ -25,6 +26,11 @@ from anton.core.backends.wire import (
     USAGE_MARKER,
     USAGE_MARKER_ENV,
     WEB_SEARCH_ENV,
+    WEB_SOURCES_MARKER,
+    SEARCH_API_KEY_ENV,
+    SEARCH_BASE_URL_ENV,
+    SEARCH_PRIVATE_ENV,
+    SEARCH_PROVIDER_ENV,
     cell_stopped_at,
     heal_surrogate_source,
     result_markers,
@@ -488,6 +494,10 @@ _cell_trace = None
 _cell_images = {"made": 0, "allowed": None, "spend_limit": False}
 _cell_images_lock = threading.Lock()
 
+# The host's search key (ENG-6076) leaves the environment at boot, so cell code
+# and the processes it starts never see it; web_search() keeps it below.
+_search_key = os.environ.pop(SEARCH_API_KEY_ENV, "")
+
 # --- Inject get_llm() for LLM access from scratchpad code ---
 _scratchpad_model = os.environ.get("ANTON_SCRATCHPAD_MODEL", "")
 if _scratchpad_model:
@@ -599,6 +609,19 @@ if _scratchpad_model:
         _llm_model = _scratchpad_model
 
         _LLM_HEARTBEAT_INTERVAL = 10  # seconds between heartbeats during LLM calls
+
+        # The host's search provider for web_search() on a model without native
+        # search (ENG-6076).
+        _external_search = None
+        if _search_key:
+            from anton.core.tools.web_tools import SEARCH_PROVIDERS as _SEARCH_PROVIDERS
+            from anton.core.tools.web_tools import ExternalSearch as _ExternalSearch
+
+            if os.environ.get(SEARCH_PROVIDER_ENV) in _SEARCH_PROVIDERS:
+                _external_search = _ExternalSearch(
+                    os.environ[SEARCH_PROVIDER_ENV], _search_key, os.environ.get(SEARCH_BASE_URL_ENV) or None,
+                    allow_private=os.environ.get(SEARCH_PRIVATE_ENV) == "allowed",
+                )
 
         async def _run_with_heartbeat(coro):
             """Run an async coroutine while emitting progress heartbeats.
@@ -907,6 +930,9 @@ if _scratchpad_model:
             """
             available = _llm_provider.native_web_tools()
             if "web_search" not in available:
+                found = _external_web_search(query)
+                if found is not None:
+                    return found
                 return (
                     "web_search is unavailable: the configured LLM "
                     "provider/endpoint does not expose a native web search tool. "
@@ -924,7 +950,55 @@ if _scratchpad_model:
                     )
                 )
             )
+            if "web_search" in response.dropped_web_tools:
+                # The model never searched: its text is memory, not a result.
+                raise RuntimeError(
+                    "web_search() is unavailable: no search ran for the current model. If the "
+                    "answer needs current web information, tell the user web search is "
+                    "unavailable; never present remembered facts as search results."
+                )
+            _send_web_sources(query, getattr(response, "web_sources", ()))
             return response.content
+
+        def _external_web_search(query):
+            """The host's own search provider's results for ``query`` as text, or
+            None when the host configured none (ENG-6076). Never raises, as
+            web_search() never does: a failure comes back as text starting
+            "Web search failed", which no results block starts with."""
+            if _external_search is None:
+                return None
+            try:
+                from anton.core.llm.web_sources import web_sources_event
+                from anton.core.tools.web_tools import external_search
+
+                found = _llm_asyncio.run(_run_with_heartbeat(external_search(_external_search, str(query), 5)))
+            except Exception as exc:
+                # The type only: a message could carry the provider's URL.
+                return f"Web search failed: {type(exc).__name__}. The search provider could not be reached."
+            if found is None:
+                return None
+            if not found.served:
+                # "No results for query: ..." as is; anything else is the provider's error.
+                return found.text if found.text.startswith("No results") else f"Web search failed: {found.text}"
+            _send_web_sources(query, [
+                event for event in [web_sources_event(tool_use_id=None, query=query, sources=found.hits)] if event
+            ])
+            return found.text
+
+        def _send_web_sources(query, events):
+            """Tell the host which pages the search found, so it shows them under
+            this cell (ENG-6076). Display only, and it never fails the call."""
+            try:
+                from anton.core.llm.web_sources import merge_web_sources, web_sources_wire
+
+                found = merge_web_sources(events or (), tool_use_id=None, query=query)
+                if found is None:
+                    return
+                with _wire_lock:
+                    _real_stdout.write(WEB_SOURCES_MARKER + " " + json.dumps(web_sources_wire(found)) + "\n")
+                    _real_stdout.flush()
+            except Exception:
+                pass
 
         def _web_search_off(query, *, max_tokens=4096):
             """Raise: this session answers from the connected data only."""
@@ -1843,6 +1917,9 @@ from anton.core.backends.wire import (
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
+    USER_TEXT_FORMATS,
+    USER_TEXT_MARKER,
+    USER_TEXT_MAX,
 )
 
 
@@ -2010,6 +2087,47 @@ def progress(message=""):
 
 
 _inject_helper("progress", progress)
+
+
+# The last cell's print_to_user() allowance: its result token if its text reaches
+# the user, else None, and the characters it can still send. print_to_user() reads
+# it when called, so a thread left running by an earlier cell sends the current
+# cell's token and its text shows under that cell, as print() does. Between cells
+# it sends the last cell's token, and the host drops its text.
+_cell_user_text = {"token": None, "left": 0}
+_pad_pid = os.getpid()
+
+
+def print_to_user(text, format="text"):
+    """Show `text` to the user in the chat: as is (`format="text"`) or as markdown (`format="md"`)."""
+    if format not in USER_TEXT_FORMATS:
+        raise ValueError(f"format must be one of {', '.join(map(repr, USER_TEXT_FORMATS))}, not {format!r}")
+    if os.getpid() != _pad_pid:
+        # A forked child has copies of the cell's buffers and of the wire lock.
+        message = "print_to_user() works only in the cell's own process: return the text and call it there"
+        os.write(2, (message + "\n").encode())
+        raise RuntimeError(message)
+    text = str(text)
+    if not text.strip():
+        return
+    with _wire_lock:
+        token = _cell_user_text["token"]
+        if token is not None:
+            left = _cell_user_text["left"]
+            _cell_user_text["left"] = left - min(len(text), left)
+            # The margin lets the host scrub a secret that crosses the limit.
+            sent = text[: left + STDOUT_SCRUB_MARGIN] if left else ""
+            line = {"text": sent, "format": format, "total": len(text)}
+            _real_stdout.write(f"{USER_TEXT_MARKER} {token} {json.dumps(line)}\n")
+            _real_stdout.flush()
+    if token is None:
+        print(
+            "[print_to_user] The user can't see this: text can't be shown directly here. "
+            f"Put what they need in your reply.\n{text}"
+        )
+
+
+_inject_helper("print_to_user", print_to_user)
 
 
 def _send_result(result: dict, token: str | None) -> None:
@@ -2318,6 +2436,11 @@ while True:
             _cell_token = _token
             lines.pop(0)
 
+    _cell_shows_text = False
+    if lines and lines[0].startswith(CELL_USER_TEXT_MARKER + " {"):
+        lines.pop(0)
+        _cell_shows_text = _cell_token is not None
+
     _cell_image_allowance = None
     _cell_spend_limit = False
     if lines and lines[0].startswith(CELL_IMAGES_MARKER + " {"):
@@ -2370,6 +2493,9 @@ while True:
             _cell_images["made"] = 0
             _cell_images["allowed"] = _cell_image_allowance
             _cell_images["spend_limit"] = _cell_spend_limit
+        with _wire_lock:
+            _cell_user_text["token"] = _cell_token if _cell_shows_text else None
+            _cell_user_text["left"] = USER_TEXT_MAX
         # Bound only while the host offers it this turn; an agent's own binding of the name stays.
         _image_helper = _INJECTED_HELPERS.get("generate_image")
         if _image_helper is not None:

@@ -22,6 +22,7 @@ from anton.core.browser.models import (
     ActionResult,
     Control,
     ErrorBody,
+    Fragment,
     HeldStep,
     Page,
     SavedTab,
@@ -202,6 +203,18 @@ class BrowserClient:
         echoed = response.headers.get("x-image-element")
         shown = element if element is not None and echoed == str(element) else None
         return Screenshot(response.content, size, shown)
+
+    async def inspect(
+        self, *, session_id: str, element: int | None = None, x: float | None = None, y: float | None = None,
+    ) -> Fragment:
+        """The cleaned HTML of one place: by ``element``, or by a point ``x``, ``y``
+        on the latest screenshot, which the host scales back to the page."""
+        body: dict = {}
+        if element is not None:
+            body["element"] = element
+        if x is not None or y is not None:
+            body.update({"x": x, "y": y, "coords": "screenshot"})
+        return await self._read(Fragment, "POST", f"/sessions/{quote(session_id)}/inspect", json=body)
 
     async def sites(self, *, session_id: str) -> list[Site]:
         return (await self._read(SitesAnswer, "GET", f"/sessions/{quote(session_id)}/sites")).sites

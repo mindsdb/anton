@@ -123,6 +123,9 @@ NO_INTERNET_SCRATCHPAD_TOOL = replace(
 
 
 
+_PRINT_TO_USER_HELPER = "print_to_user(text, format) (shows long output to the user)"
+
+
 def _without_classify(tool: ToolDef) -> ToolDef:
     """``tool`` with classify() and classify_yes_no() left out of its description."""
     text = tool.description
@@ -138,9 +141,15 @@ NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL = _without_classify(NO_INTERNET_SCRATCHP
 
 
 def scratchpad_tool(
-    *, internet_research: bool = True, classify: bool = True, web_search: bool = True
+    *, internet_research: bool = True, classify: bool = True, web_search: bool = True, print_to_user: bool = False
 ) -> ToolDef:
-    """The scratchpad tool for a session with or without internet research, classify() and web_search()."""
+    """The scratchpad tool for a session with or without internet research, classify(), web_search() and
+    print_to_user()."""
+    if print_to_user:
+        tool = scratchpad_tool(internet_research=internet_research, classify=classify, web_search=web_search)
+        return replace(tool, description=cut_spans(
+            tool.description, ("progress(msg).", "", f"progress(msg), {_PRINT_TO_USER_HELPER}."),
+        ))
     if not internet_research:
         return NO_INTERNET_SCRATCHPAD_TOOL if classify else NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL
     if not web_search:
@@ -169,7 +178,7 @@ LEAN_TOOL_DESCRIPTIONS = {
     ),
     "connect_new_datasource": "Save user-pasted credentials via known_variables; use via DS_<ENGINE>_<NAME>__<FIELD>.",
     "publish_or_preview": "Check/preview/publish an HTML artifact ('publish' publishes directly when asked).",
-    "run_command": "Run one shell command line; get stdout+stderr and exit code. Not interactive. Use the scratchpad for Python.",
+    "run_command": "Run one shell command line; get stdout+stderr, exit code and the scratchpad it ran in (`main` if you have none: use it for Python too). Not interactive.",
     "create_skill_draft": "Claim a skill staging folder and write SKILL.md to skill_file (never project skills/).",
 }
 
@@ -199,12 +208,13 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]
+        dashboard = ["build-html-dashboard"] if "build-html-dashboard" in tool["description"] else []
+        skills = " or ".join(dashboard + (["build-fullstack-backend"] if fullstack else []))
         return ("Register an artifact folder before writing its files by hand: a document, dataset, image or "
                 "mixed output" + (", or a report the user fully specified" if direct else "") + "."
                 + (" For a new web page or app call generate_artifact directly instead." if single
                    else " For a web page or app, register it here, then build it with generate_artifact.")
-                + " Before hand-editing generator-made code, recall build-html-dashboard"
-                + (" or build-fullstack-backend" if fullstack else "") + ".")
+                + (f" Before hand-editing generator-made code, recall {skills}." if skills else ""))
     if name == "update_artifact":
         if "port" in props:
             return ("Change an artifact's metadata: its name (to rename it), primary file, backend port, or the "
@@ -225,7 +235,7 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
 
 
 def lean_scratchpad_description(*, internet_research: bool = True, classify: bool = True,
-                                web_search: bool = True) -> str:
+                                web_search: bool = True, print_to_user: bool = False) -> str:
     """The scratchpad's short description for the lean prompt; it offers only the helpers the session has."""
     helpers = ["get_llm() (system=, messages=)",
                "agentic_loop(system=, user_message=, tools=, handle_tool=)"]
@@ -234,6 +244,8 @@ def lean_scratchpad_description(*, internet_research: bool = True, classify: boo
     if internet_research and web_search:
         helpers.append("web_search(query)")
     helpers.append("sample(var)")
+    if print_to_user:
+        helpers.append(_PRINT_TO_USER_HELPER)
     text = (
         "Persistent Python scratchpad (set estimated_execution_time_seconds). Printed output over "
         "12,000 chars is cut to its first 6,000 and last 4,000 (only its start when lines are very long); "
@@ -743,6 +755,31 @@ def without_display(tool: ToolDef) -> ToolDef:
         **tool.input_schema,
         "properties": {k: v for k, v in tool.input_schema["properties"].items() if k != "display"},
     })
+
+
+def without_inline_pages_skill(tool: ToolDef) -> ToolDef:
+    """A create_artifact variant for a session with no `inline-pages` skill to recall."""
+    return replace(tool, description=cut_spans(
+        tool.description, ("`inline-pages` + ", "`build-html-dashboard`", "")
+    ))
+
+
+def without_dashboard_skill(tool: ToolDef) -> ToolDef:
+    """A create_artifact variant for a session with no `build-html-dashboard` skill to recall.
+
+    Applied last: it fits any variant, with or without `display`, fullstack types and `inline-pages`."""
+    text = tool.description
+    by_hand = " If building a generator-made artifact BY HAND, call `recall_skill("
+    if "`recall_skill(\"build-fullstack-backend\")`" in text:
+        text = cut_spans(text, (by_hand, "`recall_skill(\"build-fullstack-backend\")`",
+                                " If building a generator-made fullstack app BY HAND, call "))
+    else:
+        text = cut_spans(text, (by_hand, "\n", ""))
+    if "`inline-pages` + `build-html-dashboard`" in text:
+        text = cut_spans(text, (" + `build-html-dashboard`", " and write", ""))
+    elif "recall `build-html-dashboard` and " in text:
+        text = cut_spans(text, ("recall `build-html-dashboard` and ", "write", ""))
+    return replace(tool, description=text)
 
 
 RECALL_TOOL = ToolDef(
