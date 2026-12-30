@@ -1369,6 +1369,11 @@ if _scratchpad_model:
                                    "request was sent. Nothing was written.")
             return target
 
+        def _send_audio_event(kind):
+            with _wire_lock:
+                _real_stdout.write(AUDIO_MARKER + " " + json.dumps({"event": "sent", "kind": kind}) + "\n")
+                _real_stdout.flush()
+
         def _audio_call(kind, helper, body_args, path, label):
             """One audio call: gate, reserve one of the turn's calls, request, save. Returns the path."""
             from anton.core.llm import audio as _audio
@@ -1404,13 +1409,16 @@ if _scratchpad_model:
                     api_key=_current_llm_api_key() or _llm_provider_kwargs.get("api_key"),
                     verify=_llm_ssl_verify, timeout=float(max(30, (_cell_audio["cell_seconds"] or 300) - 30)),
                 )
-            except BaseException:
-                with _cell_audio_lock:
-                    _cell_audio["calls"] = (_cell_audio["calls"] or 0) + 1
+            except BaseException as exc:
+                # Refunded only when nothing was sent or the provider clearly refused;
+                # otherwise MindsHub keeps the charge reserved, so the call stays spent.
+                if isinstance(exc, _audio.AudioGenerationError) and not exc.billed:
+                    with _cell_audio_lock:
+                        _cell_audio["calls"] = (_cell_audio["calls"] or 0) + 1
+                else:
+                    _send_audio_event(kind)
                 raise
-            with _wire_lock:
-                _real_stdout.write(AUDIO_MARKER + " " + json.dumps({"event": "sent", "kind": kind}) + "\n")
-                _real_stdout.flush()
+            _send_audio_event(kind)
             suffix = _audio.audio_suffix(data)
             if target is None:
                 target = _new_artifact_file(body.get("prompt") or body.get("input"), suffix, label)

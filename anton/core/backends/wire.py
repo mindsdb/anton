@@ -71,7 +71,8 @@ VIDEO_MARKER = "__ANTON_VIDEO__"
 # turn. Absent, those helpers are not offered. Their models come in as
 # ANTON_SCRATCHPAD_AUDIO_*_MODEL (anton.core.llm.audio.PROFILE_KEYS).
 CELL_AUDIO_MARKER = "__ANTON_CELL_AUDIO__"
-# Pad to host, one line per audio call that made audio: {"event": "sent", "kind": k}.
+# Pad to host, one line per audio call spent (it made audio, or reached the provider and
+# may be billed): {"event": "sent", "kind": k}.
 AUDIO_MARKER = "__ANTON_AUDIO__"
 # Pad to host, one line per web_search() call that found pages (ENG-6076):
 # {"query", "sources": [{"url", "title", "snippet", "published_date"}],

@@ -677,3 +677,5 @@ def test_the_promo_video_intake_card_is_a_valid_ask_user_question():
     rows = [o.value.split(":", 1)[0] for o in request.options]
     assert list(dict.fromkeys(rows)) == ["length", "look", "shape", "sound", "music"]
     assert [o.value for o in request.options if o.value.startswith("length:")][0] == "length:30"
+    # The sidecar's size is the {width, height} object the server and cowork read.
+    assert '"size": {"width": width, "height": height}' in md

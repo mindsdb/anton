@@ -568,7 +568,7 @@ synchronous `POST /v1/audio/music`, `/v1/audio/sound-effects`, `/v1/audio/speech
 model in `ANTON_SCRATCHPAD_AUDIO_*_MODEL`, gated like `generate_video()`, saving inside the
 project or its artifacts only, `speak()` at most 1000 characters; held to
 `ANTON_MAX_AUDIO_CALLS_PER_TURN`, sent as `__ANTON_CELL_AUDIO__ {"calls", "cell_seconds"}`
-and answered with one `__ANTON_AUDIO__ {"event": "sent", "kind"}` per call that made audio),
+and answered with one `__ANTON_AUDIO__ {"event": "sent", "kind"}` per call spent: one that made audio or may be billed),
 `progress(message)` (inactivity-timer reset), `sample(var)` (type-aware
 variable inspection), and `print_to_user(text, format)` (shows text to the
 user; see "Text for the user" above).

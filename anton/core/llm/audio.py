@@ -54,12 +54,18 @@ SUFFIXES = (".mp3", ".wav", ".ogg", ".flac")
 
 
 class AudioGenerationError(Exception):
-    """An audio call that made nothing, worded for the agent to tell the user."""
+    """An audio call that made nothing, worded for the agent to tell the user.
 
-    def __init__(self, message: str, *, code: str, status_code: int | None = None):
+    ``billed`` is True when the request reached the provider and was not clearly
+    refused (a timeout, a dropped connection, a 5xx, audio that isn't): MindsHub
+    keeps the charge reserved, so the turn's call is spent.
+    """
+
+    def __init__(self, message: str, *, code: str, status_code: int | None = None, billed: bool = False):
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.billed = billed
 
 
 @dataclass(frozen=True)
@@ -135,7 +141,9 @@ def build_request(kind: str, *, model: str, prompt: str | None = None, seconds: 
         return body
     bounds = MUSIC_SECONDS if kind == "music" else SFX_SECONDS
     body = {"model": model, "prompt": _text(prompt, "prompt", MAX_PROMPT_CHARS),
-            "seconds": round(_number(seconds, "seconds", bounds), 1)}
+            "seconds": _number(seconds, "seconds", bounds)}
+    # Music takes whole seconds; effects take tenths.
+    body["seconds"] = int(round(body["seconds"])) if kind == "music" else round(body["seconds"], 1)
     if kind == "music":
         body["instrumental"] = bool(instrumental)
     return body
@@ -163,7 +171,7 @@ def _error(resp, what: str, model: str) -> AudioGenerationError:
                                     f"made.{said} Wait before trying again.", code="rate_limited", status_code=status)
     if status >= 500:
         return AudioGenerationError(f"The audio provider failed (HTTP {status}), so nothing was made.{said}",
-                                    code="provider_error", status_code=status)
+                                    code="provider_error", status_code=status, billed=True)
     return AudioGenerationError(f"The {what} request was refused (HTTP {status}), so nothing was made.{said}",
                                 code="refused", status_code=status)
 
@@ -189,16 +197,20 @@ def generate_audio(kind: str, body: dict[str, Any], *, base_url: str, api_key: s
         try:
             resp = client.post(f"{minds_v1_base(base_url)}/{KINDS[kind][1]}", json=body,
                                headers={"Authorization": f"Bearer {api_key}"})
-        except httpx2.TimeoutException as exc:
-            raise AudioGenerationError(f"The {what} did not come back within {timeout:.0f} s, so nothing was "
-                                       "saved.", code="timeout") from exc
-        except httpx2.HTTPError as exc:
+        except (httpx2.ConnectError, httpx2.ConnectTimeout) as exc:  # never sent
             raise AudioGenerationError(f"Could not reach the audio provider ({type(exc).__name__}), so nothing "
                                        "was made.", code="connection_error") from exc
+        except httpx2.TimeoutException as exc:
+            raise AudioGenerationError(f"The {what} did not come back within {timeout:.0f} s, so nothing was "
+                                       "saved; it may still be billed.", code="timeout", billed=True) from exc
+        except httpx2.HTTPError as exc:
+            raise AudioGenerationError(f"The connection to the audio provider dropped ({type(exc).__name__}), "
+                                       "so nothing was saved; it may still be billed.", code="connection_error",
+                                       billed=True) from exc
     if resp.status_code >= 400:
         raise _error(resp, what, str(body.get("model") or ""))
     if audio_suffix(resp.content) is None:
-        raise AudioGenerationError(f"The {what} came back but is not audio.", code="no_audio")
+        raise AudioGenerationError(f"The {what} came back but is not audio.", code="no_audio", billed=True)
     return resp.content
 
 

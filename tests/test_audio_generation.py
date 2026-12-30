@@ -25,8 +25,10 @@ _VOICES = {"object": "list", "data": [{"id": "v1", "name": "Rachel", "category":
 
 
 def test_the_request_bodies_follow_the_contract():
-    assert a.build_request("music", model="m", prompt="calm piano", seconds=30) == {
-        "model": "m", "prompt": "calm piano", "seconds": 30.0, "instrumental": True}
+    # Music takes whole seconds.
+    assert a.build_request("music", model="m", prompt="calm piano", seconds=29.6) == {
+        "model": "m", "prompt": "calm piano", "seconds": 30, "instrumental": True}
+    assert type(a.build_request("music", model="m", prompt="x", seconds=12)["seconds"]) is int
     assert a.build_request("sfx", model="s", prompt="soft whoosh", seconds=1.5) == {
         "model": "s", "prompt": "soft whoosh", "seconds": 1.5}
     assert a.build_request("voiceover", model="t", text="Hello.", voice="v1", speed=1.1) == {
@@ -79,6 +81,29 @@ def test_a_refusal_carries_the_providers_words_and_non_audio_is_refused():
     with pytest.raises(a.AudioGenerationError, match="not audio"):
         a.generate_audio("music", {"model": "m"}, base_url="https://hub.example.com/v1", api_key="k",
                          transport=transport)
+
+
+def _failing(exc: Exception):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise exc
+    return httpx2.MockTransport(handler)
+
+
+@pytest.mark.parametrize("transport,code,billed", [
+    (_api(status=503)[0], "provider_error", True),
+    (_api(status=422)[0], "refused", False),
+    (_api(status=429)[0], "rate_limited", False),
+    (_api(content=b"nope")[0], "no_audio", True),
+    (_failing(httpx2.ReadTimeout("slow")), "timeout", True),
+    (_failing(httpx2.ReadError("dropped")), "connection_error", True),
+    (_failing(httpx2.ConnectError("refused")), "connection_error", False),
+])
+def test_a_failure_says_whether_the_call_may_be_billed(transport, code, billed):
+    # Inference keeps the charge reserved once a request reached it and was not clearly refused.
+    with pytest.raises(a.AudioGenerationError) as err:
+        a.generate_audio("sfx", {"model": "s"}, base_url="https://hub.example.com/v1", api_key="k",
+                         transport=transport)
+    assert (err.value.code, err.value.billed) == (code, billed)
 
 
 def test_voices_are_listed_in_one_shape():
@@ -181,7 +206,17 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self) -> None:
-        self.server.requests.append(("POST", self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(("POST", self.path, body))
+        status = {"fail": 503, "refuse": 422}.get(body.get("prompt"))
+        if status:
+            raw = json.dumps({"error": {"message": "no"}}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         self._send(_MP3, "audio/mpeg")
 
     def do_GET(self) -> None:
@@ -307,3 +342,23 @@ def test_the_settings_fields_are_the_desktop_overlay_names():
     fields = set(AntonSettings.model_fields)
     assert {"music_model", "sound_effects_model", "voiceover_model", "voiceover_voice"} <= fields
     assert set(a.SETTINGS_FIELDS.values()) <= fields and set(a.SETTINGS_FIELDS) == set(a.PROFILE_KEYS)
+
+
+@pytest.mark.slow
+async def test_a_call_that_reached_the_provider_stays_spent_and_a_refusal_is_refunded(tmp_path, host_env):
+    with _serving() as gateway, _turn(calls=2) as taken:
+        pad = _pad(gateway, tmp_path, _PROFILE)
+        await pad.start()
+        try:
+            refused = await pad.execute("generate_music('refuse', 10, path='a.mp3')\n")
+            failed = await pad.execute("generate_music('fail', 10, path='b.mp3')\n")
+            ok = await pad.execute("generate_music('calm', 10, path='c.mp3')\n")
+            over = await pad.execute("generate_music('calm', 10, path='d.mp3')\n")
+        finally:
+            await pad.close()
+    assert refused.error and "refused" in refused.error
+    assert failed.error and "HTTP 503" in failed.error
+    assert ok.error is None, ok.error
+    assert over.error and "used up" in over.error
+    # The 503 counts against the turn (inference keeps it reserved); the 422 does not.
+    assert len(taken) == 2

@@ -460,7 +460,7 @@ Write `<name>.video.json` beside every MP4. A preview reads it, and later turns 
 ```python
 def write_sidecar(mp4, scenes, sources, fps, width, height, aspect, style, languages, variants, audio=None):
     mp4 = Path(mp4)
-    data = {"version": 1, "duration": scenes[-1]["end"], "fps": fps, "size": [width, height], "aspect": aspect,
+    data = {"version": 1, "duration": scenes[-1]["end"], "fps": fps, "size": {"width": width, "height": height}, "aspect": aspect,
             "scenes": [{"id": s["id"], "start": s["start"], "end": s["end"], "label": s["label"], "source": src}
                        for s, src in zip(scenes, sources)],                 # source: filmed | asset | generated
             "style": style, "languages": languages,
