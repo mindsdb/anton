@@ -236,6 +236,10 @@ def test_the_control_fixture_tells_done_by_the_person_from_any_other_agent_recor
     assert Control.model_validate(controls["handed to the person, watching"].body).watching is True
     assert (done.holder, done.by) == ("agent", "person") and done.seq > handed.seq
     assert (fresh.holder, fresh.by) == ("agent", "agent") and fresh.seq < handed.seq
+    # A hand-back the host made because the page changed untouched is still the person's.
+    untouched = SessionInfo.model_validate(controls["handed back after the page changed untouched"].body).control
+    assert (untouched.holder, untouched.by, untouched.untouched) == ("agent", "person", True)
+    assert done.untouched is False and handed.untouched is False
     assert SessionInfo.model_validate(controls["a session before a page loads"].body).url is None
 
 
@@ -352,6 +356,9 @@ REQUESTS = {
     ("control", "hand to the person, waiting for the page to change"): lambda c: c.hand_to_person(
         session_id=PROFILE, reason="Please sign in to Example Shop", wait_for=WaitFor(page="changes"),
     ),
+    ("control", "hand to the person, waiting for the page to change while they do nothing"): lambda c: c.hand_to_person(
+        session_id=PROFILE, reason="Please sign in to Example Shop", wait_for=WaitFor(page="changes_untouched"),
+    ),
     ("tabs", "open a tab"): lambda c: c.new_tab(session_id=PROFILE, url="https://docs.example.test/"),
     ("sites", "note a site"): lambda c: c.note_site(session_id=PROFILE, site="github.com", account_hint="ada"),
     ("saved_tabs", "save a tab"): lambda c: c.save_tab(
@@ -396,13 +403,14 @@ def test_every_accepted_request_is_one_the_client_sends():
 
 def test_every_wait_for_the_hosts_take_reads_as_the_model_the_client_sends():
     waits = [e.body["wait_for"] for _, _, e in _examples("request") if "wait_for" in e.body]
-    assert len(waits) == 2
+    assert len(waits) == 3
     for body in waits:
         assert WaitFor.model_validate(body, strict=True).model_dump(exclude_none=True) == body
 
 
 @pytest.mark.parametrize("body", [
     {"element": 12}, {"state": "checked"}, {"element": 12, "state": "checked", "page": "changes"}, {"page": "loads"},
+    {"element": 12, "state": "checked", "page": "changes_untouched"},
     {"element": 12, "state": "checked", "value": "x"}, {},
 ])
 def test_a_wait_for_is_one_element_and_its_state_or_the_page_and_never_a_value(body):
