@@ -659,3 +659,17 @@ class TestInstructionsMatchTheSandbox:
         assert "install action" not in CHAT_SYSTEM_PROMPT
         assert "install packages on the fly" not in CHAT_SYSTEM_PROMPT
         assert "Importing a library never installs" in CHAT_SYSTEM_PROMPT
+
+
+def test_the_promo_video_intake_card_is_a_valid_ask_user_question():
+    # The skill asks once with the existing ask_user card; its example must stay one it accepts.
+    import json
+
+    from anton.core.interaction.elicit import validate_request
+    from anton.core.tools.tool_handlers import build_ask_request
+
+    md = (Path(skills_mod.__file__).parent / "builtin_skills" / "promo-video" / "SKILL.md").read_text()
+    card = json.loads(re.search(r"```json\n(.*?)```", md, re.S)[1])
+    request = build_ask_request(card, timeout_s=None)
+    assert request is not None and validate_request(request)
+    assert request.options[0].value == "default" and request.allow_custom
