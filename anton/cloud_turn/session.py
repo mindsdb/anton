@@ -1,9 +1,8 @@
 """Cloud-safe ChatSession builder.
 
 Assembles a :class:`~anton.core.session.ChatSession` scoped to the tenant's
-mounted workspace with the desktop-only, tenant-leaky behaviours OFF. It does
-NOT call the desktop ``build_chat_session`` (which loads workspace ``.env``
-and uses ``~/.anton`` personal memory).
+mounted workspace with the desktop-only, tenant-leaky behaviours OFF: it does
+not load the workspace ``.env`` or use ``~/.anton`` personal memory.
 
 Safety posture (all internal — nothing here is on the wire):
 

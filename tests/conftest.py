@@ -439,10 +439,10 @@ def _no_real_home(_suite_home, monkeypatch):
     unconditionally broke them. Deferring is also the more honest rule — a test
     that named its own home meant it.
 
-    Named `_no_real_home`, not `_isolated_home`: tests/test_build_chat_session_google_drive.py
-    already defines a module-level autouse fixture with the latter name, and a
-    module-level fixture SHADOWS a conftest one of the same name — this guard
-    would have been silently switched off for that whole module, with
+    Named `_no_real_home`, not the more obvious `_isolated_home`: a test module
+    may define an autouse fixture with that name, and a module-level fixture
+    SHADOWS a conftest one of the same name — this guard would be silently
+    switched off for that whole module, with
     test_suite_guards.py unable to see it (it asserts inside its own module,
     where no shadow exists).
 
