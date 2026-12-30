@@ -255,25 +255,34 @@ class Control(_Answer):
     #: happened. False from a host that doesn't say: only Done ends that
     #: hand-over.
     watching: bool = False
+    #: True only on the record of a hand-back by ``WaitFor(page="changes_untouched")``:
+    #: the page changed while the person never acted. ``by`` still says person.
+    untouched: bool = False
 
 
 class WaitFor(BaseModel):
     """What a hand-over waits for, ``wait_for`` in ``POST
     /sessions/{id}/control``: one element checked or filled (``element`` and
-    ``state``), or the page changing (``page``). It never carries a value."""
+    ``state``), or the page changing (``page``). It never carries a value.
+
+    ``page="changes_untouched"``: the host hands back once the page changed
+    and settled, and only if the person has not clicked or typed since the
+    hand-over. Once they did, only Done ends it."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     element: int | None = None
     state: Literal["checked", "filled"] | None = None
-    page: Literal["changes"] | None = None
+    page: Literal["changes", "changes_untouched"] | None = None
 
     @model_validator(mode="after")
     def _element_and_state_or_page(self) -> WaitFor:
         on_element = self.element is not None and self.state is not None and self.page is None
         on_page = self.page is not None and self.element is None and self.state is None
         if not (on_element or on_page):
-            raise ValueError('wait_for is {"element": N, "state": "checked" or "filled"} or {"page": "changes"}')
+            raise ValueError(
+                'wait_for is {"element": N, "state": "checked" or "filled"} or {"page": "changes" or "changes_untouched"}'
+            )
         return self
 
 
