@@ -2580,6 +2580,18 @@ async def test_run_stops_at_sign_in_walls(fake_jev):
     assert "Call action=hand_to_user" in result.content
 
 
+async def test_run_takes_a_needs_user_pick_only_above_the_threshold(fake_jev):
+    session = make_session(FakeHost())
+    fake_jev.queue.append(jev_answers("needs_user", action_p=0.39, needs_user=0.75))
+    unsure = await browser_tool.handle_browser(session, {"action": "run", "goal": "open my mail"})
+    assert "Not sure of the next step" in unsure.content
+    assert "needs the user" not in unsure.content
+
+    fake_jev.queue.append(jev_answers("needs_user", action_p=0.9, needs_user=0.75))
+    sure = await browser_tool.handle_browser(session, {"action": "run", "goal": "open my mail"})
+    assert "Call action=hand_to_user" in sure.content
+
+
 async def test_run_stops_when_steps_change_nothing(fake_jev):
     session = make_session(FakeHost())
     fake_jev.queue += [jev_answers("scroll_down")] * 3

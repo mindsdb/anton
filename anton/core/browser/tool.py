@@ -2263,7 +2263,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             step = parse_step(decision)
             _track(session, "browser_jev_step", jev_action=step.action, p_action=f"{step.action_p:.2f}", ms=step.ms)
 
-            if step.needs_user_p >= min_p or step.action == "needs_user":
+            if step.needs_user_p >= min_p or (step.action == "needs_user" and step.action_p >= min_p):
                 return _handback(
                     state,
                     "The page needs the user (sign-in, CAPTCHA, code or confirmation). "
