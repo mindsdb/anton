@@ -16,7 +16,6 @@ from anton.core.tools.swe_bash import (
 from anton.workspace import Workspace
 from tests.conftest import make_mock_llm
 
-CHECKER = "You are an independent QA breaker"
 FAILING = ("bash", {"command": "grep -qx 42 answer.txt || { echo want 42; exit 1; }"})
 
 
@@ -45,8 +44,8 @@ async def _run(tmp_path, solver, checker):
     steps = {"solver": list(solver), "checker": list(checker)}
     seen = {"solver": [], "checker": []}
 
-    async def plan_stream(*, system, messages, **_):
-        side = "checker" if str(system).startswith(CHECKER) else "solver"
+    async def plan_stream(*, messages, tools=None, **_):
+        side = "checker" if [t["name"] for t in tools or []] == ["bash"] else "solver"
         seen[side].append(str(messages[-1]["content"]))
         step = steps[side].pop(0) if steps[side] else "Done."
         call = [] if isinstance(step, str) else [ToolCall(id=f"{side}{len(seen[side])}", name=step[0], input=step[1])]
@@ -82,7 +81,7 @@ async def test_a_fix_is_checked_again_and_a_pass_ends_the_turn(tmp_path):
 
 async def test_the_turn_ends_after_two_failed_checks(tmp_path):
     finish = ("prepare_finish", {"summary": "done", "verify_command": "test -s answer.txt"})
-    edit = ("bash", {"command": "date +%N > answer.txt; echo 41 >> answer.txt"})
+    edit = ("bash", {"command": "echo 41 >> answer.txt"})
     seen, left = await _run(
         tmp_path, [edit, finish, edit, finish, edit, finish], [FAILING, "QA_RESULT: FAIL"] * 4,
     )
@@ -98,3 +97,44 @@ async def test_the_check_leaves_the_work_as_it_was(tmp_path):
     )
     assert (tmp_path / "answer.txt").read_text() == "42\n"
     assert not (tmp_path / "extra").exists()
+
+
+async def test_a_fix_is_checked_again_when_the_turn_ends_with_plain_text(tmp_path):
+    look = ("bash", {"command": "cat answer.txt"})
+    seen, left = await _run(
+        tmp_path,
+        [("bash", {"command": "echo 41 > answer.txt"}), look, "Done.",
+         ("bash", {"command": "echo 42 > answer.txt"}), look, "Done."],
+        [FAILING, "QA_RESULT: FAIL", FAILING, "QA_RESULT: PASS"],
+    )
+    assert "want 42" in seen["solver"][3]
+    assert left == {"solver": [], "checker": []}
+
+
+async def test_work_left_as_it_was_is_not_checked_twice(tmp_path):
+    finish = ("prepare_finish", {"summary": "done", "verify_command": "test -s answer.txt"})
+    seen, _ = await _run(
+        tmp_path, [("bash", {"command": "echo 41 > answer.txt"}), finish, finish], [FAILING, "QA_RESULT: FAIL"] * 2,
+    )
+    assert len(seen["checker"]) == 2 and len(seen["solver"]) == 3
+
+
+async def test_a_check_script_killed_for_time_is_no_proof(tmp_path, monkeypatch):
+    monkeypatch.setattr("anton.core.tools.swe_bash.QA_BASH_MAX_TIMEOUT_S", 5)
+    slow = ("bash", {"command": "echo working; sleep 20 # /tmp/.anton_qa_test.sh"})
+    seen, _ = await _run(
+        tmp_path,
+        [("bash", {"command": "echo 42 > answer.txt"}), ("prepare_finish", {"summary": "done", "verify_command": "test -s answer.txt"})],
+        [slow, "I ran out of time."],
+    )
+    assert len(seen["checker"]) == 2 and len(seen["solver"]) == 2
+
+
+async def test_the_solver_hears_about_a_file_the_check_broke_for_good(tmp_path, monkeypatch):
+    monkeypatch.setattr("anton.core.tools.swe_bash._QA_MAX_BLOB_FILE_BYTES", 10)
+    seen, _ = await _run(
+        tmp_path,
+        [("bash", {"command": "seq 100 > answer.txt"}), ("prepare_finish", {"summary": "done"}), "Done."],
+        [("bash", {"command": "echo broken > answer.txt"}), "QA_RESULT: PASS"],
+    )
+    assert "could not restore" in seen["solver"][2] and "answer.txt" in seen["solver"][2]
