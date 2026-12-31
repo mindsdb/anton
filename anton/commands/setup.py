@@ -30,13 +30,13 @@ async def handle_setup_models(
     session_id: str | None = None,
 ) -> "ChatSession":
     """Setup sub-menu: provider, API key, and models."""
-    from pathlib import Path
-    from anton.workspace import Workspace as _Workspace
+    from anton.chat import _global_vault
     from anton.cli import _SetupRetry, _setup_minds, _setup_other_provider
     from anton.chat_session import rebuild_session
 
-    # Always persist API keys and model settings to global ~/.anton/.env
-    global_ws = _Workspace(Path.home())
+    # Always persist API keys and model settings to global ~/.anton/.env,
+    # or to this run's stand-in while that file went unread.
+    global_ws = _global_vault(console)
 
     def _provider_label(provider: str) -> str:
         # Shared with the startup summary so both surfaces name the endpoint

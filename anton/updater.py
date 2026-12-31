@@ -11,6 +11,14 @@ import time
 import urllib.request
 from pathlib import Path
 
+from anton.utils.private_dir import (
+    PrivateFolderRefused,
+    anton_dir_refused,
+    left_unread,
+    require_private_home,
+    write_text_with_umask_mode,
+)
+
 
 _TOTAL_TIMEOUT = 10  # Hard ceiling — update check never blocks startup longer than this
 
@@ -33,10 +41,19 @@ def check_and_update(console, settings) -> bool:
     even if DNS resolution or network calls hang on Windows.
 
     Returns True if an update was applied and the process should restart.
+
+    It doesn't check while a ``.env`` of the settings went unread this run,
+    as when the start refused ``~/.anton``, or once the start's check
+    refused one, or a later check of one, for a settings read, the
+    workspace's read or a save, left it out because it refused it or
+    couldn't finish (`anton.config.settings.settings_may_be_unread`):
+    ``ANTON_DISABLE_AUTOUPDATES`` saved there would go unseen.
     """
     import os
 
-    if settings.disable_autoupdates:
+    from anton.config.settings import settings_may_be_unread
+
+    if settings.disable_autoupdates or settings_may_be_unread():
         return False
 
     # Guard against infinite restart loops.  _reexec() sets this before
@@ -96,13 +113,19 @@ def _check_and_update(result: dict, settings) -> None:
     if remote_ver <= local_ver:
         return
 
+    # A ~/.anton the start refused may be another account's, and so may a
+    # marker of root's the start passed over (`left_unread`), such as one
+    # its group or others can write: a tag planted there would hold back
+    # this update, so the marker is neither read, written nor removed.
+    home_refused = anton_dir_refused(_SKIP_MARKER.parent) or left_unread(_SKIP_MARKER)
+
     # Anti-thrash: if a previous run already force-reinstalled this exact tag and
     # it didn't take (installed version never matched — e.g. a tag/metadata
     # mismatch), don't reinstall it again. Re-running `uv tool install --force`
     # of the running tool every launch is what corrupts the env (ENG-655); wait
     # for a genuinely newer tag instead.
     try:
-        if _SKIP_MARKER.is_file() and _SKIP_MARKER.read_text().strip() == latest_tag:
+        if not home_refused and _SKIP_MARKER.is_file() and _SKIP_MARKER.read_text().strip() == latest_tag:
             return
     except Exception:
         pass
@@ -131,8 +154,21 @@ def _check_and_update(result: dict, settings) -> None:
         # Remember this tag so we don't force-reinstall it again next launch
         # (see _SKIP_MARKER) \u2014 that repeated reinstall is what bricks installs.
         try:
-            _SKIP_MARKER.parent.mkdir(parents=True, exist_ok=True)
-            _SKIP_MARKER.write_text(latest_tag)
+            # The marker holds only a public release tag, so a folder that
+            # cannot be made private for any other reason, such as a
+            # read-only filesystem, must not stop it. It is written to a temp
+            # file whose name is new for each write, so a link at the
+            # marker's name is replaced, not written through.
+            if not home_refused:
+                try:
+                    require_private_home(home=_SKIP_MARKER.parent)
+                except PrivateFolderRefused:
+                    # Installation may have changed the home since the first check.
+                    raise
+                except OSError:
+                    _SKIP_MARKER.parent.mkdir(parents=True, exist_ok=True)
+                if not (anton_dir_refused(_SKIP_MARKER.parent) or left_unread(_SKIP_MARKER)):
+                    write_text_with_umask_mode(_SKIP_MARKER, latest_tag)
         except Exception:
             pass
         messages.append(
@@ -142,7 +178,8 @@ def _check_and_update(result: dict, settings) -> None:
 
     # Success \u2014 clear any stale skip marker so a future re-install isn't blocked.
     try:
-        _SKIP_MARKER.unlink(missing_ok=True)
+        if not home_refused and not anton_dir_refused(_SKIP_MARKER.parent) and not left_unread(_SKIP_MARKER):
+            _SKIP_MARKER.unlink(missing_ok=True)
     except Exception:
         pass
     messages.append("  \u2713 Updated!")
@@ -163,7 +200,10 @@ def _install_release(tag: str) -> subprocess.CompletedProcess:
     tag_ref = f"refs/tags/{tag}"
     result = subprocess.run(
         ["git", "ls-remote", repository, tag_ref, tag_ref + "^{}"],
-        capture_output=True, text=True, check=True, timeout=remaining_timeout(),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=remaining_timeout(),
     )
     refs = {ref: oid for line in result.stdout.splitlines() for oid, ref in [line.split()]}
     commit = refs.get(tag_ref + "^{}", refs.get(tag_ref, ""))
@@ -180,7 +220,8 @@ def _install_release(tag: str) -> subprocess.CompletedProcess:
         contract.write_bytes(contents)
         return subprocess.run(
             ["uv", "tool", "install", f"git+{repository}@{commit}", "--force", "--constraints", str(contract)],
-            capture_output=True, timeout=remaining_timeout(),
+            capture_output=True,
+            timeout=remaining_timeout(),
         )
 
 
@@ -191,6 +232,8 @@ def _fetch_latest_release_tag() -> str:
         with urllib.request.urlopen(req, timeout=2) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:
+        return ""
+    if not isinstance(data, dict):
         return ""
     tag = data.get("tag_name", "")
     return str(tag).strip()

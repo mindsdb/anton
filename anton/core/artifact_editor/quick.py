@@ -91,6 +91,15 @@ def _task(message: str, history: list[dict] | None) -> str:
     )
 
 
+def _scoped(task: str, anchor: dict | None) -> str:
+    """The task with the time anchor it is scoped to (ENG-6072); the host already
+    put the "At 0:12–0:15" line on the message."""
+    if not isinstance(anchor, dict) or anchor.get("kind") != "time":
+        return task
+    return (task + "\n\nTime anchor: " + json.dumps(anchor, ensure_ascii=False)[:2000]
+            + "\nChange only that part; keep every other scene and its timing as it is.")
+
+
 class _StageProgress:
     """The editor's Progress, forwarding stages to ``on_progress`` as ``{"stage": ..., ...}``."""
 
@@ -162,6 +171,7 @@ async def run_quick_edit(
     brand: dict | None = None,
     preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
     page_checker: PageChecker | None = None,
+    anchor: dict | None = None,
 ) -> QuickEditResult:
     """Make the change MESSAGE asks for in the artifact at FOLDER, check it, fix it, or hand it back.
 
@@ -177,6 +187,9 @@ async def run_quick_edit(
     ``preview_policy`` is the hosts the page may load from; a host that passes its
     own ``checker`` builds it with the same policy. ``page_checker`` loads the page
     in a browser for the default ``checker``; None uses the environment's.
+    ``anchor`` (ENG-6072) scopes the change to part of a video:
+    ``{"kind": "time", "start", "end"?, "scenes": [{id, start, end, label}]}``;
+    the editor is told to change only that part.
     """
     from anton.core.artifact_editor.checkers import select_checker
     from anton.core.artifact_editor.editor import ArtifactEditor
@@ -215,7 +228,7 @@ async def run_quick_edit(
         preview_policy=preview_policy,
     )
     try:
-        outcome = await editor.edit(_task(message, history))
+        outcome = await editor.edit(_scoped(_task(message, history), anchor))
     except asyncio.CancelledError:
         raise  # the editor has restored every file it wrote
     except Exception as exc:  # noqa: BLE001 — edit() does not raise, but a quick edit must never fail the request

@@ -30,6 +30,7 @@ import psutil
 from anton.core.artifacts.internal_files import BACKEND_RECORD_FILENAME
 from anton.core.artifacts.live_app_slots import LAUNCH_FILES
 from anton.utils.nofollow import read_bytes_nofollow, replace_text_nofollow
+from anton.utils.private_dir import left_unread
 
 _log = logging.getLogger(__name__)
 
@@ -98,8 +99,17 @@ def remove_record(folder: Path) -> None:
 
 
 def find_recorded_process(folder: Path) -> RecordedBackend | None:
-    """The live process the folder's record names, if it is this folder's backend."""
+    """The live process the folder's record names, if it is this folder's backend.
+
+    A workspace at the home folder keeps its artifacts in ``~/.anton``. A
+    record there that the check of ``~/.anton`` passed over (`left_unread`),
+    such as root's record that its group or others can write, names no
+    backend, as every reader of such an entry treats it as absent.
+    """
     slug = folder.name
+    if left_unread(record_path(folder)):
+        _log.debug("backend record of %s was passed over by the check of ~/.anton", slug)
+        return None
     try:
         raw = read_bytes_nofollow(folder, record_path(folder), limit=_RECORD_LIMIT)
     except FileNotFoundError:

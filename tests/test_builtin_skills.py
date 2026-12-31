@@ -1,6 +1,7 @@
 """Built-in packaged skills: shipped content, store integration, hint-label drift."""
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ SHIPPED_LABELS = {
     "build-fullstack-backend",
     "public-data-sources",
     "reading-files",
+    "promo-video",
 }
 
 
@@ -632,3 +634,125 @@ class TestInstructionsMatchTheSandbox:
         assert "install action" not in CHAT_SYSTEM_PROMPT
         assert "install packages on the fly" not in CHAT_SYSTEM_PROMPT
         assert "Importing a library never installs" in CHAT_SYSTEM_PROMPT
+
+
+def test_the_promo_video_intake_card_is_a_valid_ask_user_question():
+    # The skill asks once with the existing ask_user card; its example must stay one it accepts.
+    import json
+
+    from anton.core.interaction.elicit import validate_request
+    from anton.core.tools.tool_handlers import build_ask_request
+
+    md = (Path(skills_mod.__file__).parent / "builtin_skills" / "promo-video" / "SKILL.md").read_text()
+    card = json.loads(re.search(r"```json\n(.*?)```", md, re.S)[1])
+    request = build_ask_request(card, timeout_s=None)
+    assert request is not None and validate_request(request)
+    assert request.select == "many" and request.allow_custom
+    # One compact form (ENG-6108): every option named by its row, the rows in order.
+    rows = [o.value.split(":", 1)[0] for o in request.options]
+    assert list(dict.fromkeys(rows)) == ["length", "look", "shape", "sound", "music"]
+    assert [o.value for o in request.options if o.value.startswith("length:")][0] == "length:30"
+    # The sidecar's size is the {width, height} object the server and cowork read.
+    assert '"size": {"width": width, "height": height}' in md
+
+
+def _promo_audio_recipes() -> dict:
+    """The promo-video skill's `ff`, `lay` and `mix`, taken from its code blocks as the agent copies them."""
+    import ast
+    import shutil
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        ffmpeg = pytest.importorskip("imageio_ffmpeg").get_ffmpeg_exe()
+    md = (Path(skills_mod.__file__).parent / "builtin_skills" / "promo-video" / "SKILL.md").read_text()
+    wanted = {"ff", "lay", "mix"}
+    ns: dict = {"FF": ffmpeg}
+    exec("import subprocess\nfrom pathlib import Path", ns)
+    for block in re.findall(r"```python\n(.*?)```", md, re.S):
+        for node in ast.parse(block).body:
+            if isinstance(node, ast.FunctionDef) and node.name in wanted:
+                exec(ast.get_source_segment(block, node), ns)
+    assert wanted <= set(ns), wanted - set(ns)
+    return ns
+
+
+@pytest.mark.slow
+def test_the_promo_mix_keeps_the_voice_over_audible_over_music(tmp_path):
+    # Owner report (ENG-6108): voice-over inaudible with music on. Speech arrives far under a
+    # loud bed, and a hit lands on the last line; the mix must still carry every line.
+    import array
+
+    ns = _promo_audio_recipes()
+    ff, sr, duration = ns["ff"], 16000, 9.0
+    # A loud bed (chords plus noise) with a hit at 6 s, and quiet speech-like lines (a voiced
+    # buzz with syllable-rate bursts), each made by ffmpeg so the test needs no NumPy.
+    ff("-f", "lavfi", "-i", f"aevalsrc='0.25*sin(2*PI*196*t)+0.25*sin(2*PI*247*t)+0.25*sin(2*PI*294*t)"
+       f"+if(between(t,6,6.8),0.9*sin(2*PI*55*t)*exp(-4*(t-6)),0)':s=44100:d={duration}",
+       "-f", "lavfi", "-i", f"anoisesrc=a=0.08:d={duration}", "-filter_complex", "amix=inputs=2:normalize=0",
+       tmp_path / "music.wav")
+    lines = []
+    for k in range(3):
+        f0 = 140 + 15 * k
+        ff("-f", "lavfi", "-i", f"aevalsrc='0.04*sgn(sin(2*PI*{f0}*t))*pow(0.5+0.5*sin(2*PI*4*t),2)':s=44100:d=1.6",
+           "-af", "lowpass=3000", tmp_path / f"line{k}.wav")
+        lines.append((0.3 + 3 * k, tmp_path / f"line{k}.wav"))
+    ns["lay"](lines, tmp_path / "voice.wav", duration)
+    ns["mix"](tmp_path / "mix.wav", duration, {"music": tmp_path / "music.wav", "voiceover": tmp_path / "voice.wav"})
+
+    def pcm(path):
+        raw = subprocess.run([ns["FF"], "-hide_banner", "-loglevel", "error", "-i", str(path), "-f", "s16le",
+                              "-ac", "1", "-ar", str(sr), "-"], capture_output=True, check=True).stdout
+        return array.array("h", raw)
+
+    final, voice = pcm(tmp_path / "mix.wav"), pcm(tmp_path / "voice.wav")
+    for start, _ in lines:   # the voice's share of the final mix in each line's window (least-squares fit)
+        y, v = final[int(start * sr):int((start + 1.6) * sr)], voice[int(start * sr):int((start + 1.6) * sr)]
+        vv = sum(x * x for x in v)
+        gain = sum(a * b for a, b in zip(v, y)) / vv
+        rest = sum((b - gain * a) ** 2 for a, b in zip(v, y))
+        assert gain * gain * vv > 4 * rest, f"voice buried at {start} s"   # voice at least 6 dB over the rest
+
+
+def test_the_promo_sidecar_puts_every_stem_beside_the_mp4(tmp_path, monkeypatch):
+    # The preview plays `audio.*.file` (and voice-over lines) as bare names beside the MP4 (ENG-6108),
+    # on the first write and again after an Apply that rewrites the sidecar from its own audio block.
+    import ast
+    import json
+
+    md = (Path(skills_mod.__file__).parent / "builtin_skills" / "promo-video" / "SKILL.md").read_text()
+    ns: dict = {}
+    exec("import json, shutil\nfrom pathlib import Path", ns)
+    for block in re.findall(r"```python\n(.*?)```", md, re.S):
+        for node in ast.parse(block).body:
+            if isinstance(node, ast.FunctionDef) and node.name == "write_sidecar":
+                exec(ast.get_source_segment(block, node), ns)
+    work, out = tmp_path / "work" / "audio", tmp_path / "artifact"
+    work.mkdir(parents=True); out.mkdir()
+    for name in ("music.mp3", "voice.wav", "line1.mp3", "sfx.wav"):
+        (work / name).write_bytes(name.encode())
+    mp4 = out / "acme.mp4"
+    mp4.write_bytes(b"mp4")
+    audio = {"music": {"file": work / "music.mp3", "on": True, "volume": 0.8},
+             "voiceover": {"file": str(work / "voice.wav"), "on": True, "volume": 1.0,
+                           "lines": [{"start": 0.3, "end": 2.6, "text": "Meet Acme.", "file": str(work / "line1.mp3")}]},
+             "sfx": {"file": str(work / "sfx.wav"), "on": True, "volume": 0.5}}
+    scenes = [{"id": "s1", "start": 0, "end": 3, "label": "Intro"}]
+
+    def check():
+        sidecar = json.loads((out / "acme.video.json").read_text())
+        files = [t["file"] for t in sidecar["audio"].values()]
+        files += [line["file"] for line in sidecar["audio"]["voiceover"]["lines"]]
+        for name in files:
+            assert "/" not in name and (out / name).is_file(), name
+        return sidecar
+
+    monkeypatch.chdir(tmp_path)
+    ns["write_sidecar"](mp4, scenes, ["filmed"], 30, 1920, 1080, "16:9", {}, ["en"], [], audio=audio)
+    first = check()
+    assert (out / "acme.voiceover.wav").read_bytes() == b"voice.wav"
+    # Apply: a new music stem, the rest passed back from the sidecar as it is.
+    (work / "music2.mp3").write_bytes(b"new music")
+    again = dict(first["audio"], music=dict(first["audio"]["music"], file=str(work / "music2.mp3"), volume=0.5))
+    monkeypatch.chdir(work)   # bare names resolve beside the MP4, wherever the cell runs
+    ns["write_sidecar"](mp4, scenes, ["filmed"], 30, 1920, 1080, "16:9", {}, ["en"], [], audio=again)
+    assert check()["audio"]["music"]["volume"] == 0.5 and (out / "acme.music.mp3").read_bytes() == b"new music"
