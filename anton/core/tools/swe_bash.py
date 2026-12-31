@@ -270,10 +270,6 @@ _QA_VERDICT_LINE_RE = re.compile(
 )
 _QA_VERDICT_ANY_RE = re.compile(r"(?i)\bQA_RESULT\s*:\s*(FAIL|PASS)\b")
 
-_QA_ASSERTION_EVIDENCE_RE = re.compile(
-    r"(?i)(?:\bassertionerror\b|\btraceback\b|\bfailed\b|\bfail\s*:|\berror\s*:|"
-    r"\bmismatch\b|\bexpected\b.{0,80}\b(?:got|actual|observed)\b|\bexit_code\s*:\s*[1-9-])"
-)
 _QA_SCRIPT_SYNTAX_ERR_RE = re.compile(
     r"""(?is)File\s+["']?/tmp/\.anton_qa_test[^"'\n]*["']?,\s+line\s+\d+.*?"""
     r"(?:SyntaxError|IndentationError|TabError)"
@@ -4038,14 +4034,11 @@ def evaluate_swe_qa_wakeup(
     any_rc_nonzero: bool,
     last_test_rc: int | None,
     last_test_output: str,
-    exec_snippets: list[str],
 ) -> tuple[bool, str, bool]:
-    """Return `(woke_solver, final_verdict, qa_rc_fail)` using strictly execution-grounded rules.
+    """Return `(woke_solver, final_verdict, qa_rc_fail)`.
 
-    Wakes the main solver ONLY when `qa_bash_calls >= 1` AND EITHER:
-      (a) QA emitted `QA_RESULT: FAIL` backed by an executed command failure or assertion, OR
-      (b) QA's adversarial `/tmp/.anton_qa_test*` script exited `rc != 0` with concrete failure
-          output (even if QA hit its round or time cap right after running the failing test).
+    A FAIL report counts once QA ran something: `cmd | tail` and `cmd; echo $?` hide the exit code.
+    Without a verdict, only a failed `/tmp/.anton_qa_test*` script with output counts.
     """
     verdict = (raw_verdict or "INCONCLUSIVE").upper()
     if qa_bash_calls < 1:
@@ -4062,16 +4055,10 @@ def evaluate_swe_qa_wakeup(
         and bool((last_test_output or "").strip())
         and not _is_qa_script_self_error(last_test_output)
     )
-    has_assertion_evidence = any(
-        _QA_ASSERTION_EVIDENCE_RE.search(sn) for sn in exec_snippets
-    )
-
     if verdict == "FAIL":
-        if any_rc_nonzero or test_rc_failed or has_assertion_evidence:
-            return True, "FAIL", bool(any_rc_nonzero or test_rc_failed)
-        return False, "FAIL_UNGROUNDED", False
+        return True, "FAIL", any_rc_nonzero or test_rc_failed
 
-    # Condition (b): QA hit TIMEOUT / MAX_ROUNDS / INCONCLUSIVE / ERROR right after its
+    # QA hit TIMEOUT / MAX_ROUNDS / INCONCLUSIVE / ERROR right after its
     # adversarial test script failed with concrete output.
     if test_rc_failed:
         return True, f"{verdict}_RC_FAIL", True

@@ -3882,7 +3882,6 @@ class ChatSession:
                 any_rc_nonzero=any_rc_nonzero,
                 last_test_rc=last_test_rc,
                 last_test_output=last_test_output,
-                exec_snippets=exec_snippets,
             )
             self._swe_qa_failed_fingerprint = fingerprint if woke_solver else None
             if woke_solver:
