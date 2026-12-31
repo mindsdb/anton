@@ -138,3 +138,19 @@ async def test_the_solver_hears_about_a_file_the_check_broke_for_good(tmp_path, 
         [("bash", {"command": "echo broken > answer.txt"}), "QA_RESULT: PASS"],
     )
     assert "could not restore" in seen["solver"][2] and "answer.txt" in seen["solver"][2]
+
+
+async def test_a_fail_report_counts_when_the_command_hid_its_exit_code(tmp_path):
+    hidden = ("bash", {"command": "(grep -qx 42 answer.txt || echo too small) | tail -1"})
+    finish = ("prepare_finish", {"summary": "done", "verify_command": "test -s answer.txt"})
+    seen, _ = await _run(
+        tmp_path, [("bash", {"command": "echo 41 > answer.txt"}), finish, "Done."],
+        [hidden, "The answer is 41, not 42.\nQA_RESULT: FAIL"],
+    )
+    assert "The answer is 41, not 42." in seen["solver"][2]
+
+
+async def test_a_fail_report_without_any_command_is_ignored(tmp_path):
+    finish = ("prepare_finish", {"summary": "done", "verify_command": "test -s answer.txt"})
+    seen, _ = await _run(tmp_path, [("bash", {"command": "echo 42 > answer.txt"}), finish], ["QA_RESULT: FAIL"])
+    assert len(seen["solver"]) == 2
