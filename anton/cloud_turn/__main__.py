@@ -29,7 +29,7 @@ from structlog.contextvars import bind_contextvars, bound_contextvars
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import BinaryIO
 
 from anton.cloud_turn.addons import CloudAddons
@@ -45,6 +45,7 @@ from anton.cloud_turn.session import (
     build_cloud_chat_session,
     build_turn_content,
     drain_pending_connectors,
+    drain_pending_forget,
     drain_pending_memory,
     resolve_trusted_workspace_path,
     drain_pending_skills,
@@ -125,6 +126,32 @@ def _scrub(exc: Exception) -> str:
     return text
 
 
+def _protocol_line(event: dict) -> bytes:
+    return (json.dumps(event) + "\n").encode("utf-8")
+
+
+def _forget_events(entries: list[dict]) -> Iterator[dict]:
+    """Keep JSONL below the local relay's 64 KiB line limit where possible.
+
+    Never split or truncate a single entry. The receiver handles that case.
+    Account for JSON escapes, separators, the envelope and the newline.
+    """
+    event = {"kind": "memory_forget", "entries": []}
+    overhead = len(_protocol_line(event))
+    size = overhead
+    batch = []
+    for entry in entries:
+        length = len(json.dumps(entry).encode("utf-8"))
+        if batch and size + len(b", ") + length >= 64 * 1024:
+            yield {**event, "entries": batch}
+            batch = []
+            size = overhead
+        size += length + (len(b", ") if batch else 0)
+        batch.append(entry)
+    if batch:
+        yield {**event, "entries": batch}
+
+
 @contextlib.contextmanager
 def _isolated_protocol_stdout():
     """OS-level stdout isolation. Yields ``emit(event: dict)`` writing JSONL to
@@ -144,7 +171,7 @@ def _isolated_protocol_stdout():
     logging.getLogger().handlers[0].addFilter(ProviderErrorFilter())
 
     def emit(event: dict) -> None:
-        data = (json.dumps(event) + "\n").encode("utf-8")
+        data = _protocol_line(event)
         view = memoryview(data)
         while view:  # os.write may partial-write; loop until fully flushed
             n = os.write(protocol_fd, view)
@@ -367,12 +394,16 @@ async def _stream_turn(
         # `ready` goes out at turn start, before any model call, and only when
         # the stdin reader above is there to take the lines it invites.
         addons.attach(session, announce=stdin is not None)
-        # Fold in any attachments cowork-server staged into the workspace (read
-        # off the mount, so image bytes never crossed the stdin wire). Plain
-        # string when there are none. Never fail the turn over this — degrade to
-        # the plain input if the workspace can't be resolved or a file is bad.
+        # Fold in any attachments and project files cowork-server staged into
+        # the workspace (read off the mount, so image bytes never crossed the
+        # stdin wire). Plain string when there are none. The scan reads a
+        # network mount, so it runs off the event loop like the build above.
+        # Never fail the turn over this: degrade to the plain input if the
+        # workspace can't be resolved or a file is bad.
         try:
-            turn_content = build_turn_content(resolve_trusted_workspace_path(), req.input)
+            turn_content = await asyncio.to_thread(
+                lambda: build_turn_content(resolve_trusted_workspace_path(), req.input)
+            )
         except Exception:
             logger.warning("cloud turn: attachment augmentation failed; using plain input", exc_info=True)
             turn_content = req.input
@@ -397,7 +428,9 @@ async def _stream_turn(
             for k, v in (req.trace or {}).items()
             if k not in _SESSION_CONFIG_TRACE_KEYS and v is not None
         } or None
-        async for event in session.turn_stream(turn_content, trace_metadata=_trace_md):
+        async for event in session.turn_stream(
+            turn_content, trace_metadata=_trace_md, request_text=req.input
+        ):
             if isinstance(event, StreamTextDelta):
                 wire({"kind": "delta", "text": event.text or ""})
             # Step events go on the wire for cowork's thinking/steps UI;
@@ -488,6 +521,15 @@ async def _stream_turn(
         # saw go back to cowork, which runs them as the next task.
         addons.return_unread()
         await _settle_memory(session)
+        forgets = drain_pending_forget(session)
+        if forgets:
+            # Before the terminal event: cowork removes these saved entries on
+            # this event, then stops reading at the terminal one. Before memory
+            # too, since cowork applies the two in order: the entries the turn
+            # started with go first, and a line the turn saves again stays.
+            logger.info("emitting %d memory removal(s)", len(forgets))
+            for event in _forget_events(forgets):
+                wire(event)
         entries = drain_pending_memory(session)
         if entries:
             # Before the terminal event: cowork persists on this, then stops reading.

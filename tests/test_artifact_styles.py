@@ -433,3 +433,36 @@ def test_the_editor_gets_the_pages_style_or_the_restyle_target():
     # Only a style request restyles: words in passing do not.
     assert render.render_for_edit(meta, "add a note in her words")[1] is None
     assert render.render_for_edit({}, "fix the typo") == ("", None)
+
+
+@pytest.mark.parametrize("scope", ["project", "global"])
+@pytest.mark.parametrize("with_files", [False, True])
+async def test_style_card_memory_uses_only_the_original_request(tmp_path, scope, with_files):
+    from anton.cloud_turn.session import build_turn_content
+    from anton.core.llm.provider import StreamComplete
+    from anton.core.memory.cortex import Cortex
+    from anton.core.memory.hippocampus import Hippocampus
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from tests.conftest import make_mock_llm
+    from tests.test_streaming_exec_artifact_lint import _FakeAsyncIter, _text_response
+
+    llm = make_mock_llm()
+    llm.plan_stream = lambda **kw: _FakeAsyncIter([StreamComplete(response=_text_response("Done"))])
+    cortex = Cortex(Hippocampus(tmp_path / "global"), Hippocampus(tmp_path / "project"))
+    session = ChatSession(ChatSessionConfig(llm_client=llm, cortex=cortex, background_memory=False))
+    target = {"title": "", "options": [], "chosen": "swiss", "dont_ask_again": scope}
+    if with_files:
+        files = tmp_path / "project-files"
+        files.mkdir()
+        (files / _submission({**target, "dont_ask_again": "global"})).write_text("a file")
+    try:
+        for message in ("Show me cards", _submission(target)):
+            content = build_turn_content(tmp_path, message)
+            async for _ in session.turn_stream(content, request_text=message):
+                pass
+            await session.settle_memory_writes()
+            saved = [(name, e.text) for name, store in (("global", cortex.global_hc), ("project", cortex.project_hc))
+                     for e in store.get_rules()]
+            assert saved == ([(scope, cards.DONT_ASK_TEXT)] if message != "Show me cards" else [])
+    finally:
+        await session.close()
