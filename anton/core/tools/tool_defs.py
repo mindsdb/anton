@@ -1,7 +1,10 @@
 from anton.core.tools.progress import ToolProgress as ToolProgress
 from anton.core.tools.tool_handlers import (
+    FORGET_MAX_ENTRIES,
+    MEMORY_ENTRY_KINDS,
     handle_ask_user,
     handle_create_artifact,
+    handle_forget,
     handle_generate_artifact,
     handle_generate_image,
     handle_inspect_artifact,
@@ -168,7 +171,10 @@ LEAN_TOOL_DESCRIPTIONS = {
         "Resolve a project path via candidates/glob (1 glob auto-resolves; else confirm). "
         "Files outside the project can't be reached: ask user to attach them."
     ),
-    "memorize": "Save a rule, lesson, or profile fact (scope='project' default).",
+    "memorize": (
+        "Save a rule or lesson (project by default), or a global profile fact. "
+        "A personal preference 'for my later chats' is a global always rule unless limited to this project."
+    ),
     "list_artifacts": "List workspace artifacts, newest first (`match` for full record).",
     "launch_backend": "Start/restart a hand-built backend (`build-fullstack-backend`; not needed after generate_artifact).",
     "edit_artifact": (
@@ -264,9 +270,13 @@ MEMORIZE_TOOL = ToolDef(
         "`profile` (who the user is). An instruction on how to answer or work is a rule, "
         "not a profile entry. Scope: a rule in a project is 'project', even when it says "
         "'always' ('Always show amounts in EUR' is 'project'). Choose 'global' only when "
-        "the user says it applies to all their projects, for universal knowledge, or "
-        "`profile`. Unless the user asks you to remember them, never store one-off "
-        "answers, specific numbers, or stale results."
+        "the user says it applies to all their projects, asks for a personal preference "
+        "'for my later chats' (kind='always', scope='global' unless limited to this project), "
+        "or for universal knowledge or `profile` (always global). Unless the user asks "
+        "you to remember them, never store one-off "
+        "answers, specific numbers, or stale results.\n"
+        "memorize only adds. To remove or replace a saved entry, call forget "
+        "with its line; a new rule that contradicts an old one leaves both saved."
     ),
     input_schema={
         "type": "object",
@@ -279,12 +289,16 @@ MEMORIZE_TOOL = ToolDef(
                         "text": {"type": "string", "description": "Memory text."},
                         "kind": {
                             "type": "string",
-                            "enum": ["always", "never", "when", "lesson", "profile"],
+                            "enum": list(MEMORY_ENTRY_KINDS),
                         },
                         "scope": {
                             "type": "string",
                             "enum": ["global", "project"],
-                            "description": "'project' unless the user says it applies to all projects, universal, or profile.",
+                            "description": (
+                                "'project' by default. Use 'global' for profile, universal knowledge, "
+                                "and rules for all projects. A personal preference 'for my later chats' "
+                                "is kind='always', scope='global' unless limited to this project."
+                            ),
                         },
                         "topic": {
                             "type": "string",
@@ -298,6 +312,60 @@ MEMORIZE_TOOL = ToolDef(
         "required": ["entries"],
     },
     handler=handle_memorize,
+)
+
+
+FORGET_TOOL = ToolDef(
+    name="forget",
+    description=(
+        "Remove saved rules, lessons and profile facts from long-term memory, or "
+        "ask the host that keeps memory to remove them. Use this when the user "
+        "asks you to forget something, or to stop applying a saved rule or "
+        "preference.\n\n"
+        "Copy each entry's line exactly as it appears under a 'Your Memory' "
+        "heading of your instructions, one entry per line to remove, at most "
+        f"{FORGET_MAX_ENTRIES} per call. Case, extra spaces, the '- ' that starts "
+        "the line, a trailing <!-- ... --> note and the line's final . ! ? ; or : "
+        "don't matter; any other change, such as a paraphrase or part of a line, "
+        "matches nothing. Lines "
+        "under an Operator Memory heading can't be removed.\n\n"
+        "The result says which entries were removed, which removals were only "
+        "asked of the host (it decides after this turn, and keeps an entry the "
+        "user may not change), and which lines matched nothing. Tell the user "
+        "only what it says: an asked-for removal is a request, not a removal, "
+        "and never say an entry is gone when the result doesn't say it was "
+        "removed. The user can also remove saved memory where the host's memory "
+        "settings allow it."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "entries": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": {
+                            "type": "string",
+                            "description": "The saved line, copied exactly from your instructions",
+                        },
+                        "scope": {
+                            "type": "string",
+                            "enum": ["global", "project", "any"],
+                            "description": (
+                                "'global' for a line under an Identity or Global heading, "
+                                "'project' for one under a Project heading, 'any' to "
+                                "search both."
+                            ),
+                        },
+                    },
+                    "required": ["text", "scope"],
+                },
+            },
+        },
+        "required": ["entries"],
+    },
+    handler=handle_forget,
 )
 
 

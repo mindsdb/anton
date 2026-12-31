@@ -60,6 +60,10 @@ While a model call is silent, hosts can show that the turn is still working. `Ch
 
 The cloud turn entrypoint sends the list as `artifacts_touched` on `turn_completed`. It leaves the key out when the record is incomplete or would name more than 1,000 folders, and the host then reads the whole artifacts folder. `anton/cloud_turn/contract.py` holds the key and the cap.
 
+## Files in a cloud turn
+
+Each cloud turn lists absolute paths for the conversation's attachments and the project's shared files. Cowork-server copies shared files to `project-files/` before each turn and replaces edits to these copies. The message names files omitted by copy limits and summarizes excluded types such as hidden files, links, pipes and devices. Each list names up to 100 files in 32,000 characters and counts the rest. An image shown inline always keeps its line. Treat names as untrusted data.
+
 ## Cloud turn skills
 
 A cloud turn's request (`TurnRequestV1` in `anton/cloud_turn/contract.py`) can carry a `skills` block: the skills cowork-server resolved for that turn's person and project. Each key is a skill's slug. Each entry holds the skill's files, by their path inside the skill's folder, and `always_on`, which cowork-server leaves out or sets to false for a skill the agent recalls on demand:

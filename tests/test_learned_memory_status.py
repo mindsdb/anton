@@ -1,11 +1,11 @@
 """Empty saved memory differs from filtered, shared, disabled or unreadable memory."""
 
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from anton.core.llm.identity import DeploymentIdentity
+from anton.core.memory import hippocampus
 from anton.core.memory.cortex import Cortex
 from anton.core.memory.hippocampus import Hippocampus
 from anton.core.session import ChatSession, ChatSessionConfig
@@ -142,12 +142,14 @@ async def test_session_scratchpad_tool_labels_learned_memory_by_scope(cortex, st
 @pytest.mark.parametrize("error", [PermissionError("unreadable"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")])
 async def test_read_failure_does_not_become_empty(cortex, stores, monkeypatch, error):
     stores[0].encode_rule("Use ISO dates", kind="always")
-    original = Path.read_text
-    def fail(path, *args, **kwargs):
+    original = hippocampus.read_bytes_nofollow
+
+    def fail(root, path, **kwargs):
         if path == stores[0]._rules_path:
             raise error
-        return original(path, *args, **kwargs)
-    monkeypatch.setattr(Path, "read_text", fail)
+        return original(root, path, **kwargs)
+
+    monkeypatch.setattr(hippocampus, "read_bytes_nofollow", fail)
     assert stores[0].memory_presence() == "unavailable"
     context = await cortex.build_memory_context(learned_memory_scope="personal")
     assert "could not be verified" in context
