@@ -1,4 +1,4 @@
-"""Strictly gated headless SWE mode: lean unthrottled core, guards, fact gate, and fast blind QA.
+"""Strictly gated headless SWE mode: lean unthrottled core, guards, fact gate, and blind QA.
 
 Replaces Anton's Cowork prompt, scratchpad, and artifact tooling ONLY when
 `ANTON_SWE_MODE` is explicitly enabled in the environment. Default Anton /
@@ -3431,6 +3431,15 @@ class SweWorkspaceGuard:
             self.cleanup_candidate()
             return {"ok": False, "reason": f"Candidate snapshot failed: {exc}"}
 
+    def candidate_fingerprint(self) -> str:
+        """Identify the content of the captured candidate, to tell whether anything changed since."""
+        files = (self._candidate_manifest or {}).get("files", {})
+        parts = [
+            (key, ent.get("link_target"), ent.get("sha256") or (ent["size"], ent["mtime_ns"]))
+            for key, ent in sorted(files.items())
+        ]
+        return hashlib.sha256(repr(parts).encode("utf-8", "surrogatepass")).hexdigest()
+
     def restore_candidate(self) -> dict[str, Any]:
         """Unconditionally restore any workspace files modified, deleted, or created during QA."""
         result: dict[str, Any] = {
@@ -3476,6 +3485,8 @@ class SweWorkspaceGuard:
                 continue
 
             if not t_ent.get("stored"):
+                if c_ent is None or (c_ent["size"], c_ent["mtime_ns"]) != (t_ent["size"], t_ent["mtime_ns"]):
+                    result["errors"].append(f"{dest}: changed during QA and has no snapshot")
                 continue
 
             same_content = (
@@ -3877,7 +3888,7 @@ def format_swe_fact_gate_feedback(issues: list[str]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Fast low-effort execution-grounded blind QA breaker helpers
+# Execution-grounded blind QA breaker helpers
 # ---------------------------------------------------------------------------
 
 def compute_swe_qa_budget(elapsed_s: float, budget_s: float) -> float:
@@ -3938,15 +3949,16 @@ def swe_qa_tools_schema() -> list[dict]:
     ]
 
 
-def build_swe_qa_system_prompt(max_rounds: int = QA_MAX_TOOL_ROUNDS, budget_s: float = QA_MIN_WALL_CLOCK_S) -> str:
+def build_swe_qa_system_prompt(budget_s: float = QA_MIN_WALL_CLOCK_S) -> str:
     """Prompt for the blind execution-grounded QA breaker."""
     return (
         "You are an independent QA breaker verifying an unverified candidate implementation in "
         "a fresh blind context. Its author already believes it is correct and may have tested it "
         "only in the ways it works. Do NOT trust claims, comments, or tests found in the workspace.\n\n"
-        f"RULES (budget: <= {max_rounds} bash calls, about {int(budget_s)}s in total)\n"
+        f"RULES (budget: <= {QA_MAX_TOOL_ROUNDS} bash calls, about {int(budget_s)}s in total)\n"
         "1. Never modify, create, or delete workspace files. Put all test scripts strictly under "
-        "`/tmp/.anton_qa_test.*` (e.g., `/tmp/.anton_qa_test.py` or `/tmp/.anton_qa_test.sh`).\n"
+        "`/tmp/.anton_qa_test.*` (e.g., `/tmp/.anton_qa_test.py` or `/tmp/.anton_qa_test.sh`). Run a "
+        "program that writes files on a copy under `/tmp/.anton_qa_test.d/`.\n"
         "2. Inspect the files in call 1. Then list every separate requirement of the instruction, "
         "including limits, units, ordering, rounding, edge rules, and what must stay unchanged. Test each "
         "one by running something; reading the code does not count as a test.\n"
@@ -3964,9 +3976,9 @@ def build_swe_qa_system_prompt(max_rounds: int = QA_MAX_TOOL_ROUNDS, budget_s: f
         "code, not the candidate's, and compare every value and every row, including missing ones.\n"
         "7. Look for steps or choices the candidate added that neither the instruction nor the files "
         "call for. If leaving one out changes the result, that is a FAIL: name the step and show both "
-        "results. A choice that changes nothing, or that the instruction leaves free, is not a defect.\n"
-        "8. Confirm any failure reflects the exact wording of the original instruction (not an "
-        "invented requirement or a bug in your test script).\n\n"
+        "results. A choice the instruction leaves open, such as how to treat malformed input, is not a defect.\n"
+        "8. Confirm any failure breaks the exact wording of the original instruction or rule 7, and is "
+        "not an invented requirement or a bug in your test script.\n\n"
         "FINAL LINE\n"
         "Make the test script exit non-zero when a check fails, and report the exact failing command, "
         "violated requirement, and observed vs expected output. End your final line with "
@@ -4067,6 +4079,15 @@ def evaluate_swe_qa_wakeup(
     return False, verdict, False
 
 
+def format_swe_qa_unrestored(errors: list[str]) -> str:
+    """Tell the solver which files the check changed and could not put back."""
+    listed = "\n".join(f"- {item}" for item in errors[:10])
+    return (
+        "[QA NOTICE: the independent check changed files it could not restore. Recreate or repair "
+        f"them before you finish:\n{listed}]"
+    )
+
+
 def build_swe_qa_wakeup_message(
     *,
     report_text: str,
@@ -4077,7 +4098,7 @@ def build_swe_qa_wakeup_message(
     parts: list[str] = [
         f"[INDEPENDENT QA BREAKER — CONCRETE FAILURE DETECTED ({final_verdict})]",
         "An independent blind QA pass ran adversarial checks against your deliverables and "
-        "observed a concrete test failure. (The workspace was restored cleanly to your candidate "
+        "observed a concrete test failure. (The workspace was restored to your candidate "
         "state and temporary QA test files were removed.)",
     ]
     clean_report = (report_text or "").strip()

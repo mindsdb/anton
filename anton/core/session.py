@@ -2744,7 +2744,8 @@ class ChatSession:
         self._swe_cot_prune_count: int = 0
         self._swe_fact_gate_holds: int = 0
         self._swe_qa_runs: int = 0
-        self._swe_qa_last_failed: bool = False
+        # Fingerprint of the work a failed final check saw, None when the last check found nothing.
+        self._swe_qa_failed_fingerprint: str | None = None
         self._swe_workspace_guard = None
         self._swe_prepare_finish_summary: str | None = None
         self._swe_peak_prompt_tokens: int = 0
@@ -3615,6 +3616,7 @@ class ChatSession:
             compute_swe_qa_budget,
             evaluate_swe_qa_wakeup,
             extract_required_deliverable_paths,
+            format_swe_qa_unrestored,
             is_qa_test_command,
             log_swe_qa_event,
             parse_swe_qa_verdict,
@@ -3643,7 +3645,7 @@ class ChatSession:
             has_modified_files=has_mod,
             peak_prompt_tokens=peak_pt,
             has_explicit_deliverables=has_explicit_deliverables,
-            last_run_failed=getattr(self, "_swe_qa_last_failed", False),
+            last_run_failed=getattr(self, "_swe_qa_failed_fingerprint", None) is not None,
         )
         if not should_run:
             log_swe_qa_event(
@@ -3685,13 +3687,16 @@ class ChatSession:
         qa_deadline = qa_t0 + max(5.0, qa_budget_s)
 
         snap_res = await asyncio.to_thread(guard.capture_candidate)
-        if not snap_res.get("ok"):
+        fingerprint = guard.candidate_fingerprint()
+        unchanged = fingerprint == getattr(self, "_swe_qa_failed_fingerprint", None)
+        if not snap_res.get("ok") or unchanged:
+            await asyncio.to_thread(guard.cleanup_candidate)
             log_swe_qa_event(
                 triggered=False,
                 via=via,
                 qa_effort=QA_REASONING_EFFORT,
                 verdict="SKIPPED",
-                skip_reason="snapshot_failed",
+                skip_reason="unchanged_since_failed_check" if unchanged else "snapshot_failed",
                 woke_solver=False,
                 qa_rounds=0,
                 qa_bash_calls=0,
@@ -3709,6 +3714,7 @@ class ChatSession:
         last_test_rc: int | None = None
         last_test_output = ""
         exec_snippets: list[str] = []
+        failing_snippets: list[str] = []
         raw_verdict = "INCONCLUSIVE"
         report_text = ""
         qa_error = ""
@@ -3822,7 +3828,7 @@ class ChatSession:
                         continue
                     eff_to = max(5, min(QA_BASH_MAX_TIMEOUT_S, int(rem_bash - 2.0)))
                     cmd_str = str((tc.input or {}).get("command") or "") if isinstance(tc.input, dict) else ""
-                    rc, res_text, _ = await run_swe_bash_isolated(
+                    rc, res_text, timed_out = await run_swe_bash_isolated(
                         qa_bash_state,
                         tc.input if isinstance(tc.input, dict) else {},
                         max_timeout_s=eff_to,
@@ -3830,18 +3836,19 @@ class ChatSession:
                     qa_bash_calls += 1
                     if rc != 0:
                         any_rc_nonzero = True
-                    if is_qa_test_command(cmd_str):
+                    # A script killed for time proves nothing unless the report says FAIL.
+                    if is_qa_test_command(cmd_str) and not timed_out:
                         last_test_rc = rc
                         last_test_output = res_text
-                    if rc != 0 or is_qa_test_command(cmd_str) or len(exec_snippets) < 2:
+                    if rc != 0 or is_qa_test_command(cmd_str):
                         sn_out = (
                             res_text
                             if len(res_text) <= 1_800
                             else (res_text[:600] + "\n...\n" + res_text[-1_100:])
                         )
                         exec_snippets.append(f"$ {cmd_str[:280]}\n{sn_out}")
-                        if len(exec_snippets) > 4:
-                            exec_snippets = exec_snippets[-4:]
+                        if rc != 0:
+                            failing_snippets.append(exec_snippets[-1])
                     qa_tool_results.append(
                         {"type": "tool_result", "tool_use_id": tc.id, "content": res_text}
                     )
@@ -3877,12 +3884,12 @@ class ChatSession:
                 last_test_output=last_test_output,
                 exec_snippets=exec_snippets,
             )
-            self._swe_qa_last_failed = woke_solver
+            self._swe_qa_failed_fingerprint = fingerprint if woke_solver else None
             if woke_solver:
                 test_excerpt = await asyncio.to_thread(read_qa_test_snippets)
                 wakeup_msg = build_swe_qa_wakeup_message(
                     report_text=report_text,
-                    exec_snippets=exec_snippets,
+                    exec_snippets=failing_snippets or exec_snippets,
                     test_script_excerpt=test_excerpt,
                     final_verdict=final_verdict,
                 )
@@ -3914,6 +3921,9 @@ class ChatSession:
                 peak_prompt_tokens=peak_pt,
             )
 
+        if restore_res["errors"]:
+            notice = format_swe_qa_unrestored(restore_res["errors"])
+            return f"{wakeup_msg}\n\n{notice}" if wakeup_msg else notice
         return wakeup_msg
 
     async def _run_swe_pre_exit_gates(
@@ -3922,7 +3932,7 @@ class ChatSession:
         reply: str,
         turn_rounds: int,
     ) -> str | None:
-        """Run zero-token deterministic fact checks followed by the fast blind QA breaker."""
+        """Run zero-token deterministic fact checks followed by the blind QA breaker."""
         if not getattr(self, "_swe_mode", False):
             return None
         from anton.core.tools.swe_bash import (
@@ -7616,7 +7626,7 @@ class ChatSession:
         self._swe_cot_prune_count = 0
         self._swe_fact_gate_holds = 0
         self._swe_qa_runs = 0
-        self._swe_qa_last_failed = False
+        self._swe_qa_failed_fingerprint = None
         self._swe_prepare_finish_summary = None
         self._swe_peak_prompt_tokens = 0
         self._cleanup_swe_workspace_guard()
@@ -9530,7 +9540,7 @@ class ChatSession:
                     break
 
                 # Andorra Code `prepare_finish` one-shot exit: deterministic checks,
-                # optional verify_command, and Adaptive Blind QA all passed, so emit the
+                # optional verify_command, and blind QA all passed, so emit the
                 # verified summary directly and exit without another full-context LLM call.
                 if getattr(self, "_swe_mode", False) and getattr(self, "_swe_prepare_finish_summary", None):
                     _pf_reply = self._swe_prepare_finish_summary
@@ -9734,7 +9744,7 @@ class ChatSession:
                     _carried_substantive_rounds = attempt_substantive_rounds
                     continue
 
-            # --- Headless SWE pre-exit fact gate + adaptive blind QA breaker ---
+            # --- Headless SWE pre-exit fact gate + blind QA breaker ---
             if getattr(self, "_swe_mode", False):
                 _final_ct = int(getattr(getattr(llm_response, "usage", None), "context_tokens", 0) or 0)
                 if _final_ct > getattr(self, "_swe_peak_prompt_tokens", 0):
