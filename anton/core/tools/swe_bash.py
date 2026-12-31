@@ -180,43 +180,28 @@ _ALLOWED_EMPTY_FILENAMES = frozenset({
     "constraints.txt",
 })
 
-# Adaptive Low/Medium execution-grounded blind QA breaker thresholds.
+# Execution-grounded blind QA breaker.
 QA_BASE_DIR = Path("/tmp/.anton_qa_base")
 QA_SNAP_DIR = Path("/tmp/.anton_qa_snap")
 QA_TEST_PREFIX = ".anton_qa_test"
-QA_MIN_TOOL_ROUNDS = 30
+QA_MIN_TOOL_ROUNDS = 4
 QA_MIN_PEAK_PROMPT_TOKENS = 48_000
 QA_MAX_ELAPSED_FRACTION = 0.70
 QA_MIN_REMAINING_S = 180.0
 QA_MIN_BUDGET_S = 15.0
-QA_MAX_RUNS = 1
-QA_BASH_MAX_TIMEOUT_S = 45
+# The second run checks the fix the first one asked for.
+QA_MAX_RUNS = 2
+QA_BASH_MAX_TIMEOUT_S = 120
 QA_MAX_DIFF_CHARS = 4_000
-
-# Standard tier (fast low-effort)
-QA_LOW_REASONING_EFFORT = "low"
-QA_LOW_MAX_TOKENS = 16_384
-QA_LOW_MAX_TOOL_ROUNDS = 4
-QA_LOW_MAX_WALL_CLOCK_S = 90.0
-QA_LOW_REMAINING_FRACTION = 0.15
-
-# Deep Hard tier (medium-effort for complex/high-context runs)
-QA_MEDIUM_MIN_ROUNDS = 22
-QA_MEDIUM_MIN_PEAK_PROMPT_TOKENS = 45_000
-QA_MEDIUM_MAX_ELAPSED_FRACTION = 0.65
-QA_MEDIUM_MIN_REMAINING_S = 260.0
-QA_MEDIUM_REASONING_EFFORT = "medium"
-QA_MEDIUM_MAX_TOKENS = 20_480
-QA_MEDIUM_MAX_TOOL_ROUNDS = 6
-QA_MEDIUM_MAX_WALL_CLOCK_S = 180.0
-QA_MEDIUM_REMAINING_FRACTION = 0.22
-
-# Backwards-compatible aliases
-QA_MAX_TOOL_ROUNDS = QA_LOW_MAX_TOOL_ROUNDS
-QA_MAX_WALL_CLOCK_S = QA_LOW_MAX_WALL_CLOCK_S
-QA_REMAINING_FRACTION = QA_LOW_REMAINING_FRACTION
-QA_MAX_TOKENS = QA_LOW_MAX_TOKENS
-QA_REASONING_EFFORT = QA_LOW_REASONING_EFFORT
+QA_REASONING_EFFORT = "high"
+QA_MAX_TOKENS = 32_768
+QA_MAX_TOOL_ROUNDS = 12
+# The check may take half as long as the work did, within these bounds.
+QA_WALL_CLOCK_FRACTION = 0.5
+QA_MIN_WALL_CLOCK_S = 180.0
+QA_MAX_WALL_CLOCK_S = 480.0
+QA_REMAINING_FRACTION = 0.25
+QA_TIME_NOTICE_S = 60
 
 _QA_SKIP_DIRS = frozenset({
     ".git",
@@ -2131,7 +2116,7 @@ SWE_BASH_TOOL = ToolDef(
 
 
 async def handle_swe_prepare_finish(session: "ChatSession", tc_input: dict) -> ToolOutcome:
-    """Run deterministic fact checks, optional final verify_command, and 1-shot Adaptive Blind QA."""
+    """Run deterministic fact checks, optional final verify_command, and blind QA."""
     t0 = time.monotonic()
     state = _get_or_create_swe_state(session)
     turn_rounds = getattr(session, "_turn_tool_rounds", 0)
@@ -2316,7 +2301,7 @@ async def handle_swe_prepare_finish(session: "ChatSession", tc_input: dict) -> T
                 reason="fact_check_failed",
             )
 
-    # 3. 1-shot Adaptive Low/Medium Execution-Grounded Blind QA Breaker (when eligible).
+    # 3. Execution-grounded blind QA breaker (when eligible).
     if hasattr(session, "_run_swe_qa_breaker"):
         budget_s = agent_timeout_seconds()
         started = getattr(state, "turn_started_monotonic", None)
@@ -3895,55 +3880,13 @@ def format_swe_fact_gate_feedback(issues: list[str]) -> str:
 # Fast low-effort execution-grounded blind QA breaker helpers
 # ---------------------------------------------------------------------------
 
-def select_swe_qa_tier(
-    *,
-    turn_rounds: int,
-    peak_prompt_tokens: int,
-    elapsed_s: float | None,
-    budget_s: float,
-) -> dict:
-    """Choose Adaptive Low (standard/fast) vs Medium (deep Hard) Blind QA configuration."""
-    is_complex = (
-        turn_rounds >= QA_MEDIUM_MIN_ROUNDS
-        or peak_prompt_tokens >= QA_MEDIUM_MIN_PEAK_PROMPT_TOKENS
-    )
-    can_afford_medium = True
-    if budget_s > 0.0 and elapsed_s is not None:
-        remaining = max(0.0, float(budget_s) - float(elapsed_s))
-        can_afford_medium = (
-            elapsed_s < QA_MEDIUM_MAX_ELAPSED_FRACTION * budget_s
-            and remaining >= QA_MEDIUM_MIN_REMAINING_S
-        )
-    if is_complex and can_afford_medium:
-        return {
-            "tier": "medium",
-            "effort": QA_MEDIUM_REASONING_EFFORT,
-            "max_tokens": QA_MEDIUM_MAX_TOKENS,
-            "max_rounds": QA_MEDIUM_MAX_TOOL_ROUNDS,
-            "max_wall_clock_s": QA_MEDIUM_MAX_WALL_CLOCK_S,
-            "remaining_fraction": QA_MEDIUM_REMAINING_FRACTION,
-        }
-    return {
-        "tier": "low",
-        "effort": QA_LOW_REASONING_EFFORT,
-        "max_tokens": QA_LOW_MAX_TOKENS,
-        "max_rounds": QA_LOW_MAX_TOOL_ROUNDS,
-        "max_wall_clock_s": QA_LOW_MAX_WALL_CLOCK_S,
-        "remaining_fraction": QA_LOW_REMAINING_FRACTION,
-    }
-
-
-def compute_swe_qa_budget(
-    elapsed_s: float,
-    budget_s: float,
-    *,
-    max_wall_clock_s: float = QA_LOW_MAX_WALL_CLOCK_S,
-    remaining_fraction: float = QA_LOW_REMAINING_FRACTION,
-) -> float:
+def compute_swe_qa_budget(elapsed_s: float, budget_s: float) -> float:
+    """Seconds the check may take: in proportion to the work, and to what is left of a known limit."""
+    cap = min(QA_MAX_WALL_CLOCK_S, max(QA_MIN_WALL_CLOCK_S, QA_WALL_CLOCK_FRACTION * float(elapsed_s)))
     if budget_s <= 0.0:
-        return max_wall_clock_s
+        return cap
     remaining = max(0.0, float(budget_s) - float(elapsed_s))
-    return min(max_wall_clock_s, remaining_fraction * remaining)
+    return min(cap, QA_REMAINING_FRACTION * remaining)
 
 
 def should_run_swe_qa_breaker(
@@ -3956,8 +3899,9 @@ def should_run_swe_qa_breaker(
     has_modified_files: bool = False,
     peak_prompt_tokens: int = 0,
     has_explicit_deliverables: bool = False,
+    last_run_failed: bool = False,
 ) -> tuple[bool, str]:
-    if qa_runs >= QA_MAX_RUNS:
+    if qa_runs >= QA_MAX_RUNS or (qa_runs and not last_run_failed):
         return False, "already_ran"
     if not has_prompt:
         return False, "missing_prompt"
@@ -3965,8 +3909,7 @@ def should_run_swe_qa_breaker(
         return False, "no_modified_files"
     # A short run is not a safe run when the instruction names its output files: that is
     # exactly where a one-character miss of the stated format survives self-verification,
-    # because the same context wrote both the artifact and the check. Blind QA is cheap
-    # (one low tier pass), so complexity alone no longer gates it there.
+    # because the same context wrote both the artifact and the check.
     if (
         turn_rounds < QA_MIN_TOOL_ROUNDS
         and peak_prompt_tokens < QA_MIN_PEAK_PROMPT_TOKENS
@@ -3995,18 +3938,18 @@ def swe_qa_tools_schema() -> list[dict]:
     ]
 
 
-def build_swe_qa_system_prompt(max_rounds: int = QA_LOW_MAX_TOOL_ROUNDS) -> str:
-    """Focused ~150-token prompt for the adaptive blind execution-grounded QA breaker."""
+def build_swe_qa_system_prompt(max_rounds: int = QA_MAX_TOOL_ROUNDS, budget_s: float = QA_MIN_WALL_CLOCK_S) -> str:
+    """Prompt for the blind execution-grounded QA breaker."""
     return (
         "You are an independent QA breaker verifying an unverified candidate implementation in "
-        "a fresh blind context. Do NOT trust claims.\n\n"
-        f"RULES (budget: <= {max_rounds} bash calls; stay fast and concrete)\n"
+        "a fresh blind context. Its author already believes it is correct and may have tested it "
+        "only in the ways it works. Do NOT trust claims, comments, or tests found in the workspace.\n\n"
+        f"RULES (budget: <= {max_rounds} bash calls, about {int(budget_s)}s in total)\n"
         "1. Never modify, create, or delete workspace files. Put all test scripts strictly under "
         "`/tmp/.anton_qa_test.*` (e.g., `/tmp/.anton_qa_test.py` or `/tmp/.anton_qa_test.sh`).\n"
-        "2. Batch file inspection in call 1, then write and run concrete adversarial "
-        "verification script(s) under `/tmp/.anton_qa_test.*` checking exact requirements, edge "
-        "cases, output paths, formats, schemas, numeric precision/tolerances, and boundary "
-        "conditions against the workspace deliverables.\n"
+        "2. Inspect the files in call 1. Then list every separate requirement of the instruction, "
+        "including limits, units, ordering, rounding, edge rules, and what must stay unchanged. Test each "
+        "one by running something; reading the code does not count as a test.\n"
         "3. Test the instruction's literal wording, not a paraphrase of it: quote the requirement "
         "verbatim in your check and compare the artifact against those exact characters — exact "
         "literal strings and punctuation, exact file and field names, exact flags, exact units and "
@@ -4014,11 +3957,19 @@ def build_swe_qa_system_prompt(max_rounds: int = QA_LOW_MAX_TOOL_ROUNDS) -> str:
         "the characters the instruction gives is a FAIL.\n"
         "4. Where the instruction fixes a metric, formula, or reference implementation, check "
         "against that one. Do not accept an alternative that scores better by some other measure.\n"
-        "5. Confirm any failure reflects the exact wording of the original instruction (not an "
+        "5. A program must work on inputs it has not seen. Passing on the supplied example proves "
+        "little: build new inputs whose right answer you know, unlike the example in size, order, "
+        "position, and special cases the instruction allows, and compare.\n"
+        "6. For a produced answer or data file, compute the result again from the source with your own "
+        "code, not the candidate's, and compare every value and every row, including missing ones.\n"
+        "7. Look for steps or choices the candidate added that neither the instruction nor the files "
+        "call for. If leaving one out changes the result, that is a FAIL: name the step and show both "
+        "results. A choice that changes nothing, or that the instruction leaves free, is not a defect.\n"
+        "8. Confirm any failure reflects the exact wording of the original instruction (not an "
         "invented requirement or a bug in your test script).\n\n"
         "FINAL LINE\n"
-        "If any check fails (exit non-zero), report the exact failing command, violated "
-        "requirement, and observed vs expected assertion output. End your final line with "
+        "Make the test script exit non-zero when a check fails, and report the exact failing command, "
+        "violated requirement, and observed vs expected output. End your final line with "
         "`QA_RESULT: PASS` or `QA_RESULT: FAIL`."
     )
 
@@ -4036,7 +3987,7 @@ def build_swe_qa_user_prompt(
         "## Candidate Workspace State\n"
         f"Working directory: {workspace}\n"
         f"{diff_summary}\n\n"
-        "Inspect the deliverables and run one concrete adversarial verification script under "
+        "Inspect the deliverables and run concrete adversarial verification scripts under "
         "`/tmp/.anton_qa_test.*` against the requirements above. Do NOT modify workspace files. "
         "End your final line with `QA_RESULT: PASS` or `QA_RESULT: FAIL`."
     )
@@ -4082,7 +4033,7 @@ def evaluate_swe_qa_wakeup(
     Wakes the main solver ONLY when `qa_bash_calls >= 1` AND EITHER:
       (a) QA emitted `QA_RESULT: FAIL` backed by an executed command failure or assertion, OR
       (b) QA's adversarial `/tmp/.anton_qa_test*` script exited `rc != 0` with concrete failure
-          output (even if QA hit its 4-round/120s cap right after running the failing test).
+          output (even if QA hit its round or time cap right after running the failing test).
     """
     verdict = (raw_verdict or "INCONCLUSIVE").upper()
     if qa_bash_calls < 1:

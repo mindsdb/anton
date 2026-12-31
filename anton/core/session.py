@@ -2744,6 +2744,7 @@ class ChatSession:
         self._swe_cot_prune_count: int = 0
         self._swe_fact_gate_holds: int = 0
         self._swe_qa_runs: int = 0
+        self._swe_qa_last_failed: bool = False
         self._swe_workspace_guard = None
         self._swe_prepare_finish_summary: str | None = None
         self._swe_peak_prompt_tokens: int = 0
@@ -3536,7 +3537,7 @@ class ChatSession:
         effort: str | None,
         timeout_s: float | None = None,
     ):
-        """Run one isolated streamed LLM call for blind QA with optional low-effort override + fallback."""
+        """Run one isolated streamed LLM call for blind QA with an effort override and fallback."""
         from anton.core.llm.client import ModelRoute, model_route
         from anton.core.llm.provider import RequestRefusedError
 
@@ -3598,10 +3599,14 @@ class ChatSession:
         budget_s: float,
         via: str = "plain_stop",
     ) -> str | None:
-        """Run an adaptive low/medium-effort blind execution-grounded QA sub-session (max 1 per turn)."""
+        """Run a blind execution-grounded QA sub-session, and once more after a fix it asked for."""
         from pathlib import Path as _Path
         from anton.core.tools.swe_bash import (
             QA_BASH_MAX_TIMEOUT_S,
+            QA_MAX_TOKENS,
+            QA_MAX_TOOL_ROUNDS,
+            QA_REASONING_EFFORT,
+            QA_TIME_NOTICE_S,
             SweBashState,
             build_swe_qa_system_prompt,
             build_swe_qa_user_prompt,
@@ -3615,7 +3620,6 @@ class ChatSession:
             parse_swe_qa_verdict,
             read_qa_test_snippets,
             run_swe_bash_isolated,
-            select_swe_qa_tier,
             should_run_swe_qa_breaker,
             swe_qa_tools_schema,
         )
@@ -3639,6 +3643,7 @@ class ChatSession:
             has_modified_files=has_mod,
             peak_prompt_tokens=peak_pt,
             has_explicit_deliverables=has_explicit_deliverables,
+            last_run_failed=getattr(self, "_swe_qa_last_failed", False),
         )
         if not should_run:
             log_swe_qa_event(
@@ -3673,22 +3678,7 @@ class ChatSession:
             )
             return None
 
-        tier_cfg = select_swe_qa_tier(
-            turn_rounds=turn_rounds,
-            peak_prompt_tokens=peak_pt,
-            elapsed_s=elapsed_s,
-            budget_s=budget_s,
-        )
-        qa_tier = str(tier_cfg["tier"])
-        qa_effort_requested = str(tier_cfg["effort"])
-        qa_max_tokens = int(tier_cfg["max_tokens"])
-        qa_max_rounds = int(tier_cfg["max_rounds"])
-        qa_budget_s = compute_swe_qa_budget(
-            elapsed_s or 0.0,
-            budget_s,
-            max_wall_clock_s=float(tier_cfg["max_wall_clock_s"]),
-            remaining_fraction=float(tier_cfg["remaining_fraction"]),
-        )
+        qa_budget_s = compute_swe_qa_budget(elapsed_s or 0.0, budget_s)
 
         self._swe_qa_runs = getattr(self, "_swe_qa_runs", 0) + 1
         qa_t0 = time.monotonic()
@@ -3699,8 +3689,7 @@ class ChatSession:
             log_swe_qa_event(
                 triggered=False,
                 via=via,
-                qa_tier=qa_tier,
-                qa_effort=qa_effort_requested,
+                qa_effort=QA_REASONING_EFFORT,
                 verdict="SKIPPED",
                 skip_reason="snapshot_failed",
                 woke_solver=False,
@@ -3712,7 +3701,7 @@ class ChatSession:
             )
             return None
 
-        qa_effort: str | None = qa_effort_requested
+        qa_effort: str | None = QA_REASONING_EFFORT
         qa_effort_fallback = False
         qa_tool_rounds = 0
         qa_bash_calls = 0
@@ -3736,7 +3725,7 @@ class ChatSession:
                 ws_base = getattr(getattr(self, "_workspace", None), "base", None)
                 main_cwd = _Path(ws_base).resolve() if ws_base else _Path.cwd().resolve()
 
-            qa_system = build_swe_qa_system_prompt(max_rounds=qa_max_rounds)
+            qa_system = build_swe_qa_system_prompt(budget_s=qa_budget_s)
             qa_user = build_swe_qa_user_prompt(
                 original_task_prompt=orig_prompt,
                 workspace=main_cwd,
@@ -3745,7 +3734,7 @@ class ChatSession:
             qa_messages: list[dict] = [{"role": "user", "content": qa_user}]
             qa_tools = swe_qa_tools_schema()
             qa_bash_state = SweBashState.create(main_cwd)
-            for _ in range(qa_max_rounds + 1):
+            for _ in range(QA_MAX_TOOL_ROUNDS + 1):
                 remaining_s = qa_deadline - time.monotonic()
                 if remaining_s <= 5.0:
                     raw_verdict = "TIMEOUT"
@@ -3755,7 +3744,7 @@ class ChatSession:
                         system=qa_system,
                         messages=qa_messages,
                         tools=qa_tools,
-                        max_tokens=qa_max_tokens,
+                        max_tokens=QA_MAX_TOKENS,
                         effort=qa_effort,
                         timeout_s=remaining_s,
                     )
@@ -3781,7 +3770,7 @@ class ChatSession:
                     raw_verdict = parse_swe_qa_verdict(report_text)
                     break
 
-                if qa_tool_rounds >= qa_max_rounds:
+                if qa_tool_rounds >= QA_MAX_TOOL_ROUNDS:
                     report_text = (resp.content or "").strip()
                     parsed = parse_swe_qa_verdict(report_text)
                     raw_verdict = parsed if parsed in ("PASS", "FAIL") else "MAX_ROUNDS"
@@ -3860,17 +3849,23 @@ class ChatSession:
                 if qa_tool_results:
                     rem_after = max(0, int(round(qa_deadline - time.monotonic())))
                     last_tr = qa_tool_results[-1]
-                    if qa_tool_rounds == qa_max_rounds - 1:
+                    if qa_tool_rounds == QA_MAX_TOOL_ROUNDS - 1:
                         last_tr["content"] = (
                             f"{last_tr['content']}\n\n"
                             f"[QA NOTICE: 1 bash round remaining ({rem_after}s left). "
                             "Execute your adversarial test script now or emit your report ending with QA_RESULT: PASS or QA_RESULT: FAIL.]"
                         )
-                    elif qa_tool_rounds >= qa_max_rounds:
+                    elif qa_tool_rounds >= QA_MAX_TOOL_ROUNDS:
                         last_tr["content"] = (
                             f"{last_tr['content']}\n\n"
-                            f"[QA NOTICE: Tool budget exhausted ({qa_max_rounds}/{qa_max_rounds}). "
+                            f"[QA NOTICE: Tool budget exhausted ({QA_MAX_TOOL_ROUNDS}/{QA_MAX_TOOL_ROUNDS}). "
                             "Do not call tools; output your concise report ending with QA_RESULT: PASS or QA_RESULT: FAIL.]"
+                        )
+                    elif rem_after < QA_TIME_NOTICE_S:
+                        last_tr["content"] = (
+                            f"{last_tr['content']}\n\n"
+                            f"[QA NOTICE: {rem_after}s left. Run at most one more short check, then emit your "
+                            "report ending with QA_RESULT: PASS or QA_RESULT: FAIL.]"
                         )
                 qa_messages.append({"role": "user", "content": qa_tool_results})
 
@@ -3882,6 +3877,7 @@ class ChatSession:
                 last_test_output=last_test_output,
                 exec_snippets=exec_snippets,
             )
+            self._swe_qa_last_failed = woke_solver
             if woke_solver:
                 test_excerpt = await asyncio.to_thread(read_qa_test_snippets)
                 wakeup_msg = build_swe_qa_wakeup_message(
@@ -3902,14 +3898,13 @@ class ChatSession:
             log_swe_qa_event(
                 triggered=True,
                 via=via,
-                qa_tier=qa_tier,
                 verdict=final_verdict,
                 woke_solver=woke_solver,
                 qa_rounds=qa_tool_rounds,
                 qa_bash_calls=qa_bash_calls,
                 qa_duration_s=round(time.monotonic() - qa_t0, 2),
                 qa_rc_fail=qa_rc_fail,
-                qa_effort=qa_effort_requested,
+                qa_effort=QA_REASONING_EFFORT,
                 qa_effort_fallback=qa_effort_fallback,
                 restored_files=restore_res.get("restored_files", 0),
                 removed_files=restore_res.get("removed_files", 0),
@@ -3983,7 +3978,7 @@ class ChatSession:
                 elapsed_s=round(elapsed_s, 1) if elapsed_s is not None else None,
             )
 
-        # Gate 2: Adaptive low/medium execution-grounded blind QA breaker (max 1 trigger/turn).
+        # Gate 2: execution-grounded blind QA breaker.
         return await self._run_swe_qa_breaker(
             turn_rounds=turn_rounds,
             diff_info=diff_info,
@@ -7621,6 +7616,7 @@ class ChatSession:
         self._swe_cot_prune_count = 0
         self._swe_fact_gate_holds = 0
         self._swe_qa_runs = 0
+        self._swe_qa_last_failed = False
         self._swe_prepare_finish_summary = None
         self._swe_peak_prompt_tokens = 0
         self._cleanup_swe_workspace_guard()

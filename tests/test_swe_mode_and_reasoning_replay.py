@@ -254,22 +254,21 @@ def test_v31_syntax_check_skips_untouched_cloned_git_files(tmp_path):
 def test_v31_qa_breaker_gates_out_trivial_lite_runs():
     from anton.core.tools.swe_bash import should_run_swe_qa_breaker
 
-    # Short/Lite runs (<28 rounds and <35K peak prompt) skip Blind QA cleanly
+    # Only a run of a few tool rounds skips blind QA.
     ok, reason = should_run_swe_qa_breaker(
-        qa_runs=0, turn_rounds=18, elapsed_s=120.0, budget_s=900.0,
+        qa_runs=0, turn_rounds=3, elapsed_s=120.0, budget_s=900.0,
         has_prompt=True, has_modified_files=True, peak_prompt_tokens=15_000,
     )
     assert (ok, reason) == (False, "below_min_complexity")
 
-    # Deep runs (>=28 rounds OR >=35K peak prompt) with modified files trigger Blind QA
     ok2, reason2 = should_run_swe_qa_breaker(
-        qa_runs=0, turn_rounds=30, elapsed_s=300.0, budget_s=1800.0,
+        qa_runs=0, turn_rounds=4, elapsed_s=300.0, budget_s=1800.0,
         has_prompt=True, has_modified_files=True, peak_prompt_tokens=20_000,
     )
     assert (ok2, reason2) == (True, "")
 
     ok3, reason3 = should_run_swe_qa_breaker(
-        qa_runs=0, turn_rounds=16, elapsed_s=300.0, budget_s=1800.0,
+        qa_runs=0, turn_rounds=3, elapsed_s=300.0, budget_s=1800.0,
         has_prompt=True, has_modified_files=True, peak_prompt_tokens=50_000,
     )
     assert (ok3, reason3) == (True, "")
@@ -333,7 +332,6 @@ def test_v32_sleep_wait_exempt_and_stream_deadline_calc():
     from anton.core.tools.swe_bash import (
         _is_explicit_sleep_wait,
         compute_swe_stream_call_timeout,
-        should_run_swe_qa_breaker,
     )
 
     assert _is_explicit_sleep_wait("sleep 90; tail -20 /tmp/train.log") is True
@@ -344,20 +342,6 @@ def test_v32_sleep_wait_exempt_and_stream_deadline_calc():
     assert compute_swe_stream_call_timeout(elapsed_s=20.0, budget_s=900.0) == 396.0
     assert compute_swe_stream_call_timeout(elapsed_s=100.0, budget_s=3600.0) == 420.0
     assert compute_swe_stream_call_timeout(elapsed_s=850.0, budget_s=900.0) == 90.0
-
-    # Updated QA thresholds (30 rounds or 48K peak prompt)
-    assert should_run_swe_qa_breaker(
-        qa_runs=0, turn_rounds=22, elapsed_s=200.0, budget_s=900.0,
-        has_prompt=True, has_modified_files=True, peak_prompt_tokens=40_000,
-    ) == (False, "below_min_complexity")
-    assert should_run_swe_qa_breaker(
-        qa_runs=0, turn_rounds=30, elapsed_s=200.0, budget_s=1800.0,
-        has_prompt=True, has_modified_files=True, peak_prompt_tokens=20_000,
-    ) == (True, "")
-    assert should_run_swe_qa_breaker(
-        qa_runs=0, turn_rounds=18, elapsed_s=200.0, budget_s=1800.0,
-        has_prompt=True, has_modified_files=True, peak_prompt_tokens=50_000,
-    ) == (True, "")
 
 
 @pytest.mark.asyncio
@@ -540,7 +524,7 @@ def test_v33_named_deliverables_get_blind_qa_on_short_runs():
     from anton.core.tools.swe_bash import should_run_swe_qa_breaker
 
     short = {
-        "qa_runs": 0, "turn_rounds": 14, "elapsed_s": 200.0, "budget_s": 1800.0,
+        "qa_runs": 0, "turn_rounds": 3, "elapsed_s": 200.0, "budget_s": 1800.0,
         "has_prompt": True, "has_modified_files": True, "peak_prompt_tokens": 20_000,
     }
     # Unchanged default: a short, cheap run with no named outputs still skips.
