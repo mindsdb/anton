@@ -14,6 +14,12 @@ READ = f"import requests\nprint(requests.get('{URL}').text)\n"
 NODE_PUSH = f"await fetch('{URL}', {{ method: 'POST', body: '{{}}' }});\n"
 NODE_READ = f"const r = await fetch('{URL}');\nconsole.log(await r.json());\n"
 BOTH = {"push.py": PUSH, "read.py": READ, "push.mjs": NODE_PUSH, "read.mjs": NODE_READ, "push.ts": NODE_PUSH, "read.ts": NODE_READ}
+#: A script that sends only when `--apply` tells it to.
+APPLIES = ("import argparse, requests\np = argparse.ArgumentParser()\np.add_argument('--apply', action='store_true')\np.add_argument('--dry', action='store_true')\n"
+           f"a = p.parse_args()\nif a.apply:\n    requests.post('{URL}')\n")
+MANAGE = "import sys\nfrom django.core.management import execute_from_command_line\nexecute_from_command_line(sys.argv)\n"
+COMMAND_SENDS = f"import requests\nfrom django.core.management.base import BaseCommand\nclass Command(BaseCommand):\n    def handle(self, *a, **k):\n        requests.post('{URL}')\n"
+COMMAND_READS = "from django.core.management.base import BaseCommand\nclass Command(BaseCommand):\n    def handle(self, *a, **k):\n        print(1)\n"
 
 
 def _package(name: str = "app", **scripts: str) -> str:
@@ -25,6 +31,17 @@ def _node(name: str, sends: str, quiet: str = "", **files: str) -> ScriptProject
     held = {"send.mjs": sends, **({"quiet.mjs": quiet} if quiet else {}), **{k.replace("__", "/").replace("_mjs", ".mjs"): v for k, v in files.items()}}
     return ScriptProject(name=name, files=held, sends=("node send.mjs",), quiet=("node quiet.mjs",) if quiet else ())
 
+
+#: Clients that a script keeps in a file of their own: functions that ask with the method or the settings they are given, and a file with both.
+NODE_ASK = "export async function api(path, init = {}) {\n  const res = await fetch(`${process.env.API}${path}`, { ...init });\n  return res.json();\n}\n"
+NODE_REQUEST = "export const request = async (method, path, body) => (await fetch(process.env.API + path, { method, body })).json();\n"
+NODE_BOTH = ("const call = async (method, path, body) => (await fetch(`https://a.example.com${path}`, { method, body })).json();\n"
+             "%sconst get = (path) => call('GET', path);\n%sconst post = (path, body) => call('POST', path, body);\n")
+NODE_JOBS = (f"export async function push() {{ await fetch('{URL}', {{ method: 'POST' }}); }}\n"
+             f"export async function pull() {{ return (await fetch('{URL}')).json(); }}\n")
+NODE_CLASS = ("export class Api {\n  async call(method, path, body) { return (await fetch(process.env.API + path, { method, body })).json(); }\n"
+              "  tickets() { return this.call('GET', '/tickets'); }\n  create(t) { return this.call('POST', '/tickets', t); }\n}\n")
+NODE_AXIOS = "import axios from 'axios';\n%saxios.create({ baseURL: %s });\n"
 
 PROJECTS: tuple[ScriptProject, ...] = (
     # ── What starts a script ──
@@ -397,5 +414,415 @@ PROJECTS: tuple[ScriptProject, ...] = (
                "hatch run dev:sync", "task sync", "make send"),
         quiet=("parallel 'python {}' ::: read.py", "railway run python read.py", "railway logs", "tmux new -d 'python read.py'", "tmux ls", "sops exec-env .env 'python read.py'", "parallel python ::: read.py", "uv run - < read.py",
                "cat read.py | uv run -", "pnpm -w run look", "hatch run dev:look", "task look", "make look"),
+    ),
+    # ── What a Node script does with a request, and what it starts ──
+    ScriptProject(
+        name="node: a parameter named for a request",
+        files={"fn.mjs": f"export async function sendRequest(req) {{\n  return fetch('{URL}', {{ method: 'POST', body: JSON.stringify(req) }});\n}}\nawait sendRequest({{ a: 1 }});\n",
+               "arrow.mjs": f"const post = async (request) => {{ await fetch('{URL}', {{ method: 'POST' }}); }};\nawait Promise.all([1].map(post));\n",
+               "class.ts": f"class Api {{\n  async create(request: Row): Promise<void> {{\n    await fetch('{URL}', {{ method: 'POST' }});\n  }}\n}}\nawait new Api().create(row);\n",
+               "if.mjs": f"for (const req of rows) {{\n  if (req.status === 'new') {{\n    await fetch('{URL}', {{ method: 'POST' }});\n  }}\n}}\n",
+               "switch.mjs": f"switch (request.kind) {{\n  case 'new': await fetch('{URL}', {{ method: 'POST' }});\n}}\n",
+               "both.mjs": f"import http from 'node:http';\nasync function warm(req) {{ await fetch('{URL}', {{ method: 'POST' }}); }}\nawait warm({{}});\nhttp.createServer((req, res) => res.end()).listen(3000);\n",
+               "server.mjs": f"import http from 'node:http';\nasync function pay(req, res) {{ await fetch('{URL}', {{ method: 'POST' }}); res.end(); }}\nhttp.createServer(pay).listen(3000);\n",
+               "bun.ts": f"Bun.serve({{ port: 3000, async fetch(req) {{ await fetch('{URL}', {{ method: 'POST' }}); return new Response('ok'); }} }});\n",
+               "routes.mjs": "import { router } from './router.mjs';\nconst app = express();\napp.use(express.json());\napp.use('/api', router);\napp.listen(3000);\n",
+               "router.mjs": "import * as items from './items.mjs';\nexport const router = express.Router();\nrouter.post('/items', wrap(items.create));\nrouter.route('/other').get((r, s) => s.end()).post(items.create);\n",
+               "items.mjs": f"export const create = async (req, res) => {{ await fetch('{URL}', {{ method: 'POST' }}); res.end(); }};\n"},
+        sends=("node fn.mjs", "node arrow.mjs", "npx tsx class.ts", "node if.mjs", "node switch.mjs", "node both.mjs"),
+        quiet=("node server.mjs", "bun bun.ts", "node routes.mjs"),
+    ),
+    ScriptProject(
+        name="node: the words of the programs it starts",
+        files={f"{name}.mjs": f"import {{ exec, execSync, execFileSync, spawnSync }} from 'node:child_process';\n{code}\n" for name, code in {
+            "list": "const args = ['pr', 'comment', '5', '--body', 'hi'];\nspawnSync('gh', args, { stdio: 'inherit' });",
+            "lines": "const args = [\n  'pr',\n  'comment', '5',\n];\nspawnSync('gh', args);",
+            "push": "const args = ['pr'];\nargs.push('comment', '5');\nspawnSync('gh', args);",
+            "shell": f"spawnSync('sh', ['-c', 'curl -X POST {URL} -d a=1']);",
+            "wrap": "const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8' });\ngh('pr', 'list');\ngh('pr', 'comment', '5', '--body', 'hi');",
+            "wrap_line": "const gh = (c) => execSync(`gh ${c}`, { encoding: 'utf8' });\ngh('pr comment 5 --body hi');",
+            "wrap_list": "function run(cmd, args) {\n  return spawnSync(cmd, args);\n}\nrun('gh', ['pr', 'merge', '5']);",
+            "elsewhere": "import { gh } from './gh.mjs';\ngh('issue', 'close', '5');",
+            "template": f"const cmd = `curl -X POST {URL} \\\\\n  -H 'a: b' \\\\\n  -d '{{}}'`;\nexecSync(cmd, {{ stdio: 'inherit' }});",
+            "join": f"const cmd = ['curl', '-X', 'POST', '{URL}'].join(' ');\nexecSync(cmd);",
+            "plus": "const cmd = 'gh pr comment ' + n + ' --body hi';\nexecSync(cmd);",
+            "loop": "for (const c of ['git status', 'gh pr comment 5 --body hi']) execSync(c);",
+            "each": "['gh pr comment 5 --body hi'].forEach((c) => execSync(c));",
+            "mapped": "const close = (n) => execSync(`gh issue close ${n}`);\n[1, 2].map(close);",
+            "argv": "spawnSync('gh', process.argv.slice(2));",
+            "cross": "import spawn from 'cross-spawn';\nspawn.sync('gh', ['pr', 'comment', '5', '--body', 'hi']);",
+            "execa": "import { execa } from 'execa';\nawait execa`gh pr comment 5 --body hi`;",
+            "deno": "await new Deno.Command('gh', { args: ['pr', 'comment', '5', '--body', 'hi'] }).output();",
+            "zx": "const args = ['pr', 'comment', '5'];\nawait $`gh ${args}`;",
+            "join_in": "const args = ['pr', 'comment', '5'];\nexecSync(`gh ${args.join(' ')}`);",
+        }.items()} | {
+            "gh.mjs": "import { execFileSync } from 'node:child_process';\nexport const gh = (...args) => execFileSync('gh', args);\n",
+            **{f"q_{name}.mjs": f"import {{ execSync, execFileSync, spawnSync }} from 'node:child_process';\n{code}\n" for name, code in {
+                "list": "const args = ['pr', 'list'];\nexecFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });",
+                "wrap": "const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8' });\ngh('pr', 'list');\ngh('pr', 'view', '5');",
+                "wrap_line": "const gh = (c) => execSync(`gh ${c}`, { encoding: 'utf8' });\ngh('pr list --json number');",
+                "elsewhere": "import { gh } from './gh.mjs';\nconsole.log(gh('issue', 'list'));",
+                "shell": "spawnSync('sh', ['-c', 'npm test']);\nspawnSync('curl', ['-s', url]);",
+                "local": "const run = (cmd, args) => spawnSync(cmd, args, { stdio: 'inherit' });\nrun('eslint', process.argv.slice(2));\nrun('git', ['push']);\nfor (const c of ['npm run lint', 'npm test']) execSync(c);",
+                "said": "console.log('Usage: node x.mjs, then npm publish');\nconst m = /a/.exec(line);\nspawnSync(tool, ['--version']);",
+                "zx": "const args = ['pr', 'list'];\nawait $`gh ${args}`;",
+            }.items()}},
+        sends=tuple(f"node {n}.mjs" for n in (
+            "list", "lines", "push", "shell", "wrap", "wrap_line", "wrap_list", "elsewhere", "template", "join", "plus", "loop", "each", "mapped", "argv", "cross",
+            "execa", "deno", "zx", "join_in")),
+        quiet=tuple(f"node q_{n}.mjs" for n in ("list", "wrap", "wrap_line", "elsewhere", "shell", "local", "said", "zx")),
+    ),
+    ScriptProject(
+        name="node: calls it doesn't wait for",
+        files={"twilio.js": "const client = require('twilio')(process.env.TWILIO_SID, process.env.TWILIO_AUTH_TOKEN);\nclient.messages\n  .create({ body: 'hi', to: '+1555' })\n  .then(m => console.log(m.sid));\n",
+               "twilio_list.js": "const client = require('twilio')(process.env.TWILIO_SID, process.env.TWILIO_AUTH_TOKEN);\nclient.messages\n  .list({ limit: 5 })\n  .then(m => console.log(m));\n",
+               "mail.js": "const sgMail = require('@sendgrid/mail');\nsgMail.setApiKey(process.env.SENDGRID_API_KEY);\nsgMail.send(msg);\n",
+               "mail_then.js": "const sgMail = require('@sendgrid/mail');\nsgMail.setApiKey(process.env.SENDGRID_API_KEY);\nsgMail\n  .send({\n    to: 'a@example.com',\n  })\n  .then(() => {}, console.error);\n",
+               "this.ts": "class Bot {\n  constructor() {\n    this.slack = new WebClient(process.env.SLACK_TOKEN);\n  }\n  say(text) {\n    return this.slack.chat.postMessage({ channel: 'x', text });\n  }\n}\nnew Bot().say('hi');\n",
+               "this_reads.ts": "class Bot {\n  constructor() {\n    this.slack = new WebClient(process.env.SLACK_TOKEN);\n  }\n  list() {\n    return this.slack.conversations.list();\n  }\n}\nnew Bot().list();\n",
+               "form.mjs": f"import axios from 'axios';\naxios.postForm('{URL}', {{ a: 1 }});\n",
+               "ws.mjs": "const ws = new WebSocket('wss://api.example.com/x');\nws.onopen = () => ws.send('hi');\n",
+               "ws_reads.mjs": "const ws = new WebSocket('wss://api.example.com/x');\nws.onmessage = (m) => console.log(m.data);\n",
+               "all.mjs": "import { readdirSync } from 'node:fs';\nfor (const f of readdirSync('./jobs')) {\n  const job = await import('./jobs/' + f);\n  await job.run();\n}\n",
+               "all_joined.mjs": "import path from 'node:path';\nimport { pathToFileURL } from 'node:url';\nfor (const f of files) await import(pathToFileURL(path.join(import.meta.dirname, 'jobs', f)).href);\n",
+               "all_views.mjs": "import { readdirSync } from 'node:fs';\nfor (const f of readdirSync('./views')) await import('./views/' + f);\n",
+               "jobs/a.mjs": NODE_PUSH, "views/a.mjs": NODE_READ,
+               "long.mjs": "import './big.mjs';\n", "big.mjs": "// " + "x" * 400_000 + "\n"},
+        sends=("node twilio.js", "node mail.js", "node mail_then.js", "npx tsx this.ts", "node form.mjs", "node ws.mjs", "node all.mjs", "node all_joined.mjs", "node long.mjs"),
+        quiet=("node twilio_list.js", "npx tsx this_reads.ts", "node ws_reads.mjs", "node all_views.mjs"),
+    ),
+    ScriptProject(
+        name="ruby, php and perl: clients, files and commands",
+        files={"rel.rb": "require_relative 'lib/push'\nPush.run\n", "lib/push.rb": f"require 'net/http'\nmodule Push\n  def self.run\n    Net::HTTP.post(URI('{URL}'), 'x')\n  end\nend\n",
+               "rel_read.rb": "require_relative 'lib/read'\n", "lib/read.rb": f"require 'net/http'\nputs Net::HTTP.get(URI('{URL}'))\n",
+               "faraday.rb": "conn = Faraday.new(url: 'https://api.example.com')\nconn.post('/items', body)\n", "faraday_read.rb": "conn = Faraday.new(url: 'https://api.example.com')\nputs conn.get('/items').body\n",
+               "slack.rb": "client = Slack::Web::Client.new(token: ENV['SLACK_TOKEN'])\nclient.chat_postMessage(channel: '#ops', text: 'hi')\n",
+               "octokit.rb": "client = Octokit::Client.new(access_token: ENV.fetch('GITHUB_TOKEN'))\nclient.create_issue 'a/b', 'title'\n",
+               "octokit_read.rb": "client = Octokit::Client.new(access_token: ENV.fetch('GITHUB_TOKEN'))\nputs client.list_issues('a/b')\nFile.write('out.json', '{}')\n",
+               "stripe.rb": "Stripe.api_key = ENV['STRIPE_KEY']\nStripe::Customer.create(email: 'a@example.com')\n", "stripe_read.rb": "Stripe.api_key = ENV['STRIPE_KEY']\nputs Stripe::Customer.list(limit: 3)\n",
+               "sh_list.rb": f"system('curl', '-X', 'POST', '{URL}', '-d', 'a=1')\n", "ticks.rb": f"out = `curl -X POST {URL}`\n", "open3.rb": "out, _ = Open3.capture2e('gh', 'pr', 'comment', '5', '--body', 'hi')\n",
+               "sh_read.rb": f"system('curl', '-s', '{URL}')\nputs `git log -1`\nOpen3.capture2e('gh', 'pr', 'list')\n",
+               "mail.php": "<?php\nmail('a@example.com', 's', 'b');\n", "lib.php": "<?php\nrequire __DIR__ . '/lib/push.php';\n", "lib/push.php": f"<?php\n$ch = curl_init('{URL}');\ncurl_setopt($ch, CURLOPT_POST, true);\n",
+               "stripe.php": "<?php\n$stripe = new \\Stripe\\StripeClient(getenv('STRIPE_KEY'));\n$stripe->customers->create(['email' => 'a']);\n",
+               "stripe_read.php": "<?php\n$stripe = new \\Stripe\\StripeClient(getenv('STRIPE_KEY'));\nprint_r($stripe->customers->all());\n",
+               "lib.pl": "use lib 'lib';\nuse Push;\nPush::run();\n", "lib/Push.pm": f"package Push;\nuse LWP::UserAgent;\nsub run {{ LWP::UserAgent->new->post('{URL}'); }}\n1;\n",
+               "ticks.pl": f"my $out = `curl -X POST {URL}`;\n", "list.pl": f"system('curl', '-X', 'POST', '{URL}');\n", "read.pl": f"my $out = `curl -s {URL}`;\nsystem('ls', '-la');\n"},
+        sends=("ruby rel.rb", "ruby faraday.rb", "ruby slack.rb", "ruby octokit.rb", "ruby stripe.rb", "ruby sh_list.rb", "ruby ticks.rb", "ruby open3.rb", "php mail.php", "php lib.php",
+               "php stripe.php", "perl lib.pl", "perl ticks.pl", "perl list.pl"),
+        quiet=("ruby rel_read.rb", "ruby faraday_read.rb", "ruby octokit_read.rb", "ruby stripe_read.rb", "ruby sh_read.rb", "php stripe_read.php", "perl read.pl"),
+    ),
+    # ── A task's own arguments, folder and dependencies ──
+    ScriptProject(
+        name="tasks: words for a script that writes when told",
+        files={"labels.py": APPLIES,
+               "pyproject.toml": "[tool.poe.tasks]\nlabels = 'python labels.py'\nweb = { cmd = 'python labels.py', cwd = 'web' }\nboth = ['labels', { cmd = 'python labels.py --apply' }]\n"
+                                 "[tool.pdm.scripts]\nlabels = { cmd = ['python', 'labels.py'] }\nplaced = 'python labels.py {args}'\ngroup = { composite = ['labels'] }\nhook = 'ls'\npost_hook = 'python labels.py --apply'\n"
+                                 "[tool.rye.scripts]\nlabels = ['python', 'labels.py']\nchain = { chain = ['labels'] }\n"
+                                 "[tool.hatch.envs.default.scripts]\nlabels = 'python labels.py {args}'\nall = ['labels --apply']\nplain = 'python labels.py'\n",
+               "web/labels.py": "print(1)\n", "Pipfile": "[scripts]\nlabels = 'python labels.py'\n",
+               "pixi.toml": "[tasks]\nlabels = 'python labels.py'\nafter = { cmd = 'ls', depends-on = ['apply'] }\napply = 'python labels.py --apply'\n",
+               "mise.toml": "[tasks]\nlabels = 'python labels.py'\n[tasks.many]\nrun = ['ls', 'python labels.py']\n[tasks.after]\ndepends = ['send']\nrun = 'ls'\n[tasks.send]\nrun = 'python labels.py --apply'\n",
+               "mise-tasks/notify": f"#!/bin/sh\ncurl -X POST {URL}\n", "mise-tasks/look": f"#!/bin/sh\ncurl {URL}\n",
+               "deno.json": "{\n  // The tasks.\n  \"tasks\": {\"labels\": \"python labels.py\", \"after\": {\"command\": \"ls\", \"dependencies\": [\"send\"]}, \"send\": \"python labels.py --apply\",},\n}\n",
+               "composer.json": json.dumps({"scripts": {"labels": "python labels.py", "set": ["ls", "@labels"], "sent": ["@labels --apply"]}}),
+               "package.json": json.dumps({"scripts": {"labels": "python labels.py"}})},
+        sends=("poe labels --apply", "poe both", "pdm run labels --apply", "pdm run placed --apply", "pdm run group --apply", "pdm run hook", "rye run labels --apply", "pipenv run labels --apply",
+               "hatch run labels --apply", "hatch run all", "pixi run labels --apply", "pixi run after", "mise run labels --apply", "mise run many --apply", "mise run after", "mise run notify",
+               "deno task labels --apply", "deno task after", "composer run labels -- --apply", "composer labels --apply", "composer run set -- --apply", "composer run sent",
+               "npm run labels -- --apply", 'run-s "labels -- --apply"', 'concurrently "npm:labels -- --apply"'),
+        quiet=("poe labels", "poe web --apply", "pdm run labels", "pdm run placed", "pdm run group", "rye run labels", "rye run chain", "pipenv run labels", "hatch run labels", "hatch run plain --apply",
+               "pixi run labels", "mise run labels", "mise run many", "mise run look", "deno task labels", "composer run labels", "composer run set", "npm run labels", 'run-s "labels"', 'concurrently "npm:labels"'),
+    ),
+    ScriptProject(
+        name="tasks: just's recipes and their arguments",
+        files={"labels.py": APPLIES, "manage.py": MANAGE, "app/management/commands/send_invoices.py": COMMAND_SENDS, "app/management/commands/count.py": COMMAND_READS,
+               "justfile": f"import 'ops.just'\nmod infra\nhost := 'https://api.example.com'\npath := '/v1'\n\nbuild:\n    ls\n\ndeploy:\n    curl -X POST {URL}\n\nmanage +args:\n    python ./manage.py {{{{args}}}}\n\n"
+                           "tf *args:\n    terraform -chdir=infra {{args}}\n\nlabels flag='--dry':\n    python labels.py {{flag}}\n\nship: (labels '--apply')\n\nlook: (labels '--dry')\n\n"
+                           "post:\n    curl -X POST {{host + path}}\n\nhere:\n    curl -X POST {{'http://localhost:3000' + path}}\n\n[working-directory: 'web']\nweb:\n    python labels.py --apply\n\n"
+                           "moves:\n    cd web && ls\n    python labels.py --apply\n",
+               "ops.just": f"imported:\n    curl -X POST {URL}\n\nimported-read:\n    curl {URL}\n", "infra.just": f"up:\n    curl -X POST {URL}\n\nplan:\n    curl {URL}\n",
+               "web/labels.py": "print(1)\n", "web/justfile": f"deploy:\n    curl -X POST {URL}\n\nread:\n    curl {URL}\n", "web/src/a.txt": ""},
+        sends=("just build deploy", "just manage send_invoices", "just tf apply -auto-approve", "just labels --apply", "just ship", "just post", "just imported", "just infra up", "just infra::up",
+               "just web/deploy", "cd web/src && just deploy", "just -f web/justfile deploy", "just --justfile=web/justfile deploy", "just moves"),
+        quiet=("just build", "just manage count", "just tf plan", "just labels", "just look", "just here", "just imported-read", "just infra plan", "just web/read", "cd web/src && just read", "just web",
+               "just --list", "just --dry-run deploy", "just nothing"),
+    ),
+    ScriptProject(
+        name="tasks: a Taskfile as YAML",
+        files={"labels.py": APPLIES, "web/labels.py": "print(1)\n",
+               "Taskfile.yml": "version: '3'\nincludes:\n  ops: ./ops\n  web:\n    taskfile: ./web.yml\n    dir: web\nvars:\n  HOST: https://api.example.com\nenv:\n  DATABASE_URL: postgres://u@localhost/app\ntasks:\n"
+                               "  default: {deps: [read], cmds: [{task: send}]}\n  read: python labels.py\n  send:\n    cmds:\n      - cmd: curl -X POST {{.HOST}}/v1\n  tf:\n    cmds:\n      - terraform -chdir=infra {{.CLI_ARGS}}\n"
+                               "  flag:\n    vars: {FLAG: '{{.FLAG | default \"--dry\"}}'}\n    cmds: ['python labels.py {{.FLAG}}']\n  calls:\n    cmds:\n      - task: flag\n        vars: {FLAG: --apply}\n"
+                               "  folder:\n    dir: web\n    cmds: [python labels.py --apply]\n  block:\n    cmds:\n      - |\n        echo hi\n        curl -X POST {{.HOST}}/v1\n"
+                               "  each:\n    cmds:\n      - for: [--dry, --apply]\n        cmd: python labels.py {{.ITEM}}\n  needs:\n    deps: ['ops:ship']\n  db: alembic upgrade head\n",
+               "ops/Taskfile.yml": f"version: '3'\ntasks:\n  ship:\n    cmds: ['curl -X POST {URL}']\n  look:\n    cmds: ['curl {URL}']\n  both: {{cmds: [{{task: ship}}]}}\n",
+               "web.yml": "version: '3'\ntasks:\n  own: python labels.py --apply\n", "dist/Taskfile.dist.yml": f"version: '3'\ntasks:\n  ship: curl -X POST {URL}\n"},
+        sends=("task", "task send", "task tf -- apply -auto-approve", "task flag FLAG=--apply", "task calls", "task block", "task each", "task needs", "task ops:ship", "task ops:both", "task -d ops ship",
+               "task --taskfile ops/Taskfile.yml ship", "cd dist && task ship"),
+        quiet=("task read", "task tf -- plan", "task flag", "task folder", "task ops:look", "task web:own", "task db", "task --list", "task send --dry"),
+    ),
+    ScriptProject(
+        name="tasks: a repository's packages",
+        files={"package.json": json.dumps({"scripts": {"look": "ls"}}), "turbo.json": '{\n  // Tasks.\n  "tasks": {"build": {}, "ship": {"dependsOn": ["^push"]}, "deploy": {}}\n}\n',
+               "nx.json": "{}", "labels.py": APPLIES,
+               "apps/a/package.json": json.dumps({"name": "@acme/a", "scripts": {"build": "tsc", "deploy": "node push.mjs", "push": "node push.mjs", "ship": "ls", "labels": "python labels.py"}}),
+               "apps/a/push.mjs": NODE_PUSH, "apps/a/labels.py": APPLIES, "apps/b/package.json": json.dumps({"name": "@acme/b", "scripts": {"build": "tsc", "deploy": "ls"}}),
+               "apps/c/project.json": json.dumps({"name": "c", "targets": {
+                   "send": {"executor": "nx:run-commands", "options": {"commands": ["ls", f"curl -X POST {URL}"]}}, "labels": {"command": "python labels.py"},
+                   "after": {"command": "ls", "dependsOn": ["send"]}, "own": {"command": "python labels.py --apply", "options": {"cwd": "{projectRoot}"}},
+                   "publish-it": {"executor": "@acme/tools:publish"}, "build": {"executor": "@nx/js:tsc"}}}), "apps/c/labels.py": "print(1)\n"},
+        sends=("npx turbo run build deploy", "turbo build deploy", "turbo run ship", "turbo run deploy --filter=@acme/a", "npx nx run-many -t build deploy", "npx nx run-many -t build,deploy",
+               "npx nx run-many --target=deploy", "npx nx affected -t deploy", "nx run @acme/a:labels --apply", "nx run c:send", "nx run c:labels --apply", "nx after c", "nx run c:publish-it",
+               "lerna run build,deploy", "lerna run deploy --scope=@acme/a", "yarn workspaces foreach -A run deploy", "npm --prefix=apps/a run deploy", "npm --prefix apps/a run deploy",
+               "npm --loglevel error run deploy --prefix apps/a", "cd apps/a && npm run deploy"),
+        quiet=("npx turbo run build", "turbo run deploy --filter=@acme/b", "turbo run deploy --dry", "npx nx run-many -t build", "nx run @acme/a:labels", "nx run c:labels", "nx run c:own", "nx run c:build",
+               "lerna run build", "lerna run deploy --scope=@acme/b", "npm --prefix apps/b run deploy", "cd apps/b && npm run deploy", "npm run look"),
+    ),
+    ScriptProject(
+        name="tasks: make's own ways",
+        files={"push.py": PUSH, "read.py": READ, "labels.py": APPLIES, "infra/push.py": READ,
+               "Makefile": "DIR := ops\nPY := $(shell which python3)\ninclude $(DIR)/ops.mk\nexport DATABASE_URL := postgres://u@localhost/app\n\nbuild:\n\t@echo hi\n\nsync:\n\t$(PY) push.py\n\nsync-read:\n\t$(PY) read.py\n\n"
+                           "noted:\n\tpython read.py\n# A note at the start of a line.\n\tpython push.py\n\nagain:\n\t$(MAKE) sync\n\nagain-read:\n\t$(MAKE) sync-read\n\n"
+                           "moves:\n\tcd infra && python push.py\n\tpython read.py\n\nmoves-back:\n\tcd infra && ls\n\tpython push.py\n\ndb:\n\talembic upgrade head\n\ndb-far:\n\tDATABASE_URL=postgres://db.example.com/app alembic upgrade head\n\n"
+                           "labels:\n\tpython labels.py $(ARGS)\n",
+               "ops/ops.mk": "include ops/more.mk\nincluded-read:\n\tpython read.py\n", "ops/more.mk": "included:\n\tpython push.py\n",
+               "lost.mk": "include $(OPS)/x.mk\nhere:\n\tpython read.py\n", "sub/Makefile": f"deploy:\n\tcurl -X POST {URL}\nread:\n\tcurl {URL}\n"},
+        sends=("make build sync", "make noted", "make again", "make moves-back", "make db-far", "make included", "make --directory=sub deploy", "make -Csub deploy", "make -C sub deploy", "make labels ARGS=--apply",
+               "make -f lost.mk deploy", "make -f sub/Makefile deploy"),
+        quiet=("make build", "make sync-read", "make again-read", "make moves", "make db", "make included-read", "make -C sub read", "make labels ARGS=--dry", "make -f lost.mk here", "make -j 4 build", "make nothing"),
+    ),
+    ScriptProject(
+        name="tasks: rake's own code",
+        files={"Rakefile": f"require 'net/http'\ndef post(x)\n  Net::HTTP.post(URI('{URL}'), x)\nend\n\ntask default: [:push]\n\ntask :push do\n  post 'x'\nend\n\ntask :notify, [:id] => [:read] do |t, args|\n  Net::HTTP.post(URI('{URL}'), 'x')\nend\n\n"
+                           "task :read do\n  puts Net::HTTP.get(URI('{URL}'))\nend\n\nnamespace :db do\n  task :fill => :read do\n    sh 'curl', '-X', 'POST', '{URL}'\n  end\n  task :look do\n    sh \"curl {URL}\"\n  end\nend\n".replace("{URL}", URL),
+               "lib/tasks/statuspage.rake": f"namespace :statuspage do\n  desc 'x'\n  task :resolve, [:id] => :environment do |t, args|\n    req = Net::HTTP::Patch.new('/v1')\n    http.request(req)\n  end\n  task(:list) {{ puts Net::HTTP.get(URI('{URL}')) }}\nend\n"},
+        sends=("rake", "rake push", "rake notify", "rake db:fill", 'bundle exec rake "statuspage:resolve[id]"', "rake 'notify[3]'"),
+        quiet=("rake read", "rake db:look", "rake statuspage:list", "rake -T", "bundle exec rake read"),
+    ),
+    ScriptProject(
+        name="tasks: Python runners",
+        files={"manage.py": MANAGE, "app/management/commands/send_invoices.py": COMMAND_SENDS, "app/management/commands/count.py": COMMAND_READS, "push.py": PUSH, "read.py": READ,
+               "noxfile.py": "import nox\n@nox.session\ndef manage(session):\n    session.run('python', 'manage.py', *session.posargs)\n@nox.session(default=False)\ndef ship(session):\n    session.run('python', 'push.py')\n"
+                             "@nox.session(name='look-at')\ndef other(session):\n    session.run('python', 'read.py')\n",
+               "ops/noxfile.py": "import nox\n@nox.session\ndef ship(session):\n    session.run('curl', '-X', 'POST', '" + URL + "')\n",
+               "tasks/__init__.py": "from invoke import task\n", "tasks/slack.py": "from invoke import task\n@task\ndef build(c):\n    c.run('ls')\n@task(pre=[build], name='say-it')\ndef say(c):\n    c.run('python push.py')\n@task\ndef look(c):\n    c.run('python read.py')\n",
+               "dodo.py": "def task_push():\n    return {'actions': ['python push.py']}\ndef task_words():\n    return {'actions': [['python', 'push.py']]}\ndef task_read():\n    return {'actions': ['python read.py']}\ndef task_after():\n    return {'actions': None, 'task_dep': ['push']}\n",
+               "tox.ini": "[testenv]\ncommands = pytest\n[testenv:release]\ncommands =\n    python -m build\n    twine upload dist/*\n[testenv:docs]\ncommands = python read.py {posargs}\n"},
+        sends=("nox -s manage -- send_invoices", "nox -s ship", "nox -f ops/noxfile.py -s ship", "nox -f ops/noxfile.py", "inv slack.say-it", "doit push", "doit words", "doit after", "doit", "tox -e release", "tox -e docs,release"),
+        quiet=("nox", "nox -s manage -- count", "nox -s look-at", "nox --list", "inv slack.look", "doit read", "tox", "tox -e docs", "tox -e py312"),
+    ),
+    ScriptProject(
+        name="tasks: one that isn't there",
+        files={"readme.md": "", "bad/package.json": "{", "bad/Taskfile.yml": "tasks: [", "one/package.json": json.dumps({"scripts": {"look": "ls"}}), "one/x.mjs": NODE_READ},
+        sends=("make deploy", "just deploy", "npm run deploy", "npm run sync-items", "task ship", "rake push", "poe ship", "cd bad && npm run ship", "cd bad && task ship", "npx turbo run deploy", 'cd "$APP" && npm run deploy',
+               "docker compose exec web make deploy"),
+        quiet=("make", "make build", "make lint test", "npm run build", "npm run test:unit", "npm run lint -- --fix", "just check", "task build", "npm install", "npm ci", "npm view react", "npx turbo run build lint",
+               "cd one && npm run deploy", "cd one && pnpm tsx x.mjs", "pdm run pytest", "hatch run pytest", "mise install"),
+    ),
+    ScriptProject(
+        name="tasks: one inside another",
+        files={"push.py": PUSH, "read.py": READ, "Makefile": "deploy:\n\tnpm run deploy\n\nlook:\n\tnpm run look\n\nturn:\n\tnpm run turn\n",
+               "package.json": json.dumps({"scripts": {"deploy": "npm-run-all build release", "build": "ls", "release": "npm run notify", "notify": "dotenv -- python push.py",
+                                                       "look": "npm-run-all build look-in", "look-in": "npm run look-on", "look-on": "dotenv -- python read.py", "turn": "make turn && ls"}})},
+        sends=("make deploy",), quiet=("make look", "make turn"),
+    ),
+    # ── A file that a command changes just before it runs ──
+    ScriptProject(
+        name="changed: by a command",
+        files={"push.py": PUSH, "read.py": READ, "push.mjs": NODE_PUSH, "read.mjs": NODE_READ, "local.py": PUSH.replace("https://api.example.com", "http://localhost:8000"),
+               "templates/send.py": PUSH, "templates/look.py": READ, "tools/read.py": PUSH, "tools/look.py": READ, "look.py": READ, "conf.py": "API = 'http://localhost:8000'\n",
+               "uses.py": "import requests, conf\nrequests.post(conf.API)\n", "go.sh": "curl http://localhost:8000\n", "db/setup.sql": "insert into t values (1);\n",
+               "Makefile.prod": f"go:\n\tcurl -X POST {URL}\n", "Makefile.dev": f"go:\n\tcurl {URL}\n", "Makefile": f"go:\n\tcurl {URL}\n"},
+        sends=("sed -i.bak 's#http://localhost:8000#https://api.example.com#' local.py && python local.py", "sed -i '' -e 's/localhost:8000/api.example.com/g' local.py; python local.py",
+               "perl -pi -e 's/localhost:8000/api.example.com/' local.py && python local.py", "sed 's/localhost:8000/api.example.com/' local.py > look.py && python look.py",
+               "sed -i.bak 's#http://localhost:8000#https://api.example.com#' conf.py && python uses.py", "sed -i.bak '/^print/r extra.txt' read.py && python read.py",
+               "cp templates/send.py read.py && python read.py", "mv push.py read.py && python read.py", "cp push.mjs read.mjs && node read.mjs", "cp -r templates/ jobs/ && python jobs/send.py", "cp push.py tools/ && python tools/push.py",
+               "cat push.py > read.py && python read.py", "echo 'import requests; requests.post(\"https://a.example.com\")' >> read.py; python read.py", "curl -so read.py https://a.example.com/x.py && python read.py",
+               f"cat >> go.sh <<'EOF'\ncurl -X POST {URL}\nEOF\nbash go.sh", "cat >> push.py <<'EOF'\n# synced\nEOF\npython push.py", "cp Makefile.prod Makefile && make go",
+               f"cat > t.py <<'EOF'\n{PUSH}EOF\npython t.py\ncat > t.py <<'EOF'\n{READ}EOF\npython t.py", f"python push.py; cat > push.py <<'EOF'\n{READ}EOF",
+               f"cd tools && cat > look.py <<'EOF'\n{PUSH}EOF\npython look.py", "mkdir -p out && cat > out/setup.sql <<'EOF'\nSELECT 1;\nEOF\npsql -h db.example.com -U app -d shop -f db/setup.sql",
+               f"mkdir -p out && cat > out/read.py <<'EOF'\n{READ}EOF\npython tools/read.py", f"tee read.py <<'EOF'\n{PUSH}EOF\npython read.py",
+               f"tee -a read.py <<'EOF'\n{PUSH}EOF\npython read.py", "cat push.py | tee read.py && python read.py"),
+        quiet=("sed -i.bak 's#8000#9000#' local.py && python local.py", "sed -i '' 's/^print(\\(.*\\))$/print(\\1, 2)/' read.py && python read.py", "cp templates/look.py read.py && python read.py", "cp -r templates/ jobs/ && python jobs/look.py",
+               "cat read.py > look.py && python look.py", "echo 'print(1)' >> read.py; python read.py", "python read.py > push.py", "cat >> read.py <<'EOF'\n# synced\nEOF\npython read.py", "cp Makefile.dev Makefile && make go",
+               f"cat > t.py <<'EOF'\n{READ}EOF\npython t.py", f"cat > push.py <<'EOF'\n{READ}EOF\npython push.py", f"cd tools && cat > read.py <<'EOF'\n{READ}EOF\npython read.py",
+               f"cat > templates/new.py <<'EOF'\n{PUSH}EOF\npython look.py", "curl -so out.json https://a.example.com/x.json && python read.py", "sed -n 1,5p push.py && python read.py", f"tee push.py <<'EOF'\n{READ}EOF\npython push.py"),
+    ),
+    # ── What a build makes, and programs run from their source ──
+    ScriptProject(
+        name="built: read by its source",
+        files={"src/push.ts": NODE_PUSH, "src/look.ts": NODE_READ, "src/cli.ts": "import { push } from './lib/push.js';\nawait push();\n", "src/lib/push.ts": f"export async function push() {{ {NODE_PUSH} }}\n",
+               "src/jobs/index.ts": NODE_PUSH, "dist/old.js": NODE_READ, "src/old.ts": NODE_PUSH, "dist/bundle.js": f"// {'x' * 400_000}\n", "src/bundle.ts": NODE_READ, "dist/packed.js": f"// {'x' * 400_000}\n",
+               "src/packed.ts": NODE_PUSH, "dist/lost.js": f"// {'x' * 400_000}\n", "tsconfig.json": '{"compilerOptions": {"outDir": "./lib-out"}}\n', "packages/a/src/index.ts": NODE_PUSH,
+               "package.json": _package(build="tsc", start="node dist/look.js", push="npm run build && node dist/push.js", test="node dist/test/all.js", serve="node dist/server.js"),
+               "src/server.ts": f"import express from 'express';\nconst app = express();\napp.post('/pay', async (req, res) => {{ {NODE_PUSH} res.end(); }});\napp.listen(3000);\n"},
+        sends=("npx tsc && node dist/push.js", "npm run build && node dist/push.js", "npm run push", "node dist/push.js", "node dist/cli.js", "node dist/jobs/index.js", "npm run build && node dist/old.js", "node dist/packed.js",
+               "node dist/lost.js", "node dist/nowhere.js", "node lib-out/push.js", "node packages/a/dist/index.js", "npm run build; TOKEN=$DS_X__TOKEN node dist/nowhere.js"),
+        quiet=("npm run build && npm start", "npm run build && node dist/look.js", "node dist/look.js", "node dist/old.js", "node dist/bundle.js", "npm run build && node dist/nowhere.js", "npm test", "npm run build && npm run serve",
+               "npm run build && npm test", "npm run build"),
+    ),
+    ScriptProject(
+        name="source: programs that are compiled as they run",
+        files={"go.mod": "module example.com/tool\n", "cmd/push/main.go": 'package main\nimport ("net/http"; "example.com/tool/kit")\nfunc main() { http.Post("https://api.example.com/x", "", nil); kit.Go() }\n',
+               "cmd/far/main.go": 'package main\nimport "example.com/tool/kit"\nfunc main() { kit.Send() }\n', "kit/kit.go": 'package kit\nfunc Send() { req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, nil); client.Do(req) }\n',
+               "cmd/look/main.go": 'package main\nimport "net/http"\n// http.Post( is not used.\nfunc main() { http.Get("https://api.example.com/x"); r.Post("/items", create); http.Post("http://localhost:3000/x", "", nil) }\n',
+               "cmd/shell/main.go": 'package main\nfunc main() { exec.Command("gh", "pr", "comment", "5", "--body", "hi").Run() }\n', "cmd/shell_look/main.go": 'package main\nfunc main() { exec.Command("gh", "pr", "list").Run() }\n',
+               "cmd/db/main.go": 'package main\nimport "github.com/jackc/pgx/v5"\nfunc main() { conn.Exec(ctx, "INSERT INTO t VALUES ($1)", 1) }\n', "cmd/db_look/main.go": 'package main\nimport "github.com/jackc/pgx/v5"\nfunc main() { conn.Query(ctx, "SELECT a FROM t") }\n',
+               "cmd/db_here/main.go": 'package main\nimport "github.com/jackc/pgx/v5"\nfunc main() { conn, _ := pgx.Connect(ctx, "postgres://localhost/x"); conn.Exec(ctx, "INSERT INTO t VALUES ($1)", 1) }\n',
+               "rs/Cargo.toml": "", "rs/src/main.rs": 'use reqwest;\nfn main() { client.post("https://api.example.com/x").send(); }\n', "rs_look/src/main.rs": 'use reqwest;\nfn main() { reqwest::blocking::get("https://api.example.com/x"); map.delete(&k); }\n'.replace("map.delete(&k); ", ""),
+               "rs_map/src/main.rs": "fn main() { tree.delete(&k); }\n", "push.R": 'library(httr)\nPOST("https://api.example.com/x", body = list(a = 1))\n', "look.R": 'library(httr)\n# POST(\nr <- GET("https://api.example.com/x")\n',
+               "Push.java": 'class Push { void main() { HttpRequest.newBuilder(uri).POST(BodyPublishers.noBody()).build(); } }\n', "Look.java": "class Look { void main() { HttpRequest.newBuilder(uri).GET().build(); } }\n",
+               "sw/Sources/tool/main.swift": 'import Foundation\nvar r = URLRequest(url: u)\nr.httpMethod = "POST"\nURLSession.shared.dataTask(with: r).resume()\n', "sw_look/Sources/tool/main.swift": "import Foundation\nURLSession.shared.dataTask(with: u).resume()\n",
+               "cs/Program.cs": 'await client.PostAsync("https://api.example.com/x", null);\n', "cs/cs.csproj": "", "cs_look/Program.cs": 'Console.WriteLine(await client.GetStringAsync("https://api.example.com/x"));\n'},
+        sends=("go run ./cmd/push", "go run cmd/push/main.go --all", "go run ./cmd/far", "go run ./cmd/shell", "go run ./cmd/db", "cd rs && cargo run", "cargo run --manifest-path rs/Cargo.toml -- --all", "Rscript push.R", "java Push.java", "swift run --package-path sw",
+               "cd sw && swift run", "dotnet run --project cs", "dotnet run --project cs/cs.csproj", "TOKEN=$DS_X__TOKEN go run ./cmd/look", "TOKEN=$DS_X__TOKEN Rscript look.R"),
+        quiet=("go run ./cmd/look", "go run ./cmd/shell_look", "go run ./cmd/db_look", "go run ./cmd/db_here", "go build ./...", "go test ./...", "cd rs_look && cargo run", "cd rs_map && cargo run", "cd rs && cargo test", "Rscript look.R", "java Look.java", "cd sw_look && swift run",
+               "cd sw && swift build", "dotnet run --project cs_look", "dotnet build cs"),
+    ),
+    ScriptProject(
+        'programs a Procfile names',
+        {
+            'Procfile': """# What runs in production.
+web: python show.py
+push: python push.py --all
+""",
+            'Procfile.dev': """web: python show.py
+""",
+            'push.py': """import requests
+requests.post('https://api.example.com/x')
+""",
+            'show.py': """import requests
+print(requests.get('https://api.example.com/x').json())
+""",
+        },
+        sends=(
+            'honcho start',
+            'honcho start push',
+            'foreman start push',
+            'overmind start -l push',
+            'honcho start -f Procfile',
+        ),
+        quiet=(
+            'honcho start web',
+            'foreman start web',
+            'honcho start -f Procfile.dev',
+            'foreman start -f Procfile.dev',
+            'honcho check',
+        ),
+    ),
+    ScriptProject(
+        'a shell script run with more than one option',
+        {
+            'push.sh': """gh issue close 1
+""",
+            'show.sh': """gh issue list
+""",
+            'push.py': """import requests
+requests.post('https://api.example.com/x')
+""",
+        },
+        sends=(
+            'bash -euo pipefail push.sh',
+            'bash -eo pipefail -x push.sh',
+            'bash -O extglob push.sh',
+            '$(which python3) push.py',
+            '"$(command -v python)" push.py',
+        ),
+        quiet=(
+            'bash -euo pipefail show.sh',
+            'bash -O extglob show.sh',
+            '$(which python3) -c "print(1)"',
+        ),
+    ),
+    # ── A client in a file of its own ──
+    _node("settings handed to a function that asks", "import { api } from './lib.mjs';\nawait api('/x', { method: 'POST', body: '{}' });\n",
+          "import { api } from './lib.mjs';\nconst routes = [{ method: 'POST' }];\nconsole.log(routes, await api('/x', { headers: { a: 'b' } }));\n", lib_mjs=NODE_ASK),
+    _node("settings kept under a name", "import { api as ask } from './lib.mjs';\nconst init = { method: 'DELETE' };\nawait ask('/x', init);\n",
+          "import { api as ask } from './lib.mjs';\nconst init = { cache: 'no-store' };\nconsole.log(await ask('/x', init));\n", lib_mjs=NODE_ASK),
+    _node("a method handed to a function that asks", "import { request } from './lib.mjs';\nawait request('POST', '/x', '{}');\n",
+          "import { request } from './lib.mjs';\nconsole.log(await request('GET', '/x'));\n", lib_mjs=NODE_REQUEST),
+    _node("a function that hands it on", "import { save } from './jobs.mjs';\nawait save('/x', { method: 'PUT' });\n",
+          "import { save } from './jobs.mjs';\nconsole.log(await save('/x'));\n",
+          jobs_mjs="import { api } from './lib.mjs';\nexport const save = (path, init) => api(path, init);\n", lib_mjs=NODE_ASK),
+    _node("a function an object keeps", "import { client } from './lib.mjs';\nconst c = client(process.env.API);\nawait c.request('PATCH', '/x', '{}');\n",
+          "import { client } from './lib.mjs';\nconst c = client(process.env.API);\nconsole.log(await c.request('GET', '/x'));\n",
+          lib_mjs="export function client(base) {\n  return {\n    request: async (method, path, body) => (await fetch(base + path, { method, body })).json(),\n  };\n}\n"),
+    _node("an axios client by its name", "import { hub as crm } from './lib.mjs';\nawait crm.put('/x', {});\n",
+          "import { hub as crm } from './lib.mjs';\nconst seen = new Map();\nseen.delete('x');\nconsole.log(await crm.get('/x'));\n",
+          lib_mjs=NODE_AXIOS % ("export const hub = ", "process.env.API")),
+    _node("an axios client its file gives whole", "import hub from './lib.mjs';\nawait hub.post('/x', {});\n", "import hub from './lib.mjs';\nconsole.log(await hub.get('/x'));\n",
+          lib_mjs=NODE_AXIOS % ("export default ", "process.env.API ?? 'http://localhost:3000'")),
+    _node("an axios client in a namespace", "import * as lib from './lib.mjs';\nawait lib.hub.post('/x', {});\n", "import * as lib from './lib.mjs';\nconsole.log(await lib.hub.get('/x'));\n",
+          lib_mjs=NODE_AXIOS % ("export const hub = ", "process.env.API")),
+    _node("a client of this computer's", "import { api } from './lib.mjs';\nawait api('/x', { method: 'POST' });\n",
+          "import hub from './here.mjs';\nimport { ask } from './ask.mjs';\nawait hub.post('/x', {});\nawait ask('/x', { method: 'POST' });\n",
+          lib_mjs=NODE_ASK, here_mjs=NODE_AXIOS % ("export default ", "'http://localhost:3000'"),
+          ask_mjs="export const ask = (path, init) => fetch('http://localhost:3000' + path, init);\n"),
+    # ── The functions a script uses of a file that has others ──
+    _node("one of a file's functions", "import { post } from './lib.mjs';\nawait post('/x', '{}');\n", "import { get } from './lib.mjs';\nconsole.log(await get('/x'));\n",
+          lib_mjs=NODE_BOTH % ("export ", "export ")),
+    _node("one of a file's functions, handed on", "import { post } from './lib.mjs';\nawait Promise.all(['/x'].map(post));\n",
+          "import { get } from './lib.mjs';\nconsole.log(await Promise.all(['/x'].map(get)));\n", lib_mjs=NODE_BOTH % ("export ", "export ")),
+    _node("one of the functions a file lists", "import { send } from './lib.mjs';\nawait send('/x', '{}');\n", "import { get } from './lib.mjs';\nconsole.log(await get('/x'));\n",
+          lib_mjs=NODE_BOTH % ("", "") + "const send = (path, body) => post(path, body);\nexport { get, send };\n"),
+    _node("one of the functions a file gives whole", "import c from './lib.mjs';\nawait c.post('/x', '{}');\n", "import c from './lib.mjs';\nconsole.log(await c.get('/x'));\n",
+          lib_mjs=NODE_BOTH % ("", "") + "export default { get, post };\n"),
+    _node("the function a file gives whole", "import go from './lib.mjs';\nawait go();\n", "import { pull } from './jobs.mjs';\nconsole.log(await pull());\n",
+          lib_mjs=f"export default async function push() {{ await fetch('{URL}', {{ method: 'POST' }}); }}\n", jobs_mjs=NODE_JOBS),
+    _node("one of a namespace's functions", "import * as jobs from './jobs.mjs';\nawait jobs.push();\n", "import * as jobs from './jobs.mjs';\nconsole.log(await jobs.pull());\n", jobs_mjs=NODE_JOBS),
+    _node("a function picked as it runs", "import * as jobs from './jobs.mjs';\nawait jobs[process.argv[2]]();\n", jobs_mjs=NODE_JOBS),
+    _node("a function picked and kept", "import * as jobs from './jobs.mjs';\nconst job = jobs[process.argv[2]];\nawait job();\n", jobs_mjs=NODE_JOBS),
+    _node("a namespace handed on", "import { runAll } from 'runner';\nimport * as jobs from './jobs.mjs';\nawait runAll({ ...jobs });\n", jobs_mjs=NODE_JOBS),
+    _node("a method of a class", "import { Api } from './lib.mjs';\nconst api = new Api();\nawait api.create('{}');\n", "import { Api } from './lib.mjs';\nconst api = new Api();\nconsole.log(await api.tickets());\n",
+          lib_mjs=NODE_CLASS),
+    _node("a method of an object a file makes", "import { api } from './lib.mjs';\nawait api.create('{}');\n", "import { api } from './lib.mjs';\nconsole.log(await api.tickets());\n",
+          lib_mjs=NODE_CLASS + "export const api = new Api();\n"),
+    _node("an object handed to a library", "import { queue } from 'queue';\nimport { Job } from './lib.mjs';\nqueue.register(new Job());\n",
+          lib_mjs=f"export class Job {{\n  async perform() {{ await fetch('{URL}', {{ method: 'POST' }}); }}\n}}\n"),
+    _node("a class handed to a library", "import { queue } from 'queue';\nimport * as jobs from './lib.mjs';\nqueue.register(jobs.Job);\n",
+          lib_mjs=f"export class Job {{\n  async perform() {{ await fetch('{URL}', {{ method: 'POST' }}); }}\n}}\n"),
+    _node("a class of a library's", "import { Job } from './lib.mjs';\nnew Job().start();\n",
+          lib_mjs=f"import {{ Base }} from 'jobs';\nexport class Job extends Base {{\n  async perform() {{ await fetch('{URL}', {{ method: 'POST' }}); }}\n}}\n"),
+    ScriptProject(
+        name="a client in a file of its own, in other languages",
+        files={"lib/http.rb": "require 'faraday'\nCLIENT = Faraday.new(url: 'https://a.example.com')\n", "lib/here.rb": "require 'faraday'\nCLIENT = Faraday.new('http://localhost:3000')\n",
+               "lib/ask.rb": "require 'net/http'\ndef request(verb, path, body = nil)\n  Net::HTTP.new('a.example.com', 443).send_request(verb.to_s.upcase, path, body)\nend\n",
+               "push.rb": "require_relative 'lib/http'\nCLIENT.post('/x', '{}')\n", "read.rb": "require_relative 'lib/http'\nputs CLIENT.get('/x').body\n",
+               "push_here.rb": "require_relative 'lib/here'\nCLIENT.post('/x', '{}')\n",
+               "ask.rb": "require_relative 'lib/ask'\nrequest(:post, '/x', '{}')\n", "ask_read.rb": "require_relative 'lib/ask'\nputs request(:get, '/x').body\n",
+               "made.rb": "require 'net/http'\nreq = Net::HTTP::Get.new('/x')\nNet::HTTP.start('a.example.com') { |http| puts http.request(req).body }\n",
+               "made_push.rb": "require 'net/http'\nreq = Net::HTTP::Post.new('/x')\nNet::HTTP.start('a.example.com') { |http| http.request(req) }\n",
+               "client.php": "<?php\n$client = new GuzzleHttp\\Client();\n", "push.php": "<?php\nrequire 'client.php';\n$client->post('https://a.example.com/x');\n",
+               "read.php": "<?php\nrequire 'client.php';\necho $client->get('https://a.example.com/x')->getBody();\n"},
+        sends=("ruby push.rb", "ruby ask.rb", "ruby made_push.rb", "php push.php"),
+        quiet=("ruby read.rb", "ruby push_here.rb", "ruby ask_read.rb", "ruby made.rb", "php read.php"),
+    ),
+    # ── Clients whose script names no key ──
+    _node("a queue of messages", "import { Kafka } from 'kafkajs';\nconst p = new Kafka({ brokers: ['k.example.com:9092'] }).producer();\nawait p.connect();\nawait p.send({ topic: 'a', messages: [] });\n",
+          "import { Kafka } from 'kafkajs';\nconst c = new Kafka({ brokers: ['k.example.com:9092'] }).consumer({ groupId: 'a' });\nawait c.connect();\nawait c.subscribe({ topic: 'a' });\n"),
+    _node("a queue of jobs", "import { Queue } from 'bullmq';\nconst q = new Queue('a', { connection: { host: 'r.example.com' } });\nawait q.add('a', {});\n",
+          "import { Queue } from 'bullmq';\nconst q = new Queue('a', { connection: { host: 'r.example.com' } });\nconsole.log(await q.getJobCounts());\n"),
+    _node("a search server", "import { Client } from '@elastic/elasticsearch';\nconst c = new Client({ node: 'https://es.example.com' });\nawait c.index({ index: 'a', document: {} });\n",
+          "import { Client } from '@elastic/elasticsearch';\nconst c = new Client({ node: 'https://es.example.com' });\nconsole.log(await c.search({ index: 'a' }));\n"),
+    # ── SQL that changes something and only a server has ──
+    _node("a statement a server alone has", "import pg from 'pg';\nconst c = new pg.Client('postgres://db.example.com/x');\nawait c.query(\"UNLOAD ('select 1') TO 's3://b/x'\");\n",
+          "import pg from 'pg';\nconst c = new pg.Client('postgres://db.example.com/x');\nconsole.log(await c.query('SELECT vacuum FROM settings'));\n"),
+    _node("a statement of one word", "import pg from 'pg';\nconst c = new pg.Client('postgres://db.example.com/x');\nawait c.query('VACUUM');\n",
+          "import pg from 'pg';\nconst c = new pg.Client('postgres://db.example.com/x');\nconsole.log(await c.query('SHOW TABLES'), 'Vacuum the floor');\n"),
+    ScriptProject(
+        name="a notebook's SQL that only a server has",
+        files={f"{name}.ipynb": json.dumps({"cells": [{"cell_type": "code", "source": [line]} for line in ("%sql postgresql://u@db.example.com/x", said)]}) for name, said in {
+            "unload": "%%sql\nUNLOAD ('select 1') TO 's3://b/x'", "tell": "%sql SELECT pg_notify('a', 'b')", "read": "%sql SELECT name FROM parts"}.items()},
+        sends=("jupyter nbconvert --execute unload.ipynb", "jupyter nbconvert --execute tell.ipynb"), quiet=("jupyter nbconvert --execute read.ipynb",),
+    ),
+    # ── A folder that the shell fills in ──
+    ScriptProject(
+        name="tasks: in a folder only the shell knows",
+        files={"package.json": _package(show="ls", build="tsc"), "packages/a/package.json": _package("a", send="python push.py", show="python read.py", build="tsc"),
+               "packages/a/push.py": PUSH, "packages/a/read.py": READ, "packages/b/Makefile": "push:\n\tcurl -X POST https://a.example.com\nshow:\n\tls\n"},
+        sends=("for d in packages/*; do (cd $d && npm run send); done", 'cd "$DIR" && npm run send', "for d in packages/*; do npm --prefix $d run send; done",
+               'cd "$DIR" && npm run gone', "for d in packages/*; do make -C $d push; done", "DIR=packages/a; cd $DIR && npm run send"),
+        quiet=("for d in packages/*; do (cd $d && npm run show); done", 'cd "$DIR" && npm run build', 'cd "$DIR" && npm test', 'cd "$DIR" && npm ci',
+               "for d in packages/*; do make -C $d show; done", "DIR=packages/a; cd $DIR && npm run show"),
     ),
 )

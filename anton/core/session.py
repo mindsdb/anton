@@ -2653,11 +2653,13 @@ class ChatSession:
             relayed = getattr(s, "write_relay_hosts", "") if self._write_relay_url else ""
             http_rules = parse_http_write_rules(listed if isinstance(listed, str) else "")
             relayed_hosts = parse_relay_hosts(relayed if isinstance(relayed, str) else "")
+            outside = getattr(s, "write_approval_scope", "all") == "outside"
             self._write_gate = WriteGate(
-                scope="outside" if getattr(s, "write_approval_scope", "all") == "outside" else "all",
+                scope="outside" if outside else "all",
                 http_rules=http_rules,
                 relayed_hosts=relayed_hosts,
-                unchecked=unchecked_mode(
+                # "outside" asks about every step the check can't read, whatever the setting says.
+                unchecked="all" if outside else unchecked_mode(
                     getattr(s, "write_approval_unchecked", "all"), relay_url=self._write_relay_url,
                     relayed_hosts=relayed_hosts, http_rules=http_rules,
                 ),

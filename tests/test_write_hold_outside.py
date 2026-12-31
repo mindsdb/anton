@@ -57,7 +57,10 @@ async def test_a_message_waits_for_allow_and_then_runs_once(project):
     seen = await _run(harness=harness, answers=[APPROVE])
     assert len(seen.cards) == 1 and seen.ran_before == [0]
     assert harness.pad.ran == [SLACK_POST]
-    assert guards == [None, CellGuard(), CellGuard(allowed=True)], "nothing may leave until the card is allowed"
+    assert guards[:2] == [None, CellGuard()], "nothing may leave until the card is allowed"
+    (named,) = guards[2].sends
+    assert (named.route, named.action, named.target) == ("http", "POST", "https://slack.com/api/chat.postMessage")
+    assert not guards[2].whole, "an Allow covers what the card named and no more"
 
 
 async def test_the_card_shows_where_it_goes_and_what_it_says(project):
@@ -110,7 +113,9 @@ async def test_a_command_keeps_the_credential_it_reads_with(project):
     step = _command('curl -sS -H "Authorization: Bearer $DS_ACME__TOKEN" https://api.example.com/v1/orders')
     harness, guards = _outside(project, step)
     seen = await _run(harness=harness, answers=[])
-    assert seen.cards == [] and guards[-1] == CellGuard(credentials=("DS_ACME__TOKEN",))
+    assert seen.cards == []
+    (reads,) = [launch for launch in guards[-1].launches if launch.credentials]
+    assert {"sh", "curl"} <= set(reads.programs) and reads.credentials == ("DS_ACME__TOKEN",)
 
 
 async def test_the_all_scope_hands_the_pad_no_guard(project):
@@ -143,7 +148,8 @@ async def test_a_command_shows_as_the_command_and_not_as_its_wrapper(project):
 async def test_a_part_the_step_makes_brings_the_steps_code(project):
     prompt = await _prompt(project, "import requests\ntext = open('notes.md').read()\n"
                                     "requests.post('https://api.example.com/a', json={'text': text})\n")
-    assert "open('notes.md').read()" in prompt and "which the step makes or reads as it runs" in prompt
+    assert "text = open('notes.md').read()" in prompt
+    assert "where the step works out `text` as it runs" in prompt
 
 
 # ── An app that starts with saved connections ─────────────────────────────
@@ -170,16 +176,11 @@ async def test_an_app_with_saved_connections_starts_only_on_allow(project, answe
     assert "slack-main" in prompt and "Orders" in prompt and "Its code would" in prompt
 
 
-async def test_an_app_whose_code_only_reads_says_so(project):
-    (project / "backend.py").write_text(QUIET_BACKEND)
-    session = _chat(project, APPROVE)
-    await hold_backend_launch(session, app="Orders", file=project / "backend.py", connections=["slack-main"])
-    assert "found nothing that changes anything outside this computer" in session.elicitor.prompts[0]
-
-
-@pytest.mark.parametrize("scope, connections", [("outside", []), ("all", ["slack-main"])],
-                         ids=["no connection", "the other scope"])
-async def test_an_app_that_needs_no_card(project, scope: str, connections: list[str]):
+@pytest.mark.parametrize("scope, connections, source", [
+    ("outside", [], QUIET_BACKEND), ("outside", ["slack-main"], QUIET_BACKEND), ("all", ["slack-main"], SENDING_BACKEND),
+], ids=["no connection", "only reads", "the other scope"])
+async def test_an_app_that_needs_no_card(project, scope: str, connections: list[str], source: str):
+    (project / "backend.py").write_text(source)
     session = _chat(project, CANCEL, scope=scope)
     assert await hold_backend_launch(session, app="A", file=project / "backend.py", connections=connections) is None
     assert session.elicitor.asked == 0
@@ -238,17 +239,28 @@ async def test_the_page_builder_leaves_an_app_stopped_when_its_card_is_refused(p
     assert launch.await_count == 0 and state.launch_failure.cause == "launch_not_approved"
 
 
-@pytest.mark.parametrize("source, handed", [(QUIET_BACKEND, True), (SENDING_BACKEND, False)],
-                         ids=["reads", "sends as it is imported"])
-def test_the_import_check_hands_a_backend_that_sends_no_credentials(
-    project, monkeypatch: pytest.MonkeyPatch, source: str, handed: bool,
+@pytest.mark.parametrize("scope, source, imported", [
+    ("outside", QUIET_BACKEND, True), ("outside", SENDING_BACKEND, False), ("all", SENDING_BACKEND, True),
+], ids=["reads", "sends as it is imported", "the other scope"])
+async def test_the_import_check_leaves_a_backend_that_sends_unimported(
+    project, monkeypatch: pytest.MonkeyPatch, scope: str, source: str, imported: bool,
 ):
     """The page builder imports a new backend to check it, before any card."""
-    (project / "backend.py").write_text(source)
-    built = {"DS_SLACK_MAIN__ACCESS_TOKEN": "example"}
-    monkeypatch.setattr("anton.core.artifacts.backend_launcher.build_datasource_env", lambda *args, **kwargs: built)
-    state = _app(_chat(project, APPROVE), project)
-    assert orchestrator._verify_datasource_env(state) == (built if handed else {})
+    seen: list[bool] = []
+
+    async def write(**kwargs):
+        (project / "backend.py").write_text(source)
+        return {"summary": "wrote it", "files_written": ["backend.py"], "assumptions": []}
+
+    async def verify(**kwargs):
+        seen.append(kwargs.get("may_import", True))
+        return orchestrator.verifiers.VerifyResult(), []
+
+    monkeypatch.setattr(orchestrator.engine, "_run_loop", write)
+    monkeypatch.setattr(orchestrator.verifiers, "verify_backend", verify)
+    monkeypatch.setattr(orchestrator, "_declare_datasources", AsyncMock())
+    assert await orchestrator._gen_verify_backend(_app(_chat(project, APPROVE, scope=scope), project)) is None
+    assert seen == [imported]
 
 
 def _app(session: ChatSession, project: Path) -> GenState:

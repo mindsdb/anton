@@ -1884,13 +1884,13 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
 
     # A pool with a sandbox policy starts no backend (`launch_artifact_backend`), so there is nothing to ask about.
     cause = None if cell_sandbox_of(getattr(session, "_scratchpads", None)) is not None else await hold_backend_launch(
-        session, app=artifact.name or slug, file=store.folder_for(slug) / rel_path,
+        session, app=artifact.name or slug, file=store.folder_for(slug) / rel_path, folder=store.folder_for(slug),
         connections=[ref.slug for ref in artifact.datasources],
     )
     if cause is not None:
         return SideEffectResult.failed(
-            f"Not started: this app would get the user's saved connections, and {refusal_why(cause)}. Tell the user "
-            "it needs their approval. Don't start it another way.",
+            f"Not started: this app needs the user's approval to start, and {refusal_why(cause)}. Tell the user so. "
+            "Don't start it another way.",
             reason="live_app_not_approved",
         )
     ds_env = build_datasource_env(

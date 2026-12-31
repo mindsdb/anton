@@ -112,10 +112,11 @@ class CoreSettings(BaseSettings):
     # program that sends, such as `gh pr comment`. A file changed here, a test,
     # an install, git and a server on this computer never hold a cell, and
     # each card waits on its own, whether or not an earlier one was answered.
-    # The scratchpad then also refuses a send the check missed, and withholds
-    # the saved connections' credentials (`DS_*`) from the programs a cell
-    # runs, until its card is allowed (`send_guard`). `write_approval_http`,
-    # `write_approval_unchecked` and the write relay belong to "all" alone.
+    # The scratchpad then also refuses a send that no allowed card lists, and
+    # withholds the saved connections' credentials (`DS_*`) from a program the
+    # check didn't clear (`send_guard`). A step the check can't read always
+    # asks: `write_approval_http`, `write_approval_unchecked` and the write
+    # relay belong to "all" alone.
     write_approval_scope: WriteScope = "all"
     # HTTP endpoints that count as writes under `write_approval`, whatever
     # their method, so a POST that changes data is held too

@@ -80,11 +80,18 @@ jobs:
             tests/test_artifact_verify_backend.py tests/test_xlsx_office_check.py tests/test_office_open_check.py \
             "tests/test_cloud_turn_attachments.py::test_bmp_bytes_named_png_are_converted_not_shipped_as_raw" \
             "tests/test_tool_reads_under_sandbox.py::test_the_size_comes_from_the_bytes_read" \
-            "tests/test_send_guard.py::test_a_send_the_check_missed_is_refused[requests]" \
-            "tests/test_send_guard.py::test_a_send_the_check_missed_is_refused[requests delete]" \
-            "tests/test_send_guard.py::test_a_send_the_check_missed_is_refused[requests session]" \
             --junitxml="$RUNNER_TEMP/sandbox-packages.xml"
           python3 .github/scripts/require_no_skips.py "$RUNNER_TEMP/sandbox-packages.xml"
+      - name: Test the scratchpad's send guard with the HTTP clients a user may install
+        # No dependency group holds httpx or aiohttp, since the scratchpad image
+        # installs from these groups and ships neither. They go into this job's
+        # environment alone.
+        run: |
+          uv pip install httpx==0.28.1 aiohttp==3.14.5
+          uv run --no-sync pytest -n 2 -rs tests/test_send_guard.py \
+            "tests/test_child_guard.py::test_a_refusal_looks_like_a_connection_error_and_is_always_printed" \
+            --junitxml="$RUNNER_TEMP/send-guard.xml"
+          python3 .github/scripts/require_no_skips.py "$RUNNER_TEMP/send-guard.xml"
 
   native-browser:
     # The Linux shards skip the HTML checks (no browser), the launcher's
@@ -149,6 +156,9 @@ jobs:
             "tests/test_seatbelt.py::test_seatbelt_executes_in_the_assigned_worktree_and_denies_its_sibling" \
             --junitxml="$RUNNER_TEMP/native.xml"
           python3 .github/scripts/require_no_skips.py "$RUNNER_TEMP/native.xml"
+      - name: Test the scratchpad's send guard
+        # macOS starts programs its own way, and its system Python is 3.9.
+        run: uv run --locked --group dev pytest -n 3 -rs tests/test_send_guard.py tests/test_child_guard.py
 
   windows-installer:
     runs-on: windows-latest
@@ -163,7 +173,7 @@ jobs:
       - name: Check PowerShell release installation
         run: uv run --locked --group dev pytest tests/test_release_installers.py -k powershell -v
       - name: Run the Windows tests
-        run: uv run --locked --group dev pytest tests/windows/ tests/test_send_guard.py tests/test_write_hold_outside.py -v -rs
+        run: uv run --locked --group dev pytest tests/windows/ tests/test_send_guard.py tests/test_child_guard.py tests/test_write_hold_outside.py -v -rs
 
   # Each caller's terminal check. pr-tests.yml selects the staging run's
   # "unit-tests / run-tests" by name. Fail even if a dependency was skipped.

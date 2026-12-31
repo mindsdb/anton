@@ -8,7 +8,6 @@ import traceback
 
 import dill
 
-from anton.core.backends import send_guard
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_FILENAME,
@@ -2411,6 +2410,8 @@ def _loads_noting_cut_results(*args, **kwargs):
 
 json.loads = _loads_noting_cut_results
 
+# The first cell that comes with a guard loads it, so a pad without one runs none of its code.
+send_guard = None
 
 while True:
     lines = []
@@ -2476,6 +2477,8 @@ while True:
 
     _cell_guard = None
     if lines and lines[0].startswith(CELL_GUARD_MARKER + " {"):
+        from anton.core.backends import send_guard
+
         _cell_guard = send_guard.CellGuard.from_json(lines.pop(0)[len(CELL_GUARD_MARKER):])
 
     code = "".join(lines)
@@ -2542,8 +2545,11 @@ while True:
             except OSError:
                 pass
         try:
-            send_guard.begin_cell(_cell_guard)
+            if send_guard is not None:
+                send_guard.begin_cell(_cell_guard)
             compiled = compile(code, CELL_FILENAME, "exec")
+            if send_guard is not None:
+                send_guard.cell_runs(compiled, code)
             exec(compiled, namespace)
         except ModuleNotFoundError as _mnf:
             # Don't pip-install a name pulled from an exception — it may be a
@@ -2554,15 +2560,15 @@ while True:
                 hint = MISSING_MODULE_HINT.format(name=_mnf.name)
             error = hint + traceback.format_exc()
             stopped_at = cell_stopped_at(_mnf.__traceback__, compiled)
-        except Exception as _exc:
-            error = traceback.format_exc()
-            stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
-        except BaseException as _base:
-            _refused = send_guard.refusal_in(_base)
-            if _refused is None:
+        except BaseException as _exc:
+            _refused = send_guard.refusal_in(_exc) if send_guard is not None else None
+            if _refused is None and not isinstance(_exc, Exception):
                 raise
-            stopped_at = cell_stopped_at(_base.__traceback__, compiled)
-            error = f"{_refused}\nThe step stopped there" + (f", at line {stopped_at}." if stopped_at else ".")
+            stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
+            if _refused is None:
+                error = traceback.format_exc()
+            else:
+                error = f"{_refused}\nThe step stopped there" + (f", at line {stopped_at}." if stopped_at else ".")
         finally:
             if _cell_accounting is not None:
                 _cell_accounting.finish()
@@ -2646,7 +2652,7 @@ while True:
         _cell_out["buf"] = None
 
     stderr_full = err_buf.getvalue()
-    _guard_notes = send_guard.cell_notes(f"{stdout_full}\n{stderr_full}\n{error or ''}")
+    _guard_notes = send_guard.cell_notes(f"{stdout_full}\n{stderr_full}\n{error or ''}") if send_guard is not None else ""
     if _guard_notes:
         stderr_full = (stderr_full.rstrip("\n") + "\n\n" if stderr_full.strip() else "") + _guard_notes + "\n"
     result = {

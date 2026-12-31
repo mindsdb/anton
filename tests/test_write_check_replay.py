@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "write_check_replay.py"
 BUDGET = ROOT / "tests" / "fixtures" / "write_check_replay_budget.yaml"
 OUTSIDE_BUDGET = ROOT / "tests" / "fixtures" / "write_check_replay_outside_budget.yaml"
+COMMAND_BUDGET = ROOT / "tests" / "fixtures" / "write_check_replay_commands_budget.yaml"
 
 _spec = importlib.util.spec_from_file_location("write_check_replay_under_test", SCRIPT)
 replay_tool = importlib.util.module_from_spec(_spec)
@@ -71,6 +72,43 @@ def test_the_outside_scope_keeps_its_card_budget():
     )
 
 
+def test_the_command_steps_keep_their_card_budget():
+    """Every terminal command that changes something outside this computer is
+    held and no other is, but for the ones the budget names."""
+    card = replay_tool.replay(ROOT, replay_tool.COMMAND_CORPUS, commit="this tree", scope="outside")
+    budget = {name: set(ids) for name, ids in yaml.safe_load(COMMAND_BUDGET.read_text()).items()}
+    assert card.crashes == 0
+    assert {r.key for r in card.results if r.card and not r.real_write} == budget["held_with_no_need"]
+    assert {r.key for r in card.results if r.real_write and not r.card} == budget["pushes_free"] | budget["sends_missed"]
+
+
+def test_only_the_outside_scope_goes_on_to_the_command_steps(monkeypatch):
+    replayed = []
+
+    def replay(tree, *corpora, **kwargs):
+        replayed.append(corpora)
+        return _card([(True, True)])
+
+    ids = [cell.id for path in (replay_tool.DEFAULT_CORPUS, replay_tool.COMMAND_CORPUS)
+           for chat in replay_tool.Corpus.model_validate(yaml.safe_load(path.read_text())).chats for cell in chat.cells]
+    assert len(ids) == len(set(ids)), "one scorecard holds both"
+    monkeypatch.setattr(replay_tool, "replay", replay)
+    for argv in ([], ["--scope", "outside"], ["--scope", "outside", "--corpus", "a.yaml", "--corpus", "b.yaml"]):
+        assert replay_tool.main(argv) == 0
+    analysis, commands = replay_tool.DEFAULT_CORPUS, replay_tool.COMMAND_CORPUS
+    assert replayed == [(analysis,), (analysis, commands), (Path("a.yaml"), Path("b.yaml"))]
+
+
+def test_two_corpora_replay_as_one(tmp_path):
+    one, two = tmp_path / "one.yaml", tmp_path / "two.yaml"
+    for path, cell in ((one, {"id": "Y1.0", "code": "x = 1"}), (two, {"id": "Z1.0", "command": "npm publish"})):
+        path.write_text(yaml.safe_dump({"rule": "", "chats": [
+            {"name": path.stem, "style": "t", "cells": [{**cell, "real_write": "command" in cell}]}]}))
+    card = replay_tool.replay(ROOT, one, two, commit="this tree", scope="outside")
+    assert [(r.key, r.card, r.turn) for r in card.results] == [("Y1.0", False, 0), ("Z1.0", True, 1)]
+    assert card.corpus_sha256 != replay_tool.replay(ROOT, one, commit="this tree", scope="outside").corpus_sha256
+
+
 def test_the_replay_never_crashes_the_check(own_scorecard):
     assert own_scorecard.crashes == 0, [r.key for r in own_scorecard.results if r.crashed]
 
@@ -87,8 +125,15 @@ def test_a_cell_id_used_twice_is_refused_by_the_corpus_model():
             {"name": "A01 one", "style": "t", "cells": [cell]}, {"name": "A02 two", "style": "t", "cells": [cell]}]})
 
 
-def test_every_pair_has_a_hold_and_a_free_cell():
-    corpus = replay_tool.Corpus.model_validate(yaml.safe_load(replay_tool.DEFAULT_CORPUS.read_text()))
+@pytest.mark.parametrize("cell", [{}, {"code": "x = 1", "command": "ls"}])
+def test_a_cell_is_either_code_or_a_command(cell):
+    with pytest.raises(ValidationError, match="either code or a command"):
+        replay_tool.CorpusCell.model_validate({"id": "A01.0", "real_write": False, **cell})
+
+
+@pytest.mark.parametrize("path", [replay_tool.DEFAULT_CORPUS, replay_tool.COMMAND_CORPUS], ids=lambda p: p.stem)
+def test_every_pair_has_a_hold_and_a_free_cell(path):
+    corpus = replay_tool.Corpus.model_validate(yaml.safe_load(path.read_text()))
     roles: dict[str, set[str]] = {}
     for chat in corpus.chats:
         for cell in chat.cells:
@@ -241,6 +286,15 @@ def test_a_tree_without_the_write_check_is_refused(tmp_path):
     done = _run("--tree", str(tmp_path / "not_anton"), "--corpus", str(replay_tool.DEFAULT_CORPUS))
     assert done.returncode == replay_tool.REFUSED, done.stderr
     assert "refused:" in done.stderr
+
+
+def test_a_command_is_refused_on_a_tree_with_no_command_tool(tmp_path):
+    tree = _fake_tree(tmp_path, NEW_API)
+    corpus = tmp_path / "c.yaml"
+    corpus.write_text(yaml.safe_dump({"rule": "", "chats": [
+        {"name": "Y1 one", "style": "t", "cells": [{"id": "Y1.0", "command": "ls", "real_write": False}]}]}))
+    done = _run("--tree", str(tree), "--corpus", str(corpus))
+    assert done.returncode == replay_tool.REFUSED and "command tool" in done.stderr
 
 
 def test_a_write_check_imported_from_elsewhere_is_refused(tmp_path, monkeypatch, capsys):

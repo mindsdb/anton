@@ -161,6 +161,30 @@ async def test_call_mcp_tool_opens_calls_and_closes_without_registering_anything
     assert result == "11"
 
 
+@pytest.mark.parametrize("tool, repeats", [("list_issues", True), ("save_issue", False)])
+async def test_call_mcp_tool_says_whether_the_call_only_reads(monkeypatch, tool: str, repeats: bool):
+    """Only a call that reads may be sent again when no answer comes."""
+    called: list[bool] = []
+
+    class Session:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc) -> None:
+            pass
+
+        async def call_tool(self, name, arguments, *, only_reads=False):
+            called.append(only_reads)
+            return "ok", False
+
+    monkeypatch.setattr(wiring, "McpSession", Session)
+    await wiring.call_mcp_tool("linear", "tok", tool)
+    assert called == [repeats]
+
+
 async def test_call_mcp_tool_raises_on_a_tool_level_error(monkeypatch, stub_mcp_server):
     monkeypatch.setattr(
         wiring, "McpSession", lambda *, url=None, access_token=None, **kw: McpSession(server=stub_mcp_server)

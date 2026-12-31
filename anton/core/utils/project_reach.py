@@ -23,11 +23,9 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from anton.core.utils.script_runs import python_as_imported
+from anton.core.utils.script_runs import FUNCTIONS, Function, called_name, last_name, parsed, python_as_imported
 
-Function = ast.FunctionDef | ast.AsyncFunctionDef
 Definition = Function | ast.ClassDef
-FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _DEFINITIONS = (*FUNCTIONS, ast.ClassDef)
 
 #: How a string names a function for a library to call: `"jobs:push"`, `"jobs.push"`, `"push()"`.
@@ -37,6 +35,8 @@ _CALLS_UNNAMED = frozenset({
     "globals", "locals", "vars", "eval", "exec", "Fire", "getmembers", "methodcaller", "attrgetter", "unittest", "modules",
     "cmdloop", "onecmd", "__dict__", "__subclasses__", "__import__", "CLI", "auto_cli",
 })
+#: How long a file may be for a card to show it whole, in characters.
+_SHORT = 1_500
 #: Methods that start an app whose functions were handed to it by a decorator, and programs that take one to start.
 _STARTS = frozenset({"run", "main", "start", "serve", "serve_forever", "run_forever", "run_polling", "invoke", "cli", "run_app"})
 #: Decorators that leave a function to be called by its name.
@@ -54,6 +54,13 @@ _PLAIN_BASES = frozenset({
 _CALLED_BY_BASE = {"Module": "forward"}
 #: How a web server's code says which address runs a function: `@app.post("/pay")`. A request runs it, not the server's start.
 _ROUTES = frozenset({"route", "get", "post", "put", "patch", "delete", "head", "options", "websocket", "api_route"})
+#: The same without a decorator: what is handed the function, and the classes whose methods answer, by the methods' names.
+_TAKES_A_VIEW = frozenset({"add_url_rule", "add_route", "add_api_route", "Route", "APIRoute"})
+_ANSWERING_BASES = frozenset({"BaseHTTPRequestHandler", "SimpleHTTPRequestHandler", "MethodView", "HTTPEndpoint", "RequestHandler", "Resource"})
+_ANSWERS = re.compile(r"do_[A-Z]+|get|post|put|patch|delete|head|options")
+#: The methods of a request that only read, and what a function calls the parameter it takes one by.
+_READS = frozenset({"GET", "HEAD", "OPTIONS"})
+_METHOD_PARAMETER = re.compile(r"(?:http_?|request_?)?(?:method|verb)", re.I)
 #: What asks a server for one of its addresses with no server running.
 _ASKS_IN_PLACE = frozenset({"TestClient", "test_client", "test_request_context", "ASGITransport", "WSGITransport"})
 
@@ -91,6 +98,8 @@ def _is_a_route(decorator: ast.expr) -> bool:
 
 def _answers(route: Definition, verb: str) -> bool:
     """Whether a function answers a request sent with `verb`, `"post"`, or with one the code picks, ``""``."""
+    if not any(map(_is_a_route, route.decorator_list)):  # One that is named to the server, or a class's `do_POST`.
+        return not verb or _ANSWERS.fullmatch(route.name) is None or route.name.lower().removeprefix("do_") == verb
     for decorator in filter(_is_a_route, route.decorator_list):
         name = called_name(decorator)
         methods = next((k.value for k in decorator.keywords if k.arg == "methods"), None)  # type: ignore[attr-defined]
@@ -98,14 +107,6 @@ def _answers(route: Definition, verb: str) -> bool:
         if not verb or name == verb or name in ("route", "api_route") and verb in named:
             return True
     return False
-
-
-def last_name(node: ast.AST | None) -> str:
-    return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
-
-
-def called_name(node: ast.AST | None) -> str:
-    return last_name(node.func) if isinstance(node, ast.Call) else ""
 
 
 def _root(node: ast.AST) -> str:
@@ -137,6 +138,7 @@ class Sending:
 class _File:
     path: str
     tree: ast.Module
+    text: str = ""
     #: Whether it is the script that runs, not a module.
     runs: bool = False
     #: The names it gets from an installed package.
@@ -150,8 +152,8 @@ class _File:
     variables: set[str] = field(default_factory=set)
     #: The names that only ever hold a dict, a list, a set or text.
     plain: frozenset[str] = frozenset()
-    #: The functions and classes whose own lines send, by id; 0 is the file's own code.
-    sending: set[int] = field(default_factory=set)
+    #: The functions and classes whose own lines send, by id, each with those lines; 0 is the file's own code.
+    sending: dict[int, set[int]] = field(default_factory=dict)
     #: The functions that send only for some calls, by id, with the code of this file whose calls are known.
     shared: dict[int, set[int]] = field(default_factory=dict)
 
@@ -171,17 +173,21 @@ class Reach:
     installed package's; `sends` the lines of a file that send by
     themselves, None when it couldn't be read; and `starts` whether a call
     runs another of the project's files and that one sends, or the files whose
-    code it loads by a name it makes."""
+    code it loads by a name it makes. A function the code picks as it runs may
+    be one the search doesn't reach; with `strict`, for a Python that nothing
+    guards, such code counts as a file it couldn't read."""
 
     def __init__(
         self, *, find: Callable[[ast.Import | ast.ImportFrom, str], Sequence[Loaded]],
         sends: Callable[[str, str], Sending | None],
         starts: Callable[[ast.Call, str], bool | Sequence[Loaded]] = lambda _call, _path: False,
-        until: float = float("inf"),
+        until: float = float("inf"), strict: bool = False,
     ) -> None:
-        self.find, self.sends, self.starts, self.until = find, sends, starts, until
+        self.find, self.sends, self.starts, self.until, self.strict = find, sends, starts, until, strict
         #: Whether a file it reached couldn't be read, or there was no time to.
         self.unread = False
+        #: The file it stopped at: one whose code sends, with that code, or the one it couldn't read.
+        self.stopped_at: Loaded | None = None
         self.files: dict[str, _File] = {}
         self.reached: set[int] = set()
         self.functions: defaultdict[str, list[tuple[_File, Definition]]] = defaultdict(list)
@@ -189,9 +195,9 @@ class Reach:
         self.by_app: list[tuple[_File, Definition]] = []
         # What each file's own code mentions, which an app that starts may have been handed: `main.add_command(sync)`.
         self.handed: list[tuple[_File, str]] = []
-        # The functions a web server runs for an address, and whether something here asks it for one.
+        # The functions a web server runs for an address, and the method something here asks it for one with, "" for any.
         self.routes: list[tuple[_File, Definition]] = []
-        self.asked_in_place = False
+        self.asked_with: str | None = None
         self.renamed: defaultdict[str, set[str]] = defaultdict(set)
         # What was mentioned before the file or the class that has it was loaded or reached.
         self.wanted: set[str] = set()
@@ -200,17 +206,21 @@ class Reach:
         # Whether an object of any class may be there already, as one an earlier step made is.
         self.any_class = False
         # The functions that send only for some calls, by name, and whether one it doesn't know calls one of them.
-        self.shared: defaultdict[str, list[tuple[_File, int]]] = defaultdict(list)
+        self.shared: defaultdict[str, list[tuple[_File, Definition]]] = defaultdict(list)
         self.asks_to_send = False
         self.todo: list[tuple[_File, int, list[ast.AST]]] = []
+        # The classes reached, by id, each read for what its bases call once every file they are in is loaded.
+        self.classes: dict[int, ast.ClassDef] = {}
         # The files' own code goes first, so that what a file imports is there when a function of it is read.
         self.loading: list[tuple[_File, int, list[ast.AST]]] = []
 
     # ── what a caller asks ───────────────────────────────────────────────
 
-    def runs(self, path: str, text: str, tree: ast.Module) -> bool:
-        """Whether running a script reaches a send."""
+    def runs(self, path: str, text: str, tree: ast.Module, *, first: Iterable[Loaded] = ()) -> bool:
+        """Whether running a script reaches a send. `first` holds what Python loads before it, as `-m` does its packages."""
         self._add(path, text, tree, runs=True)
+        for loaded in first:
+            self._load(loaded)
         return self._search() or self.unread
 
     def imports(self, loaded: Iterable[Loaded]) -> bool:
@@ -219,14 +229,14 @@ class Reach:
             self._load(file)
         return self._search() or self.unread
 
-    def calls(self, name: str, *, on_an_object: bool = False, to_read: bool = False) -> bool:
+    def calls(self, name: str, *, on_an_object: bool = False, to_read: bool = False, call: ast.Call | None = None) -> bool:
         """Whether calling something the files loaded so far name reaches a
         send, apart from what importing them sends. `on_an_object` leaves only methods.
-        `to_read` says the call names a method that reads, `"GET"`. It can be
-        asked about one name after another."""
+        `to_read` says the call names a method that reads, `"GET"`, and `call` is
+        the call itself, where there is one. It can be asked about one name after another."""
         self._forget()
-        self.any_class, self.started, self.asked_in_place = True, False, False
-        self.asks_to_send = bool(self.shared.get(name)) and not to_read
+        self.any_class, self.started, self.asked_with = True, False, None
+        self.asks_to_send = not to_read and any(not _only_reads(call, held, function) for held, function in self.shared.get(name, ()))
         if not on_an_object:
             self._want(name)
         self._want_method(name)
@@ -240,10 +250,8 @@ class Reach:
         """Whether an app the files loaded so far define sends as it answers a
         request that `verb` makes, as a test client asks it in place."""
         self._forget()
-        self.any_class, self.started, self.asked_in_place = True, False, False
-        for file, route in list(self.routes):
-            if _answers(route, verb):
-                self._reach(file, route)
+        self.any_class, self.started = True, False
+        self._ask(verb)
         return self._search() or self.unread and bool(self.reached)
 
     def _forget(self) -> None:
@@ -262,19 +270,21 @@ class Reach:
         tree = module(loaded.text) if loaded.text is not None else None
         if tree is None:
             self.files[loaded.path] = _File(loaded.path, ast.Module([], []))
-            self.unread = True
+            self.unread, self.stopped_at = True, Loaded(loaded.path, None)
         else:
             self._add(loaded.path, loaded.text or "", tree, runs=False)
 
     def _add(self, path: str, text: str, tree: ast.Module, *, runs: bool) -> None:
-        file = self.files[path] = _File(path, tree, runs=runs)
-        found = self.sends(text, path) if time.monotonic() < self.until else None
-        self.unread |= found is None
+        file = self.files[path] = _File(path, tree, text, runs=runs)
+        found = self.sends(text, path) if time.thread_time() < self.until else None
+        if found is None:
+            self.unread, self.stopped_at = True, Loaded(path, None)
         if found is not None and (found.lines or found.shared):
             # Of the file's own code, only what this run or import has: not a module's `if __name__ == "__main__":`.
             owners = _owners(tree)
             own = {line for n in tree.body for line in range(n.lineno, (n.end_lineno or n.lineno) + 1)}
-            file.sending = {owners.get(line, 0) for line in found.lines if line in own}
+            for line in found.lines & own:
+                file.sending.setdefault(owners.get(line, 0), set()).add(line)
             for line, calls in found.shared.items():
                 if line in owners:
                     file.shared.setdefault(owners[line], set()).update(owners.get(at, 0) for at in calls)
@@ -287,10 +297,12 @@ class Reach:
                 file.of_class |= {id(f): node for f in node.body if isinstance(f, FUNCTIONS)}
         for node in nodes:
             if id(node) in file.shared:
-                self.shared[node.name].append((file, id(node)))
+                self.shared[node.name].append((file, node))
                 self.asks_to_send |= node.name in self.wanted | self.wanted_methods
             if id(node) in file.of_class:
                 self.methods[node.name].append((file, node))
+                if {last_name(b) for b in file.of_class[id(node)].bases} & _ANSWERING_BASES and _ANSWERS.fullmatch(node.name):
+                    self._route(file, node)
                 continue
             file.named[node.name].append(node)
             self.functions[node.name].append((file, node))
@@ -302,34 +314,72 @@ class Reach:
 
     def _search(self) -> bool:
         while waiting := self.loading or self.todo:
-            self.unread |= time.monotonic() > self.until
+            self.unread |= time.thread_time() > self.until
             if self.unread or self.asks_to_send:
                 return True  # What it couldn't read may send, whatever the rest does.
             file, owner, code = waiting.pop()
-            if owner in file.sending or self._read(file, owner, code):
+            if owner in self.classes:
+                self._read_class(file, self.classes[owner])
+            if self._read(file, owner, code) or owner in file.sending:
                 waiting.append((file, owner, code))  # So that it answers the same when asked again.
+                if owner in file.sending:
+                    self.stopped_at = self._sender(file, file.sending[owner])
                 return True
         return self.asks_to_send
 
-    def _mention(self, file: _File, owner: int, name: str, *, to_read: bool = False) -> None:
-        """Notes a call of a function that sends only for some calls, from code other than the calls it knows."""
-        self.asks_to_send |= not to_read and any(
-            held is not file or owner not in held.shared[at] for held, at in self.shared.get(name, ()))
+    def _sender(self, file: _File, lines: set[int]) -> Loaded:
+        """The code that some lines of a file send by: a function of another file that they call, or the lines' own."""
+        for node in ast.walk(file.tree):
+            if isinstance(node, ast.Call) and node.lineno in lines:
+                name = last_name(node.func)
+                for held, function in self.functions.get(file.imported.get(name, name), ()):
+                    if held is not file:
+                        return Loaded(held.path, _code_with(held, {function.lineno}))
+        return Loaded(file.path, _code_with(file, lines))
+
+    def _mention(self, file: _File, owner: int, name: str, call: ast.Call | None = None) -> None:
+        """Notes a call of a function that sends only for some calls, from code other than the calls it knows and its own."""
+        for held, function in self.shared.get(name, ()):
+            if owner != id(function) and (held is not file or owner not in held.shared[id(function)]) and not _only_reads(call, held, function):
+                self.asks_to_send, self.stopped_at = True, Loaded(held.path, _code_with(held, {function.lineno}))
 
     def _reach(self, file: _File, node: Definition) -> None:
         if id(node) in self.reached:
             return
         self.reached.add(id(node))
         self.todo.append((file, id(node), list(node.body)))
-        if not isinstance(node, ast.ClassDef):
-            return
-        bases = [last_name(b.value if isinstance(b, ast.Subscript) else b) for b in node.bases]
-        own = {b for b in bases if self.functions.get(b)} | _PLAIN_BASES
-        called_by_base = any(b not in own for b in bases) or any(
-            k.arg == "metaclass" and last_name(k.value) not in _PLAIN_BASES for k in node.keywords)
+        if isinstance(node, ast.ClassDef):
+            self.classes[id(node)] = node
+
+    def _above(self, file: _File, node: ast.ClassDef) -> tuple[list[tuple[_File, ast.ClassDef]], set[str]]:
+        """The project's classes above a class, and the names of the first bases outside the project."""
+        above, outside = list[tuple[_File, ast.ClassDef]](), set[str]()
+        todo, seen = [(file, node)], {id(node)}
+        for held, one in todo:
+            outside |= {last_name(k.value) for k in one.keywords if k.arg == "metaclass"}
+            for base in one.bases:
+                base = base.value if isinstance(base, ast.Subscript) else base
+                name = held.imported.get(last_name(base), last_name(base))
+                found = [] if _root(base) in held.installed else [(f, c) for f, c in self.functions.get(name, ()) if isinstance(c, ast.ClassDef)]
+                if not found:
+                    outside.add(name)
+                todo += [(f, c) for f, c in found if id(c) not in seen]
+                seen |= {id(c) for _, c in found}
+        return [(f, c) for f, c in todo if c is not node], outside
+
+    def _read_class(self, file: _File, node: ast.ClassDef) -> None:
+        """Reaches the methods of a class that something other than the project's own code calls."""
+        above, bases = self._above(file, node)
+        called_by_base = bool(bases - _PLAIN_BASES)
+        if called_by_base:  # `class Push(Sends, Thread)`: the thread runs what `Sends` gives it.
+            for held, one in above:
+                for method in one.body:
+                    if isinstance(method, FUNCTIONS):
+                        self._reach(held, method)
         for method in node.body:
+            answers = isinstance(method, FUNCTIONS) and bool(bases & _ANSWERING_BASES) and _ANSWERS.fullmatch(method.name) is not None
             if isinstance(method, FUNCTIONS) and (
-                called_by_base or method.name.startswith("__") or method.name in self.wanted_methods
+                called_by_base and not answers or method.name.startswith("__") or method.name in self.wanted_methods
                 or method.name in {_CALLED_BY_BASE.get(b) for b in bases}
                 or any(last_name(d.func if isinstance(d, ast.Call) else d) not in _PLAIN_DECORATORS for d in method.decorator_list)
             ):
@@ -394,9 +444,7 @@ class Reach:
         """Reaches a function a decorator hands to something that calls it."""
         for decorator in node.decorator_list:
             if _is_a_route(decorator):
-                self.routes.append((file, node))
-                if self.asked_in_place:
-                    self._reach(file, node)
+                self._route(file, node)
                 continue
             last = last_name(decorator.func if isinstance(decorator, ast.Call) else decorator)
             root = _root(decorator)
@@ -405,21 +453,40 @@ class Reach:
             if file.runs or root == "atexit" or file.named.get(root) or self.functions.get(file.imported.get(root, "")):
                 self._reach(file, node)
             elif root not in file.installed:
+                self.unread |= self.strict
                 self.by_app.append((file, node))
                 if self.started:
                     self._reach(file, node)
 
+    def _route(self, file: _File, node: Definition) -> None:
+        """Notes a function that a web server runs for an address."""
+        self.routes.append((file, node))
+        if self.asked_with is not None and _answers(node, self.asked_with):
+            self._reach(file, node)
+
+    def _ask(self, verb: str) -> None:
+        """Something asks a server for its addresses with no server running."""
+        self.asked_with = verb
+        for file, route in list(self.routes):
+            if _answers(route, verb):
+                self._reach(file, route)
+
     def _read(self, file: _File, owner: int, code: list[ast.AST]) -> bool:
         """Reaches what code mentions, and says whether it starts another file that sends."""
         nodes = list(_own_nodes(code))
-        reads = {id(n.func) for n in nodes if isinstance(n, ast.Call) and asks_to_read(n)}
+        calls = {id(n.func): n for n in nodes if isinstance(n, ast.Call)}
         if any(last_name(n) in _ASKS_IN_PLACE for n in nodes):
-            self.asked_in_place = True
-            for held, route in list(self.routes):
-                self._reach(held, route)
+            self._ask("")
         for node in nodes:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 self._import(file, node)
+        # `app.add_url_rule("/pay", view_func=pay)`, `Route("/pay", Pay.as_view())`.
+        views = {id(n): n for call in calls.values() if last_name(call.func) in _TAKES_A_VIEW
+                 for a in (*call.args, *(k.value for k in call.keywords)) for n in ast.walk(a) if isinstance(n, (ast.Name, ast.Attribute))}
+        for name in {last_name(n) for n in views.values()}:
+            for held, view in ((file, v) for v in file.named.get(name, ())) if name in file.named else self.functions.get(file.imported.get(name, name), ()):
+                self._route(held, view)
+        nodes = [n for n in nodes if id(n) not in views]
         if not owner:
             self.handed += [(file, name) for name in {n.id for n in nodes if isinstance(n, ast.Name)}]
         for node in nodes:
@@ -429,10 +496,10 @@ class Reach:
                     self._reach(file, node)
             elif isinstance(node, ast.Name):
                 self._name(file, node.id)
-                self._mention(file, owner, file.imported.get(node.id, node.id), to_read=id(node) in reads)
+                self._mention(file, owner, file.imported.get(node.id, node.id), calls.get(id(node)))
             elif isinstance(node, ast.Attribute):
                 self._attribute(file, node)
-                self._mention(file, owner, node.attr, to_read=id(node) in reads)
+                self._mention(file, owner, node.attr, calls.get(id(node)))
             elif isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) < 200:
                 for name in {n for found in _NAMES_A_FUNCTION.findall(node.value) for n in found if n}:
                     self._want(name)
@@ -440,9 +507,16 @@ class Reach:
                     self._mention(file, owner, name)
             elif isinstance(node, ast.Call) and self._call(file, node):
                 return True
-        if file.runs and any(last_name(n) in _CALLS_UNNAMED for n in nodes) or file.runs and file.installed & _CALLS_UNNAMED:
+        unnamed = any(last_name(n) in _CALLS_UNNAMED for n in nodes)
+        self.unread |= self.strict and (unnamed or any(self._sets_elsewhere(file, n) for n in nodes))
+        if file.runs and (unnamed or file.installed & _CALLS_UNNAMED):
             self._all_of(file)
         return False
+
+    def _sets_elsewhere(self, file: _File, node: ast.AST) -> bool:
+        """Whether code changes a value that a function was read with: `settings.API = sys.argv[1]`, `global API`."""
+        return isinstance(node, ast.Global) or last_name(node) == "setattr" or (
+            isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and _root(node) in file.imported)
 
     def _name(self, file: _File, name: str) -> None:
         if name in file.named:
@@ -476,14 +550,18 @@ class Reach:
             if isinstance(name, ast.Constant):
                 self._want_method(str(name.value))
                 self._want(str(name.value))
-            elif file.runs or _root(node.args[0]) in ("self", "cls"):
-                self._all_of(file)
+            else:
+                self.unread |= self.strict
+                if file.runs or _root(node.args[0]) in ("self", "cls"):
+                    self._all_of(file)
         named = last == "getattr" and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
         if last in ("getattr", "getmembers", "Fire", "vars") and not named:
             for given in node.args[:1]:
                 stem = file.imported.get(_root(given))
                 for other in [f for f in self.files.values() if stem and re.search(rf"(^|/){re.escape(stem)}(/__init__)?\.py$", f.path)]:
                     self._all_of(other)
+        if self.strict and isinstance(node.func, (ast.Subscript, ast.Call)):  # `COMMANDS[name]()`
+            self.unread = True
         started = self.starts(node, file.path)
         if isinstance(started, bool):
             return started
@@ -493,21 +571,52 @@ class Reach:
         return False
 
 
+def _code_with(file: _File, lines: set[int]) -> str:
+    """A file's text, or, of a long one, only its functions and statements that have some lines."""
+    if len(file.text) <= _SHORT:
+        return file.text
+    parts = [m for n in file.tree.body for m in ([n, *n.body] if isinstance(n, ast.ClassDef) else [n])]
+    held = [(min([n.lineno, *(d.lineno for d in getattr(n, "decorator_list", ()))]), n.end_lineno or n.lineno) for n in parts if not isinstance(n, ast.ClassDef)]
+    said = file.text.splitlines(keepends=True)
+    return "".join("".join(said[first - 1:last]) for first, last in held if any(first <= line <= last for line in lines))
+
+
 def asks_to_read(call: ast.Call) -> bool:
     """Whether a call names a request's method that only reads: `self._request("GET", path)`."""
     given = {a.value.upper() for a in (*call.args, *(k.value for k in call.keywords))
              if isinstance(a, ast.Constant) and isinstance(a.value, str)}
-    return bool(given & {"GET", "HEAD", "OPTIONS"}) and not given & {"POST", "PUT", "PATCH", "DELETE"}
+    return bool(given & _READS) and not given & {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def method_parameter(function: Definition) -> str:
+    """The parameter by which a function takes the method of the request it makes; "" for none."""
+    given = [] if isinstance(function, ast.ClassDef) else [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
+    return next((a.arg for a in given if _METHOD_PARAMETER.fullmatch(a.arg)), "")
+
+
+def _only_reads(call: ast.Call | None, file: _File, function: Definition) -> bool:
+    """Whether a call of a function that sends for some calls only reads: it names a method that does, or leaves the
+    one the function has by default, `api("/tickets")` for `def api(path, method="GET")`."""
+    if call is None or asks_to_read(call):
+        return call is not None
+    name = method_parameter(function)
+    if not name or isinstance(function, ast.ClassDef) or any(isinstance(a, ast.Starred) for a in call.args) or {name, None} & {k.arg for k in call.keywords}:
+        return False
+    by_place = [*function.args.posonlyargs, *function.args.args]
+    defaults = dict(zip([a.arg for a in reversed(by_place)], reversed(function.args.defaults)))
+    defaults |= {a.arg: d for a, d in zip(function.args.kwonlyargs, function.args.kw_defaults) if d is not None}
+    in_a_class = id(function) in file.of_class and "staticmethod" not in map(last_name, function.decorator_list)
+    given = {a.arg for a in by_place[:len(call.args) + in_a_class]}
+    default = defaults.get(name)
+    return name not in given and isinstance(default, ast.Constant) and str(default.value).upper() in _READS
 
 
 @functools.lru_cache(maxsize=512)
 def module(text: str) -> ast.Module | None:
     """A module's code as an import runs it; None when it doesn't parse. Nothing changes the tree it gives."""
-    try:
-        tree = ast.parse(text)
-    except (SyntaxError, ValueError, RecursionError):
-        return None
-    python_as_imported(tree)
+    tree = parsed(text)
+    if tree is not None:
+        python_as_imported(tree)
     return tree
 
 

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
+import httpx2
 import mcp
 import mcp_types
 import pytest
 
 from anton.core.mcp.client import McpSession
-from anton.core.mcp.errors import McpPermanentError, McpTransientError
+from anton.core.mcp.errors import McpOutcomeUnknown, McpPermanentError, McpTokenRejected, McpTransientError
 
 
 async def test_list_tools_returns_the_stub_servers_tools(stub_mcp_server):
@@ -65,7 +67,7 @@ async def test_call_tool_retries_once_on_transient_failure(stub_mcp_server, monk
 
     monkeypatch.setattr(mcp.Client, "call_tool", flaky)
     async with McpSession(server=stub_mcp_server) as session:
-        content, is_error = await session.call_tool("add", {"a": 2, "b": 2})
+        content, is_error = await session.call_tool("add", {"a": 2, "b": 2}, only_reads=True)
 
     assert calls["n"] == 2
     assert content == "4"
@@ -79,7 +81,7 @@ async def test_call_tool_raises_transient_error_after_exhausting_the_retry(stub_
     monkeypatch.setattr(mcp.Client, "call_tool", always_fails)
     async with McpSession(server=stub_mcp_server) as session:
         with pytest.raises(McpTransientError):
-            await session.call_tool("add", {"a": 1, "b": 1})
+            await session.call_tool("add", {"a": 1, "b": 1}, only_reads=True)
 
 
 async def test_call_tool_never_retries_a_permanent_failure(stub_mcp_server, monkeypatch):
@@ -115,7 +117,7 @@ async def test_call_tool_reconnects_on_a_non_exception_transport_failure(stub_mc
 
     monkeypatch.setattr(mcp.Client, "call_tool", flaky)
     async with McpSession(server=stub_mcp_server) as session:
-        content, is_error = await session.call_tool("add", {"a": 5, "b": 5})
+        content, is_error = await session.call_tool("add", {"a": 5, "b": 5}, only_reads=True)
 
     assert calls["n"] == 2
     assert content == "10"
@@ -136,7 +138,7 @@ async def test_call_tool_reraises_the_original_error_when_a_non_exception_failur
     monkeypatch.setattr(mcp.Client, "call_tool", always_cancelled)
     async with McpSession(server=stub_mcp_server) as session:
         with pytest.raises(asyncio.CancelledError):
-            await session.call_tool("add", {"a": 1, "b": 1})
+            await session.call_tool("add", {"a": 1, "b": 1}, only_reads=True)
 
 
 async def test_call_tool_never_retries_a_real_task_cancellation(stub_mcp_server, monkeypatch):
@@ -231,3 +233,141 @@ async def test_list_tools_stops_a_server_that_never_ends_its_pages(stub_mcp_serv
     async with McpSession(server=stub_mcp_server) as session:
         tools = await session.list_tools()
     assert len(tools) == len(cursors_seen) == 20
+
+
+class _Wire(httpx2.AsyncBaseTransport):
+    """A remote server that fails its first tool call the way `fails` says,
+    then answers. `ran` counts the calls that reached it."""
+
+    def __init__(self, fails: str) -> None:
+        self.fails = fails
+        self.ran = 0
+        self.failed = False
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        await request.aread()
+        if request.method != "POST":
+            return httpx2.Response(405, request=request)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx2.Response(202, request=request)
+        if message["method"] == "tools/call":
+            if not self.failed:
+                self.failed = True
+                return await self._fail(request, message)
+            self.ran += 1
+        result = {
+            "initialize": {
+                "protocolVersion": message["params"].get("protocolVersion"), "capabilities": {"tools": {}},
+                "serverInfo": {"name": "wire", "version": "1"},
+            },
+            "tools/list": {"tools": [{"name": "act", "inputSchema": {"type": "object"}}]},
+            "tools/call": {"content": [{"type": "text", "text": "done"}]},
+        }.get(message["method"])
+        if result is None:
+            return httpx2.Response(404, request=request)
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result}, request=request)
+
+    async def _fail(self, request: httpx2.Request, message: dict) -> httpx2.Response:
+        if self.fails == "no connection":
+            nobody = httpx2.Request(request.method, "http://127.0.0.1:1/mcp", content=request.content, extensions=request.extensions)
+            return await httpx2.AsyncHTTPTransport().handle_async_request(nobody)
+        if self.fails.isdigit() and int(self.fails) < 500:
+            return httpx2.Response(int(self.fails), request=request)
+        self.ran += 1
+        if self.fails == "second address":
+            # The host's first address refuses the connection, and the second takes the call and drops.
+            trace = request.extensions["trace"]
+            await trace("connection.connect_tcp.failed", {})
+            await trace("http11.send_request_headers.started", {})
+            raise httpx2.ReadError("connection reset", request=request)
+        if self.fails == "no answer":
+            await asyncio.sleep(30)
+        if self.fails == "connection lost":
+            raise httpx2.ReadError("connection reset", request=request)
+        if self.fails == "not JSON":
+            return httpx2.Response(200, content=b"<html>busy", headers={"content-type": "application/json"}, request=request)
+        if self.fails == "accepted":
+            return httpx2.Response(202, request=request)
+        if self.fails == "stream ended":
+            return httpx2.Response(200, content=b"", headers={"content-type": "text/event-stream"}, request=request)
+        errors = {"bad arguments": (mcp_types.INVALID_PARAMS, "no such field"), "an error": (mcp_types.INTERNAL_ERROR, "Entity not found: Issue 1"),
+                  "an error of its own": (mcp_types.CONNECTION_CLOSED, "Quota reached")}
+        if self.fails in errors:
+            code, said = errors[self.fails]
+            error = {"code": code, "message": said}
+            return httpx2.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "error": error}, request=request)
+        return httpx2.Response(int(self.fails), request=request)
+
+
+async def _wired(monkeypatch, fails: str) -> tuple[McpSession, _Wire]:
+    wire, real = _Wire(fails), httpx2.AsyncClient
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: real(transport=wire, **kwargs))
+    session = McpSession(url="https://mcp.example.test/mcp", read_timeout_seconds=0.5)
+    # Opened in a task of its own, as discovery does, so a dead connection reaches the caller as an error.
+    await asyncio.gather(session.__aenter__())
+    return session, wire
+
+
+@pytest.mark.parametrize("fails", ["no answer", "connection lost", "second address", "500", "503"])
+async def test_a_call_that_may_have_acted_is_not_repeated(monkeypatch, fails):
+    session, wire = await _wired(monkeypatch, fails)
+    with pytest.raises(McpOutcomeUnknown):
+        await session.call_tool("act", {})
+    assert wire.ran == 1
+    # The session still serves the next call, which reconnects if it has to.
+    assert await session.call_tool("act", {}) == ("done", False)
+    assert wire.ran == 2
+
+
+@pytest.mark.parametrize("fails, answered", [
+    ("an error", "Entity not found: Issue 1"), ("an error of its own", "Quota reached"), ("503", "Server returned an error response"),
+    ("no answer", ""), ("connection lost", ""), ("not JSON", ""), ("accepted", ""), ("stream ended", ""),
+])
+async def test_an_error_the_server_sent_is_told_from_no_answer(monkeypatch, fails, answered):
+    """The SDK raises the same error for both. Neither call is repeated."""
+    session, wire = await _wired(monkeypatch, fails)
+    with pytest.raises(McpOutcomeUnknown) as failed:
+        await session.call_tool("act", {})
+    assert failed.value.answered == answered
+    assert wire.ran == 1
+
+
+@pytest.mark.parametrize("fails", ["no answer", "connection lost", "500"])
+async def test_a_read_is_repeated_after_the_same_failures(monkeypatch, fails):
+    session, wire = await _wired(monkeypatch, fails)
+    assert await session.call_tool("act", {}, only_reads=True) == ("done", False)
+    assert wire.ran == 2
+
+
+@pytest.mark.parametrize("fails", ["no connection", "404", "429"])
+async def test_a_call_the_server_never_took_is_repeated(monkeypatch, fails):
+    session, wire = await _wired(monkeypatch, fails)
+    assert await session.call_tool("act", {}) == ("done", False)
+    assert wire.ran == 1
+
+
+async def test_a_call_refused_for_its_arguments_is_no_unknown_outcome(monkeypatch):
+    session, _ = await _wired(monkeypatch, "bad arguments")
+    assert await session.call_tool("act", {}) == ("done", False)
+
+
+async def test_a_rejected_token_on_a_call_that_may_act_asks_to_reconnect(monkeypatch):
+    session, wire = await _wired(monkeypatch, "401")
+    with pytest.raises(McpTokenRejected):
+        await session.call_tool("act", {})
+    assert wire.ran == 0
+
+
+async def test_an_in_process_call_that_may_act_is_not_repeated(stub_mcp_server, monkeypatch):
+    calls = []
+
+    async def lost(self, name, arguments):
+        calls.append(name)
+        raise asyncio.CancelledError("the transport's own task ended")
+
+    monkeypatch.setattr(mcp.Client, "call_tool", lost)
+    async with McpSession(server=stub_mcp_server) as session:
+        with pytest.raises(McpOutcomeUnknown):
+            await session.call_tool("add", {"a": 1, "b": 1})
+    assert calls == ["add"]

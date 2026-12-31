@@ -227,41 +227,6 @@ TOOL_ACCESS: dict[str, dict[str, str]] = {
         "list_users": "read",
         "search_documentation": "read",
         "whoami": "read",
-        # The same server also serves a second set of names. These were rated
-        # 2026-12-29 by their descriptions, which say they only read. The set's
-        # other tools, its writes included, stay unlisted and so count as writes.
-        "AggregateCustomerRequests": "read",
-        "AggregateInitiatives": "read",
-        "AggregateProjects": "read",
-        "CheckTriageResponsibility": "read",
-        "DescribeEntityTypes": "read",
-        "ExtractImages": "read",
-        "GetCurrentUser": "read",
-        "GetProjectUpdateDraft": "read",
-        "GetPullRequestCheckLogs": "read",
-        "GetPullRequestDiff": "read",
-        "GetPullRequestFile": "read",
-        "GetRiskAssessment": "read",
-        "ListCycles": "read",
-        "ListDocuments": "read",
-        "ListIssueLabels": "read",
-        "ListIssues": "read",
-        "ListProjectUpdates": "read",
-        "ListProjects": "read",
-        "ListPullRequests": "read",
-        "ListTeams": "read",
-        "ListUsers": "read",
-        "QueryInitiativeActivity": "read",
-        "QueryIssueActivity": "read",
-        "QueryProjectActivity": "read",
-        "ReadCodingSessionTrace": "read",
-        "ReadFile": "read",
-        "ReadSkillGuide": "read",
-        "RetrieveEntities": "read",
-        "SearchDocumentation": "read",
-        "SearchEntities": "read",
-        "SuggestIssueProperties": "read",
-        "ViewImage": "read",
         # WRITE
         "create_attachment": "write",
         "create_attachment_from_upload": "write",
@@ -463,28 +428,6 @@ TOOL_OUTPUT: dict[str, dict[str, ToolOutput]] = {
         "list_projects": "records",
         "list_release_notes": "records",
         "list_releases": "records",
-        "AggregateCustomerRequests": "records",
-        "AggregateInitiatives": "records",
-        "AggregateProjects": "records",
-        "ExtractImages": "records",
-        "GetProjectUpdateDraft": "records",
-        "GetPullRequestCheckLogs": "records",
-        "GetPullRequestDiff": "records",
-        "GetPullRequestFile": "records",
-        "ListCycles": "records",
-        "ListDocuments": "records",
-        "ListIssues": "records",
-        "ListProjectUpdates": "records",
-        "ListProjects": "records",
-        "ListPullRequests": "records",
-        "QueryInitiativeActivity": "records",
-        "QueryIssueActivity": "records",
-        "QueryProjectActivity": "records",
-        "ReadCodingSessionTrace": "records",
-        "ReadFile": "records",
-        "RetrieveEntities": "records",
-        "SearchEntities": "records",
-        "ViewImage": "records",
         # METADATA
         "get_agent_skill": "metadata",
         "get_issue_status": "metadata",
@@ -507,16 +450,6 @@ TOOL_OUTPUT: dict[str, dict[str, ToolOutput]] = {
         "list_users": "metadata",
         "search_documentation": "metadata",
         "whoami": "metadata",
-        "CheckTriageResponsibility": "metadata",
-        "DescribeEntityTypes": "metadata",
-        "GetCurrentUser": "metadata",
-        "GetRiskAssessment": "metadata",
-        "ListIssueLabels": "metadata",
-        "ListTeams": "metadata",
-        "ListUsers": "metadata",
-        "ReadSkillGuide": "metadata",
-        "SearchDocumentation": "metadata",
-        "SuggestIssueProperties": "metadata",
     },
     "github": {
         # RECORDS
@@ -553,6 +486,33 @@ TOOL_OUTPUT: dict[str, dict[str, ToolOutput]] = {
 }
 
 
+#: Tools that only read and that `TOOL_ACCESS` leaves out, so a read-only
+#: connection doesn't offer them. A caller that asks before each write, such
+#: as a Factory chat's card, runs them without asking (`only_reads`). Linear's
+#: server also serves this second set of names; they were rated 2026-12-30 by
+#: their descriptions, which say they only read. The set's other tools, its
+#: writes included, stay unlisted and so count as writes.
+CARD_READS: dict[str, frozenset[str]] = {
+    "linear": frozenset({
+        "AggregateCustomerRequests", "AggregateInitiatives", "AggregateProjects", "CheckTriageResponsibility",
+        "DescribeEntityTypes", "ExtractImages", "GetCurrentUser", "GetProjectUpdateDraft", "GetPullRequestCheckLogs",
+        "GetPullRequestDiff", "GetPullRequestFile", "GetRiskAssessment", "ListAutomationRepositories",
+        "ListAutomations", "ListCodingSessions", "ListCustomerRequests", "ListCustomers", "ListCycles",
+        "ListDocumentTemplates", "ListDocuments", "ListEligibleTeamsForSkillSharing", "ListInboxNotifications",
+        "ListInitiativeLabels", "ListInitiativeUpdates", "ListInitiativeViews", "ListInitiativesInView",
+        "ListIssueLabels", "ListIssueTemplates", "ListIssueViews", "ListIssues", "ListProjectLabels",
+        "ListProjectTemplates", "ListProjectUpdates", "ListProjectViews", "ListProjects", "ListPullRequests",
+        "ListReleaseNotes", "ListReleasePipelines", "ListReleases", "ListReviewCriteria", "ListTeamMembers",
+        "ListTeamResources", "ListTeams", "ListUserSkills", "ListUsers", "ListWorkspaceResources",
+        "QueryInitiativeActivity", "QueryIssueActivity", "QueryProjectActivity", "ReadCodingSessionTrace", "ReadFile",
+        "ReadSkillGuide", "RetrieveEntities", "SearchDocumentation", "SearchEntities", "SuggestCustomerProperties",
+        "SuggestCustomerRequestProperties", "SuggestDocumentProperties", "SuggestIconProperties",
+        "SuggestInitiativeProperties", "SuggestIssueProperties", "SuggestProjectProperties",
+        "SuggestReleaseProperties", "ViewImage",
+    }),
+}
+
+
 def allowed_for_mode(engine: str, tool_name: str, access_mode: AccessMode) -> bool:
     """Whether `tool_name` should be registered for a connection at `access_mode`.
 
@@ -566,6 +526,16 @@ def allowed_for_mode(engine: str, tool_name: str, access_mode: AccessMode) -> bo
     if access_mode == "write":
         return True
     return TOOL_ACCESS.get(engine, {}).get(tool_name) == "read"
+
+
+def only_reads(engine: str, tool_name: str) -> bool:
+    """Whether `tool_name` only reads, so a call to it changes nothing.
+
+    True for the tools a read-only connection offers and for those in
+    `CARD_READS`. Any other name counts as a write. This says nothing about
+    which tools a connection offers: `allowed_for_mode` does.
+    """
+    return allowed_for_mode(engine, tool_name, "read") or tool_name in CARD_READS.get(engine, frozenset())
 
 
 def returns_records(*, engine: str, tool: str) -> bool:

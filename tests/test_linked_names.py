@@ -13,10 +13,11 @@ from pathlib import Path
 import pytest
 
 from anton.core.tools.run_command import command_cell
-from anton.core.utils.linked_names import written_out
-from anton.core.utils.outside_sends import _handed_on, _module_folders, _notebook_code, _read_script, _words_of
+from anton.core.utils.linked_names import Writer, written_out
+from anton.core.utils.outside_sends import _module_folders, _notebook_code, _read_script, _words_of
 from anton.core.utils.project_reach import Loaded
-from anton.core.utils.script_runs import folders_added, written_path
+from anton.core.utils.script_runs import folders_added, parsed, written_path
+from anton.core.utils.sender_programs import started_by
 from anton.core.utils.write_check import find_cell_writes
 
 SEND = "requests.post('https://api.example.com/x', json={})"
@@ -303,10 +304,66 @@ def test_what_a_file_imports_is_written_out_and_every_line_stays(text: str, file
     assert written_out(text, "a.py", _find(files), env=env) == (made, text if left is None else left)
 
 
+LONG = "'" + "a" * 17_000 + "'"
+#: A step, the project's files, and the code that makes all that the step imports; then the step without those imports.
+WHOLE: tuple[tuple[str, str, dict[str, str], str, str], ...] = (
+    ("a class, by the names of its module", "from s import App\nApp()\n",
+     {"s.py": "import requests\nfrom json import loads as read\nURL = 'x'\nclass App:\n    def go(self):\n        return read(requests.get(URL).text)\n"},
+     "from json import loads as read\nimport requests\nURL = 'x'\nclass App:\n\n    def go(self):\n        return read(requests.get(URL).text)", "pass\nApp()\n"),
+    ("two modules with one name", "from a import f\nfrom b import g\n", {"a.py": "at = 'a'\ndef f():\n    return at\n", "b.py": "at = 'b'\ndef g():\n    return at\n"},
+     "at = 'a'\ndef f():\n    return at\nb__at = 'b'\ndef g():\n    return b__at", "pass\npass\n"),
+    ("a name that the step has", "n = 5\nfrom c import more\n", {"c.py": "n = 0\ndef more():\n    global n\n    n += 1\n    return n\n"},
+     "c__n = 0\ndef more():\n    global c__n\n    c__n += 1\n    return c__n", "n = 5\npass\n"),
+    ("a class's own part", "at = 5\nfrom c import K\n", {"c.py": "at = 1\nclass K:\n    at = 2\n"}, "class K:\n    at = 2", "at = 5\npass\n"),
+    ("two names set at once", "from c import f\n", {"c.py": "A, B = 'x', 'y'\ndef f():\n    return B\n"}, "A, B = ('x', 'y')\nA, B = ('x', 'y')\ndef f():\n    return B", "pass\n"),
+    ("a value too long", "from c import f\n", {"c.py": f"A = {LONG}\ndef f():\n    return A\n"}, "from c import A as A\ndef f():\n    return A", "pass\n"),
+    ("a value too long that no import can name", "from c import f\n", {"c.py": f"A = {LONG}\ndef f():\n    return A\n", "at": "my-tools"}, "", "from c import f\n"),
+    ("a class too long", "from c import K\n", {"c.py": f"class K:\n    A = {LONG}\n"}, "", "from c import K\n"),
+    ("a class not too long", "from c import K\n", {"c.py": f"class K:\n    A = '{'a' * 5_000}'\n"}, f"class K:\n    A = '{'a' * 5_000}'", "pass\n"),
+    ("a module as a value", "from c import f\n", {"c.py": "import db\ndef f():\n    return use(db)\n", "db.py": "X = 1\n"}, "import db as db\ndef f():\n    return use(db)", "pass\n"),
+    ("a module by its folder", "from c import f\n", {"c.py": "import app.db\ndef f():\n    return app.db\n", "app/db.py": "X = 1\n"},
+     "import app.db\ndef f():\n    return app.db", "pass\n"),
+    ("a text that says a part's name", "import c\nprint(c.f(), 'c.f', f'{c.f()} c.f')\n", {"c.py": "def f():\n    return 1\n"}, "def c_f():\n    return 1",
+     "import c\nprint(c_f(), 'c.f', f'{c_f()} c_f')\n"),
+)
+
+
+@pytest.mark.parametrize(("text", "files", "made", "left"), [case[1:] for case in WHOLE], ids=[case[0] for case in WHOLE])
+def test_a_step_gets_the_projects_classes_and_functions_whole(text: str, files: dict[str, str], made: str, left: str):
+    folder = files.get("at", "")
+    find = _find(files)
+    writer = Writer(lambda node, path: [Loaded(f"{folder}/{m.path}" if folder else m.path, m.text) for m in find(node, path)], {}, texts=[text], whole=True)
+    assert (writer.rewrite(text, ""), "\n".join(writer.out)) == (left, made)
+
+
 def test_only_so_many_statements_are_written_out():
     names = [f"n{i}" for i in range(90)]
     made, left = written_out(f"from c import {', '.join(names)}\n", "a.py", _find({"c.py": "".join(f"{n} = 1\n" for n in names)}), env={})
     assert (len(made.splitlines()), left) == (80, f"from c import {', '.join(names[80:])}\n")
+
+
+def test_a_value_is_followed_through_so_many_files():
+    long = {f"m{n}.py": f"from m{n + 1} import V{n + 1}\nV{n} = V{n + 1}\n" for n in range(300)}
+    asked = list[str]()
+    find = _find(long)
+
+    def counted(node, path):
+        asked.append(path)
+        return find(node, path)
+    written_out("from m0 import V0\n", "a.py", counted, env={})
+    assert 10 <= len(asked) < 60
+    assert written_out("from m0 import V0\n", "a.py", _find({**dict(list(long.items())[:9]), "m9.py": "V9 = 'x'\n"}), env={})[0].startswith("m8__V9 = 'x'\n")
+
+
+@pytest.mark.parametrize("text", ["def look(:\n", "x = '\0'\n", f"x = {'(' * 5_000}1{')' * 5_000}\n"], ids=["no Python", "a null", "too deep"])
+def test_code_that_python_cant_read_has_no_tree(text: str):
+    assert parsed(text) is None and written_out("from c import API\n", "a.py", _find({"c.py": text}), env={}) == ("", "from c import API\n")
+
+
+def test_a_value_of_hundreds_of_parts_stays_an_import():
+    files = {"c.py": f"W = 'x'\nV = {' + '.join(['W'] * 900)}\nN = W + W\n"}
+    made, left = written_out("from c import V, N\n", "a.py", _find(files), env={})
+    assert "N = " in made and left == "from c import V\n"
 
 
 SYSTEM = "__import__('os').system"
@@ -351,13 +408,13 @@ def test_the_words_of_a_command_a_script_keeps_in_a_name(code: str, words: str):
     assert [w.id if isinstance(w, ast.Name) else w.value for w in _words_of(call.args[0], tree)] == words.split()
 
 
-@pytest.mark.parametrize(("command", "handed"), [
-    ("tmux new -d 'python a.py'", ["python a.py", ""]), ("tmux new-session -d -s x python a.py", ["python a.py"]), ("tmux ls", None), ("tmux", None),
-    ("railway run python a.py", ["python a.py"]), ("railway logs", None), ("sops exec-env .env 'python a.py'", ["python a.py", ""]), ("python run a.py", None),
+@pytest.mark.parametrize(("command", "starts"), [
+    ("tmux new -d 'python a.py'", "sh -c 'python a.py'"), ("tmux new-session -d -s x python a.py", "sh -c 'python a.py'"), ("tmux ls", "tmux ls"),
+    ("tmux", "tmux"), ("railway run python a.py", "python a.py"), ("railway logs", "railway logs"),
+    ("sops exec-env .env 'python a.py'", "sh -c 'python a.py'"), ("python run a.py", "python run a.py"),
 ])
-def test_the_commands_a_program_hands_on(command: str, handed: list[str] | None):
-    verb, *args = shlex.split(command)
-    assert _handed_on(verb, args) == handed
+def test_the_command_a_program_hands_on(command: str, starts: str):
+    assert shlex.join(started_by(shlex.split(command)).words) == starts
 
 
 @pytest.mark.parametrize(("value", "folders"), [

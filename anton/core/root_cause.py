@@ -176,6 +176,8 @@ _SENTINEL_REASONS = {
     # A cell held for the user's approval and not approved. The user's call,
     # never an environment wall; the model is told to report it, not retry.
     "write_not_approved": (TIER_SELF, "invalid_argument"),
+    # A step that changes more than one approval card can list. The agent splits it.
+    "write_not_listed": (TIER_SELF, "invalid_argument"),
     # A page-builder step that would have needed the user's approval, refused
     # with no card because the page builder only reads. The builder's own
     # choice of step, never an environment wall; it is told not to retry.
@@ -297,6 +299,9 @@ _SENTINEL_REASONS = {
     # McpSession.call_tool before this reason ever reaches a ToolOutcome, so
     # reaching here means the provider is still down, not a one-off blip.
     "mcp_transient_error": (TIER_TRANSIENT, "mcp_transient"),
+    # The same failure on a call that may have changed something. It isn't
+    # repeated, and the agent is told to check whether it went through.
+    "mcp_outcome_unknown": (TIER_TRANSIENT, "mcp_transient"),
     # The MCP tool itself reported is_error=True. A bare "the tool failed" text
     # covers both a bad argument the agent passed and a genuine provider-side
     # wall, with nothing here to tell them apart — stays out of every trip

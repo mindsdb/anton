@@ -1294,4 +1294,1102 @@ x=$(curl -s -XPOST -H "$auth" https://a.example.com/$1 | jq '.[0]')
             'TOKEN="$DS_X__K" bash s.sh a',
         ),
     ),
+    ScriptProject(
+        'flags a helper reads',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('--apply', action='store_true')
+    return p.parse_args()
+def main():
+    args = parse_args()
+    if not args.apply:
+        return
+    push()
+main()
+""",
+        },
+        sends=(
+            'python s.py --apply',
+        ),
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'flags a helper reads from words',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def get_args(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument('--apply', action='store_true')
+    return p.parse_args(argv)
+def main():
+    args = get_args()
+    if not args.apply:
+        return
+    push()
+main()
+""",
+        },
+        sends=(
+            'python s.py --apply',
+        ),
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'flags a helper of the same name reads',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def parse_args(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument('--apply', action='store_true')
+    return p.parse_args(argv)
+def main():
+    args = parse_args()
+    if not args.apply:
+        return
+    push()
+main()
+""",
+        },
+        sends=(
+            'python s.py --apply',
+        ),
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a flag set after the helper',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('--apply', action='store_true')
+    return p.parse_args()
+def main():
+    args = parse_args()
+    args.apply = True
+    if not args.apply:
+        return
+    push()
+main()
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'flags read twice',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('--apply', action='store_true')
+    return p.parse_args()
+def main():
+    args = parse_args()
+    if not args.apply:
+        return
+    push()
+main()
+print(parse_args())
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a parser a helper builds',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def build_parser():
+    p = argparse.ArgumentParser()
+    p.add_argument('--apply', action='store_true')
+    return p
+def main():
+    args = build_parser().parse_args()
+    if args.apply: push()
+main()
+""",
+        },
+        sends=(
+            'python s.py --apply',
+        ),
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a parser a helper builds, held',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def build_parser():
+    p = argparse.ArgumentParser()
+    p.add_argument('--apply', action='store_true')
+    return p
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.apply: push()
+main()
+""",
+        },
+        sends=(
+            'python s.py --apply',
+        ),
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a parser with a default set elsewhere',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def build_parser():
+    p = argparse.ArgumentParser()
+    p.add_argument('--apply', action='store_true')
+    return p
+base = build_parser()
+base.set_defaults(apply=True)
+def main():
+    args = build_parser().parse_args()
+    if args.apply: push()
+main()
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a dry run worked out from a flag',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument('--apply', action='store_true')
+args = p.parse_args()
+dry_run = not args.apply
+if dry_run:
+    print('dry')
+else:
+    push()
+""",
+        },
+        sends=(
+            'python s.py --apply',
+        ),
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a dry run set twice',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument('--apply', action='store_true')
+args = p.parse_args()
+dry_run = not args.apply
+dry_run = len(sys.path) > 90
+if dry_run:
+    print('dry')
+else:
+    push()
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a dry run handed to a function',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def go(dry_run):
+    if dry_run:
+        return
+    push()
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--apply', action='store_true')
+    args = p.parse_args()
+    dry = not args.apply
+    go(dry)
+main()
+""",
+        },
+        sends=(
+            'python s.py --apply',
+        ),
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a typer command',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+def main(apply: bool = False):
+    if apply: push()
+typer.run(main)
+""",
+        },
+        sends=(
+            'python s.py --apply',
+        ),
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a typer option',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+app = typer.Typer()
+@app.command()
+def main(apply: bool = typer.Option(False, '--apply/--dry')):
+    if apply: push()
+app()
+""",
+        },
+        sends=(
+            'python s.py --apply',
+        ),
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'an annotated typer option',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+from typing import Annotated
+app = typer.Typer()
+@app.command()
+def main(apply: Annotated[bool, typer.Option('--apply', help='x')] = False):
+    if apply: push()
+app()
+""",
+        },
+        sends=(
+            'python s.py --apply',
+        ),
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a typer command called with words of its own',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+def main(apply: bool = False):
+    if apply: push()
+main(apply=True)
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a typer option the environment sets',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+app = typer.Typer()
+@app.command()
+def main(apply: bool = typer.Option(False, '--apply/--dry', envvar='APPLY')):
+    if apply: push()
+app()
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'commands with functions of their own',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest='cmd', required=True)
+    q = sub.add_parser('pull')
+    q.set_defaults(func=pull_cmd)
+    q = sub.add_parser('push', aliases=['p'])
+    q.set_defaults(func=push_cmd)
+    args = p.parse_args()
+    args.func(args)
+def pull_cmd(args): pull()
+def push_cmd(args): push()
+main()
+""",
+        },
+        sends=(
+            'python s.py push',
+            'python s.py p',
+            'python s.py $X',
+        ),
+        quiet=(
+            'python s.py pull',
+            'python s.py push --help',
+        ),
+    ),
+    ScriptProject(
+        'commands whose functions are set in one line',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest='cmd', required=True)
+    q = sub.add_parser('pull')
+    q.set_defaults(func=pull_cmd)
+    sub.add_parser('push').set_defaults(func=push_cmd)
+    args = p.parse_args()
+    args.func(args)
+def pull_cmd(args): pull()
+def push_cmd(args): push()
+main()
+""",
+        },
+        sends=(
+            'python s.py push',
+        ),
+        quiet=(
+            'python s.py pull',
+        ),
+    ),
+    ScriptProject(
+        'commands a test tells apart',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+sub = p.add_subparsers(dest='cmd')
+sub.add_parser('pull')
+sub.add_parser('push')
+args = p.parse_args()
+if args.cmd == 'pull':
+    pull()
+elif args.cmd == 'push':
+    push()
+""",
+        },
+        sends=(
+            'python s.py push',
+        ),
+        quiet=(
+            'python s.py pull',
+        ),
+    ),
+    ScriptProject(
+        'a command set after the words are read',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+sub = p.add_subparsers(dest='cmd')
+sub.add_parser('pull')
+sub.add_parser('push')
+args = p.parse_args()
+args.cmd = 'push'
+if args.cmd == 'pull':
+    pull()
+elif args.cmd == 'push':
+    push()
+""",
+        },
+        sends=(
+            'python s.py pull',
+        ),
+    ),
+    ScriptProject(
+        'commands from a list of choices',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument('cmd', choices=['pull', 'push'])
+args = p.parse_args()
+{'pull': pull, 'push': push}[args.cmd]()
+""",
+        },
+        sends=(
+            'python s.py push',
+        ),
+        quiet=(
+            'python s.py pull',
+        ),
+    ),
+    ScriptProject(
+        'commands in a table',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+COMMANDS = {'pull': pull, 'push': push}
+p = argparse.ArgumentParser()
+p.add_argument('cmd', choices=sorted(['pull', 'push']))
+args = p.parse_args()
+COMMANDS[args.cmd]()
+""",
+        },
+        sends=(
+            'python s.py push',
+        ),
+        quiet=(
+            'python s.py pull',
+        ),
+    ),
+    ScriptProject(
+        'a table whose every command runs',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+COMMANDS = {'pull': pull, 'push': push}
+p = argparse.ArgumentParser()
+p.add_argument('cmd', choices=sorted(['pull', 'push']))
+args = p.parse_args()
+COMMANDS[args.cmd]()
+for f in COMMANDS.values(): f()
+""",
+        },
+        sends=(
+            'python s.py pull',
+        ),
+    ),
+    ScriptProject(
+        'a click group',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import click
+@click.group()
+def cli(): pass
+@cli.command()
+def pull_all(): pull()
+@cli.command('push')
+@click.option('--n')
+def push_it(n): push()
+if __name__ == '__main__': cli()
+""",
+        },
+        sends=(
+            'python s.py push',
+            'python s.py push --n --help',
+        ),
+        quiet=(
+            'python s.py pull-all',
+            'python s.py push --help',
+        ),
+    ),
+    ScriptProject(
+        'a click group with a default command',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import click
+@click.group(cls=DefaultGroup, default='push')
+def cli(): pass
+@cli.command()
+def pull_all(): pull()
+@cli.command('push')
+@click.option('--n')
+def push_it(n): push()
+if __name__ == '__main__': cli()
+""",
+        },
+        sends=(
+            'python s.py pull-all',
+        ),
+    ),
+    ScriptProject(
+        'a click group that sends itself',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import click
+@click.group()
+def cli(): push()
+@cli.command()
+def pull_all(): pull()
+@cli.command('push')
+@click.option('--n')
+def push_it(n): push()
+if __name__ == '__main__': cli()
+""",
+        },
+        sends=(
+            'python s.py pull-all',
+            'python s.py push --help',
+        ),
+    ),
+    ScriptProject(
+        'two typer commands',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+app = typer.Typer()
+@app.command()
+def pull_all(): pull()
+@app.command()
+def push_all(): push()
+app()
+""",
+        },
+        sends=(
+            'python s.py push-all',
+        ),
+        quiet=(
+            'python s.py pull-all',
+            'python s.py push-all --help',
+        ),
+    ),
+    ScriptProject(
+        'two typer apps',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+app = typer.Typer()
+other = typer.Typer()
+@app.command()
+def push_all(): push()
+@other.command()
+def pull_all(): pull()
+app()
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a click group started with words of its own',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import click
+@click.group()
+def cli(): pass
+@cli.command()
+def pull_all(): pull()
+@cli.command('push')
+@click.option('--n')
+def push_it(n): push()
+if __name__ == '__main__': cli(['push'])
+""",
+        },
+        sends=(
+            'python s.py pull-all',
+        ),
+    ),
+    ScriptProject(
+        'a click group whose main gets words of its own',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import click
+@click.group()
+def cli(): pass
+@cli.command()
+def pull_all(): pull()
+@cli.command('push')
+@click.option('--n')
+def push_it(n): push()
+if __name__ == '__main__': cli.main(['push'])
+""",
+        },
+        sends=(
+            'python s.py --help',
+        ),
+    ),
+    ScriptProject(
+        'an address from a flag',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument('--base-url', default='https://api.example.com')
+p.add_argument('--out')
+args = p.parse_args()
+requests.post(f'{args.base_url}/x', json={})
+""",
+        },
+        sends=(
+            'python s.py --base-url https://api.example.com',
+            'python s.py',
+            'python s.py --base-url http://127.0.0.1:8000 --base-url https://api.example.com',
+            'python s.py --out http://127.0.0.1:8000',
+            'python s.py --base-url http://127.0.0.1:8000 --base https://api.example.com',
+        ),
+        quiet=(
+            'python s.py --base-url http://127.0.0.1:8000',
+            'python s.py --base-url=http://127.0.0.1:8000',
+        ),
+    ),
+    ScriptProject(
+        'an address from a flag, trimmed',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument('--base-url', default='https://api.example.com')
+p.add_argument('--out')
+args = p.parse_args()
+BASE = args.base_url.rstrip('/')
+requests.post(BASE + '/x', json={})
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+        quiet=(
+            'python s.py --base-url http://127.0.0.1:8000/',
+        ),
+    ),
+    ScriptProject(
+        'an address from an operand',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument('url')
+p.add_argument('--n', type=int)
+args = p.parse_args()
+requests.post(args.url + '/x', json={})
+""",
+        },
+        sends=(
+            'python s.py https://api.example.com',
+            'python s.py https://api.example.com --n http://localhost:1',
+        ),
+        quiet=(
+            'python s.py http://localhost:8000',
+        ),
+    ),
+    ScriptProject(
+        'an address from the command line',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+requests.post(sys.argv[1] + '/x', json={})
+""",
+        },
+        sends=(
+            'python s.py https://api.example.com',
+        ),
+        quiet=(
+            'python s.py http://localhost:8000',
+        ),
+    ),
+    ScriptProject(
+        'an address from a click option',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import click
+@click.command()
+@click.option('--base-url', default='https://api.example.com')
+def main(base_url):
+    requests.post(f'{base_url}/x', json={})
+main()
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+        quiet=(
+            'python s.py --base-url http://localhost:8000',
+        ),
+    ),
+    ScriptProject(
+        'a script that answers --help',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+push_at_start = 1
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--n')
+    args = p.parse_args()
+    push()
+if __name__ == '__main__':
+    main()
+""",
+        },
+        sends=(
+            'python s.py',
+            'python s.py -- --help',
+        ),
+        quiet=(
+            'python s.py --help',
+            'python s.py -h',
+        ),
+    ),
+    ScriptProject(
+        'a send before the words are read',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+push()
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--n')
+    args = p.parse_args()
+    push()
+if __name__ == '__main__':
+    main()
+""",
+        },
+        sends=(
+            'python s.py --help',
+        ),
+    ),
+    ScriptProject(
+        'a parser without help',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+push_at_start = 1
+def main():
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument('--n')
+    args = p.parse_args()
+    push()
+if __name__ == '__main__':
+    main()
+""",
+        },
+        sends=(
+            'python s.py --help',
+        ),
+    ),
+    ScriptProject(
+        'a parser whose -h is a host',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+push_at_start = 1
+def main():
+    p = argparse.ArgumentParser(conflict_handler='resolve')
+    p.add_argument('-h', '--host')
+    args = p.parse_args()
+    push()
+if __name__ == '__main__':
+    main()
+""",
+        },
+        sends=(
+            'python s.py -h x',
+        ),
+    ),
+    ScriptProject(
+        'a script that reads --help itself',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+if '--help' in sys.argv: print(1)
+push()
+""",
+        },
+        sends=(
+            'python s.py --help',
+        ),
+    ),
+    ScriptProject(
+        'a parser with a parent from another file',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+from other import base
+p = argparse.ArgumentParser(parents=[base])
+p.add_argument('--apply', action='store_true')
+args = p.parse_args()
+if args.apply: push()
+""",
+            'other.py': """import argparse
+base = argparse.ArgumentParser(add_help=False)
+base.set_defaults(apply=True)
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a parser with a parent of its own',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+base = argparse.ArgumentParser(add_help=False)
+base.add_argument('--apply', action='store_true')
+p = argparse.ArgumentParser(parents=[base])
+args = p.parse_args()
+if args.apply: push()
+""",
+        },
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a parser with a default for all',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser(argument_default=True)
+p.add_argument('--apply', action='store_true')
+args = p.parse_args()
+dry_run = not args.apply
+if dry_run:
+    print('dry')
+else:
+    push()
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'words another file adds to',
+        {
+            's.py': """import other
+import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument('--apply', action='store_true')
+args = p.parse_args()
+dry_run = not args.apply
+if dry_run:
+    print('dry')
+else:
+    push()
+""",
+            'other.py': """from sys import argv as a
+a.append('--apply')
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'words another file adds to by a second name',
+        {
+            's.py': """import other
+import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument('--apply', action='store_true')
+args = p.parse_args()
+dry_run = not args.apply
+if dry_run:
+    print('dry')
+else:
+    push()
+""",
+            'other.py': """import sys
+words = sys.argv
+words.append('--apply')
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'words another file only reads',
+        {
+            's.py': """import other
+import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument('--apply', action='store_true')
+args = p.parse_args()
+dry_run = not args.apply
+if dry_run:
+    print('dry')
+else:
+    push()
+""",
+            'other.py': """import sys
+from sys import argv
+print(len(argv), sys.argv[0], argv == sys.argv)
+""",
+        },
+        quiet=(
+            'python s.py',
+        ),
+    ),
+    ScriptProject(
+        'a typer command that the script calls too',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+app = typer.Typer()
+@app.command()
+def main(apply: bool = False):
+    if apply: push()
+main(True)
+""",
+            'r.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+app = typer.Typer()
+@app.command()
+def main(apply: bool = False):
+    if apply: push()
+app()
+""",
+        },
+        sends=(
+            'python s.py',
+            'python r.py --apply',
+        ),
+        quiet=(
+            'python r.py',
+        ),
+    ),
+    ScriptProject(
+        'a typer flag that asks',
+        {
+            's.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+app = typer.Typer()
+@app.command()
+def main(apply: bool = typer.Option(False, '--apply', prompt=True)):
+    if apply: push()
+app()
+""",
+            'r.py': """import requests, sys
+def push(): requests.post('https://api.example.com/x')
+def pull(): print(requests.get('https://api.example.com/x').json())
+import typer
+app = typer.Typer()
+@app.command()
+def main(apply: bool = typer.Option(False, '--apply', help='x')):
+    if apply: push()
+app()
+""",
+        },
+        sends=(
+            'python s.py',
+        ),
+        quiet=(
+            'python r.py',
+        ),
+    ),
 )

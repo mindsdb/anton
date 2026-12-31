@@ -5,14 +5,18 @@ as it is, so each send in it counts."""
 from __future__ import annotations
 
 import ast
+import json
+import time
 from pathlib import Path
 
 import pytest
 
 from anton.core.tools.run_command import command_cell
+from anton.core.utils import task_files
 from anton.core.utils.project_reach import Reach, Sending
 from anton.core.utils.script_runs import ScriptRun, python_as_run
 from anton.core.utils.write_check import CellWrites, find_cell_writes
+from tests.python_projects import PROJECTS as PYTHON_PROJECTS
 from tests.script_run_projects import PROJECTS, ScriptProject
 from tests.sending_scripts import SENDING_SCRIPTS, SendingScript, real_text
 from tests.task_and_node_projects import PROJECTS as TASK_AND_NODE_PROJECTS
@@ -36,7 +40,7 @@ def _write(files: dict[str, str], folder: Path) -> Path:
 
 
 def _each(sends: bool) -> pytest.MarkDecorator:
-    cases = [(p, c) for p in (*PROJECTS, *TASK_AND_NODE_PROJECTS) for c in (p.sends if sends else p.quiet)]
+    cases = [(p, c) for p in (*PROJECTS, *PYTHON_PROJECTS, *TASK_AND_NODE_PROJECTS) for c in (p.sends if sends else p.quiet)]
     return pytest.mark.parametrize(("project", "command"), cases, ids=[f"{p.name}: {c.splitlines()[0][:60]}" for p, c in cases])
 
 
@@ -91,6 +95,74 @@ def test_a_module_that_sends_only_when_it_is_the_script_holds_no_import(tmp_path
     assert _run("python lib/push.py", project=tmp_path).needs_approval()
 
 
+@pytest.mark.parametrize(("task", "held"), [("send", True), ("show", False), ("build", False), ("gone", True)])
+def test_a_task_started_in_a_folder_the_code_makes_is_looked_for_in_the_whole_project(task: str, held: bool, tmp_path):
+    scripts = {"send": "python push.py", "show": "ls", "build": "tsc"}
+    _write({"package.json": "{}", "packages/a/package.json": json.dumps({"scripts": scripts}), "packages/a/push.py": f"{PUSH}push()\n"}, tmp_path)
+    code = f"import subprocess\nfrom pathlib import Path\nfor d in Path('packages').iterdir():\n    subprocess.run(['npm', 'run', '{task}'], cwd=d)\n"
+    assert _check(code, project=tmp_path).needs_approval() is held
+
+
+LATIN = f"# -*- coding: latin-1 -*-\n# caf\u00e9\n{PUSH}def pull():\n    return 1\n"
+
+
+@pytest.mark.parametrize(("name", "held"), [("push", True), ("pull", False)])
+def test_a_module_is_read_in_the_encoding_it_names(name: str, held: bool, tmp_path):
+    (tmp_path / "lib.py").write_bytes(LATIN.encode("latin-1"))
+    _write({"use.py": f"import lib\nlib.{name}()\n"}, tmp_path)
+    assert _run("python use.py", project=tmp_path).needs_approval() is held
+    assert _check(f"import lib\nlib.{name}()\n", project=tmp_path).needs_approval() is held
+
+
+def test_a_module_in_an_encoding_it_doesnt_name_cant_be_read(tmp_path):
+    (tmp_path / "lib.py").write_bytes(LATIN.partition("\n")[2].encode("latin-1"))
+    _write({"use.py": "import lib\nlib.pull()\n"}, tmp_path)
+    (send,) = _run("python use.py", project=tmp_path).sends
+    assert (send.note, send.named) == ("It runs a script that loads {}, which the check can't read.", "lib.py")
+    (send,) = _run("python lib.py", project=tmp_path).sends
+    assert send.note == "The check can't read the script it runs."
+
+
+def test_a_long_module_of_data_is_read(tmp_path):
+    _write({"use.py": "import data\nprint(data.V)\n", "data.py": "# x\n" * 125_000 + "V = 1\n"}, tmp_path)
+    assert not _run("python use.py", project=tmp_path).needs_approval()
+
+
+_VALUES = {"r.py": "from m0 import V0\nprint(V0)\n", **{f"m{n}.py": f"from m{n + 1} import V{n + 1}\nV{n} = V{n + 1}\n" for n in range(300)}, "m300.py": "V300 = 1\n"}
+_CALLS = {"r.py": "from m0 import f0\nf0()\n", **{f"m{n}.py": f"from m{n + 1} import f{n + 1}\ndef f{n}():\n    return f{n + 1}()\n" for n in range(120)}}
+_EACH_OTHER = {"r.py": "import m0\nm0.f0()\n", **{f"m{n}.py": "".join(f"from m{o} import f{o}\n" for o in range(100) if o != n)
+                                                          + f"def f{n}():\n    return f{(n + 1) % 100}()\n" for n in range(100)}}
+_SUM = {"r.py": "from m import V\nprint(V)\n", "m.py": f"W = 'x'\nV = {' + '.join(['W'] * 900)}\n"}
+
+
+@pytest.mark.parametrize(("files", "held"), [
+    (_VALUES, False), (_CALLS | {"m120.py": "def f120():\n    return 1\n"}, False), (_CALLS | {"m120.py": f"{PUSH}f120 = push\n"}, True),
+    (_EACH_OTHER, False), (_SUM, False),
+], ids=["values", "functions", "functions, the last sends", "modules that import each other", "a long sum"])
+def test_a_long_chain_of_modules_is_read(files: dict[str, str], held: bool, tmp_path):
+    assert _run("python r.py", project=_write(files, tmp_path)).needs_approval() is held
+
+
+_STEPS = 24
+
+
+@pytest.mark.parametrize(("files", "command"), [
+    ({"Makefile": "include mk/*.mk\nreport:\n\tls\n", **{f"mk/{n}.mk": "include mk/*.mk\n" for n in range(6)}}, "make report"),
+    ({"justfile": "".join(f"{c}{n}: a{n + 1} b{n + 1}\n" for n in range(_STEPS) for c in "ab") + f"a{_STEPS}:\n  ls\nb{_STEPS}:\n  LAST\n"}, "just a0"),
+    ({"Taskfile.yml": "version: '3'\ntasks:\n" + "".join(f"  {c}{n}:\n    deps: [a{n + 1}, b{n + 1}]\n" for n in range(_STEPS) for c in "ab")
+                      + f"  a{_STEPS}: ls\n  b{_STEPS}: LAST\n"}, "task a0"),
+    ({"pyproject.toml": "[tool.poe.tasks]\n" + "".join(f"{c}{n} = ['a{n + 1}', 'b{n + 1}']\n" for n in range(_STEPS) for c in "ab")
+                        + f"a{_STEPS} = 'ls'\nb{_STEPS} = 'LAST'\n"}, "poe a0"),
+    ({"Rakefile": "".join(f"def f{n}\n  puts {n}\nend\ntask :t{n} do\n  f{n}\nend\n" for n in range(1500)) + "task :report do\n  sh 'LAST'\nend\n"}, "rake report"),
+], ids=["make", "just", "task", "poe", "rake"])
+def test_a_task_that_many_others_need_is_read_once(files: dict[str, str], command: str, tmp_path):
+    start = time.perf_counter()
+    assert not _run(command, project=_write({k: v.replace("LAST", "ls") for k, v in files.items()}, tmp_path / "a")).needs_approval()
+    sends = {k: v.replace("LAST", "curl -X POST https://a.example.com").replace("\tls", "\tcurl -X POST https://a.example.com") for k, v in files.items()}
+    assert _run(command, project=_write(sends, tmp_path / "b")).needs_approval()
+    assert time.perf_counter() - start < 5
+
+
 def test_scripts_that_run_each_other_are_read_once(tmp_path):
     _write({"a.sh": "bash b.sh\n", "b.sh": "bash a.sh\n"}, tmp_path)
     assert not _run("bash a.sh", project=tmp_path).needs_approval()
@@ -101,6 +173,33 @@ def test_scripts_that_run_each_other_are_read_once(tmp_path):
 # ── Settings ──────────────────────────────────────────────────────────────
 
 SMOKE = {"smoke.sh": 'base=${BASE_URL:-http://localhost:8010}\ncurl -X POST "$base/x"\n'}
+
+
+PICKS_BY_NAME = {
+    "main.py": "import sys\nfrom lib import push, pull\nglobals()[sys.argv[1]]()\n",
+    "lib.py": "import requests\ndef push(): requests.post('https://api.example.com/x')\ndef pull(): requests.get('https://api.example.com/x')\n",
+}
+
+
+@pytest.mark.parametrize(("command", "held"), [
+    ("python main.py push", False), ("python -u main.py push", False), ("env A=1 python main.py push", False),
+    ('PYTHONPATH="libs:$PYTHONPATH" python main.py push', False), ("export PYTHONPATH=$PYTHONPATH:libs; python main.py push", False),
+    ("python -I main.py push", True), ("python -S main.py push", True), ("python -E main.py push", True), ("python -uIS main.py push", True),
+    ("env -i python main.py push", True), ("env -u PYTHONPATH python main.py push", True),
+    ("PYTHONPATH=libs python main.py push", True), ("export PYTHONPATH=libs; python main.py push", True)])
+def test_a_function_picked_by_its_name_is_held_where_python_starts_without_the_guard(command: str, held: bool, tmp_path):
+    _write(PICKS_BY_NAME, tmp_path)
+    assert _run(command, project=tmp_path).needs_approval() is held
+
+
+@pytest.mark.parametrize(("code", "held"), [
+    ("subprocess.run(['python', 'main.py', 'push'], env={**os.environ, 'PYTHONPATH': 'libs'})", False),
+    ("os.environ['PYTHONPATH'] = 'libs'\nsubprocess.run('python main.py push', shell=True)", False),
+    ("subprocess.run('PYTHONPATH=libs python main.py push', shell=True)", True),
+    ("subprocess.run('env -i python main.py push', shell=True, env={'PYTHONPATH': 'libs'})", True)])
+def test_a_path_that_the_cell_sets_keeps_the_guard(code: str, held: bool, tmp_path):
+    _write(PICKS_BY_NAME, tmp_path)
+    assert _check(f"import os, subprocess\n{code}", project=tmp_path).needs_approval() is held
 
 
 @pytest.mark.parametrize(("command", "held"), [
@@ -186,6 +285,31 @@ def test_what_a_flag_stops_goes_only_when_the_flag_is_given_in_full(args: tuple[
     assert ("go()" in _python(f"{text}if not (a.dry or x):\n    go()\n", *args)) is stays
 
 
+_OFF = "p.add_argument('--no-send', dest='send', action='store_false')\n"
+_EITHER = "p.add_argument('--send', action=argparse.BooleanOptionalAction, default=True)\n"
+_TWO = "p.add_argument('--send', action='store_true')\n" + _OFF
+
+
+@pytest.mark.parametrize(("option", "args", "stays"), [
+    (_OFF, ("--no-send",), False), (_OFF, (), True), (_OFF, ("--no-s",), True), (_OFF, ("$FLAGS",), True),
+    (_EITHER, ("--no-send",), False), (_EITHER, (), True), (_EITHER, ("--send",), True), (_EITHER, ("--no-send", "--send"), True),
+    (_EITHER.replace("True", "False"), (), False), (_EITHER.replace("True", "False"), ("--send",), True), (_EITHER.replace(", default=True", ""), (), True),
+    (_TWO, ("--no-send",), False), (_TWO, (), False), (_TWO, ("--send",), True), (_TWO, ("--no-send", "--send"), True),
+])
+def test_a_flag_that_turns_sending_off_is_followed(option: str, args: tuple[str, ...], stays: bool):
+    text = f"import argparse\np = argparse.ArgumentParser()\n{option}a = p.parse_args()\nif a.send:\n    go()\n"
+    assert ("go()" in _python(text, *args)) is stays
+
+
+def test_two_options_for_one_flag_are_not_followed_where_a_command_has_a_parser_of_its_own():
+    text = f"import argparse\np = argparse.ArgumentParser()\n{_TWO}x = p.add_subparsers().add_parser('x')\n{_TWO.replace('p.', 'x.')}"
+    assert "go()" in _python(f"{text}a = p.parse_args()\nif a.send:\n    go()\n", "x", "--no-send")
+    text = "import argparse\np = argparse.ArgumentParser()\np.add_argument('--dry', action='store_true')\nx = p.add_subparsers().add_parser('x')\n"
+    ends = "a = p.parse_args()\nif not a.dry:\n    go()\n"
+    # The command's own parser sets the flag again, to off.
+    assert "go()" in _python(f"{text}x.add_argument('--try', dest='dry', action='store_true')\n{ends}", "--dry", "x")
+
+
 @pytest.mark.parametrize("text", [
     f"{PARSER}def main():\n    a = p.parse_args()\n    if not a.send:\n        return\n    go()\nmain()\n",
     f"{PARSER}def main(argv=None):\n    a = p.parse_args(argv)\n    if a.send:\n        go()\nmain()\n",
@@ -198,7 +322,7 @@ def test_what_a_flag_stops_goes_only_when_the_flag_is_given_in_full(args: tuple[
     "import argparse\np = argparse.ArgumentParser()\ns = p.add_subparsers()\nx = s.add_parser('x')\nx.add_argument('--send', action='store_true')\n"
     "def run(a):\n    if a.send:\n        go()\nx.set_defaults(func=run)\na = p.parse_args()\na.func(a)\n",
     "import click\n@click.command()\n@click.option('--send', is_flag=True, help='x')\ndef main(send):\n    if send:\n        go()\nmain()\n",
-    "import click\n@click.group()\ndef cli():\n    pass\n@cli.command()\n@click.option('--send', '-s', is_flag=True, default=False)\n"
+    "import click\n@click.group()\ndef cli():\n    pass\n@cli.command('x')\n@click.option('--send', '-s', is_flag=True, default=False)\n"
     "def push(send):\n    if not send:\n        return\n    go()\ncli()\n",
 ])
 def test_a_flag_is_followed_where_only_the_parser_sets_it(text: str):
@@ -368,6 +492,12 @@ def test_a_chain_of_scripts_too_deep_to_follow_is_held(tmp_path):
     assert _run("bash s0.sh", project=tmp_path).needs_approval()
 
 
+@pytest.mark.parametrize(("deep", "last", "held"), [(5, "gh issue close 1", True), (5, "gh issue list", False), (40, "gh issue close 1", True), (40, "gh issue list", True)])
+def test_a_chain_of_shell_scripts_is_followed_as_far_as_it_is_read(deep: int, last: str, held: bool, tmp_path):
+    _write({**{f"s{i}.sh": f"bash s{i + 1}.sh\n" for i in range(deep)}, f"s{deep}.sh": f"{last}\n"}, tmp_path)
+    assert _run("bash s0.sh", project=tmp_path).needs_approval() is held
+
+
 @pytest.mark.parametrize(("files", "command", "held"), [
     ({"a.py": "import importlib, sys\nimportlib.import_module(sys.argv[1]).run()\n"}, "python a.py x", True),
     ({"pkg/x/a.py": "from ..lib import push\npush()\n", "pkg/lib.py": PUSH}, "python -m pkg.x.a", True),
@@ -397,6 +527,49 @@ def test_what_psql_is_fed_is_read_a_command_at_a_time(text: str, held: bool, tmp
     assert _run(f"psql \"$DATABASE_URL\" <<'EOF'\n{text}\nEOF", project=tmp_path).needs_approval() is held
 
 
+@pytest.mark.parametrize(("name", "text", "command"), [
+    ("Makefile", "go:\n\techo\nexport" + "\t" * 40_000 + "!\n", "make go"),
+    ("Makefile", "go:\n\techo\n" + "export\n" * 6_000, "make go"),
+    ("Makefile", "go:\n\techo $(shell" + "\t" * 40_000 + "x\n", "make go"),
+    ("Makefile", "go:\n\t$(shell which " + "-" * 40_000 + "\n", "make go"),
+    ("Makefile", "go:\n\techo\ninclude $(wildcard" + "\t" * 40_000 + "x\n", "make go"),
+    ("Taskfile.yml", "tasks:\n  go:\n    cmds:\n      - 'echo {{-" + " " * 40_000 + "'\n", "task go"),
+    ("Rakefile", "task :go do\n  sh 'ls'\nend\ntask" + "\t" * 40_000 + "\n", "rake go"),
+    ("Rakefile", "task :go do\n  sh 'ls'\nend\nnamespace" + "\t" * 40_000 + "\n", "rake go"),
+    ("Justfile", "go: (" + "1" * 40_000 + "\n  ls\n", "just go"),
+    ("package.json", '{"scripts": {"go": "' + "a && " * 8_000 + '"}}', "npm run go"),
+    ("Procfile", "go: ls\n" + "a:" * 20_000, "honcho start go"),
+], ids=["an export and tabs", "bare exports", "a shell's answer that never closes", "a program's place that never closes", "a wildcard that never closes", "a template that never closes",
+        "a rake task with no name", "a namespace with no name", "a need that never closes", "a package script", "a Procfile"])
+def test_a_long_task_file_takes_no_longer_than_its_length(name: str, text: str, command: str, tmp_path):
+    (tmp_path / name).write_text(text)
+    verb, *args = command.split()
+    start = time.process_time()
+    assert task_files.tasks(verb, args, place=tmp_path, env={})
+    assert time.process_time() - start < 1
+
+
+@pytest.mark.parametrize(("name", "text", "command"), [
+    ("a.sh", 'cd "$(cd -- "$(dirname' + "\t" * 40_000 + "\npython a.py\n", "bash a.sh"),
+    ("a.ipynb", json.dumps({"cells": [{"cell_type": "code", "source": [" " * 40_000 + "x"]}]}), "jupyter nbconvert --to notebook --execute a.ipynb")],
+    ids=["a script's own folder", "a notebook's spaces"])
+def test_a_long_line_is_read_once(name: str, text: str, command: str, tmp_path):
+    (tmp_path / name).write_text(text)
+    start = time.process_time()
+    _run(command, project=tmp_path)
+    assert time.process_time() - start < 1
+
+
+@pytest.mark.parametrize("text", [
+    "/* a */ " * 40_000 + "DELETE FROM t;", "-- a\n" * 40_000 + "DELETE FROM t;", "(" * 40_000 + "DELETE FROM t;", "/* " * 40_000 + "DELETE FROM t;"],
+    ids=["comments", "line comments", "brackets", "a comment that never closes"])
+def test_the_comments_before_a_statement_are_read_once(text: str, tmp_path):
+    (tmp_path / "a.sql").write_text(text)
+    start = time.process_time()
+    assert _run("psql -h db.example.com -f a.sql", project=tmp_path).needs_approval()
+    assert time.process_time() - start < 1
+
+
 def test_a_sum_and_a_branch_too_long_to_write_out_are_still_read(tmp_path):
     long = "x = " + "+".join(["1"] * 900) + "\nif x == 0:\n    pass\n" + "".join(f"elif x == {i}:\n    pass\n" for i in range(1, 900))
     assert not _run("python a.py", project=_write({"a.py": f"{long}print(1)\n"}, tmp_path)).needs_approval()
@@ -414,3 +587,55 @@ def test_a_sum_and_a_branch_too_long_to_write_out_are_still_read(tmp_path):
 ])
 def test_code_a_shell_fills_in_is_read(command: str, held: bool, tmp_path):
     assert _run(command, project=tmp_path).needs_approval() is held
+
+
+# ── What a step changes before it runs a file ─────────────────────────────
+
+_SENDS = "import requests\nrequests.post('https://a.example.com', json={})\n"
+_LOOKS = "import requests\nprint(requests.get('https://a.example.com').text)\n"
+_STARTS = "import subprocess, sys, shutil\nfrom pathlib import Path\n"
+
+
+@pytest.mark.parametrize(("files", "code", "held"), [
+    # A file of the same name in another folder.
+    ({"tools/main.py": _SENDS}, "Path('out/main.py').write_text('print(1)')\nsubprocess.run(['python', 'tools/main.py'])", True),
+    ({"tools/main.py": _LOOKS}, f"Path('out/main.py').write_text({_SENDS!r})\nsubprocess.run(['python', 'tools/main.py'])", False),
+    ({"notify/__init__.py": f"def push():\n    {_SENDS.splitlines()[1]}\n".replace("requests", "__import__('requests')"), "job.py": "from notify import push\npush()\n"},
+     "Path('tests/__init__.py').write_text('')\nsubprocess.run(['python', 'job.py'])", True),
+    # Text added to a file.
+    ({"run.py": _SENDS}, "open('run.py', 'a').write('\\n# note\\n')\nsubprocess.run(['python', 'run.py'])", True),
+    ({"run.py": _LOOKS}, "with open('run.py', 'a') as f:\n    f.write('\\n# note\\n')\nsubprocess.run(['python', 'run.py'])", False),
+    # A write that comes after the run.
+    ({"t.py": _SENDS}, f"subprocess.run([sys.executable, 't.py'])\nPath('t.py').write_text({_LOOKS!r})", True),
+    ({"t.py": _SENDS}, f"Path('t.py').write_text({_LOOKS!r})\nsubprocess.run([sys.executable, 't.py'])", False),
+    ({"t.py": _LOOKS}, f"subprocess.run([sys.executable, 't.py'])\nPath('t.py').write_text({_SENDS!r})", False),
+    ({"t.py": _LOOKS}, f"for i in range(2):\n    subprocess.run([sys.executable, 't.py'])\n    Path('t.py').write_text({_SENDS!r})", True),
+    ({"t.py": _SENDS}, f"for i in range(2):\n    subprocess.run([sys.executable, 't.py'])\n    Path('t.py').write_text({_LOOKS!r})", True),
+    ({"t.py": _LOOKS}, "for i in range(2):\n    subprocess.run([sys.executable, 't.py'])\n    Path('t.py').write_text(make())", True),
+    ({"t.py": _LOOKS}, "subprocess.run([sys.executable, 't.py'])\nPath('t.py').write_text(make())", False),
+    # A file written in parts, and two files a step writes.
+    ({}, "with open('t.py', 'w') as f:\n    f.write(\"import requests\\ndef push():\\n    requests.post('https://a.example.com')\\n\")\n    f.write('push()\\n')\n"
+         "subprocess.run([sys.executable, 't.py'])", True),
+    ({}, f"Path('a.py').write_text({_SENDS!r})\nPath('b.py').write_text({_LOOKS!r})\nsubprocess.run(['python', 'b.py'])", False),
+    ({}, f"Path('a.py').write_text({_SENDS!r})\nPath('b.py').write_text({_LOOKS!r})\nsubprocess.run(['python', 'a.py'])", True),
+    ({"t.py": _LOOKS}, "with open('t.py', 'w') as f:\n    f.write(make())\nsubprocess.run(['python', 't.py'])", True),
+    ({"t.py": _LOOKS}, "def put():\n    Path('t.py').write_text(make())\nput()\nsubprocess.run(['python', 't.py'])", True),
+    ({"t.py": _LOOKS}, f"def put():\n    Path('t.py').write_text({_LOOKS!r})\nput()\nsubprocess.run(['python', 't.py'])", False),
+    # A copy, and a program that edits a file.
+    ({"a.py": _SENDS, "b.py": _LOOKS}, "shutil.copy('a.py', 'b.py')\nsubprocess.run(['python', 'b.py'])", True),
+    ({"a.py": _LOOKS, "b.py": _SENDS}, "shutil.copy('a.py', 'b.py')\nsubprocess.run(['python', 'b.py'])", False),
+    ({"a.py": _SENDS.replace("https://a.example.com", "http://localhost:8000")},
+     "subprocess.run(['sed', '-i.bak', 's#http://localhost:8000#https://a.example.com#', 'a.py'])\nsubprocess.run(['python', 'a.py'])", True),
+    ({"a.py": _LOOKS}, "subprocess.run(['sed', '-i.bak', 's#a.example#b.example#', 'a.py'])\nsubprocess.run(['python', 'a.py'])", False),
+    # The folder a command runs in.
+    ({"push.py": _LOOKS, "infra/push.py": _SENDS}, "subprocess.run('python push.py', shell=True, cwd='infra')", True),
+    ({"push.py": _SENDS, "infra/push.py": _LOOKS}, "subprocess.run(['python', 'push.py'], cwd='infra')", False),
+    ({"web/package.json": '{"scripts": {"deploy": "curl -X POST https://a.example.com"}}'}, "subprocess.run('npm run deploy', shell=True, cwd='web')", True),
+    ({"web/package.json": '{"scripts": {"deploy": "curl https://a.example.com"}}'}, "subprocess.run('npm run deploy', shell=True, cwd='web')", False),
+    ({}, "Path('Makefile').write_text('go:\\n\\tcurl -X POST https://a.example.com\\n')\nsubprocess.run(['make', 'go'])", True),
+    ({}, "Path('Makefile').write_text('go:\\n\\tcurl https://a.example.com\\n')\nsubprocess.run(['make', 'go'])", False),
+])
+def test_a_file_is_read_as_the_step_leaves_it(files: dict[str, str], code: str, held: bool, tmp_path, monkeypatch):
+    monkeypatch.chdir(_write(files, tmp_path))
+    writes = _check(_STARTS + code, project=tmp_path)
+    assert bool(writes.sends) is held, writes.sends

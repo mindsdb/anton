@@ -70,6 +70,8 @@ _MESSAGES = {
     "unauthorized": "{Server} cannot be called for the rest of this reply, so do not try this tool again.",
 }
 _UNAVAILABLE = "{Server} is temporarily unavailable. Try again shortly."
+#: For a call the gateway may have passed on before the answer was lost. The host can't tell whether the tool only reads.
+_NO_ANSWER = "{Server} didn't answer, so this call may have gone through. If it changes something, check whether it did before you call it again."
 _UNREADABLE = "{Server} sent an answer that could not be read."
 #: The outcome reason per gateway code, each one tiered in `anton.core.root_cause`.
 #: Codes the desktop MCP path shares keep its reasons, so both paths count alike.
@@ -283,11 +285,12 @@ def _make_handler(
                         body = await _read_capped(response, limit)
         except (httpx.HTTPError, TimeoutError) as exc:
             logger.warning(
-                "custom MCP call did not reach the gateway: %s",
+                "custom MCP call got no answer from the gateway: %s",
                 type(exc).__name__,
                 extra={"event": "custom_mcp_call_failed", "connection_id": connection.connection_id},
             )
-            return ToolOutcome(content=_UNAVAILABLE.format(**words), ok=False, reason="mcp_transient_error")
+            said = _UNAVAILABLE if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)) else _NO_ANSWER
+            return ToolOutcome(content=said.format(**words), ok=False, reason="mcp_transient_error")
         if status != 200:
             code = _error_code(body)
             if code not in _MESSAGES:

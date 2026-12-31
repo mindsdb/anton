@@ -4,6 +4,8 @@ These delimiter strings must be identical on both sides of the subprocess pipe.
 Neither side should redefine them — import from here.
 """
 
+from __future__ import annotations
+
 from types import CodeType, TracebackType
 
 CELL_DELIM = "__ANTON_CELL_END__"

@@ -33,9 +33,9 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from anton.core.mcp.access import AccessMode, allowed_for_mode
+from anton.core.mcp.access import AccessMode, allowed_for_mode, only_reads
 from anton.core.mcp.client import McpSession
-from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError, McpTransientError
+from anton.core.mcp.errors import McpEgressBlocked, McpOutcomeUnknown, McpPermanentError, McpTransientError
 from anton.core.mcp.names import registrable_tool_name
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
@@ -104,6 +104,7 @@ async def discover_tool_defs(
                     bare_tool_name=tool.name,
                     input_schema=tool.input_schema or {},
                     drop_empty_optionals=allowed_tools is None and allowed_for_mode(engine, tool.name, "read"),
+                    reads=marked_read_only(tool) if allowed_tools is not None else only_reads(engine, tool.name),
                 ),
             )
         )
@@ -176,14 +177,15 @@ def without_empty_optionals(value: Any, schema: Any, root: dict, depth: int = 0)
 
 
 def _make_handler(
-    mcp_session: McpSession, *, label: str, bare_tool_name: str, input_schema: dict, drop_empty_optionals: bool
+    mcp_session: McpSession, *, label: str, bare_tool_name: str, input_schema: dict, drop_empty_optionals: bool,
+    reads: bool,
 ):
     async def handle_mcp_call(session, tc_input: dict) -> ToolOutcome:  # noqa: ARG001 - session unused, contract requires it
         arguments = tc_input or {}
         if drop_empty_optionals:
             arguments = without_empty_optionals(arguments, input_schema, input_schema)
         try:
-            content, is_error = await mcp_session.call_tool(bare_tool_name, arguments)
+            content, is_error = await mcp_session.call_tool(bare_tool_name, arguments, only_reads=reads)
         except McpEgressBlocked:
             return ToolOutcome(
                 content=(
@@ -201,6 +203,16 @@ def _make_handler(
                 ),
                 ok=False,
                 reason="mcp_permanent_error",
+            )
+        except McpOutcomeUnknown as exc:
+            what, it = (
+                (f"{label} answered with an error: {exc.answered}\nPart of this call may still have gone through.", "any of it") if exc.answered
+                else (f"{label} gave no answer that can be read, so this call may have gone through.", "it")
+            )
+            return ToolOutcome(
+                content=f"{what} Before you try it again, check in {label} whether {it} did, and tell the user if you can't.",
+                ok=False,
+                reason="mcp_outcome_unknown",
             )
         except McpTransientError:
             # McpSession.call_tool() already retried once internally before

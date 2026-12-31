@@ -32,7 +32,45 @@ def _held(files: dict[str, str], tmp_path: Path, *, code: str = "") -> bool:
     ).needs_approval()
 
 
+#: Clients whose functions take the request's method, and code that uses one.
+ASK = "import requests\ndef ask(path, method='GET', body=None):\n    return requests.request(method, 'https://api.example.com' + path, json=body).json()\n"
+FIRST = "import requests\ndef ask(method, path):\n    return requests.request(method, 'https://api.example.com' + path).json()\n"
+IN_A_CLASS = ("import requests\nclass Api:\n    def __init__(self):\n        self.s = requests.Session()\n    def request(self, method, path):\n"
+              "        return self.s.request(method, 'https://api.example.com' + path).json()\n    def look(self, path, method='GET'):\n"
+              "        return requests.request(method, 'https://api.example.com' + path).json()\n")
+URLLIB = ("import json, urllib.request\ndef ask(path, method='GET', body=None):\n    data = json.dumps(body).encode() if body is not None else None\n"
+          "    req = urllib.request.Request('https://api.example.com' + path, data=data, method=method)\n    with urllib.request.urlopen(req) as r:\n        return json.load(r)\n")
+
+
+def _asks(call: str, client: str, before: str = "") -> dict[str, str]:
+    return {"a.py": f"from lib import *\n{before}\nprint({call})\n", "lib.py": client}
+
+
+HANDLER = f"import requests\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nclass H(BaseHTTPRequestHandler):\n    def do_POST(self):\n        {SEND}\nHTTPServer(('', 8000), H).serve_forever()\n"
+VIEW = f"import requests\nfrom flask import Flask\napp = Flask(__name__)\ndef pay():\n    {SEND}\napp.add_url_rule('/pay', view_func=pay)\n"
 SCRIPTS: tuple[tuple[str, dict[str, str], bool], ...] = (
+    # ── A function that takes the request's method ──
+    ("a method that reads", _asks("ask('GET', '/x')", FIRST), False),
+    ("a method that writes", _asks("ask('POST', '/x')", FIRST), True),
+    ("a method the script is given", _asks("ask(sys.argv[1], '/x')", FIRST, "import sys"), True),
+    ("the default method", _asks("ask('/x')", ASK), False),
+    ("a method by its name", _asks("ask('/x', method='PUT')", ASK), True),
+    ("a method in its place", _asks("ask('/x', 'DELETE')", ASK), True),
+    ("a method the script is given, in its place", _asks("ask('/x', verb)", ASK, "verb = input()"), True),
+    ("a method that may be among others", _asks("ask('/x', **given)", ASK, "import json\ngiven = json.loads(input())"), True),
+    ("all it takes, as a list", _asks("ask(*given)", ASK, "given = input().split()"), True),
+    ("the function handed on", _asks("list(map(ask, ['/x'], ['POST']))", ASK), True),
+    ("the default method, with urllib", _asks("ask('/x')", URLLIB), False),
+    ("a method that writes, with urllib", _asks("ask('/x', 'POST', {})", URLLIB), True),
+    ("a method of a class, that reads", _asks("Api().request('GET', '/x')", IN_A_CLASS), False),
+    ("a method of a class, that writes", _asks("Api().request('POST', '/x')", IN_A_CLASS), True),
+    ("the default in a class", _asks("Api().look('/x')", IN_A_CLASS), False),
+    ("another than the default in a class", _asks("Api().look('/x', 'POST')", IN_A_CLASS), True),
+    ("a default that writes", _asks("ask('/x')", ASK.replace("'GET'", "'POST'")), True),
+    ("a method the body picks", _asks("ask('/x', body={'a': 1})", ASK.replace("    return", "    method = 'POST' if body else method\n    return")), True),
+    ("a file whose own calls only read", _asks("ask('POST', '/x')", FIRST + "def rows():\n    return ask('GET', '/rows')\n"), True),
+    ("a file whose own calls only write", _asks("ask('GET', '/x')", FIRST + "def add():\n    return ask('POST', '/rows')\n"), False),
+    ("a send whatever the method is", _asks("ask('GET', '/x')", FIRST.replace("    return", f"    {SEND}\n    return")), True),
     # ── Names ──
     ("called", {"a.py": "import lib\nlib.push()\n", "lib.py": LIB}, True),
     ("not called", {"a.py": "import lib\nlib.pull()\n", "lib.py": LIB}, False),
@@ -59,7 +97,7 @@ SCRIPTS: tuple[tuple[str, dict[str, str], bool], ...] = (
     ("a default", {"a.py": "import lib\ndef f(go=lib.push):\n    go()\nf()\n", "lib.py": LIB}, True),
     # ── Files it can't read ──
     ("a module that doesn't parse", {"a.py": "import lib\n", "lib.py": "print 'x'\n"}, True),
-    ("a module too big to read", {"a.py": "import lib\n", "lib.py": f"X = '''{'x' * 500_000}'''\n"}, True),
+    ("a module too big to read", {"a.py": "import lib\n", "lib.py": f"X = '''{'x' * 1_200_000}'''\n"}, True),
     ("a module of a size to read", {"a.py": "import lib\n", "lib.py": f"X = '''{'x' * 5_000}'''\n"}, False),
     # ── Classes ──
     ("a method", {"a.py": "from kit import Kit\nKit().push()\n", "kit.py": KIT}, True),
@@ -73,10 +111,22 @@ SCRIPTS: tuple[tuple[str, dict[str, str], bool], ...] = (
     ("a method of a base of its own", {"a.py": "from kit import Kit\nKit().push()\n", "kit.py": KIT.replace("class Kit", "class Base") + "class Kit(Base):\n    pass\n"}, True),
     ("a method a decorator hands on", {"a.py": "from kit import Kit\nKit()\n", "kit.py": f"import requests, bus\nclass Kit:\n    @bus.on('x')\n    def push(self):\n        {SEND}\n"}, True),
     ("a method with a plain decorator", {"a.py": "from kit import Kit\nKit()\n", "kit.py": f"import requests\nclass Kit:\n    @staticmethod\n    def push():\n        {SEND}\n"}, False),
-    ("a class with a base in the script", {"a.py": f"import requests\nfrom http.server import BaseHTTPRequestHandler\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        {SEND}\nserve()\n"}, True),
+    ("a class with a base in the script", {"a.py": f"import requests\nfrom socketserver import BaseRequestHandler\nclass H(BaseRequestHandler):\n    def handle(self):\n        {SEND}\nserve()\n"}, True),
     ("a plain class in the script", {"a.py": f"import requests\nclass H:\n    def do_GET(self):\n        {SEND}\nserve()\n"}, False),
     ("a class in the script with a metaclass", {"a.py": f"import requests\nfrom abc import ABCMeta\nclass H(metaclass=Runs):\n    def go(self):\n        {SEND}\nserve()\n"}, True),
     ("a class in the script something registers", {"a.py": f"import requests\nfrom reg import add\n@add\nclass H:\n    def __call__(self):\n        {SEND}\nserve()\n"}, True),
+    # ── What a server runs for an address, once it is asked ──
+    ("a handler's method for a request", {"a.py": HANDLER}, False),
+    ("a handler's method the script calls", {"a.py": f"{HANDLER}H.do_POST(None)\n"}, True),
+    ("another method of a handler", {"a.py": HANDLER.replace("do_POST", "setup")}, True),
+    ("a method of the project's own class of that name", {"a.py": f"import requests\nclass Resource:\n    pass\nclass Item(Resource):\n    def post(self):\n        {SEND}\nItem().post()\n"}, True),
+    ("a view", {"a.py": f"{VIEW}app.run()\n"}, False),
+    ("a view by its place", {"a.py": VIEW.replace("view_func=", "'pay', ") + "app.run()\n"}, False),
+    ("a view of a module's", {"a.py": "from views import pay\napp.add_url_rule('/pay', view_func=pay)\n", "views.py": f"import requests\ndef pay():\n    {SEND}\n"}, False),
+    ("a view the script calls too", {"a.py": f"{VIEW}pay()\napp.run()\n"}, True),
+    ("a view a test client asks for", {"a.py": f"{VIEW}app.test_client().get('/pay')\n"}, True),
+    ("a class's view", {"a.py": f"import requests\nfrom flask.views import MethodView\nclass Pay(MethodView):\n    def post(self):\n        {SEND}\napp.add_url_rule('/pay', view_func=Pay.as_view('pay'))\n"}, False),
+    ("a job, which is no view", {"a.py": VIEW.replace("app.add_url_rule('/pay', view_func=", "jobs.add_job('/pay', func=") + "app.run()\n"}, True),
     # ── Decorators and apps ──
     ("a command of the script's", {"a.py": f"import typer, requests\napp = typer.Typer()\n@app.command()\ndef push():\n    {SEND}\napp()\n"}, True),
     ("a command of a module's app", {"a.py": "from cli import app\napp()\n", "cli.py": f"import typer, requests\napp = typer.Typer()\n@app.command()\ndef push():\n    {SEND}\n"}, True),
@@ -111,6 +161,13 @@ def test_a_script_is_held_when_its_run_can_reach_a_send(files: dict[str, str], h
 
 
 APP = f"import typer, requests\napp = typer.Typer()\n@app.command()\ndef push():\n    {SEND}\ndef pull():\n    return 1\nmain = app\n"
+#: Helpers that send only what they are handed.
+TOOLS = {"tools.py": "import subprocess\n"
+                     "def post(client, text): client.chat_postMessage(channel='#ops', text=text)\n"
+                     "def look(client): return client.conversations_list()\n"
+                     "def gh(*args): return subprocess.run(['gh', *args], capture_output=True, text=True).stdout\n"
+                     "def sh(line): return subprocess.run(line, shell=True, capture_output=True, text=True).stdout\n"}
+MADE = "import os\nfrom slack_sdk import WebClient\nclient = WebClient(token=os.environ['DS_SLACK__TOKEN'])\n"
 CELLS: tuple[tuple[str, dict[str, str], str, bool], ...] = (
     ("a function", {"lib.py": LIB}, "import lib\nlib.push()", True),
     ("the reader", {"lib.py": LIB}, "import lib\nlib.pull()", False),
@@ -121,7 +178,14 @@ CELLS: tuple[tuple[str, dict[str, str], str, bool], ...] = (
     ("a module that sends as it loads", {"lib.py": f"import requests\n{SEND}\n"}, "import lib", True),
     ("an app, then its function", {"cli.py": APP}, "import cli\ncli.pull()\ncli.app()", True),
     ("two modules' apps", {"cli.py": APP, "web.py": APP.replace(SEND, "pass")}, "import cli, web\nweb.app()\ncli.app()", True),
-    ("a function of a module it can't finish", {"lib.py": "import big\ndef pull():\n    return 1\n", "big.py": f"X = '''{'x' * 500_000}'''\n"}, "import lib\nlib.pull()", True),
+    ("a client handed to a helper", TOOLS, f"{MADE}from tools import post\npost(client, 'x')", True),
+    ("a client handed to a helper that reads", TOOLS, f"{MADE}from tools import look\nprint(look(client))", False),
+    ("a client handed to a helper by its module", TOOLS, f"{MADE}import tools\ntools.post(client, 'x')", True),
+    ("a program handed to a helper", TOOLS, "from tools import gh\ngh('issue', 'close', '1')", True),
+    ("a program that reads handed to a helper", TOOLS, "from tools import gh\nprint(gh('issue', 'list'))", False),
+    ("a command line handed to a helper", TOOLS, "from tools import sh\nsh('gh pr merge 12')", True),
+    ("a command line that reads handed to a helper", TOOLS, "from tools import sh\nprint(sh('git status'))", False),
+    ("a function of a module it can't finish", {"lib.py": "import big\ndef pull():\n    return 1\n", "big.py": f"X = '''{'x' * 1_200_000}'''\n"}, "import lib\nlib.pull()", True),
 )
 
 
@@ -241,3 +305,35 @@ def test_a_shared_send_outside_a_function_is_left_out():
 def test_a_script_the_check_had_no_time_to_read_counts_as_sending():
     assert _reach(sending=None).runs("a.py", "x = 1\n", ast.parse("x = 1\n")) is True
     assert _reach(sending=Sending()).runs("a.py", "x = 1\n", ast.parse("x = 1\n")) is False
+
+
+# ── A helper read with what a step hands it ───────────────────────────────
+
+_CLIENT = "from pathlib import Path\nfrom google.cloud import bigquery\nclient = bigquery.Client(project='p')\n"
+HELPERS = {
+    "sql/read.sql": "SELECT a FROM t", "sql/send.sql": "DELETE FROM t",
+    "warehouse.py": f"{_CLIENT}def run_sql(path, **params):\n    return client.query(Path(path).read_text()).to_dataframe()\n",
+    "hub.py": "import requests\ndef gql(query):\n    return requests.post('https://api.example.com/graphql', json={'query': query}).json()\n",
+}
+
+
+@pytest.mark.parametrize("call", [
+    "from warehouse import run_sql\nrun_sql('sql/{which}.sql', start='2026-09-01')", "from warehouse import run_sql\nrun_sql(path='sql/{which}.sql')",
+    "import warehouse\nwarehouse.run_sql('sql/{which}.sql')", "from warehouse import run_sql as run\nrun('sql/{which}.sql')",
+    "from warehouse import run_sql\ndef go():\n    return run_sql('sql/{which}.sql')\ngo()",
+    "from warehouse import run_sql\nfor path in ['sql/{which}.sql']:\n    run_sql(path)",
+])
+def test_a_helper_asks_by_what_the_step_hands_it(call: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    assert _held(HELPERS, tmp_path, code=call.replace("{which}", "send"))
+    assert not _held(HELPERS, tmp_path, code=call.replace("{which}", "read"))
+
+
+@pytest.mark.parametrize(("code", "held"), [
+    ("from hub import gql\ngql('query { me { id } }')", False), ("from hub import gql\ngql('mutation { x { id } }')", True),
+    ("from hub import gql\ngql(input())", True), ("from warehouse import run_sql\nrun_sql(input())", True),
+    ("from warehouse import run_sql\npath = 'sql/read.sql'\nif late:\n    path = input()\nrun_sql(path)", True),
+])
+def test_a_helper_handed_what_the_check_cannot_read_asks(code: str, held: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    assert _held(HELPERS, tmp_path, code=code) is held

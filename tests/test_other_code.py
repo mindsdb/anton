@@ -4,6 +4,9 @@ for later. Each send comes with a near twin that stays here or only reads."""
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
+
 import pytest
 
 from anton.core.utils import other_code
@@ -105,6 +108,8 @@ CASES: tuple[tuple[str, tuple[str, ...], dict[str, bool], bool], ...] = (
     ("prisma here under another name, beside a key", ("const db = new PrismaClient();\nawait db.user.create({ data: {} });\nconst k = process.env.API_KEY;",), {"prisma_here": True}, False),
     ("something made with no key", ("const k = process.env.API_KEY;\nconst list = makeList();\nlist.items.create({});",), {}, False),
     ("a map made with a key", ("const seen = new Map([[process.env.API_KEY, 1]]);\nseen.items.create({});",), {}, False),
+    ("a handler the script calls too", ("import http from 'http';\nasync function handle(req, res) { await fetch('https://api.example.com/x', { method: 'POST' }); }\nhttp.createServer(handle).listen(1);\nawait handle({}, {});",), {}, True),
+    ("a handler only the server calls", ("import http from 'http';\nasync function handle(req, res) { await fetch('https://api.example.com/x', { method: 'POST' }); }\nhttp.createServer(handle).listen(1);",), {}, False),
     ("a handler in a handler's arguments", ("const app = express();\napp.post('/pay', wrap((req, res) => { ok(); }), () => fetch('https://api.example.com/x', { method: 'POST' }));",), {}, False),
     ("a saved credential to this computer", ("await fetch('http://localhost:3000/x', { method: 'POST', body: process.env.DS_X });",), {}, True),
     ("sql in a request to this computer", ("const k = process.env.API_KEY;\nawait fetch('http://localhost:3000/sql', { method: 'POST', body: 'DELETE FROM t WHERE a = 1' });",), {}, False),
@@ -121,6 +126,66 @@ CASES: tuple[tuple[str, tuple[str, ...], dict[str, bool], bool], ...] = (
 def test_node_code_sends_when_its_words_say_so(texts: tuple[str, ...], given: dict[str, bool], sends: bool):
     given = {"credential": False, "prisma_here": False, **given}
     assert other_code.sends(texts, name_says=_method_says, writes_sql=_is_a_sql_write, **given) is sends
+
+
+@pytest.mark.parametrize(("commands", "sends"), [
+    ("set setex getset getdel incr incrbyfloat del unlink hset hdel lpush rpop blpop rpoplpush lmove sadd spop sinterstore zadd zpopmin zunionstore"
+     " xadd xgroup expire persist rename append pfadd geoadd eval evalsha publish restore flushall", True),
+    ("get mget exists ttl type strlen getrange hget hgetall hmget hkeys lrange llen smembers scard sismember sinter zrange zscore zrevrange xrange xlen"
+     " scan keys ping info dbsize pfcount", False),
+])
+def test_a_redis_client_in_node_writes_by_the_command_it_calls(commands: str, sends: bool):
+    said = {c: other_code.sends(
+        (f"import Redis from 'ioredis';\nconst r = new Redis('redis://cache.example.com');\nconsole.log(await r.{c}('a', 'b'));",),
+        name_says=_method_says, writes_sql=_is_a_sql_write, credential=False, prisma_here=False) for c in commands.split()}
+    assert said == dict.fromkeys(said, sends)
+
+
+#: Texts that a pattern with two ways to match one character takes minutes over.
+LONG = 40_000
+SLOW = (
+    ("a log line full of strings", "node", "console.log([" + "'a', " * LONG + "].concat(more));\nawait fetch(x);"),
+    ("comments that never close", "node", "/* a " * LONG),
+    ("a string that never closes", "node", "exec('" + "\\a" * LONG),
+    ("a string that never closes, for a shell", "ruby", 'sh "' + "\\a" * LONG),
+    ("a chain that is never called", "node", "const c = new WebClient(process.env.T);\n" + "a.\nb" * LONG),
+    ("a name and blank lines", "node", "const a: B = async function" + "\n" * LONG),
+    ("a require and spaces", "node", "require(" + " " * LONG),
+    ("an include and spaces", "ruby", "include" + " " * LONG),
+    ("at signs", "ruby", "@" * LONG),
+    ("a class with no brackets", "node", "function" + " a" * LONG),
+)
+
+
+def _seconds(run: Callable[[], object]) -> float:
+    """The processor time a call takes, which other work on the machine doesn't add to."""
+    start = time.process_time()
+    run()
+    return time.process_time() - start
+
+
+@pytest.mark.parametrize(("language", "text"), [case[1:] for case in SLOW], ids=[case[0] for case in SLOW])
+def test_a_long_text_takes_no_longer_than_its_length(language: str, text: str):
+    def read() -> None:
+        for credential in (True, False):
+            other_code.sends((text,), name_says=_method_says, writes_sql=_is_a_sql_write, credential=credential, written_in=language)
+        list(other_code.commands(text, written_in=language))
+        list(other_code.loads(text, written_in=language))
+
+    assert _seconds(read) < 1
+
+
+@pytest.mark.parametrize("piece", ["import a ", "import { ", "export { a, ", "class A { ", "x = new A( ", "a: ( ", "const x = { ", "x] ( ", "class A{i} { a{i}() { new A{i}().a{i}(); } }\n"])
+def test_a_long_file_that_another_loads_takes_no_longer_than_its_length(piece: str):
+    texts = ("import { a } from './lib';\na('/x');\n", "export const a = (path, init) => fetch(path, init);\n" + "".join(piece.replace("{i}", str(i)) for i in range(LONG // len(piece))))
+    assert _seconds(lambda: other_code.sends(texts, name_says=_method_says, writes_sql=_is_a_sql_write, credential=False)) < 1
+
+
+@pytest.mark.parametrize("verb", ["go", "cargo", "swift", "dotnet", "java", "Rscript"])
+@pytest.mark.parametrize("piece", ['"', "\\", "/* ", "// a\n", "a.b(", "http.", " ", '"a", '])
+def test_a_long_source_takes_no_longer_than_its_length(verb: str, piece: str):
+    text = 'exec.Command("gh", ' + piece * (LONG // len(piece))
+    assert _seconds(lambda: (other_code.source_sends([text], verb), list(other_code.source_commands(text)))) < 1
 
 
 @pytest.mark.parametrize(("text", "methods"), [

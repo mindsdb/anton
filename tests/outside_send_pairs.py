@@ -2216,7 +2216,6 @@ echo "$X"
     'databricks bundle deploy',
     'snow stage copy a @s',
     'nc h.example.com 25 < x',
-    'kubectl port-forward svc/x 8080:80 & sleep 1; curl -s localhost:8080/health',
     'ssh -N -L 5432:db:5432 h.example.com & sleep 1',
     """RESEND_API_KEY="$DS_RESEND__API_KEY" node --input-type=module <<'JS'
 import { Resend } from "resend";
@@ -2603,7 +2602,9 @@ SQL""",
     'curl -I https://a.example.com',
     'curl -X POST http://localhost:3000/x -d a=1',
     'wget https://a.example.com/x.tgz',
-    'http https://a.example.com',
+    'http GET https://a.example.com',
+    'http --ignore-stdin https://a.example.com',
+    'kubectl port-forward svc/x 8080:80 & sleep 1; curl -s localhost:8080/health',
     'dig example.com MX +short',
     'openssl s_client -connect a.example.com:443 </dev/null',
     'heroku logs --tail',

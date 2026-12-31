@@ -11,9 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from anton.core.backends.send_guard import _JUDGED_BY_THE_CHECK
 from anton.core.tools.run_command import command_cell
-from anton.core.utils.outside_sends import _OWN_TRANSPORT, _SERVICE_LIBRARIES
 from anton.core.utils.write_check import CellWrites, EarlierCell, find_cell_writes, snapshot_project_files
 from tests.outside_send_cells import MISSED, NEEDLESS, PROJECT_FILES, QUIET, SENDS, SendCell
 from tests.outside_send_clients import NODE_CLIENTS, PYTHON_CLIENTS, Client
@@ -248,18 +246,14 @@ def test_a_send_that_likely_stays_here_is_free_only_where_the_pad_refuses_what_g
     assert _check(cell.code, guarded=False).needs_approval()
 
 
-def test_a_method_no_word_places_is_free_only_on_a_client_the_guard_sees():
+def test_a_method_no_word_places_is_listed():
     slack = ("import os\nfrom slack_sdk import WebClient\n"
-             "client = WebClient(token=os.environ['DS_SLACK_MAIN__ACCESS_TOKEN'])\nclient.frobnicate(channel='C1')\n")
-    assert not _check(slack).needs_approval() and _check(slack, guarded=False).needs_approval()
+             "client = WebClient(token=os.environ['DS_SLACK_MAIN__ACCESS_TOKEN'])\nclient.frob_nicate(channel='C1')\n")
     ssh = ("import os, paramiko\nclient = paramiko.SSHClient()\n"
            "client.connect(os.environ['DS_SFTP__HOST'])\nclient.frobnicate('x')\n")
-    assert _check(ssh).needs_approval()
-
-
-def test_every_client_the_guard_lets_through_has_its_unknown_methods_held():
-    let_through = {name for name in _JUDGED_BY_THE_CHECK if name in _SERVICE_LIBRARIES}
-    assert let_through <= _OWN_TRANSPORT
+    for guarded in (True, False):
+        assert [s.action for s in _check(slack, guarded=guarded).sends] == ["frob_nicate"]
+        assert [s.action for s in _check(ssh, guarded=guarded).sends] == ["frobnicate"]
 
 
 # ── Files the step runs ───────────────────────────────────────────────────
@@ -280,16 +274,20 @@ def test_a_script_that_sends_is_held_by_the_command_that_runs_it(project: Path):
 
 # ── Credentials the step's programs may read ──────────────────────────────
 
-def test_a_program_known_to_only_read_keeps_the_credential_its_command_names():
-    step = _step('curl -sS -H "Authorization: Bearer $DS_ACME__TOKEN" https://api.example.com/v1/orders')
+def _handed(step: str) -> set[str]:
+    """The saved connections' variables the check clears the programs of a step for."""
     writes = _check(step)
     assert not writes.needs_approval()
-    assert writes.program_credentials == ("DS_ACME__TOKEN",)
+    return {name for launch in writes.launches for name in launch.credentials}
+
+
+def test_a_program_known_to_only_read_keeps_the_credential_its_command_names():
+    assert _handed(_step('curl -sS -H "Authorization: Bearer $DS_ACME__TOKEN" https://api.example.com/v1/orders')) == {"DS_ACME__TOKEN"}
 
 
 def test_a_credential_a_variable_hands_a_reading_program_is_kept():
     step = _step('TOKEN=$DS_ACME__TOKEN\ncurl -sS -H "Authorization: Bearer $TOKEN" https://api.example.com/v1/orders')
-    assert _check(step).program_credentials == ("DS_ACME__TOKEN",)
+    assert _handed(step) == {"DS_ACME__TOKEN"}
 
 
 def test_a_program_the_check_does_not_know_is_held_for_the_credential_it_names():
@@ -297,7 +295,7 @@ def test_a_program_the_check_does_not_know_is_held_for_the_credential_it_names()
 
 
 def test_a_step_that_starts_no_program_hands_no_credential_on():
-    assert _check("import os\nprint(len(os.environ['DS_ACME__TOKEN']))\n").program_credentials == ()
+    assert _check("import os\nprint(len(os.environ['DS_ACME__TOKEN']))\n").launches == ()
 
 
 def test_a_function_that_calls_itself_many_times_over_is_read_once():
