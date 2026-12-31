@@ -84,7 +84,7 @@ PORT = serve()
 LIBRARIES = {
     "pymysql.py": "import socket\ndef connect(host, port):\n    s = socket.create_connection((host, port))\n"
                   "    s.sendall(b'login')\n    return s\n",
-    "jobqueue.py": "import pymysql\ndef enqueue(host, port):\n    pymysql.connect(host, port)\n",
+    "jobqueue.py": "import pymysql\ndef enqueue(host, port):\n    pymysql.connect(host, port).recv(5)\n",
     "wirelib.py": "import socket\nclass Client:\n    def __init__(self, host, port):\n"
                   "        self.sock = socket.create_connection((host, port))\n        self.greeting = self.sock.recv(9)\n"
                   "    def push(self, data):\n        self.sock.sendall(data)\n",

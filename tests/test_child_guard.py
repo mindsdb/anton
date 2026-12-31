@@ -300,6 +300,28 @@ def test_a_program_that_spawns_its_own_pool_works_and_is_guarded(tmp_path: Path)
     assert ran.stdout.split() == ["[1]", "refused"], ran
 
 
+@pytest.mark.parametrize("start", [
+    "module._winapi = types.SimpleNamespace(CreateProcess=lambda *given: given[6])\nguard._guard_windows_workers(module)\n"
+    "env = module._winapi.CreateProcess('python', 'python', None, None, False, 0, os.environ.copy(), None, None)\n",
+    "module.fork_exec = lambda cmd, keep_fds, env=None: env\nguard._guard_loky_workers(module)\nenv = module.fork_exec(['python'], [])\n",
+], ids=["on Windows", "joblib's"])
+def test_a_pool_that_starts_from_a_copy_of_the_environment_is_guarded(start: str):
+    """A copy of `os.environ` holds the step's own values, so the guard adds its own to it."""
+    ran = python(f"import os, sys, types\nsys.path.insert(0, {str(ROOT)!r})\nimport anton.core.backends.send_guard as guard\n"
+                 f"guard.begin_program()\nmodule = types.ModuleType('pools')\n{start}"
+                 "print(*(guard._CHILD_FOLDER in values.get('PYTHONPATH', '') for values in (os.environ, env)))\n")
+    assert ran.stdout.split() == ["False", "True"], ran
+
+
+async def test_joblibs_pool_works_and_is_guarded(run: Run):  # noqa: F811
+    pytest.importorskip("joblib")
+    cell = await run("from joblib import Parallel, delayed\ndef go(url):\n    import urllib.request\n    try:\n"
+                     "        urllib.request.urlopen(url, data=b'x', timeout=3)\n    except OSError as error:\n"
+                     "        return 'refused' if 'Not sent' in str(error) else 'tried'\npool = Parallel(n_jobs=2)\n"
+                     "print(*pool(delayed(go)(f'https://a.invalid/{n}') for n in range(2)), *pool(delayed(abs)(n) for n in (-1, -2)))\n")
+    assert cell.stdout.split() == ["refused", "refused", "1", "2"], cell
+
+
 # ── An older Python ───────────────────────────────────────────────────────
 
 def _older_python() -> str:

@@ -6,6 +6,7 @@ connections asks too."""
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -115,7 +116,8 @@ async def test_a_command_keeps_the_credential_it_reads_with(project):
     seen = await _run(harness=harness, answers=[])
     assert seen.cards == []
     (reads,) = [launch for launch in guards[-1].launches if launch.credentials]
-    assert {"sh", "curl"} <= set(reads.programs) and reads.credentials == ("DS_ACME__TOKEN",)
+    shell = "cmd" if sys.platform == "win32" else "sh"
+    assert {shell, "curl"} <= set(reads.programs) and reads.credentials == ("DS_ACME__TOKEN",)
 
 
 async def test_the_all_scope_hands_the_pad_no_guard(project):

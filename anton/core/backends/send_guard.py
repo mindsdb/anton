@@ -48,9 +48,9 @@ from _thread import get_ident
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
-from types import CodeType, FrameType, ModuleType
+from types import CodeType, FrameType, ModuleType, SimpleNamespace
 from typing import Any, NoReturn
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 from anton.core.backends.wire import CELL_FILENAME
 from anton.core.utils.known_clients import CLIENT_READS
@@ -169,8 +169,8 @@ class _Step:
     withheld: Mapping[str, str] = field(default_factory=dict)
     #: Whether a program was started without some of them.
     started_without: bool = False
-    #: The method and host of each request the card named that went out, so a server may send it on to another path.
-    went_out: set[tuple[str, str]] = field(default_factory=set)
+    #: The method and address that a server sent a request on to, on its own host (`_note_redirect`).
+    sent_on: set[tuple[str, str]] = field(default_factory=set)
     #: The start script of an installed tool whose command the check cleared (`_installed_tool`).
     tool: str = ""
 
@@ -435,11 +435,7 @@ def _is_named(trail: _Trail, *, method: str = "", url: str = "", operation: str 
                 # A thread that outlives its step may be handed an address by a later one, which no card showed.
                 named = here and step is _state.step
             else:
-                # The server may send the request on, to another path of its own.
-                sent_on = trail.is_at(send) and (method, _host_of(url)) in step.went_out
-                named = _fits(send.target, url) or sent_on
-                if named:
-                    step.went_out.add((method, _host_of(url)))
+                named = _fits(send.target, url) or trail.is_at(send) and (method, _plain_address(url)) in step.sent_on
         elif send.route == "library":
             package = _package_named(send.library)
             named = here if not package else _leads(package, trail.libraries) and (
@@ -637,6 +633,17 @@ def _verdict(method: object, url: str, *, body: object = None, headers: object =
     return f"{name} {_shown(url, trail.step)}{_by_library(trail)}"
 
 
+def _note_redirect(method: str, url: str, *, status: int, location: str | None) -> None:
+    """Remember where a server sends a request on to, a path of its own that
+    no card can show: the library makes the same request there next."""
+    step = _guarded()
+    if step is None or not location or not 300 <= status < 400:
+        return
+    address = urljoin(url, location)
+    if _host_of(address) == _host_of(url):
+        step.sent_on.add((method.upper(), _plain_address(address)))
+
+
 def _is_unseen() -> bool:
     """Whether the network is reached past Python's own sockets, where nothing here would see the request leave."""
     if "gevent" in sys.modules and sys.modules["socket"].socket.__module__.startswith("gevent"):
@@ -671,6 +678,7 @@ def _put(owner: Any, **guarded: Callable[..., Any]) -> None:
 def _guard_http_client(module: ModuleType) -> None:
     connection = module.HTTPConnection
     request, putrequest, connect, send = connection.request, connection.putrequest, connection.connect, connection.send
+    getresponse = connection.getresponse
 
     def address(self: Any, url: str) -> str:
         if "://" in url:
@@ -687,7 +695,15 @@ def _guard_http_client(module: ModuleType) -> None:
     def guarded_putrequest(self, method, url, *args, **kwargs):
         # A request made whole was judged with its body. One made in pieces goes out later, when its headers end.
         self._anton_verdict = _verdict(method, address(self, url), body=...) if _request.get() is None else None
+        self._anton_asked = str(method), address(self, url)
         return putrequest(self, method, url, *args, **kwargs)
+
+    def guarded_getresponse(self, *args, **kwargs):
+        response = getresponse(self, *args, **kwargs)
+        asked = getattr(self, "_anton_asked", None)
+        if asked is not None:
+            _note_redirect(*asked, status=response.status, location=_header(response.headers, "location"))
+        return response
 
     def guarded_connect(self):
         with _in_its_request(self):
@@ -697,7 +713,8 @@ def _guard_http_client(module: ModuleType) -> None:
         with _in_its_request(self):
             return send(self, data)
 
-    _put(connection, request=guarded_request, putrequest=guarded_putrequest, connect=guarded_connect, send=guarded_send)
+    _put(connection, request=guarded_request, putrequest=guarded_putrequest, connect=guarded_connect, send=guarded_send,
+         getresponse=guarded_getresponse)
 
 
 def _in_its_request(connection: Any) -> contextlib.AbstractContextManager[None]:
@@ -726,21 +743,28 @@ def _guard_urllib3(module: ModuleType) -> None:
 def _guard_httpcore(module: ModuleType) -> None:
     handle, handle_async = module.ConnectionPool.handle_request, module.AsyncConnectionPool.handle_async_request
 
-    def verdict(request: Any) -> str:
+    def address(request: Any) -> str:
         url = request.url
-        address = _address(url.scheme.decode(), url.host.decode(), url.port, url.target.decode())
+        return _address(url.scheme.decode(), url.host.decode(), url.port, url.target.decode())
+
+    def verdict(request: Any) -> str:
         # A body sent in pieces is left alone, since reading it here would use it up.
         held = (getattr(request.stream, name, None) for name in ("_stream", "_content"))
         body = next((b for b in held if isinstance(b, bytes)), request.stream)
-        return _verdict(request.method, address, body=body, headers=request.headers)
+        return _verdict(request.method, address(request), body=body, headers=request.headers)
+
+    def noted(request: Any, response: Any) -> Any:
+        _note_redirect(request.method.decode("latin-1"), address(request), status=response.status,
+                       location=_header(response.headers, "location"))
+        return response
 
     def guarded(self, request):
         with _under_way(verdict(request)):
-            return handle(self, request)
+            return noted(request, handle(self, request))
 
     async def guarded_async(self, request):
         with _under_way(verdict(request)):
-            return await handle_async(self, request)
+            return noted(request, await handle_async(self, request))
 
     _put(module.ConnectionPool, handle_request=guarded)
     _put(module.AsyncConnectionPool, handle_async_request=guarded_async)
@@ -1513,6 +1537,39 @@ def _guard_workers(module: ModuleType) -> None:
     _put(process, start=guarded)
 
 
+def _pool_env(env: Mapping[Any, Any], step: _Step) -> dict[Any, Any]:
+    """The environment of a pool's process that starts from a copy of
+    `os.environ`, which holds the step's own values and not the guard's."""
+    return _worker_env(env, step, handed=None if step.program and not step.tool else step.withheld)
+
+
+def _guard_windows_workers(module: ModuleType) -> None:
+    """In a virtual environment, Windows starts a pool's process from such a copy, and `loky` always does."""
+    windows = module._winapi
+    create = windows.CreateProcess
+
+    def guarded(program, command, process, thread, inherit, flags, env, *rest):
+        step = _guarded()
+        if step is not None and env is not None:
+            env = _pool_env(env, step)
+        return create(program, command, process, thread, inherit, flags, env, *rest)
+
+    module._winapi = SimpleNamespace(**{**vars(windows), "CreateProcess": guarded})
+
+
+def _guard_loky_workers(module: ModuleType) -> None:
+    """The pool of `joblib`, which runs its processes past the ways to start a program guarded above."""
+    fork_exec = module.fork_exec
+
+    def guarded(cmd, keep_fds, env=None):
+        step = _guarded()
+        if step is not None:
+            env = _pool_env({**os.environ, **(env or {})}, step)
+        return fork_exec(cmd, keep_fds, env=env)
+
+    _put(module, fork_exec=guarded)
+
+
 def _guard_terminal(module: ModuleType) -> None:
     spawn = module.spawn
 
@@ -1593,6 +1650,11 @@ _GUARDED: dict[str, Callable[[ModuleType], None]] = {
     "ssl": _guard_tls,
     "smtplib": _guard_mail,
     "multiprocessing.connection": _guard_connections,
+    "multiprocessing.popen_spawn_win32": _guard_windows_workers,
+    "loky.backend.popen_loky_win32": _guard_windows_workers,
+    "loky.backend.fork_exec": _guard_loky_workers,
+    "joblib.externals.loky.backend.popen_loky_win32": _guard_windows_workers,
+    "joblib.externals.loky.backend.fork_exec": _guard_loky_workers,
     "http.client": _guard_http_client,
     "subprocess": _guard_subprocess,
     "pty": _guard_terminal,
@@ -1710,7 +1772,7 @@ def begin_program() -> None:
     guard = CellGuard.from_json(os.environ.pop(_GUARD_NAME, ""))
     tool = _installed_tool(filter(None, os.environ.pop(_CLEARED_NAME, "").split(os.pathsep)))
     # A process of a pool holds the credentials for its own code, and no more than the step hands them to what it starts.
-    pooled = "--multiprocessing-fork" in sys.argv
+    pooled = any(word == "--multiprocessing-fork" or "popen_loky" in word for word in getattr(sys, "orig_argv", sys.argv))
     _state.step = _Step(guard=guard, program=True, tool=tool, withheld=_credentials() if pooled else {})
     _install({**_GUARDED, **_GUARDED_IN_A_PAD} if tool else _GUARDED)
     # The program sees its import path as the step set it. What it starts gets the guard's folder again.

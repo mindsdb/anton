@@ -333,17 +333,34 @@ async def test_a_named_program_lets_no_other_send_on_its_line_out(run: Run):  # 
     assert cell.error and cell.error.startswith("Not sent: POST https://a.invalid/x."), cell
 
 
-async def test_a_server_may_send_the_named_request_on(run: Run):  # noqa: F811
+#: A server that sends each request on to its `/new`. The step's next line is its twelfth.
+SENDS_ON = (
+    "import http.server\nclass Handler(http.server.BaseHTTPRequestHandler):\n    def log_message(self, *args): pass\n"
+    "    def do_POST(self):\n        self.send_response(200 if self.path == '/new' else 307)\n        self.send_header('Location', '/new')\n"
+    "        self.send_header('Content-Length', '0')\n        self.end_headers()\nserver = http.server.HTTPServer((HOST, 0), Handler)\n"
+    "threading.Thread(target=server.serve_forever, daemon=True).start()\nwhere = f'http://{HOST}:{server.server_port}'\n")
+
+
+@pytest.mark.parametrize("client, follow", [("httpx2", "follow_redirects=True"), ("requests", "allow_redirects=True")])
+async def test_a_server_may_send_the_named_request_on(run: Run, client: str, follow: str):  # noqa: F811
     """As to a path of its own, which the card can't show."""
+    pytest.importorskip(client)
     assert (await run(AWAY, CellGuard(whole=True))).error is None
-    code = ("import http.server, httpx2\nclass Handler(http.server.BaseHTTPRequestHandler):\n    def log_message(self, *args): pass\n"
-            "    def do_POST(self):\n        self.send_response(200 if self.path == '/new' else 307)\n        self.send_header('Location', '/new')\n"
-            "        self.send_header('Content-Length', '0')\n        self.end_headers()\nserver = http.server.HTTPServer((HOST, 0), Handler)\n"
-            "threading.Thread(target=server.serve_forever, daemon=True).start()\nwhere = f'http://{HOST}:{server.server_port}'\n"
-            "print(httpx2.post(where + '/x', follow_redirects=True).status_code)\nhttpx2.post(where + '/y')\n")
-    cell = await run(code, CellGuard(sends=(post(f"http://127.0.0.1:{HOLE}/x", line=12),)))
+    cell = await run(f"{SENDS_ON}import {client}; print({client}.post(where + '/x', {follow}).status_code)\n{client}.post(where + '/y')\n",
+                     CellGuard(sends=(post(f"http://127.0.0.1:{HOLE}/x", line=12),)))
     assert cell.stdout.strip() == "200", cell
     assert cell.error and cell.error.startswith("Not sent: POST ") and "at line 13" in cell.error
+
+
+@pytest.mark.parametrize("client", ["httpx2", "requests"])
+async def test_the_named_request_takes_no_other_to_its_host_along(run: Run, client: str):  # noqa: F811
+    """One from its own line too, where no server sent it on."""
+    pytest.importorskip(client)
+    assert (await run(AWAY, CellGuard(whole=True))).error is None
+    cell = await run(f"{SENDS_ON}import {client}; print({client}.post(where + '/new').status_code); {client}.post(where + '/other')\n",
+                     CellGuard(sends=(post(f"http://127.0.0.1:{HOLE}/new", line=12),)))
+    assert cell.stdout.strip() == "200", cell
+    assert cell.error and cell.error.startswith("Not sent: POST ") and "/other" in cell.error, cell
 
 
 async def test_an_aws_operation_beside_the_named_one_is_refused(run: Run):  # noqa: F811
@@ -523,7 +540,8 @@ FREE_TALK = {
     "a name lookup by UDP": "socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', (HOST, 53))\nprint(b'hello')\n",
     "a connection of multiprocessing to this computer":
         "from multiprocessing.connection import Client, Listener\nwith Listener() as listener:\n"
-        "    threading.Thread(target=lambda: listener.accept().send_bytes(b'hello')).start()\n"
+        "    def answer():\n        with listener.accept() as told:\n            told.recv()\n            told.send_bytes(b'hello')\n"
+        "    threading.Thread(target=answer).start()\n"
         "    with Client(listener.address) as connection:\n        connection.send('x')\n        print(connection.recv_bytes())\n",
 }
 TALK = {
