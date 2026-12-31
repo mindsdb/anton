@@ -1,5 +1,5 @@
 {
-  "description": "POST /sessions/{id}/inspect: a cleaned HTML fragment of one place on the page, for a control the page list missed or an element it shows unclearly. The body names one target: element (a number from the page list or an earlier fragment), or x and y with coords \"screenshot\" (pixels on the latest screenshot, which the host scales back to the page). A body with no target, with both, or with an element below 1 answers 400 bad_request, and so does a point off the viewport. The answer carries url, html, elements and truncated. Every numbered node in html carries its number as the attribute n, and elements holds one page list element per numbered node, and only those. Numbers come from the same counter as the page list's and resolve in the next step like any number, for as long as the document lives. By point, the node under the point is numbered with role clickable when nothing around it is listed. An unknown or detached element answers 409 stale_element, the person holding the browser 409 human_in_control, and a host without this route 404 not_found. limits holds the fragment's size: at most fragment_chars characters of html and fragment_levels parents above the target. A root larger than the limit is cut at node boundaries and truncated is true.",
+  "description": "POST /sessions/{id}/inspect: a cleaned HTML fragment of one place on the page, for a control the page list missed or an element it shows unclearly. The body names one target: element (a number from the page list or an earlier fragment), or x and y with coords \"screenshot\" (pixels on the latest screenshot, which the host scales back to the page). A body with no target, with both, or with an element below 1 answers 400 bad_request, and so does a point off the viewport. The answer carries url, html, elements and truncated. Every numbered node in html carries its number as the attribute n, and elements holds one page list element per numbered node, and only those. Numbers come from the same counter as the page list's and resolve in the next step like any number, for as long as the document lives. By point, the node under the point is numbered with role clickable when nothing around it is listed. An unknown or detached element answers 409 stale_element, the person holding the browser 409 human_in_control, and a host without this route 404 not_found. limits holds the fragment's size: at most fragment_chars characters of html and fragment_levels parents above the target. A request by element can name levels, the most parents to climb in place of fragment_levels. A root larger than the limit is cut at node boundaries and truncated is true.",
   "limits": {
     "fragment_chars": 2000,
     "fragment_levels": 4
@@ -10,6 +10,14 @@
       "kind": "request",
       "body": {
         "element": 57
+      }
+    },
+    "inspect an element with more of what is around it": {
+      "where": "POST /sessions/{id}/inspect",
+      "kind": "request",
+      "body": {
+        "element": 57,
+        "levels": 20
       }
     },
     "inspect a point on the screenshot": {

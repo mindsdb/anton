@@ -134,8 +134,8 @@ class BrowserConfig(BaseModel):
     carries, since it holds no key. With neither, Jev on the session's
     MindsHub connection picks them, where there is one.
 
-    ``ask_every_control`` makes a click or a key press wait for the user's
-    approval unless it is known to change nothing
+    ``ask_every_control`` makes a click, a key press or an address wait for
+    the user's approval unless it is known to change nothing
     (``anton.core.browser.tool._asks``). Only a host sets it, in its own
     process, with this constructor: ``from_dict`` never reads it and
     ``to_dict`` refuses it, so neither a turn request nor a setting can

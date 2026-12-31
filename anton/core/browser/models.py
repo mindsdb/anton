@@ -163,6 +163,14 @@ class Element(_Answer):
     #: A text field in a form with a submit button, so typing alone sends
     #: nothing. None from a host that doesn't say.
     in_form: bool | None = None
+    #: A text field where Enter only searches. None from a host that doesn't
+    #: say.
+    searches: bool | None = None
+    #: The form a control belongs to, when that form has a submit button: two
+    #: controls with one number are in the same form. Numbers count anew on
+    #: each page read, so one says nothing about another read. None from a
+    #: host that doesn't say.
+    form: int | None = None
 
     @property
     def secret(self) -> bool:

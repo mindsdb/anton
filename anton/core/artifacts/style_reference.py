@@ -444,17 +444,14 @@ class _Node:
     def text(self) -> str:
         """The visible text: nothing inside a script, style, noscript or template."""
         parts: list[str] = []
-        stack: list[_Node] = [self]
+        stack: list[_Node | str] = [self]
         while stack:
             node = stack.pop()
-            if node.tag in _DROPPED:
-                continue
-            for child in reversed(node.children):
-                if isinstance(child, str):
-                    parts.append(child)
-                else:
-                    stack.append(child)
-        return " ".join(" ".join(reversed(parts)).split())
+            if isinstance(node, str):
+                parts.append(node)
+            elif node.tag not in _DROPPED:
+                stack.extend(reversed(node.children))
+        return " ".join(" ".join(parts).split())
 
     def hint(self) -> str:
         return " ".join(self.attrs.get(k, "") for k in ("class", "id", "aria-label", "alt", "title", "src", "href"))

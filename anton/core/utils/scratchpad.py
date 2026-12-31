@@ -727,6 +727,7 @@ async def ask_approval_card(
     cancel_label: str = "Cancel",
     log_label: str = "write approval",
     summary: str = "",
+    question_id: str | None = None,
 ) -> RefusalCause | None:
     """Ask the gate's Approve or Cancel card with `prompt`. None when the user
     picks Approve, else why not. The live-app launch card asks through it too.
@@ -743,6 +744,7 @@ async def ask_approval_card(
         session, prompt,
         options=(AskOption(value="approve", label=approve_label, detail=approve_detail),),
         cancel_detail=cancel_detail, cancel_label=cancel_label, log_label=log_label, summary=summary,
+        question_id=question_id,
     )
     return choice.cause
 

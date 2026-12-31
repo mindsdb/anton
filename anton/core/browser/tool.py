@@ -40,16 +40,18 @@ import json
 import logging
 import math
 import re
+import time
 import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
-from urllib.parse import parse_qs, urldefrag, urlparse
+from urllib.parse import parse_qs, quote, unquote, urldefrag, urlparse, urlsplit
 
 import httpx2 as httpx
 from pydantic import ValidationError
 
+from anton.core.browser.beside import Beside, beside, counts_by_itself, moved_with_the_clock, same_but_numbers, without_numbers
 from anton.core.browser.client import (
     FIRST_CALL_TIMEOUT_S,
     REQUEST_TIMEOUT_S,
@@ -97,6 +99,7 @@ from anton.core.browser.lesson_filters import drop_reason, shown_template_drop_r
 from anton.core.browser.lesson_store import FileLessonStorage, LessonStorage, SiteLessons, parse, render_hints
 from anton.core.browser.step_log import PAGE_UNCHANGED, VALUE_NOT_APPLIED, StepRecord, site_key
 from anton.core.tools.registry import ToolOutcome
+from anton.core.utils.acting_address import address_acts
 from anton.core.utils.scratchpad import _code_span, _fence, _inert, ask_approval_card, ask_approval_choice, refusal_why
 
 
@@ -347,8 +350,8 @@ Hold = Literal["commit", "position"]
 
 # Where the host asks before every control (``_asks``).
 
-#: Steps that press no control: they move around a page or load an address.
-_READING_STEPS = frozenset({"scroll", "hover", "wait", "back", "forward", "navigate"})
+#: Steps that press no control: they move around a page or between pages.
+_READING_STEPS = frozenset({"scroll", "hover", "wait", "back", "forward"})
 #: Keys that scroll, move the focus or close a dialog.
 _MOVING_KEYS = frozenset({"Escape", "Tab", "PageUp", "PageDown", "Home", "End"})
 #: Buttons that only show more of the page, by their whole name. Any other
@@ -357,18 +360,41 @@ _SHOW_MORE_BUTTONS = frozenset({"Load more", "Show more", "Show diff", "Load dif
 #: Roles whose click only opens what the element ``opens``. A check box, a
 #: menu item or an option also does what it names.
 _OPENER_ROLES = frozenset({"button", "clickable", "combobox", "link"})
-#: Words that make an opener's name an action, beside the commit list's: its
-#: click can act as well as open ("Merge", with its methods in a menu).
+#: English words that make an opener's name an action, beside the commit
+#: list's, which has eight languages: its click can act as well as open
+#: ("Merge", with its methods in a menu). Any other name says nothing against
+#: an opener, in whatever language: the host saying that it ``opens`` frees it.
 _WRITE_WORDS = (
     "accept", "add", "allow", "apply", "approve", "archive", "assign", "ban", "block", "cancel", "change", "close",
     "comment", "commit", "connect", "convert", "copy", "create", "decline", "deploy", "disable", "disconnect", "dismiss",
     "duplicate", "edit", "enable", "execute", "export", "follow", "fork", "import", "install", "invite", "join", "leave",
-    "like", "lock", "mark", "merge", "move", "mute", "pin", "rebase", "reject", "rename", "reopen", "replace", "reply",
-    "request", "re-run", "rerun", "reset", "resolve", "restart", "restore", "retry", "revert", "revoke", "run", "save",
-    "schedule", "set", "share", "sign", "squash", "star", "start", "stop", "subscribe", "sync", "trigger", "unassign",
-    "unfollow", "unlock", "unsubscribe", "update", "upload", "vote", "watch",
+    "like", "lock", "log out", "logout", "mark", "merge", "move", "mute", "pin", "rebase", "reject", "rename", "reopen",
+    "replace", "reply", "request", "resolve", "restore", "retry", "revert", "revoke", "run", "save", "schedule", "set",
+    "share", "sign", "squash", "star", "start", "stop", "subscribe", "sync", "trigger", "turn off", "turn on", "update",
+    "upload", "vote", "watch",
 )
-_WRITE_NAME = re.compile(rf"(?<!{_WORD_CHAR})(" + "|".join(_WRITE_WORDS) + rf")(?!{_WORD_CHAR})", re.IGNORECASE)
+#: One of them, or the same taken back, done again or counted ("Unstar",
+#: "Re-run", "Upvote").
+_WRITE_NAME = re.compile(
+    rf"(?<!{_WORD_CHAR})((un|re|up|down)-?)?(" + "|".join(w.replace(" ", r"\s+") for w in _WRITE_WORDS) + rf")(?!{_WORD_CHAR})",
+    re.IGNORECASE,
+)
+#: The whole name of a select that only sorts or filters what the page shows:
+#: "Sort", "Order by", "Filter by status", "Sort by: Newest". Another word
+#: after a bare "Filter" can name what the select does ("Filter action").
+_ONLY_SORTS_OR_FILTERS = re.compile(
+    r"(sort|sorted|filter|filtered|sortieren|sortiert|filtern|trier|filtrer|ordenar|filtrar|ordinare|filtra|sorteren|filteren)"
+    r"(\s+(by|nach|par|por|per|op)(?!\w).*|\s*:.*)?"
+    r"|(sort|sorting)\s+(order|direction)|(order\s+by|group\s+by|ordina\s+per)(?!\w).*"
+    r"|(並べ替え|並び替え)(順|条件)?|排序(方式|依据)?|筛选(条件)?|정렬(\s*(기준|순서))?",
+    re.IGNORECASE,
+)
+#: An http address in a spelling no browser shows ("https:host", or one with a
+#: backslash before its query, or a line break): it can open more than
+#: ``address_acts`` reads in it. A backslash in a query is only a character.
+_ODD_ADDRESS = re.compile(r"https?:(?!//[^/\\])|[^?#]*\\|.*[\t\r\n]", re.IGNORECASE | re.DOTALL)
+#: Controls that hold a choice, which a form sends with its texts.
+_SET_ROLES = frozenset({"checkbox", "radio", "switch", "slider"})
 
 #: The most one text on that card takes, and the whole card, in characters.
 CARD_TEXT_CHARS = 2_000
@@ -377,9 +403,18 @@ CARD_CHARS = 8_000
 CARD_ADDRESS_CHARS = 500
 CARD_NAME_CHARS = 200
 CARD_NAMES_CHARS = 600
+#: The most the words beside one control take on it.
+CARD_BESIDE_CHARS = 1_000
+#: How many parents of a control the browser may go up for those words: a
+#: button can sit deep inside its row.
+BESIDE_LEVELS = 20
 #: Both hosts report this much of a field's value, in UTF-16 units; the web
 #: pod's cut can end in an ellipsis.
 HOST_VALUE_CHARS = 200
+
+#: How long a number beside a control gets to change once more, when it changed
+#: while the card waited: a timer that runs does, another item's price doesn't.
+COUNTS_AGAIN_S = 1.1
 
 
 class _TypedText(NamedTuple):
@@ -388,7 +423,41 @@ class _TypedText(NamedTuple):
 
     address: str
     role: str
+    #: The field as a card names it, for when the page no longer lists it.
+    name: str
     text: str
+    #: ``text`` is only the start of what the field holds: a key or an added
+    #: piece changed a text past HOST_VALUE_CHARS.
+    partial: bool = False
+    #: A page read showed the field with a value. Once it reads empty after
+    #: that, the text was sent or cleared.
+    shown: bool = False
+    #: A step sent its form, and no step since acted on a page that still
+    #: showed it. A window can close some time after its button.
+    sent: bool = False
+    #: The numbers of its form's controls, from the last page that listed it.
+    form: frozenset[int] = frozenset()
+    #: Every element of that page by number and name, or of the page before the
+    #: step that sent it.
+    seen: frozenset[tuple[int, str]] = frozenset()
+    #: Once a step on something else followed the one that sent it: the
+    #: controls that may be of its form's next part (``_next_part``). What the
+    #: page draws from then on comes from that step.
+    parts: frozenset[tuple[int, str]] | None = None
+
+
+class _Declined(NamedTuple):
+    """A step the user didn't approve, as the memory of those knows it where
+    every control asks (``_declined_key``)."""
+
+    url: str
+    step: str
+    #: Where the page lists what the step acts on, and the words beside that.
+    places: tuple[str, ...]
+    around: str
+    #: The numbers of what it acts on. They last for one document, so they only
+    #: tell that another control is another one (``_still_stands``).
+    numbers: tuple[int, ...] = ()
 
 
 @dataclass
@@ -422,8 +491,8 @@ class _BrowserState:
     #: request lands on a consent page with any address.
     redirect: tuple[str, str] | None = None
     #: Steps the user didn't approve, by (page address, step), with why: never
-    #: asked again.
-    refused: dict[tuple[str, str], str] = field(default_factory=dict)
+    #: asked again. Where every control asks, by what they act on.
+    refused: dict[tuple[str, str] | _Declined, str] = field(default_factory=dict)
     #: Addresses where the user finished a human check; their widget may stay
     #: on the page, and it is never handed over again there.
     checked_urls: set[str] = field(default_factory=set)
@@ -439,6 +508,10 @@ class _BrowserState:
     #: cards of a host that asks before every control: a page read cuts a
     #: field's value (HOST_VALUE_CHARS). Empty on any other host.
     typed: dict[int, _TypedText] = field(default_factory=dict)
+    #: The tab ``typed`` is of, and the same texts for the other open tabs,
+    #: whose documents stay as they were (``_follow_tab``).
+    typed_tab: str | None = None
+    typed_in_tabs: dict[str, dict[int, _TypedText]] = field(default_factory=dict)
     #: This turn's steps with their outcome, for the site lessons.
     step_log: list[StepRecord] = field(default_factory=list)
     #: Sites whose lessons this turn already showed.
@@ -447,11 +520,6 @@ class _BrowserState:
     run_inputs: list[tuple[str, str]] = field(default_factory=list, repr=False)
     site_lessons: SiteLessonsConfig | None = None
     lesson_storage: LessonStorage | None = None
-
-    def leave_document(self) -> None:
-        """A step or a tab change may have put another document in the tab."""
-        self.new_document = True
-        self.typed.clear()
 
     async def aclose(self) -> None:
         try:
@@ -743,7 +811,8 @@ async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
     viewer link with the person's own credential."""
     state = _state(session)
     if url:
-        state.leave_document()
+        await _follow_tab(state)
+        state.new_document = True
     if state.opened:
         # The host relaunches the browser on the same profile by itself if it
         # was reaped for idleness, so only a new URL needs a call here.
@@ -879,6 +948,7 @@ async def _do_open(session: "ChatSession", tc_input: dict) -> str:
     await _ensure_open(session, url)
     page = await state.client.page(session_id=state.session_id)
     if url:
+        _forget_left(state, url, page)
         _note_load(state, url, page.url)
         _record(state, "navigate", url_before=before, url_after=page.url)
     sites = await state.client.sites(session_id=state.session_id)
@@ -1324,6 +1394,21 @@ def _grants(url: str, requested: str | None) -> bool:
     return _consent_page(url) or (requested is not None and _consent_page(requested))
 
 
+def _types_enter(step: dict) -> bool:
+    """Whether a type step presses Enter too: ``submit``, or a line break in a
+    text that is typed key by key."""
+    text = str(step.get("text", ""))
+    return step.get("submit") is True or "\n" in text or "\r" in text
+
+
+def _tabs_on(step: dict) -> bool:
+    """Whether a type step's text leaves its field: typed key by key, a Tab
+    moves the focus, and a space after it presses the control it lands on."""
+    text = str(step.get("text", ""))
+    tab = text.find("\t")
+    return tab >= 0 and " " in text[tab:]
+
+
 def _classify(step: dict, *, url: str, requested: str | None = None, element: Element | None) -> Hold | None:
     """What the step needs before it runs, by the commit list: "commit" (one
     approval runs it once), "position" (one approval covers steps by position
@@ -1342,14 +1427,7 @@ def _classify(step: dict, *, url: str, requested: str | None = None, element: El
     # or presses, so that step holds as a click on the element would.
     clicks_it = step.get("element") is not None and not _is_text_entry(element) and (consent or commit_control)
     if action == "type":
-        text = str(step.get("text", ""))
-        # A line break typed key by key presses Enter too.
-        sends = step.get("submit") is True or "\n" in text or "\r" in text
-        # Typed key by key, a Tab moves the focus, and a space after it presses
-        # the control it lands on.
-        tab = text.find("\t")
-        tabs_on = tab >= 0 and " " in text[tab:]
-        return "commit" if (sends and not _is_search(element)) or tabs_on or clicks_it else None
+        return "commit" if (_types_enter(step) and not _is_search(element)) or _tabs_on(step) or clicks_it else None
     if action == "press":
         keys = _chord_keys(step.get("key"))
         enter = "Enter" in keys
@@ -1384,22 +1462,62 @@ def _classify(step: dict, *, url: str, requested: str | None = None, element: El
     return None
 
 
+def _as_opened(address: str) -> str:
+    """``address`` with its path as the site gets it: the browser resolves "."
+    and ".." parts before it opens one ("/docs/../orders"), and a letter can
+    stand as its code ("%64elete")."""
+    parts = urlsplit(address)
+    kept: list[str] = []
+    for part in map(unquote, parts.path.split("/")):
+        if part == "..":
+            if len(kept) > 1:
+                kept.pop()
+        elif part != ".":
+            kept.append(quote(part, safe="!$&'()*+,;=:@"))
+    return parts._replace(path="/".join(kept)).geturl()
+
+
+def _opening_acts(url: object) -> bool:
+    """Whether opening ``url`` changes something, as far as the address says."""
+    address = str(url or "").strip()
+    try:
+        return _ODD_ADDRESS.match(address) is not None or address_acts(_as_opened(address))
+    except ValueError:
+        return True
+
+
 def _goes_elsewhere(el: Element) -> bool:
     """A link the host proves plain, or a tab: it shows another page or another
-    part of this one, whatever words its title holds."""
+    part of this one, whatever words its title holds. One whose own address
+    says that it acts does more than that."""
+    if el.href and _opening_acts(el.href):
+        return False
     return el.role == "tab" or (el.role == "link" and bool(el.href))
 
 
 def _search_field(el: Element) -> bool:
     """A search field the agent types in. A select named "Search in" picks an
     option on each key, so it is none."""
-    return _is_search(el) and not el.options
+    return (_is_search(el) or el.searches is True) and not el.options
+
+
+def _enter_searches(el: Element, page: Page) -> bool:
+    """A field where the host says that Enter only searches, whatever its name
+    says. While a combobox shows options, Enter can pick one instead."""
+    return el.searches is True and not (el.role == "combobox" and _shown_options(page))
 
 
 def _picks_by_key(el: Element | None) -> bool:
     """A control where Home, End and the page keys pick a value, as a select
     step does."""
-    return el is not None and not _search_field(el) and (bool(el.options) or el.role in ("combobox", "listbox", "spinbutton"))
+    return el is not None and not _search_field(el) and (
+        bool(el.options) or el.role in ("combobox", "listbox", "option", "slider", "spinbutton")
+    )
+
+
+def _name_acts(name: str) -> bool:
+    """Whether a control's name says that it does something."""
+    return _commit_name(name) or _WRITE_NAME.search(_folded(name)) is not None
 
 
 def _click_is_free(step: dict, el: Element) -> bool:
@@ -1408,7 +1526,7 @@ def _click_is_free(step: dict, el: Element) -> bool:
     if _goes_elsewhere(el) or _search_field(el):
         return True
     if el.opens and el.role in _OPENER_ROLES:
-        return not _commit_name(el.name) and not _WRITE_NAME.search(_folded(el.name))
+        return not el.href and not _name_acts(el.name)
     return el.role == "button" and el.name in _SHOW_MORE_BUTTONS
 
 
@@ -1423,9 +1541,9 @@ def _key_is_free(step: dict, page: Page) -> bool:
     # With no element the key goes to whatever holds the focus when it lands.
     if el is None:
         return False
-    if key == "Enter" and _goes_elsewhere(el):
-        return True
-    return _search_field(el) and (key in ("Enter", " ") or _is_editing_key(key))
+    if key == "Enter":
+        return _goes_elsewhere(el) or _enter_searches(el, page)
+    return _search_field(el) and (key == " " or _is_editing_key(key))
 
 
 def _asks(state: _BrowserState, step: dict, page: Page) -> bool:
@@ -1436,18 +1554,16 @@ def _asks(state: _BrowserState, step: dict, page: Page) -> bool:
 
     What the host reports decides more than the page's words do: a link is
     free when the host found an address and no handler on it (``href``), and
-    so are an opener (``opens``) and a field whose form has its own submit
-    button (``in_form``). A host that doesn't say has all three ask."""
+    so are an opener (``opens``), a field whose form has its own submit button
+    (``in_form``) and Enter where it only searches (``searches``). A host that
+    doesn't say has all four ask. An address that says it changes something
+    (``address_acts``) asks, whether a step opens it or a link does."""
     action = step.get("action")
+    if action == "navigate":
+        return _opening_acts(step.get("url"))
     if action in _READING_STEPS:
         return False
-    if _grants(page.url, _requested(state, page)):
-        return True
-    if action == "drag":
-        start = step.get("from")
-        handle = _element(page, start.get("element")) if isinstance(start, dict) and not _has_position(start) else None
-        return handle is None or handle.role != "slider" or _hold_of(state, step, page) == "commit"
-    if _has_position(step):
+    if _grants(page.url, _requested(state, page)) or _has_position(step):
         return True
     if action == "press":
         return not _key_is_free(step, page)
@@ -1457,12 +1573,11 @@ def _asks(state: _BrowserState, step: dict, page: Page) -> bool:
     if action == "click":
         return not _click_is_free(step, el)
     if action == "type":
-        # The commit list also holds text that leaves its field: ``submit`` or a
-        # line break sends it, and a tab and a space can press what comes next.
-        types_only = _search_field(el) or (_is_text_entry(el) and el.in_form is True)
-        return not types_only or _hold_of(state, step, page) == "commit"
+        if (_types_enter(step) and not _enter_searches(el, page)) or _tabs_on(step):
+            return True
+        return not (_search_field(el) or (_is_text_entry(el) and el.in_form is True))
     if action == "select":
-        return _SORT_OR_FILTER.search(_folded(el.name)) is None
+        return _ONLY_SORTS_OR_FILTERS.fullmatch(_folded(el.name).strip(" \t\n:")) is None
     return True
 
 
@@ -1616,6 +1731,9 @@ class _FieldText(NamedTuple):
     #: The tool typed it there, and the field reads empty now: an editor can
     #: keep its text elsewhere.
     unseen: bool = False
+    #: The tool typed it there, and the page doesn't list the field now: a
+    #: preview or a form's next part can hide it.
+    unlisted: bool = False
 
 
 def _address(url: str) -> str:
@@ -1627,57 +1745,250 @@ def _run_together(text: str) -> str:
     return "".join(_INVISIBLE.sub("", text).split())
 
 
+def _is_cut(value: str) -> bool:
+    return len(value.encode("utf-16-le")) // 2 >= HOST_VALUE_CHARS
+
+
 def _field_text(state: _BrowserState, page: Page, el: Element) -> _FieldText:
     """The text the tool typed into the field when the page still shows it, or
-    shows nothing; else what the page reports, since the site or the user can
+    never showed it; else what the page reports, since the site or the user can
     change a field after the tool typed in it."""
     name = _card_name(el)
     if el.secret:
         return _FieldText(el.id, name, None)
     value = el.value or ""
-    cut = len(value.encode("utf-16-le")) // 2 >= HOST_VALUE_CHARS
+    cut = _is_cut(value)
     typed = state.typed.get(el.id)
     if typed is not None and (typed.address, typed.role) == (_address(page.url), el.role):
         shown, whole = _run_together(value.removesuffix("…") if cut else value), _run_together(typed.text)
-        if shown == whole or (cut and whole.startswith(shown)):
+        if not typed.partial and (shown == whole or (cut and whole.startswith(shown))):
             return _FieldText(el.id, name, "\n".join([*el.chosen, typed.text]))
-        if not value:
-            return _FieldText(el.id, name, "\n".join([*el.chosen, typed.text]), unseen=True)
+        if not value and not typed.shown:
+            return _FieldText(el.id, name, "\n".join([*el.chosen, typed.text]), partial=typed.partial, unseen=True)
     return _FieldText(el.id, name, "\n".join([*el.chosen, *([value] if value else [])]), partial=cut)
 
 
 def _field_texts(state: _BrowserState, page: Page, body: dict) -> list[_FieldText]:
-    """Every text field a step could send the text of: those that hold any, and
+    """Every text a step could send: what the tool typed on this address into
+    a field the page no longer lists, then the text fields that hold any and
     the secret ones, the open window's first and then those on the screen. Not
     the field a type step empties before it types."""
     replaced = body.get("element") if body.get("action") == "type" and body.get("clear") is not False else None
     fields = [el for el in page.elements if (_is_text_entry(el) or el.secret) and not el.options and el.id != replaced]
     fields.sort(key=lambda el: (not el.in_window, el.offscreen))
-    return [text for text in (_field_text(state, page, el) for el in fields) if text.text != ""]
+    control = next(iter(_controls(page, body)), None)
+    unlisted = [
+        _FieldText(number, typed.name, typed.text, partial=typed.partial, unlisted=True) for number, typed in state.typed.items()
+        if typed.address == _address(page.url) and _element(page, number) is None
+        and not _drawn_again(typed, page) and (not typed.sent or _may_go_again(typed, page, control))
+    ]
+    return unlisted + [text for text in (_field_text(state, page, el) for el in fields) if text.text != ""]
+
+
+def _is_choice(el: Element) -> bool:
+    """A control that holds a choice: a select, a check box, a radio, a switch
+    or a slider. A combobox that shows no sign of a text field is a select the
+    site drew itself, whose name says what it is set to."""
+    if el.options or el.role in _SET_ROLES or el.role == "listbox":
+        return True
+    return el.role == "combobox" and not (el.value or el.chosen or el.in_form or _search_field(el))
+
+
+def _may_send_form(step: dict, control: Element | None) -> bool:
+    """Whether the step can send a form: Enter anywhere in it, or a click or
+    Space on a control that isn't a field or a choice itself."""
+    action = step.get("action")
+    keys = _chord_keys(step.get("key")) if action == "press" else []
+    if "Enter" in keys or (action == "type" and _types_enter(step)):
+        return True
+    if action != "click" and " " not in keys:
+        return False
+    return control is None or not (_is_text_entry(control) or _is_choice(control) or control.role == "option")
+
+
+def _sends(step: dict, control: Element, number: int, typed: _TypedText) -> bool:
+    """Whether the step on ``control`` sent the text in field ``number``, as far
+    as the page says: Enter in it or in its form, or its form's button, by a
+    name that says it acts. One that doesn't, such as "Preview", can hide the
+    field and leave its text in the form. So can any button where the host
+    names no form for the two: "Edit labels" acts too, on something else."""
+    if not _may_send_form(step, control):
+        return False
+    if _is_text_entry(control) and control.id == number:
+        return True
+    return control.id in typed.form and (_is_text_entry(control) or _name_acts(control.name))
+
+
+def _next_part(typed: _TypedText, page: Page) -> frozenset[tuple[int, str]]:
+    """The controls that may be of the next part of the form whose step sent
+    the text, and so send it once more, by number and name: each is in a form
+    and wasn't on the page before that step, or had another name ("Save and
+    continue", now "Place order"). Where the host names no form for the field,
+    any new control can be one. Of what another step may have drawn, only the
+    controls the part had count, with a new number or total ("Pay $40", now
+    "Pay $45"), and what stands in a form with one of them."""
+    new = [
+        el for el in page.elements
+        if (el.form is not None or not typed.form) and (el.id, el.name) not in typed.seen
+    ]
+    if typed.parts is not None:
+        numbers, names = {number for number, _ in typed.parts}, {without_numbers(name) for _, name in typed.parts}
+        kept = {el.id: el.form for el in new if el.id in numbers or without_numbers(el.name) in names}
+        new = [el for el in new if el.id in kept or (el.form is not None and el.form in kept.values())]
+    return frozenset((el.id, el.name) for el in new)
+
+
+def _may_go_again(typed: _TypedText, page: Page, control: Element | None) -> bool:
+    """Whether a step on ``control``, or on one the tool can't tell (None), can
+    send a text once more that an earlier step sent."""
+    part = _next_part(typed, page)
+    return bool(part) if control is None else (control.id, control.name) in part
+
+
+def _after_sent(typed: _TypedText, step: dict, page: Page, control: Element | None) -> _TypedText | None:
+    """A sent text after one more step on ``page``, or None once nothing there
+    can send it again."""
+    part = _next_part(typed, page)
+    if not part:
+        return None
+    if control is None:
+        return typed
+    if (control.id, control.name) not in part:
+        return typed._replace(parts=part) if _name_acts(control.name) else typed
+    if not _may_send_form(step, control) or control.form is None:
+        return typed
+    # A form of the next part went out: that part's, or another one beside it,
+    # such as a coupon's. The part after it can be anything the page draws now,
+    # in a form or not, or what else this one holds.
+    rest = {(el.id, el.name) for el in page.elements if el.form == control.form}
+    return typed._replace(form=frozenset(), seen=_listing(page) - rest - part, parts=None)
+
+
+def _drawn_again(typed: _TypedText, page: Page) -> bool:
+    """Whether the page lists the field as a new element, which says by itself
+    what it holds. A field of the same name can also be another one, such as
+    another thread's reply, so until its text is sent it has to be in a form
+    with a control that was in the field's own."""
+    forms = {el.form for el in page.elements if el.id in typed.form and el.form is not None}
+    return any(
+        (el.role, _card_name(el)) == (typed.role, typed.name) and (el.id, el.name) not in typed.seen
+        and (typed.sent or el.form in forms) for el in page.elements
+    )
+
+
+def _listing(page: Page) -> frozenset[tuple[int, str]]:
+    return frozenset((el.id, el.name) for el in page.elements)
+
+
+def _as_listed(typed: _TypedText, page: Page, field: Element) -> _TypedText:
+    form = frozenset(el.id for el in page.elements if field.form is not None and el.form == field.form)
+    return typed._replace(form=form, seen=_listing(page), parts=None)
+
+
+def _left_document(step: dict, before: Page, after: Page) -> bool:
+    """Whether a step that can load another document did, as far as the two
+    page reads say. An address that only names a place on the page moves
+    within it, and a download, or a step back or forward with nowhere to go,
+    leaves the page with controls it had. Another document at the same address
+    can number and name its own the same way. That one counts as the same, so
+    a card lists a text too many rather than one too few."""
+    if _address(after.url) != _address(before.url) or step.get("action") == "reload":
+        return True
+    url = str(step.get("url", ""))
+    if _address(url) == _address(before.url):
+        # The page's own address loads it again, unless it names a place there.
+        return "#" not in url
+    return _listing(before).isdisjoint(_listing(after))
+
+
+def _forget_left(state: _BrowserState, url: str, page: Page) -> None:
+    """Forget what was typed in the document that ``open`` or ``run`` left for
+    ``url``, which shows ``page`` now."""
+    if state.page is None or _left_document({"action": "navigate", "url": url}, state.page, page):
+        state.typed.clear()
 
 
 def _remember_typed(state: _BrowserState, body: dict, *, before: Page, after: Page, new_field: Element | None) -> None:
     """Keep what a type step put in its field, or in the ``new_field`` the text
-    went into. Any key that edits forgets it all: what the key did to a text
-    past HOST_VALUE_CHARS doesn't show."""
+    went into, and forget what was sent, cleared or drawn again. A key that
+    edits leaves what the page shows of its field."""
+    control = next(iter(_controls(before, body)), None)
+    loads = body.get("action") in _NEW_DOCUMENT_STEPS
+    follows = control is not None and control.href and _address(after.url) != _address(before.url)
+    if follows or (loads and _left_document(body, before, after)):
+        # The text stays with the page the step left.
+        state.typed.clear()
+        return
+    reads = loads or body.get("action") in _READING_STEPS
+    for number, typed in list(state.typed.items()):
+        field, field_after = _element(before, number), _element(after, number)
+        if field is not None:
+            typed = _as_listed(typed, before, field)
+            if field.value:
+                # Still there: this step can hide it unsent, unless it only reads.
+                typed = typed._replace(shown=True, sent=typed.sent and reads)
+        else:
+            still = typed if not typed.sent or reads else _after_sent(typed, body, before, control)
+            if still is None or _drawn_again(typed, before):
+                del state.typed[number]
+                continue
+            typed = still
+        if control is not None and _sends(body, control, number, typed):
+            typed = typed._replace(sent=True, seen=_listing(before), parts=None)
+        if field_after is not None and field_after.value:
+            typed = typed._replace(shown=True)
+        state.typed[number] = typed
+        if typed.shown and field_after is not None and not field_after.value:
+            del state.typed[number]
     if body.get("action") == "press":
-        if not _MOVING_KEYS.issuperset(_chord_keys(body.get("key"))):
-            state.typed.clear()
+        keys = _chord_keys(body.get("key"))
+        if not _MOVING_KEYS.issuperset(keys):
+            alone = all(key.lower() in _MODIFIER_KEYS for key in keys[:-1])
+            _note_edited(state, control if alone else None, before=before, after=after)
         return
-    field_now = new_field or _element(after, body.get("element"))
-    if body.get("action") != "type" or field_now is None:
+    typed_in = new_field or _element(after, body.get("element")) or _element(before, body.get("element"))
+    if body.get("action") != "type" or typed_in is None:
         return
-    text = str(body.get("text", ""))
-    kept = _element(before, field_now.id)
+    text, partial, submitted = str(body.get("text", "")), False, body.get("submit") is True
+    kept, listed = _element(before, typed_in.id), _element(after, typed_in.id)
     if body.get("clear") is False and kept is not None:
         # What was picked beside the text stays there; only the text grows.
         held = _field_text(state, before, kept.model_copy(update={"chosen": []}))
-        text = (held.text or "") + text if not held.partial else ""
-    # Sent, or added to a text the tool doesn't have in full: the page says what is left.
-    if body.get("submit") is True or not text or _address(after.url) != _address(before.url):
-        state.typed.pop(field_now.id, None)
+        text, partial = (held.text or "") + ("" if held.partial else text), held.partial
+    if not text or (submitted and listed is not None and not listed.value) or _address(after.url) != _address(before.url):
+        state.typed.pop(typed_in.id, None)
         return
-    state.typed[field_now.id] = _TypedText(address=_address(after.url), role=field_now.role, text=text)
+    typed = _TypedText(
+        address=_address(after.url), role=typed_in.role, name=_card_name(typed_in), text=text, partial=partial,
+        shown=listed is not None and bool(listed.value), sent=submitted,
+    )
+    state.typed[typed_in.id] = _as_listed(typed, before if listed is None else after, typed_in)
+
+
+async def _follow_tab(state: _BrowserState, *, types: bool = False) -> None:
+    """Have ``typed`` hold the texts of the tab that is active now. The tool, a
+    link or the user can have made another one active since the last step.
+    ``types``: the step ahead types the first one."""
+    if not (types or state.typed or state.typed_in_tabs):
+        return
+    tabs = await state.client.tabs(session_id=state.session_id)
+    active = next((tab.id for tab in tabs if tab.active), None)
+    if active == state.typed_tab:
+        return
+    aside = {**state.typed_in_tabs, state.typed_tab: state.typed}
+    state.typed_in_tabs = {tab.id: aside[tab.id] for tab in tabs if aside.get(tab.id)}
+    state.typed_tab, state.typed = active, state.typed_in_tabs.pop(active, {})
+
+
+def _note_edited(state: _BrowserState, control: Element | None, *, before: Page, after: Page) -> None:
+    """A key was pressed in ``control``, or in a field the tool can't tell
+    (None), which is one the page listed. What it did to a text past
+    HOST_VALUE_CHARS doesn't show, so only the start of that one is known."""
+    for number, typed in list(state.typed.items()):
+        edited = number == control.id if control is not None else _element(before, number) is not None
+        now = _element(after, number)
+        if edited and now is not None and now.value:
+            state.typed[number] = typed._replace(text=now.value, partial=_is_cut(now.value))
 
 
 def _controls(page: Page, step: dict) -> list[Element]:
@@ -1702,18 +2013,22 @@ def _control_words(step: dict, page: Page) -> str:
         el = _element(page, end.get("element"))
         return _card_name(el) if el is not None else "an element the page doesn't list"
 
+    def is_set() -> str:
+        checked = next((el.checked for el in _controls(page, step)), None)
+        return "" if checked is None else f", which is {'on' if checked else 'off'} now"
+
     if action == "click":
         button = step.get("button", "left")
         press = "click" if button == "left" else f"{_cut(str(button), 20)} click"
         clicks = step.get("clicks", 1)
-        words = f"{press} {at(step)}" + ("" if clicks == 1 else f", {_cut(str(clicks), 20)} times")
+        words = f"{press} {at(step)}" + ("" if clicks == 1 else f", {_cut(str(clicks), 20)} times") + is_set()
     elif action == "type":
         into = "add to the text in" if step.get("clear") is False else "type into"
         words = f"{into} {at(step)}" + (" and press Enter" if step.get("submit") is True else "")
     elif action == "press":
         focused = _controls(page, step)
         where = _card_name(focused[0]) if focused else "whatever has the focus on the page"
-        words = f"press {_on_one_line(step.get('key', ''))} in {where}"
+        words = f"press {_on_one_line(step.get('key', ''))} in {where}" + is_set()
     elif action == "select":
         words = f"choose {_on_one_line(step.get('value', step.get('values', '')))} in {at(step)}"
     elif action == "drag":
@@ -1739,6 +2054,8 @@ def _control_summary(state: _BrowserState, step: dict, page: Page) -> str:
     action = step.get("action")
     if action == "reload":
         return f"reload the page on {site}"
+    if action == "navigate":
+        return f"open an address on {_page_host(str(step.get('url')).strip()) or 'another site'}"
     controls = _controls(page, step)
     where = "a point on the page" if _has_position(step) and not controls else "a control"
     if controls:
@@ -1752,14 +2069,14 @@ def _control_summary(state: _BrowserState, step: dict, page: Page) -> str:
     return f"{_SUMMARY_VERBS.get(str(action), 'act on')} {where} on {site}"
 
 
-def _text_block(lead: str, text: str, *, partial: bool = False) -> str:
+def _text_block(lead: str, text: str, *, partial: bool = False, limit: int = CARD_TEXT_CHARS) -> str:
     """A text on the card under our own words for it, which say when it is cut."""
     shown = _visible(text)
-    if len(shown) > CARD_TEXT_CHARS:
-        lead += f", cut here to the first {CARD_TEXT_CHARS:,} of {len(shown):,} characters"
+    if len(shown) > limit:
+        lead += f", cut here to the first {limit:,} of {len(shown):,} characters"
     if partial:
         lead += ", of which the browser reports only the start"
-    return f"{lead}:\n\n{_fence(shown[:CARD_TEXT_CHARS])}"
+    return f"{lead}:\n\n{_fence(shown[:limit])}"
 
 
 def _names_line(lead: str, names: list[str]) -> str:
@@ -1778,86 +2095,319 @@ def _names_line(lead: str, names: list[str]) -> str:
     return f"{lead}: {', '.join(listed)}."
 
 
-def _control_card_prompt(body: dict, page: Page, texts: list[_FieldText]) -> str:
+class _Choice(NamedTuple):
+    """What one choice of a form is set to."""
+
+    element: int
+    name: str
+    holds: str
+    #: A radio that isn't the one picked: compared, and not on the card.
+    passed_over: bool
+
+
+class _Choices(NamedTuple):
+    """The choices a step can send with the texts."""
+
+    #: Where they are, as the card says it.
+    of: str = ""
+    listed: tuple[_Choice, ...] = ()
+    #: The page has choices, and the tool can't tell whether the step sends them.
+    unknown: bool = False
+
+
+def _choice(el: Element) -> _Choice:
+    if el.checked is not None:
+        holds = "on" if el.checked else "off"
+    else:
+        holds = _on_one_line(el.value) if el.value else "nothing" if el.options else ""
+    return _Choice(el.id, _card_name(el), holds, passed_over=el.role == "radio" and not el.checked)
+
+
+def _choices(page: Page, step: dict) -> _Choices:
+    """The choices of the form the step sends, by the host's ``form``, or of
+    the open window where the host names no form for the control."""
+    control = next(iter(_controls(page, step)), None)
+    if not _may_send_form(step, control):
+        return _Choices()
+    choices = [el for el in page.elements if _is_choice(el)]
+    if control is not None and control.form is not None:
+        return _Choices("its form", tuple(_choice(el) for el in choices if el.form == control.form))
+    if control is not None and control.in_window:
+        # A slider there can be a video's place in it, which moves by itself, so it isn't listed.
+        listed = [el for el in choices if el.in_window and el.role != "slider"]
+        return _Choices(
+            "the open window", tuple(_choice(el) for el in listed),
+            unknown=any(el.in_window and el.role == "slider" for el in choices),
+        )
+    return _Choices(unknown=bool(choices))
+
+
+def _place(page: Page, el: Element) -> str:
+    """Where the page's own list has the element: its section and its card."""
+    group = next((group for group in page.cards if el.card is not None and group.group == el.card.group), None)
+    title = group.titles[el.card.item] if group is not None and 0 <= el.card.item < len(group.titles) else ""
+    number = el.section if el.section is not None else group.section if group is not None else None
+    section = next((section.title for section in page.sections if section.id == number), "")
+    return " › ".join(part for part in (section, title) if part)
+
+
+class _Shown(NamedTuple):
+    """What a card shows of the page, which is what its approval covers."""
+
+    url: str
+    #: Each control the step acts on: its number, its name, whether it is on,
+    #: and the address it opens, when that says that it acts.
+    controls: tuple[tuple[int, str, bool | None, str], ...]
+    #: The words beside each of them, and its place in the page's list where
+    #: those don't name its item.
+    beside: tuple[Beside, ...]
+    places: tuple[str, ...]
+    texts: tuple[_FieldText, ...]
+    choices: _Choices
+    #: Where the page was scrolled to, for a step at a point.
+    scrolled: int | None
+    #: When the page was read, in seconds of a clock that runs on while the
+    #: computer sleeps.
+    read_at: float
+
+
+async def _beside(state: _BrowserState, el: Element) -> Beside:
+    try:
+        around = await state.client.inspect(session_id=state.session_id, element=el.id, levels=BESIDE_LEVELS)
+        return beside(around, el.id)
+    except BrowserError as exc:
+        logger.info("browser can't say what is beside a control: %s", exc.code)
+        return Beside()
+
+
+async def _shown(state: _BrowserState, body: dict, page: Page) -> _Shown:
+    if body.get("action") == "navigate":
+        # Nothing on the page the step leaves goes with it.
+        return _Shown(page.url, (), (), (), (), _Choices(), None, time.time())
+    controls = _controls(page, body)
+    around = tuple([await _beside(state, el) for el in controls])
+    return _Shown(
+        url=page.url,
+        controls=tuple(
+            (el.id, _card_name(el), el.checked, el.href if el.href and _opening_acts(el.href) else "") for el in controls
+        ),
+        beside=around,
+        places=tuple("" if words.named else _place(page, el) for el, words in zip(controls, around, strict=True)),
+        texts=tuple(_field_texts(state, page, body)),
+        choices=_choices(page, body),
+        scrolled=page.scroll.y if _has_position(body) and page.scroll is not None else None,
+        read_at=time.time(),
+    )
+
+
+async def _shown_now(state: _BrowserState, body: dict) -> _Shown:
+    """What a card for the step would show, on a new read of the page."""
+    page = await state.client.page(session_id=state.session_id)
+    return await _shown(state, body, await _with_live_records(state, page, body))
+
+
+def _around(shown: _Shown) -> str:
+    return "\n".join(words.steady for words in shown.beside)
+
+
+def _same_places(was: tuple[str, ...], now: tuple[str, ...]) -> bool:
+    """A host says an element's place only while it is off the screen, so one
+    that says none now has not said that it changed."""
+    return all(before == after or not (before and after) for before, after in zip(was, now))
+
+
+def _same_controls(shown: _Shown, now: _Shown) -> bool:
+    """Whether the page still has what the card showed, but for the steady
+    words beside the controls (``_still_shown``)."""
+    def compared(it: _Shown) -> tuple:
+        # By number: a page lists what is on the screen first, so scrolling it changes the order.
+        texts = {held.element: (held.name, held.text) for held in it.texts}
+        choices = {choice.element: choice for choice in it.choices.listed}
+        return it.url, it.controls, texts, choices, it.scrolled
+
+    return (
+        compared(shown) == compared(now)
+        and _same_places(shown.places, now.places)
+        and all(moved_with_the_clock(was, is_now, now.read_at - shown.read_at) for was, is_now in zip(shown.beside, now.beside))
+    )
+
+
+async def _still_shown(state: _BrowserState, body: dict, shown: _Shown) -> bool:
+    """Whether the page, read again, is still what the card showed. How long
+    ago something was changes by itself, and so does a timer, which is read
+    once more to tell it from another item's number."""
+    now = await _shown_now(state, body)
+    if not _same_controls(shown, now):
+        return False
+    if _around(shown) == _around(now):
+        return True
+    await asyncio.sleep(COUNTS_AGAIN_S)
+    later = await _shown_now(state, body)
+    return _same_controls(shown, later) and counts_by_itself(_around(shown), _around(now), _around(later))
+
+
+def _beside_parts(shown: _Shown) -> list[str]:
+    """What stands beside each control, or that the card can't say it."""
+    parts = []
+    for (_, name, _, _), words, place in zip(shown.controls, shown.beside, shown.places, strict=True):
+        where = "it" if len(shown.controls) == 1 else _code_span(_inert(name))
+        if words.named:
+            parts.append(_text_block(f"Beside {where} on the page", words.words, limit=CARD_BESIDE_CHARS))
+        elif words.words:
+            lead = f"These words stand beside {where} on the page, and may not name the item it acts on"
+            parts.append(_text_block(lead, words.words, limit=CARD_BESIDE_CHARS))
+            if place:
+                parts.append(_text_block(f"The page lists {where} under", place))
+        elif place:
+            parts.append(_text_block(f"This card can't name what is beside {where}. The page lists it under", place))
+        else:
+            parts.append(f"This card can't name what is beside {where} on the page.")
+    return parts
+
+
+def _control_card_prompt(body: dict, page: Page, shown: _Shown, held: HeldStep | None = None) -> str:
     """The card before a step on a host that asks before every control: the
-    page's address, the step, and each text the step may send. The site's words
-    and the typed ones stand in fences and code spans only, so neither can
-    write a line of the card's own."""
+    page's address, the step, what stands beside its control, and each text and
+    choice the step may send. The site's words and the typed ones stand in
+    fences and code spans only, so neither can write a line of the card's own.
+    ``held`` is the web browser's own read of a step it holds."""
+    title, last = "**Allow this browser step?**", "An approval runs this one step. Without one, nothing happens."
+    opens = "It opens this address, which says that it changes something"
+    if body.get("action") == "navigate":
+        return "\n\n".join([title, _text_block(opens, str(body.get("url"))), last])
+    step = _control_words(body, page)
+    other_names = [name for name in held.names if name not in {el.name for el in _controls(page, body)}] if held is not None else []
+    if other_names:
+        step += "\nwhich the browser reads as a step on " + " and ".join(_on_one_line(name) for name in other_names)
+    address = _cut(_visible(held.url if held is not None else page.url), CARD_ADDRESS_CHARS)
     head = [
-        "**Allow this browser step?**",
+        title,
         "This step may change something on this site, or send something to it:",
-        _fence(f"{_cut(_visible(page.url), CARD_ADDRESS_CHARS)}\n{_control_words(body, page)}"),
+        _fence(f"{address}\n{step}"),
+        *_beside_parts(shown),
     ]
     if _has_position(body):
         head.append("It acts at a point on the page, so this card can't name what is there.")
     foot = []
     if page.truncated:
         foot.append("The page has more on it than the tool read, so it may hold text this card doesn't name.")
-    foot.append("An approval runs this one step. Without one, nothing happens.")
-    blocks: list[tuple[str, str]] = []
+    foot.append(last)
+    blocks = [("the address it opens", _text_block(opens, href)) for *_, href in shown.controls if href]
     if body.get("action") == "type":
         blocks.append(("the text it types", _text_block("It types this text", str(body.get("text", "")))))
-    for held in texts:
-        name = _code_span(_inert(held.name))
-        lead = f"It may send the text typed earlier into {name}, which reads as empty now" if held.unseen else f"It may send the text in {name}"
-        if held.text is not None:
-            blocks.append((held.name, _text_block(lead, held.text, partial=held.partial)))
-    hidden = [held.name for held in texts if held.text is None]
+    choices = [choice for choice in shown.choices.listed if not choice.passed_over]
+    if choices:
+        lines = "\n".join(f"{choice.name}: {choice.holds}" if choice.holds else choice.name for choice in choices)
+        blocks.append((f"the choices in {shown.choices.of}", _text_block(f"It may send the choices in {shown.choices.of}", lines)))
+    for text in shown.texts:
+        if text.text is None:
+            continue
+        name = _code_span(_inert(text.name))
+        if text.unlisted and text.partial:
+            text = text._replace(partial=False)
+            lead = f"It may send the text typed earlier into {name}, which the page doesn't list now. The browser reported only its start"
+        elif text.unlisted:
+            lead = f"It may send the text typed earlier into {name}, which the page doesn't list now"
+        elif text.unseen:
+            lead = f"It may send the text typed earlier into {name}, which reads as empty now"
+        else:
+            lead = f"It may send the text in {name}"
+        blocks.append((text.name, _text_block(lead, text.text, partial=text.partial)))
+    if shown.choices.unknown:
+        foot.insert(0, "It may also send choices on the page that this card doesn't list.")
+    hidden = [text.name for text in shown.texts if text.text is None]
     if hidden:
         foot.insert(0, _names_line("It may also send these secret fields, whose text the browser hides", hidden))
-    left_out_lead = "It may also send text that doesn't fit on this card, from"
+    left_out_lead = "It may also send what doesn't fit on this card, from"
     room = CARD_CHARS - sum(len(part) + 2 for part in (*head, *foot, left_out_lead)) - CARD_NAMES_CHARS - len(": 1000 with long names.")
-    shown, left_out = [], []
+    fits, left_out = [], []
     for name, block in blocks:
         if len(block) + 2 <= room:
-            shown.append(block)
+            fits.append(block)
             room -= len(block) + 2
         else:
             left_out.append(name)
     if left_out:
         foot.insert(0, _names_line(left_out_lead, left_out))
-    return "\n\n".join([*head, *shown, *foot])
+    return "\n\n".join([*head, *fits, *foot])
 
 
-class _Approved(NamedTuple):
-    """What an approval covers: the step where it was asked, on what the card
-    showed."""
+def _declined_key(body: dict, page: Page, shown: _Shown) -> _Declined:
+    """A step as the declined-step memory knows it where every control asks: by
+    the role and the name of what it acts on, its place, and the words beside
+    it. An element's number lasts for one document, so after a reload it can
+    name another control."""
+    if body.get("action") == "navigate":
+        return _Declined("", _step_key(body), (), "")
 
-    url: str
-    controls: list[tuple[str, str]]
-    #: Each text shown, by its field's element number.
-    texts: dict[int, str | None]
-    #: Where the page was scrolled to, for a step at a point.
-    scrolled: int | None
+    def unnumbered(end: dict) -> dict:
+        return {key: value for key, value in end.items() if key != "element" or _element(page, value) is None}
 
-
-def _approved(state: _BrowserState, body: dict, page: Page) -> _Approved:
-    return _Approved(
-        url=page.url,
-        controls=[(el.role, el.name) for el in _controls(page, body)],
-        texts={held.element: held.text for held in _field_texts(state, page, body)},
-        scrolled=page.scroll.y if _has_position(body) and page.scroll is not None else None,
+    step = unnumbered(body)
+    step |= {key: unnumbered(step[key]) for key in ("from", "to") if isinstance(step.get(key), dict)}
+    acts_on = []
+    for el, words in zip(_controls(page, body), shown.beside, strict=True):
+        # Where no words name its item, which one it is of those that read the
+        # same, by number: scrolling changes the order the page lists them in.
+        alike = sorted(other.id for other in page.elements if (other.role, other.name) == (el.role, el.name))
+        acts_on.append([el.role, el.name, el.context, None if words.named else alike.index(el.id)])
+    return _Declined(
+        page.url, f"{_step_key(step)} {json.dumps(acts_on, ensure_ascii=False)}", shown.places, _around(shown),
+        tuple(number for number, *_ in shown.controls),
     )
 
 
-async def _ask_first(session: "ChatSession", *, state: _BrowserState, body: dict, page: Page) -> ToolOutcome | None:
+async def _still_stands(state: _BrowserState, body: dict, page: Page, was: _Declined) -> bool:
+    """Whether the page still has what a declined step like this one acted on,
+    under its numbers and, as far as the browser says, beside the same words."""
+    around = []
+    for number, el in zip(was.numbers, _controls(page, body), strict=True):
+        there = _element(await _with_live_records(state, page, {"element": number}), number)
+        if there is None or (there.role, there.name) != (el.role, el.name):
+            return False
+        around.append((await _beside(state, there)).steady)
+    return not any(around) or "\n".join(around) == was.around
+
+
+async def _declined_before(state: _BrowserState, body: dict, page: Page, shown: _Shown) -> str | None:
+    """Why the user didn't approve the step earlier in the turn, or None when
+    it wasn't asked. A timer beside the control leaves it the same step, and
+    another item's number doesn't, as in ``_still_shown``. Nor does another
+    control that reads the same, while the declined one still stands."""
+    key = _declined_key(body, page, shown)
+    alike = {
+        was.around: why for was, why in state.refused.items()
+        if isinstance(was, _Declined) and was[:2] == key[:2]
+        and _same_places(was.places, key.places) and same_but_numbers(was.around, key.around)
+        and (was.numbers == key.numbers or not await _still_stands(state, body, page, was))
+    }
+    if not alike or key.around in alike:
+        return alike.get(key.around)
+    await asyncio.sleep(COUNTS_AGAIN_S)
+    later = _around(await _shown_now(state, body))
+    return next((why for around, why in alike.items() if counts_by_itself(around, key.around, later)), None)
+
+
+async def _ask_first(
+    session: "ChatSession", *, state: _BrowserState, body: dict, page: Page, shown: _Shown,
+    held: HeldStep | None = None, question_id: str | None = None,
+) -> ToolOutcome | None:
     """Ask before one step on a host that asks before every control. None when
     the user approved it and the page is still what the card showed: a card can
     wait for minutes, while the user has the same browser open."""
     cause = await ask_approval_card(
-        session, _control_card_prompt(body, page, _field_texts(state, page, body)),
+        session, _control_card_prompt(body, page, shown, held),
         # Cowork answers a card by itself, or hides it at first, when its
         # Approve detail is one of the two the other cards here use. This card
         # is always the user's.
         approve_detail="Run it on this page now", cancel_detail="Leave the page as it is",
         approve_label="Allow", cancel_label="Don't allow",
-        log_label="browser step", summary=_control_summary(state, body, page),
+        log_label="browser step", summary=_control_summary(state, body, page), question_id=question_id,
     )
     if cause is not None:
-        state.refused[(page.url, _step_key(body))] = refusal_why(cause)
+        state.refused[_declined_key(body, page, shown)] = refusal_why(cause)
         return _not_approved(body, refusal_why(cause))
-    now = await state.client.page(session_id=state.session_id)
-    if _approved(state, body, now) == _approved(state, body, page):
+    if body.get("action") == "navigate" or await _still_shown(state, body, shown):
         return None
     return ToolOutcome(
         content=(
@@ -1868,6 +2418,54 @@ async def _ask_first(session: "ChatSession", *, state: _BrowserState, body: dict
         ok=False,
         reason="browser_stale_element",
     )
+
+
+async def _refusal_key(session: "ChatSession", state: _BrowserState, body: dict, page: Page) -> tuple[str, str] | _Declined:
+    if session._browser_config.ask_every_control:
+        return _declined_key(body, page, await _shown(state, body, page))
+    return page.url, _step_key(body)
+
+
+def _browser_asks(session: "ChatSession", state: _BrowserState, body: dict, page: Page) -> bool:
+    """Whether the web browser holds the step itself, so that the step's one
+    card comes when it answers ``approval_required`` (``_send_step``). It holds
+    what the commit list names, but not every select the list reads as an
+    action here (``_is_action_name``). It reads the control by itself, so the
+    tool's own card comes where the page doesn't say which one that is: at a
+    point, or for a key press with nothing listed in focus."""
+    if session._browser_config.in_app or body.get("action") == "select":
+        return False
+    controls = _controls(page, body)
+    requested = _requested(state, page)
+    return bool(controls) and all(
+        _classify(body, url=page.url, requested=requested, element=el) == "commit" for el in controls
+    )
+
+
+async def _gate_every_control(
+    session: "ChatSession", *, state: _BrowserState, body: dict, page: Page, risky: bool,
+) -> ToolOutcome | None:
+    """``_gate`` on a host that asks before every control."""
+    asks = risky or _asks(state, body, page)
+    if not asks and not state.refused:
+        return None
+    shown = await _shown(state, body, page)
+    refused = await _declined_before(state, body, page, shown)
+    if refused is not None:
+        return _not_approved(body, f"{refused} when it was asked earlier in this turn")
+    if not asks or _browser_asks(session, state, body, page):
+        return None
+    return await _ask_first(session, state=state, body=body, page=page, shown=shown)
+
+
+async def _gate_address(session: "ChatSession", url: str | None) -> ToolOutcome | None:
+    """``_gate`` for the address an action opens (``handle_browser``), where
+    every control asks: the same address asks however it is opened."""
+    if not url or not session._browser_config.ask_every_control:
+        return None
+    state = _state(session)
+    page = state.page or Page(url="", title="", elements=[])
+    return await _gate_every_control(session, state=state, body={"action": "navigate", "url": url}, page=page, risky=False)
 
 
 async def _gate(session: "ChatSession", *, state: _BrowserState, body: dict, page: Page, risky: bool) -> ToolOutcome | None:
@@ -1886,19 +2484,19 @@ async def _gate(session: "ChatSession", *, state: _BrowserState, body: dict, pag
     one it gets.
 
     A host that asks before every control has its own rule (``_asks``) and its
-    own card, for either browser."""
+    own card, for either browser. A step shows one card there too: on the web,
+    one the pod holds gets it once the pod holds it."""
+    asks_every_control = session._browser_config.ask_every_control
     key = _step_key(body)
-    refused = state.refused.get((page.url, key))
+    refused = None if asks_every_control else state.refused.get((page.url, key))
     if refused is not None:
         return _not_approved(body, f"{refused} when it was asked earlier in this turn")
     element = _element(page, body.get("element"))
     # Keys pressed into a secret field type into it just the same.
     if body.get("action") in ("type", "press") and element is not None and element.secret:
         return _secret_field(body.get("element"))
-    if session._browser_config.ask_every_control:
-        if not risky and not _asks(state, body, page):
-            return None
-        return await _ask_first(session, state=state, body=body, page=page)
+    if asks_every_control:
+        return await _gate_every_control(session, state=state, body=body, page=page, risky=risky)
     host_holds = not session._browser_config.in_app
     if state.position_url is not None and state.position_url != page.url:
         state.position_url = None
@@ -1956,7 +2554,7 @@ async def _act_once(state: _BrowserState, body: dict) -> ActionResult | ToolOutc
     as what to tell the model, so nothing sends it again blindly; any other
     refusal raises."""
     if body.get("action") in _NEW_DOCUMENT_STEPS:
-        state.leave_document()
+        state.new_document = True
     try:
         result = await state.client.act(session_id=state.session_id, step=body)
     except BrowserError as exc:
@@ -1986,6 +2584,13 @@ async def _send_step(session: "ChatSession", *, state: _BrowserState, body: dict
     if not refusal.pending_id:
         return _not_approved(body, "the browser held it and gave no way to approve it")
     held = refusal.held
+    # The web app reads both ids here and records the approval in the browser
+    # before it answers the card.
+    question_id = f"browser:approve:{state.session_id}:{refusal.pending_id}"
+    if session._browser_config.ask_every_control and _browser_asks(session, state, body, page):
+        shown = await _shown(state, body, page)
+        refused = await _ask_first(session, state=state, body=body, page=page, shown=shown, held=held, question_id=question_id)
+        return refused or await _resend(state, body, refusal.pending_id)
     element = _element(page, body.get("element"))
     # With no readable held, a step by position may land on a commit control
     # the tool can't see, so its card says it may commit something.
@@ -2002,15 +2607,18 @@ async def _send_step(session: "ChatSession", *, state: _BrowserState, body: dict
         ),),
         cancel_detail="Leave the page as it is",
         log_label="browser step",
-        # The web app reads both ids here and records the approval in the
-        # browser before it answers the card.
-        question_id=f"browser:approve:{state.session_id}:{refusal.pending_id}",
+        question_id=question_id,
     )
     if choice.cause is not None:
-        state.refused[(page.url, _step_key(body))] = refusal_why(choice.cause)
+        state.refused[await _refusal_key(session, state, body, page)] = refusal_why(choice.cause)
         return _not_approved(body, refusal_why(choice.cause))
+    return await _resend(state, body, refusal.pending_id)
+
+
+async def _resend(state: _BrowserState, body: dict, pending_id: str) -> ActionResult | ToolOutcome:
+    """Send a step the web browser held once more, with its approval."""
     try:
-        return await _act_once(state, {**body, "pending_id": refusal.pending_id})
+        return await _act_once(state, {**body, "pending_id": pending_id})
     except BrowserError as exc:
         if exc.code != "approval_required":
             raise
@@ -2133,6 +2741,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     requested = _requested(state, current)
     if asks_every_control:
         body = _as_visit(body, current)
+        await _follow_tab(state, types=body.get("action") == "type")
     moved = _moved_element(seen=state.page, current=current, body=body)
     if moved is not None:
         _record(state, body.get("action", ""), url_before=current.url, url_after=current.url, body=body, result="browser_stale_element")
@@ -2175,6 +2784,9 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     if switched is not None:
         _record(state, body.get("action", ""), url_before=current.url, url_after=switched.url, body=body,
                 element=_element(current, body.get("element")))
+        if asks_every_control and result.page is not None:
+            # The page the step left behind, which it can have sent a text from.
+            _remember_typed(state, body, before=current, after=result.page, new_field=None)
         where = f": {_host_and_path(switched.url)}" if switched.url and switched.url != "about:blank" else ""
         lead = f"Done: {_describe(body)}. It opened new tab {switched.id}{where}, which is the active tab now."
         try:
@@ -2422,6 +3034,8 @@ async def _hand_over(session: "ChatSession", *, reason: str, wait_for: WaitFor |
     """
     state = _state(session)
     await _ensure_open(session)
+    # What was typed in another tab stays with that tab.
+    await _follow_tab(state)
     # The card names the page's host, as the browser's own banner does, so
     # a lookalike page can't pass its words off as this site's request.
     # It reads the page the browser shows now: a step or a new tab can land on
@@ -2490,7 +3104,8 @@ async def _after_hand_over(
         ended = _ENDED_WITHOUT_DONE.get(answer, f"The hand-over card closed ({answer}).")
         return f"{ended} {_STAYS} End your turn and wait for them."
     # The person may have gone anywhere while they held the browser.
-    state.leave_document()
+    state.new_document = True
+    state.typed.clear()
     page = await state.client.page(session_id=state.session_id)
     _record(state, "hand_over", url_before=state.page.url if state.page is not None else "", url_after=page.url, by_user=True)
     lines = [lead]
@@ -2585,6 +3200,8 @@ async def _do_close(session: "ChatSession", tc_input: dict) -> str:
     state = _state(session)
     await state.client.close_session(session_id=state.session_id)
     state.opened = False
+    state.typed.clear()
+    state.typed_in_tabs.clear()
     return "Closed the browser. The profile and its logins are kept for next time."
 
 
@@ -2692,6 +3309,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
     max_steps = max(1, min(int(tc_input.get("max_steps") or limit), limit))
     page = await state.client.page(session_id=state.session_id)
     if url:
+        _forget_left(state, url, page)
         _note_load(state, url, page.url)
         _record(state, "navigate", url_before=before, url_after=page.url)
 
@@ -2784,6 +3402,8 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
                     "Call action=hand_to_user with a one-line reason.", taken, page,
                 )
 
+            if session._browser_config.ask_every_control:
+                await _follow_tab(state, types=body.get("action") == "type")
             refusal = await _gate(session, state=state, body=body, page=page, risky=step.risky_p >= RISKY_P)
             if refusal is not None:
                 return _handback(state, f"Paused before {_describe(body)}. {refusal.content}", taken, page)
@@ -2851,7 +3471,8 @@ def _tab_id(tc_input: dict, action: str) -> str:
 async def _after_tab_change(session: "ChatSession", lead: str, *, record: bool = True) -> str:
     """The active tab's page after a tab change, the same way act returns one."""
     state = _state(session)
-    state.leave_document()
+    # The tab it left keeps its document, and what was typed there (``_follow_tab``).
+    state.new_document = True
     page = await state.client.page(session_id=state.session_id)
     if record:
         _record(state, "tab", url_before=state.page.url if state.page is not None else "", url_after=page.url)
@@ -2955,6 +3576,10 @@ _HANDLERS = {
     "saved_tabs": _do_saved_tabs,
     "close": _do_close,
 }
+
+#: The actions whose ``url`` isn't an address they open by themselves: a step's
+#: is asked about with the step, and ``save_tab`` only keeps it.
+_OPENS_NO_ADDRESS = frozenset({"act", "save_tab", *STEP_ACTIONS})
 
 
 def _refused(session: "ChatSession", exc: BrowserError) -> ToolOutcome:
@@ -3106,7 +3731,8 @@ async def handle_browser(session: "ChatSession", tc_input: dict):
     state.used = True
     state.history_generation = getattr(session, "history_generation", 0)
     try:
-        result = await handler(session, tc_input)
+        refusal = None if action in _OPENS_NO_ADDRESS else await _gate_address(session, tc_input.get("url"))
+        result = refusal or await handler(session, tc_input)
     except ValueError as exc:
         return ToolOutcome(content=f"Error: {exc}", ok=False, reason="browser_bad_input")
     except BrowserError as exc:
@@ -3247,8 +3873,8 @@ _COMMITTING_STEPS_ASK = """\
 """
 #: The same line for a host that asks before every control (``_asks``).
 _EVERY_CONTROL_ASKS = """\
-- A step on a control waits for the user's approval on a card the tool shows them, one card for each step, unless it is known to change nothing. These run without a card: opening an address, going back, scrolling, hovering and reading the page; a plain link; a tab; a search field; a button that only opens a menu or a section; "Load more", "Show more", "Show diff" and "Load diff"; typing, without submit or a line break, into a field whose form has its own submit button; a select that sorts or filters; and the keys Escape, Tab, PageUp, PageDown, Home and End. Every other button, check box, menu item, option, date, key, drag and click by position asks, on any site.
-- So to read something, open its address or follow a link rather than press a button, and close a dialog with {"action":"press","key":"Escape"} rather than its Close button. Type into a field without clicking it first. Fill in a whole form before you press its button: the card shows the user the text the form holds. If they decline a step, don't take it another way: tell them what it would do.
+- A step on a control waits for the user's approval on a card the tool shows them, one card for each step, unless it is known to change nothing. These run without a card: opening an address and clicking a plain link, unless the address itself says that it changes something ("/orders/7/delete", "?action=approve"); going back, scrolling, hovering and reading the page; a tab; typing in a search field, and Enter there when all it does is search; a button that only opens a menu or a section; "Load more", "Show more", "Show diff" and "Load diff"; typing, without submit or a line break, into a field whose form has its own submit button; a select that only sorts or filters, such as "Sort by" or "Filter by status"; and the keys Escape, Tab, PageUp, PageDown, Home and End, except where the last four pick a value (a select, a slider, a number field). Every other button, check box, menu item, option, date and key, every drag and every click by position asks, on any site.
+- So to read something, open its address or follow a link rather than press a button, and close a dialog with {"action":"press","key":"Escape"} rather than its Close button. Type into a field without clicking it first. Fill in a whole form before you press its button: the card shows the user the text and the choices the form holds, and what stands beside the button. If they decline a step, don't take it another way: tell them what it would do.
 """
 
 BROWSER_TOOL_PROMPT = """\
