@@ -65,6 +65,33 @@ async def test_the_third_try_may_think_up_to_the_longer_limit():
     assert len(calls) == 3 and events[-1] is DONE
 
 
+async def test_a_second_stop_replaces_the_first_note_and_keeps_both_thoughts():
+    _, calls, history = await _run([StreamReasoningDelta(text="first."), 5.0], [StreamReasoningDelta(text="second."), 5.0], [DONE])
+    assert "first.second." in calls[2] and calls[2].count("<thinking_so_far>") == 1
+    assert history[0]["content"].startswith("Solve it\n\n[")
+
+
+async def test_thinking_that_starts_late_ends_at_the_longer_limit():
+    _, calls, _ = await _run([0.37, StreamReasoningDelta(text="a"), 5.0], [DONE])
+    assert "Stream timeout:" in calls[1]
+
+
+async def test_a_slow_consumer_does_not_cancel_the_turn():
+    session = ChatSession.__new__(ChatSession)
+    session._swe_mode, session._history = True, [{"role": "user", "content": "Solve it"}]
+
+    async def stream(*, system, tools=None):
+        yield StreamReasoningDelta(text="a")
+        yield DONE
+
+    session.plan_stream_with_recovery = stream
+    got = []
+    async for event in session._swe_plan_stream_with_deadline(system="s", tools=[]):
+        await asyncio.sleep(0.1)
+        got.append(event)
+    assert got[-1] is DONE and len(got) == 2
+
+
 async def test_a_known_limit_does_not_stop_thinking_early(monkeypatch):
     monkeypatch.setenv(sb.AGENT_TIMEOUT_ENV, "3600")
     _, calls, _ = await _run([StreamReasoningDelta(text="a"), 0.15, DONE])
