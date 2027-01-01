@@ -2184,6 +2184,16 @@ class ChatSessionConfig:
     swe_mode: bool = False
 
 
+def _append_to_last_user_message(history: list[dict], note: str) -> None:
+    """Add `note` to the message the model answers next, so user and assistant still alternate."""
+    if history and history[-1].get("role") == "user":
+        last_content = history[-1].get("content")
+        if isinstance(last_content, str):
+            history[-1]["content"] = last_content + note
+        elif isinstance(last_content, list):
+            history[-1]["content"] = [*last_content, {"type": "text", "text": note}]
+
+
 class ChatSession:
     """Manages a multi-turn conversation with tool-call delegation."""
 
@@ -6893,29 +6903,65 @@ class ChatSession:
 
         from anton.core.tools.swe_bash import (
             SWE_STREAM_MAX_RECOVERIES,
+            SWE_THINK_MAX_CUTS,
+            SWE_THINK_MAX_S,
             _log_pacing_event,
             agent_timeout_seconds,
             compute_swe_stream_call_timeout,
+            format_swe_thinking_note,
         )
 
         budget_s = agent_timeout_seconds()
         started = getattr(self, "_turn_started_monotonic", None)
         recoveries_used = int(getattr(self, "_swe_stream_timeout_recoveries", 0) or 0)
+        # A known limit already scales the cap. Without one, a reply that only thinks is stopped early.
+        think_cuts_left = SWE_THINK_MAX_CUTS if budget_s <= 0.0 else 0
+        loop = asyncio.get_running_loop()
 
         while True:
             elapsed_s = max(0.0, time.monotonic() - started) if started is not None else None
             cap_s = compute_swe_stream_call_timeout(elapsed_s=elapsed_s, budget_s=budget_s)
             completed = False
+            thinking: list[str] = []
+            acting = False
+            only_thinking = False
+            hard_deadline = loop.time() + cap_s
             try:
-                async with asyncio.timeout(cap_s):
+                async with asyncio.timeout_at(hard_deadline) as limit:
                     async for event in self.plan_stream_with_recovery(system=system, tools=tools):
                         if isinstance(event, StreamComplete):
                             completed = True
+                        if isinstance(event, StreamReasoningDelta):
+                            thinking.append(event.text)
+                            if think_cuts_left and not acting and not only_thinking:
+                                only_thinking = True
+                                limit.reschedule(min(hard_deadline, loop.time() + SWE_THINK_MAX_S))
+                        elif not isinstance(event, StreamTaskProgress):
+                            acting = True
+                            if only_thinking:
+                                only_thinking = False
+                                limit.reschedule(hard_deadline)
                         yield event
                 return
             except TimeoutError:
                 if completed:
                     return
+                if only_thinking and limit.expired():
+                    think_cuts_left -= 1
+                    _log_pacing_event(
+                        "llm_thinking_stopped",
+                        round=int(getattr(self, "_turn_tool_rounds", 0) or 0),
+                        cap_s=SWE_THINK_MAX_S,
+                        kept_chars=sum(map(len, thinking)),
+                    )
+                    _append_to_last_user_message(
+                        self._history,
+                        format_swe_thinking_note(
+                            f"Your previous response was stopped after {int(SWE_THINK_MAX_S)}s of thinking.",
+                            "".join(thinking),
+                        ),
+                    )
+                    continue
                 recoveries_used += 1
                 self._swe_stream_timeout_recoveries = recoveries_used
                 _log_pacing_event(
@@ -6926,17 +6972,14 @@ class ChatSession:
                 )
                 if recoveries_used > SWE_STREAM_MAX_RECOVERIES:
                     raise
-                note = (
-                    "\n\n[Stream timeout: your previous response exceeded the per-call time limit "
-                    f"({int(round(cap_s))}s) without completing. Keep thinking concise and immediately "
-                    "emit your next concrete bash or edit_file call.]"
+                _append_to_last_user_message(
+                    self._history,
+                    format_swe_thinking_note(
+                        "Stream timeout: your previous response exceeded the per-call time limit "
+                        f"({int(round(cap_s))}s) without completing.",
+                        "".join(thinking),
+                    ),
                 )
-                if self._history and self._history[-1].get("role") == "user":
-                    last_content = self._history[-1].get("content")
-                    if isinstance(last_content, str):
-                        self._history[-1]["content"] = last_content + note
-                    elif isinstance(last_content, list):
-                        self._history[-1]["content"] = [*last_content, {"type": "text", "text": note}]
 
     def _book_content_filter(self, event: StreamEvent) -> None:
         """Note a call the provider's content filter stopped, so the turn ends naming it."""

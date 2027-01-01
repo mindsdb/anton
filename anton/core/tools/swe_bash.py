@@ -4136,6 +4136,10 @@ SWE_STREAM_MAX_CALL_S = 420.0
 SWE_STREAM_MIN_CALL_S = 90.0
 SWE_STREAM_REMAINING_FRACTION = 0.45
 SWE_STREAM_MAX_RECOVERIES = 2
+# With no known limit, one reply may think this long before it has to act.
+SWE_THINK_MAX_S = 180.0
+SWE_THINK_MAX_CUTS = 2
+SWE_THINK_KEPT_CHARS = 8_000
 
 
 def compute_swe_stream_call_timeout(
@@ -4150,6 +4154,16 @@ def compute_swe_stream_call_timeout(
             return max(20.0, rem)
         return min(SWE_STREAM_MAX_CALL_S, max(SWE_STREAM_MIN_CALL_S, rem * SWE_STREAM_REMAINING_FRACTION))
     return SWE_STREAM_MAX_CALL_S
+
+
+def format_swe_thinking_note(reason: str, thinking: str) -> str:
+    """Tell the model why its reply was stopped, and hand back the end of what it had thought."""
+    kept = (thinking or "").strip()[-SWE_THINK_KEPT_CHARS:]
+    tail = f" Your thinking so far ended with:\n<thinking_so_far>\n{kept}\n</thinking_so_far>\nContinue from it, do not start over." if kept else ""
+    return (
+        f"\n\n[{reason}{tail} Keep thinking concise and immediately emit your next concrete bash or "
+        "edit_file call: try the idea on a small case or save a first version, then go on from the result.]"
+    )
 
 
 def build_swe_system_prompt(working_dir: Path | str) -> str:
