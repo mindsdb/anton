@@ -30,6 +30,7 @@ from anton.utils.nofollow import read_bytes_nofollow
 from . import attachments, design, style, sub_tools, verifiers
 from .engine import _drain_stream
 from .orchestrator import _finish, _stopped_over_budget
+from .prompts import preferences_text
 
 MAX_SOURCE_CHARS = 96000
 MAX_CACHED_SKILL_CHARS = 32000
@@ -639,8 +640,8 @@ async def run(state):
         f"Requested change/understanding: {state.agent_understanding}",
         f"User language: {state.user_language}",
     ]
-    if state.user_preferences:
-        context_parts.append(f"Preferences: {state.user_preferences}")
+    if preferences := preferences_text(state):
+        context_parts.append(f"Preferences: {preferences}")
     if known_data_for_writer:
         context_parts.append(f"Caller-provided data: {known_data_for_writer}")
     if state.gathering_notes:

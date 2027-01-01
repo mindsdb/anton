@@ -261,6 +261,44 @@ def test_the_browser_line_carries_the_session_only_through_the_wire_clock(monkey
     assert {"kind": "browser", "session_id": "t-1"} in clocked
 
 
+def test_the_browser_line_carries_show_only_when_the_tool_asks_for_it():
+    from anton.core.llm.provider import StreamBrowserSession
+
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamBrowserSession(session_id="t-1")
+            yield StreamBrowserSession(session_id="t-1", show=True)
+
+    events = _drive(_S())
+    assert [e for e in events if e.get("kind") == "browser"] == [
+        {"kind": "browser", "session_id": "t-1"},
+        {"kind": "browser", "session_id": "t-1", "show": True},
+    ]
+
+
+def test_web_sources_go_on_the_wire_in_order_with_the_steps():
+    """ENG-6076: cowork shows them under the step whose id they carry."""
+    from anton.core.llm.provider import StreamWebSources
+
+    source = {"url": "https://nasa.gov/rover", "title": "Rover news", "snippet": "Sample 30.",
+              "published_date": None}
+
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamToolUseStart(id="t1", name="scratchpad")
+            yield StreamWebSources(tool_use_id="t1", query="mars rover", sources=[source],
+                                   cited_urls=["https://nasa.gov/rover"])
+            yield StreamTextDelta(text="done")
+
+    events = _drive(_S())
+    kinds = [e["kind"] for e in events]
+    assert kinds[:3] == ["tool_start", "web_sources", "delta"]
+    assert events[1] == {"kind": "web_sources", "tool_use_id": "t1", "query": "mars rover",
+                         "sources": [source], "cited_urls": ["https://nasa.gov/rover"]}
+    assert json.loads(json.dumps(events[1])) == events[1]
+    assert events[-1] == {"kind": "turn_completed"}
+
+
 def test_handback_reason_goes_on_the_wire_before_the_terminal():
     class _S(_FakeSession):
         async def turn_stream(self, user_input, **kwargs):
@@ -815,6 +853,100 @@ def test_failed_turn_emits_no_memory():
     assert kinds == ["turn_failed"]
 
 
+# ── memory removal events ────────────────────────────────────────────────────
+
+class _ForgetSession(_FakeSession):
+    """A session whose turn asks a real cloud cortex to forget saved lines, as
+    the forget tool does, then fails if told to."""
+
+    def __init__(self, cortex, texts, deltas=(), fail_after=None, save_after=None):
+        super().__init__(deltas=deltas)
+        self._cortex = cortex
+        self._texts = texts
+        self._fail_after = fail_after
+        self._save_after = save_after
+
+    async def turn_stream(self, user_input, **kwargs):
+        from anton.core.memory.base import Engram
+        from anton.core.memory.cortex import ForgetRequest
+
+        self._cortex.forget([ForgetRequest(text=t, scope="any") for t in self._texts])
+        if self._save_after is not None:
+            await self._cortex.encode([Engram(**self._save_after)])
+        if self._fail_after:
+            raise self._fail_after
+        for d in self._deltas:
+            yield StreamTextDelta(text=d)
+
+
+def _cloud_cortex(tmp_path):
+    from anton.cloud_turn.session import _cloud_cortex_class
+    from anton.core.memory.hippocampus import Hippocampus
+
+    global_dir, project_dir = tmp_path / "global", tmp_path / "project"
+    global_dir.mkdir()
+    project_dir.mkdir()
+    (global_dir / "rules.md").write_text("# Rules\n\n## Always\n- Reply in Spanish\n")
+    return _cloud_cortex_class()(
+        global_hc=Hippocampus(global_dir), project_hc=Hippocampus(project_dir), mode="autopilot",
+    )
+
+
+def test_memory_forget_precedes_memory_and_the_terminal_event(tmp_path):
+    """cowork removes the entries on this event and stops reading at the
+    terminal one; the pod itself deletes nothing. cowork applies memory_forget
+    and memory in order, so the removal comes first: a line the turn saves
+    again stays saved."""
+    cortex = _cloud_cortex(tmp_path)
+    events = _drive(_ForgetSession(cortex, ["- REPLY in  spanish"], deltas=["ok"], save_after=_ENTRY))
+    assert events == [
+        {"kind": "delta", "text": "ok"},
+        {"kind": "memory_forget", "entries": [{"text": "reply in spanish", "scope": "global"}]},
+        {"kind": "memory", "entries": [_ENTRY]},
+        {"kind": "turn_completed"},
+    ]
+    assert "- Reply in Spanish" in (tmp_path / "global" / "rules.md").read_text()
+
+
+def test_large_forget_is_batched_by_wire_bytes_before_replacement_and_completion(tmp_path):
+    cortex = _cloud_cortex(tmp_path)
+    texts = [f"{number} " + '茶🎨"' * 120 for number in range(80)]
+    (tmp_path / "global" / "rules.md").write_text("## Always\n" + "".join(f"- {t}\n" for t in texts))
+    saved = {**_ENTRY, "text": texts[0]}
+    events = _drive(_ForgetSession(cortex, texts, save_after=saved))
+    assert events[-2:] == [{"kind": "memory", "entries": [saved]}, {"kind": "turn_completed"}]
+    batches = events[:-2]
+    assert len(batches) > 1
+    assert all(e["kind"] == "memory_forget" and len((json.dumps(e) + "\n").encode()) < 65536 for e in batches)
+    assert [item["text"] for event in batches for item in event["entries"]] == texts
+
+
+def test_forget_batches_count_the_envelope_and_keep_a_single_oversized_entry_whole():
+    from anton.cloud_turn.__main__ import _forget_events, _protocol_line
+
+    first = {"text": "A", "scope": "global"}
+    second = {"text": "茶", "scope": "project"}
+    event = {"kind": "memory_forget", "entries": [first, second]}
+    second["text"] += "x" * (65536 - len(_protocol_line(event)))
+    assert len(_protocol_line(event)) == 65536
+    oversized = {"text": "🎨" * 20000, "scope": "project"}
+    batches = list(_forget_events([first, second, oversized, first]))
+    assert [batch["entries"] for batch in batches] == [[first], [second], [oversized], [first]]
+
+
+def test_no_memory_forget_event_when_nothing_matched(tmp_path):
+    events = _drive(_ForgetSession(_cloud_cortex(tmp_path), ["no such line"], deltas=["ok"]))
+    assert events == [{"kind": "delta", "text": "ok"}, {"kind": "turn_completed"}]
+
+
+def test_failed_turn_emits_no_memory_forget(tmp_path):
+    """Same rule as memory: a turn that raised removes nothing."""
+    session = _ForgetSession(
+        _cloud_cortex(tmp_path), ["Reply in Spanish"], fail_after=RuntimeError("boom"),
+    )
+    assert [e["kind"] for e in _drive(session)] == ["turn_failed"]
+
+
 _DRAFT_MD = "---\nname: my-skill\ndescription: d\n---\nsteps"
 
 
@@ -918,6 +1050,33 @@ def test_entrypoint_wires_attachment_augmentation(tmp_path, monkeypatch):
     _drive(_S())
     assert isinstance(captured["input"], list)            # augmented, not the bare "hi"
     assert any(b.get("type") == "text" and "notes.txt" in b.get("text", "") for b in captured["input"])
+
+
+def test_turn_content_is_built_off_the_event_loop(tmp_path, monkeypatch):
+    """The scan reads a network mount; on the loop it would stall the
+    heartbeat, and the controller would see the turn go silent."""
+    import threading
+
+    import anton.cloud_turn.__main__ as entry
+
+    monkeypatch.setenv("ANTON_CLOUD_WORKSPACE_PATH", str(tmp_path))
+    seen = {}
+    real = entry.build_turn_content
+    resolve = entry.resolve_trusted_workspace_path
+
+    def resolve_recording():
+        seen["resolve"] = threading.current_thread()
+        return resolve()
+
+    monkeypatch.setattr(entry, "resolve_trusted_workspace_path", resolve_recording)
+
+    def recording(base, user_text):
+        seen["thread"] = threading.current_thread()
+        return real(base, user_text)
+
+    monkeypatch.setattr(entry, "build_turn_content", recording)
+    _drive(_FakeSession(deltas=["ok"]))
+    assert seen["thread"] is seen["resolve"] and seen["thread"] is not threading.main_thread()
 
 
 # ── turn-history rows ────────────────────────────────────────────────────────

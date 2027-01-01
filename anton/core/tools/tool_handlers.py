@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import json
@@ -7,12 +8,16 @@ import logging
 import os
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, NamedTuple
 
+from pydantic import ValidationError
+
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts import geography_pages
+from anton.core.artifacts.internal_files import INLINE_SNAPSHOT_FILENAME, INLINE_STATE_FILENAME
 from anton.core.artifacts.page_checker import PageChecker, PageCheckRequest, environment_checker, page_checker_of
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, preview_policy_of
 from anton.core.artifacts.store import normalize_artifact_name
@@ -26,6 +31,8 @@ from anton.core.artifacts.page_copies import FULLSTACK_TYPES as _FULLSTACK_TYPES
 from anton.core.artifacts.page_copies import display_name as _display_name
 from anton.core.backends.base import Cell
 from anton.core.backends.sandbox import CellSandbox, ReadPolicy, cell_sandbox_of, read_policy_of
+from anton.core.llm.tracing import SURFACE_CLI
+from anton.core.memory.cortex import ForgetRequest, drop_forgotten_lines
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.side_effect import SideEffectResult, now_iso
 from anton.utils.nofollow import read_bytes_nofollow
@@ -46,6 +53,7 @@ from anton.core.utils.scratchpad import (
 )
 
 if TYPE_CHECKING:
+    from anton.core.memory.cortex import MemoryMatch
     from anton.chat_session import ChatSession
     from anton.core.artifacts.live_app_slots import LaunchFailure
     from anton.core.artifacts.page_copies import TurnPages
@@ -1300,14 +1308,11 @@ async def _check_cell_artifacts(
     from anton.core.artifacts.page_copies import turn_pages_of
 
     after = await snapshot_cell_artifacts(session=session, store=store)
-    # A changed folder this turn cannot write was changed by someone else: a
-    # finding about its pages would ask the agent to repair what it may not.
-    read_only = frozenset(
-        slug for slug, files in before.items()
-        if after.get(slug) not in (None, files) and store.is_read_only(slug)
-    )
-    track_edits_since(session, store, before, after=after, read_only=read_only)
-    checked_before = {slug: files for slug, files in before.items() if slug not in read_only}
+    # A finding about a page someone else changed would ask the agent to
+    # repair work that is not its own.
+    others = changed_by_others(session, store, before, after=after)
+    track_edits_since(session, store, before, after=after, others=others)
+    checked_before = {slug: files for slug, files in before.items() if slug not in others}
     turn_pages = turn_pages_of(session)
     spent = getattr(session, "_out_of_repairs", None)
     held_back: frozenset[PageKey] = frozenset()
@@ -1430,13 +1435,70 @@ async def _relaunch_after_metadata(session: "ChatSession", store, slug: str) -> 
         return []
 
 
+def changed_by_others(
+    session: "ChatSession", store, before: dict[str, ArtifactFiles], *, after: dict[str, ArtifactFiles]
+) -> frozenset[str]:
+    """The artifacts that changed between two snapshots around a cell but not, as far as can be told, by the cell.
+
+    * A folder this turn cannot write.
+    * Only the page's saved state changed: the app writes it when the user works in the page.
+    * Another chat's turn overlapped this one, and this chat neither worked on the artifact nor names it in a cell.
+    """
+    already_touched = getattr(session, "_artifacts_touched", None) or ()
+    overlapped = bool(getattr(getattr(session, "_artifact_turn", None), "others", None))
+    code: str | None = None
+    others: set[str] = set()
+    for slug, files_before in before.items():
+        files = after.get(slug)
+        if files is None or files == files_before:
+            continue
+        if store.is_read_only(slug):
+            others.add(slug)
+            continue
+        state_only = all(
+            rel in (INLINE_STATE_FILENAME, INLINE_SNAPSHOT_FILENAME)
+            for rel in files.stamps.keys() | files_before.stamps.keys()
+            if files.edited_since(before=files_before, rel=rel)
+        )
+        if slug in already_touched or not (state_only or overlapped):
+            continue
+        if code is None:
+            code = _cells_code(session)
+        if state_only:
+            if slug not in code or not (INLINE_STATE_FILENAME in code or INLINE_SNAPSHOT_FILENAME in code):
+                others.add(slug)
+        elif slug not in code and not _worked_on(session, store, slug):
+            others.add(slug)
+    return frozenset(others)
+
+
+def _cells_code(session: "ChatSession") -> str:
+    """The code of every cell this chat's scratchpads ran, compacted ones included: their variables live on."""
+    pads = getattr(getattr(session, "_scratchpads", None), "pads", None)
+    if not isinstance(pads, dict):
+        return ""
+    return "\n".join(
+        cell.code for pad in list(pads.values()) for cell in (*getattr(pad, "compacted_cells", ()), *pad.cells)
+    )
+
+
+def _worked_on(session: "ChatSession", store, slug: str) -> bool:
+    """Whether the artifact's provenance names this chat."""
+    conversation = str(getattr(session, "_session_id", "") or "")
+    try:
+        artifact = store.read_metadata(slug)
+    except (OSError, ValueError):
+        return False
+    return artifact is not None and any(entry.conversation == conversation for entry in artifact.provenance)
+
+
 def track_edits_since(
     session: "ChatSession",
     store,
     before: dict[str, ArtifactFiles],
     *,
     after: dict[str, ArtifactFiles],
-    read_only: frozenset[str] | None = None,
+    others: frozenset[str] | None = None,
 ) -> None:
     """Attribute the artifact edits one scratchpad cell made, from the
     snapshots taken right before it ran (`before`) and right after (`after`).
@@ -1446,23 +1508,16 @@ def track_edits_since(
     artifact's provenance. Without it the host could never card the edit, even
     though the file genuinely changed this turn.
 
-    Scoped to THIS cell's own execution window — the snapshot taken right
-    before `pad.execute` vs. right after — rather than the whole turn, to
-    keep the diff-based race (a concurrent sibling conversation happening to
-    bump some other artifact's mtime) as narrow as possible: seconds, not
-    minutes. Not zero — the same trade-off `index_turn_artifacts` already
-    accepts for Hermes's edits.
-
-    `read_only`, when given, names the changed folders this turn cannot
-    write; otherwise each changed folder is asked.
+    Another chat, or the user, can change an artifact while the cell runs.
+    `others` names those (`changed_by_others`, asked when not given), and
+    they are left out.
     """
+    if others is None:
+        others = changed_by_others(session, store, before, after=after)
     already_touched = getattr(session, "_artifacts_touched", None) or ()
     for slug, files_before in before.items():
         files = after.get(slug)
-        if files is not None and files != files_before and slug not in already_touched:
-            if (slug in read_only) if read_only is not None else store.is_read_only(slug):
-                # The cell cannot write this folder: someone else changed it.
-                continue
+        if files is not None and files != files_before and slug not in already_touched and slug not in others:
             _track_artifact(session, store, slug, summary="Edited via scratchpad")
     # Artifacts the cell CREATED, such as the image artifact the pad's
     # `generate_image()` registers. A sibling conversation can create one in
@@ -1553,10 +1608,8 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             f"Created artifact `{artifact.slug}` ({artifact.type}). "
             f"Write output files under: {folder}"
             + (f" (primary: {artifact.primary})" if artifact.primary else "")
-            + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}: "
-               "follow "
-               + ("`recall_skill(\"inline-pages\")` and " if _inline_pages_skill(session) else "")
-               + "`recall_skill(\"build-html-dashboard\")`."
+            + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}"
+               + _page_skills(session)
                if artifact.display else "")
         ),
         resource_id=artifact.slug,
@@ -1573,11 +1626,16 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
     ).to_outcome()
 
 
-def _inline_pages_skill(session: "ChatSession") -> bool:
-    from anton.core.llm.prompt_builder import INLINE_PAGES_SKILL
+def _page_skills(session: "ChatSession") -> str:
+    """Ends the result of registering a page shown in the reply: the skills to follow, of those it can recall."""
+    from anton.core.llm.prompt_builder import DASHBOARD_SKILL, INLINE_PAGES_SKILL
 
     available = getattr(session, "_skill_available", None)
-    return available(INLINE_PAGES_SKILL) if callable(available) else True
+    calls = [
+        f"`recall_skill(\"{label}\")`" for label in (INLINE_PAGES_SKILL, DASHBOARD_SKILL)
+        if not callable(available) or available(label)
+    ]
+    return f": follow {' and '.join(calls)}." if calls else "."
 
 
 def _artifact_display(
@@ -2380,6 +2438,14 @@ _STATUS_INSTRUCTIONS = {
 }
 
 
+def _recalled_preferences(session: "ChatSession") -> str:
+    """The rules and identity this conversation recalled from memory, for the
+    page build to read beside the agent's own `user_preferences`. A session
+    double without `recalled_preferences` recalls nothing."""
+    recall = getattr(session, "recalled_preferences", None)
+    return recall().strip() if callable(recall) else ""
+
+
 def _published_apps_variant(text: str) -> str:
     if _URL_REPORTING not in text:
         raise ValueError("a generated instruction lost the entry-point sentence the published variant replaces")
@@ -2654,6 +2720,7 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
                     agent_understanding=agent_understanding,
                     known_data=(tc_input.get("known_data") or "").strip(),
                     user_preferences=(tc_input.get("user_preferences") or "").strip(),
+                    recalled_preferences=_recalled_preferences(session),
                     user_language=user_language,
                     primary=artifact.primary,
                     progress=queue,
@@ -3100,6 +3167,10 @@ async def handle_recall(session: ChatSession, tc_input: dict) -> str:
     return session._episodic.recall_formatted(query, **kwargs)
 
 
+# The kinds a memorize entry may have; the tool's schema offers the same list.
+MEMORY_ENTRY_KINDS = ("always", "never", "when", "lesson", "profile")
+
+
 async def handle_memorize(
     session: ChatSession, tc_input: dict
 ) -> "str | ToolOutcome":
@@ -3122,7 +3193,12 @@ async def handle_memorize(
         # not a failure — the user turned memory off, and the tool reported that
         # correctly. Marking it ok=False would nudge and then break the tool for
         # every user who has memory disabled on purpose.
-        return "Memory encoding is disabled. Change memory mode via /setup to enable."
+        # /setup is a CLI command. No other host has it, and on some of their
+        # turns (a model comparison side, a cloud turn whose saves the host
+        # drops) no setting would turn saving on, so they get no hint.
+        if getattr(session, "_surface", None) == SURFACE_CLI:
+            return "Memory encoding is disabled. Change memory mode via /setup to enable."
+        return "Saved memory is read-only in this conversation, so nothing was saved."
 
     from anton.core.memory.base import Engram
 
@@ -3135,17 +3211,30 @@ async def handle_memorize(
         )
 
     engrams: list[Engram] = []
+    # Entries whose kind is none of MEMORY_ENTRY_KINDS. They are never saved
+    # under a guessed kind: a "forget" kind saved as a lesson would save again
+    # the line the user asked to drop.
+    wrong_kind: list[str] = []
+    invalid_profiles: list[str] = []
+    invalid_scopes: list[str] = []
     for entry in raw_entries:
         if not isinstance(entry, dict) or "text" not in entry:
             continue
 
-        kind = entry.get("kind", "lesson")
-        if kind not in ("always", "never", "when", "lesson", "profile"):
-            kind = "lesson"
+        kind = entry.get("kind")
+        if kind not in MEMORY_ENTRY_KINDS:
+            wrong_kind.append(f"{entry['text']!r} (kind {kind!r})")
+            continue
 
-        scope = entry.get("scope", "project")
+        # Older callers omitted scope for identity facts, which live in the
+        # personal profile. An explicit project request must stay in its project.
+        scope = entry.get("scope", "global" if kind == "profile" else "project")
+        if kind == "profile" and scope != "global":
+            invalid_profiles.append(f"{entry['text']!r} (scope {scope!r})")
+            continue
         if scope not in ("global", "project"):
-            scope = "project"
+            invalid_scopes.append(f"{entry['text']!r} (scope {scope!r})")
+            continue
 
         # User-sourced memories (via explicit tool call) get high confidence
         engrams.append(
@@ -3159,11 +3248,33 @@ async def handle_memorize(
             )
         )
 
+    refused = ""
+    if wrong_kind:
+        refused = (
+            "Not saved: " + "; ".join(wrong_kind) + ". The kind must be one of "
+            + ", ".join(MEMORY_ENTRY_KINDS) + ". memorize only adds; to remove a "
+            "saved entry, call forget."
+        )
+
+    if invalid_scopes:
+        correction = "Not saved: " + "; ".join(invalid_scopes) + ". Use scope='global' or scope='project'."
+        refused = f"{refused} {correction}".strip()
+
+    if invalid_profiles:
+        correction = (
+            "Not saved: " + "; ".join(invalid_profiles) + ". For a project-only preference, "
+            "retry with kind='always' and scope='project'. For a personal preference "
+            "'for my later chats' or across all projects, retry with kind='always' and "
+            "scope='global' unless limited to this project. Use kind='profile' with "
+            "scope='global' only for personal identity facts."
+        )
+        refused = f"{refused} {correction}".strip()
+
     if not engrams:
         # Tier 2: every entry was rejected by the shape checks above, so the
         # call carried nothing usable.
         return ToolOutcome(
-            content="No valid entries provided.",
+            content=refused or "No valid entries provided.",
             ok=False, reason="invalid_type",
         )
 
@@ -3181,14 +3292,166 @@ async def handle_memorize(
     session._track_memory_write(asyncio.create_task(_encode_bg(session._cortex, engrams)))
 
     descriptions = [f"Encoded {e.kind}: {e.text}" for e in engrams]
+    content = "Memory updated: " + "; ".join(descriptions)
+    if refused:
+        content += "\n" + refused
     # Tier 1: at least one entry was stored.
+    return ToolOutcome(content=content, ok=True)
+
+
+# What each slot's entry is called in the forget tool's reply.
+_FORGET_SLOT_NAMES = {"rule": "rule", "lesson": "lesson", "profile": "profile fact"}
+# The most entries one forget call reads; the tool's description names the
+# same number. The rest are counted as skipped, so a call that names thousands
+# of lines costs no more than one that names this many, and its reply stays
+# short.
+FORGET_MAX_ENTRIES = 100
+
+
+async def handle_forget(
+    session: ChatSession, tc_input: dict
+) -> "str | ToolOutcome":
+    """Process a forget tool call: remove the saved entries it names.
+
+    The reply lists the entries removed (on a cloud turn, the ones whose
+    removal it asked the host for) and the lines that matched nothing, so the
+    model never reports a removal that did not happen.
+    """
+    if session._cortex is None:
+        # Tier 2: no memory system wired, so nothing can be removed.
+        return ToolOutcome(
+            content="Memory system not available.",
+            ok=False, reason="store_unavailable",
+        )
+
+    if session._cortex.mode == "off":
+        # Tier 3, as memorize's: a configured state, not a failure. Mode "off"
+        # leaves saved memory as it is. A host relies on that for a model
+        # comparison side, which reads the person's own memory and must never
+        # change it, and a cloud host drops a removal in this mode too.
+        return (
+            "Saved memory is read-only in this conversation, so nothing was "
+            "removed. The user can remove saved entries where the host's memory "
+            "settings allow it."
+        )
+
+    if session._memory_shared:
+        # One store serves everyone on this deployment, so one person's request
+        # would remove an entry for all of them. The deployment's own memory
+        # page refuses a person that delete too.
+        return ToolOutcome(
+            content=(
+                "Saved memory here is shared by everyone on this deployment, so it "
+                "can't be removed from chat: removing an entry would remove it for "
+                "everyone. Nothing was removed."
+            ),
+            ok=False, reason="access_denied",
+        )
+
+    raw_entries = tc_input.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        # Tier 2: a malformed call.
+        return ToolOutcome(content="No entries provided.", ok=False, reason="missing_name")
+
+    requests: list[ForgetRequest] = []
+    unreadable = 0
+    for entry in raw_entries[:FORGET_MAX_ENTRIES]:
+        try:
+            requests.append(ForgetRequest.model_validate(entry))
+        except ValidationError:
+            unreadable += 1
+    over_cap = len(raw_entries) - len(raw_entries[:FORGET_MAX_ENTRIES])
+
+    # memorize queues its write. Observe every earlier save before matching
+    # this removal, even when both tools run during one model response.
+    await session.settle_memory_writes()
+    try:
+        result = await asyncio.to_thread(session._cortex.forget, requests)
+    except (OSError, UnicodeError):
+        return ToolOutcome(
+            content="Could not remove saved entries because the memory store could not be read.",
+            ok=False, reason="store_unavailable",
+        )
+    for action, entries in (("removed", result.removed), ("requested", result.pending)):
+        for (tier, slot), count in Counter((entry.tier, entry.slot) for entry in entries).items():
+            _log.info(
+                "memory forget %s: %s %s (%d)", action, tier, slot, count,
+                extra={"event": "memory_forget", "action": action, "tier": tier, "slot": slot, "count": count},
+            )
+    if result.removed:
+        # This conversation's prompt is pinned with the removed lines in it;
+        # the next one is built from memory as it now is.
+        session._drop_memory_pin()
+    # A cloud turn's memory and pin keep these until the host removes them,
+    # so a prompt built again later in the turn leaves them out too.
+    session._forget_pending.extend(result.pending)
+    matched = [*result.removed, *result.pending]
+    if matched:
+        # A page this turn builds reads the preferences its prompt recalled, so
+        # the lines the user asked to drop leave them now.
+        session._prompt_preferences = drop_forgotten_lines(session._prompt_preferences, matched)
+
+    def _listed(matches: list[MemoryMatch]) -> str:
+        return "\n".join(
+            f'- "{m.entry.text}" ({m.tier} {_FORGET_SLOT_NAMES[m.slot]})' for m in matches
+        )
+
+    parts: list[str] = []
+    if result.removed:
+        parts.append("Removed from memory:\n" + _listed(result.removed))
+    if result.cancelled:
+        parts.append("Cancelled saves from earlier in this turn:\n" + _listed(result.cancelled))
+    if result.failed:
+        parts.append(
+            "Could not remove these saved entries because the memory store could not be read or updated:\n"
+            + _listed(result.failed)
+        )
+    if result.pending:
+        # A cloud turn: the host decides after the turn whether to remove each
+        # one, so the reply says what was asked for, never what will happen.
+        parts.append(
+            "Asked the host to remove these; it decides after this turn, and none "
+            "is removed now:\n"
+            + _listed(result.pending)
+            + "\nThe host keeps an entry this user may not change, such as a project "
+            "entry another member saved; only that member or an organization admin "
+            "can remove it, on the Memories page. Tell the user you asked for the "
+            "removal, not that it is done."
+        )
+    if result.not_found:
+        parts.append(
+            "Not found, so nothing was removed for these. Copy the line exactly as "
+            "it appears under a Your Memory heading:\n"
+            + "\n".join(f'- "{r.text}" (scope {r.scope})' for r in result.not_found)
+        )
+    if unreadable:
+        parts.append(
+            f"Skipped {unreadable} entr{'y' if unreadable == 1 else 'ies'}: each "
+            "needs a text and a scope of global, project or any."
+        )
+    if over_cap:
+        parts.append(
+            f"Skipped {over_cap} entr{'y' if over_cap == 1 else 'ies'} after the "
+            f"first {FORGET_MAX_ENTRIES}: one call reads at most "
+            f"{FORGET_MAX_ENTRIES}. Call forget again for the rest."
+        )
+    content = "\n\n".join(parts)
+
+    if result.failed:
+        return ToolOutcome(content=content, ok=False, reason="store_unavailable")
+    if matched or result.cancelled:
+        # Tier 1: at least one entry is gone, or its removal is asked for.
+        return ToolOutcome(content=content, ok=True)
+    # Tier 2: the call removed nothing. Its own text or shape was wrong, and
+    # the reply says which.
     return ToolOutcome(
-        content="Memory updated: " + "; ".join(descriptions), ok=True
+        content=content, ok=False,
+        reason="invalid_fields" if result.not_found else "invalid_type",
     )
 
 
 async def handle_scratchpad(
-    session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat"
+    session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat", agent_cell: bool = True
 ) -> str | ToolOutcome:
     """Dispatch a scratchpad tool call by action.
 
@@ -3205,6 +3468,8 @@ async def handle_scratchpad(
     resets nor removes a scratchpad: it works in the chat's scratchpads, and
     a reset would clear the chat's variables and the earlier cells the
     write check reads.
+
+    `agent_cell` is as in `prepare_scratchpad_exec`.
     """
     action = scratchpad_action(tc_input)
     name = tc_input.get("name", "")
@@ -3236,7 +3501,7 @@ async def handle_scratchpad(
         # path (ChatSession.turn_stream) also calls — so they fire on both
         # paths. A str return is a message the call should not run past
         # (missing or empty code, single-scratchpad challenge, or install failure).
-        result = await prepare_scratchpad_exec(session, tc_input, origin=origin)
+        result = await prepare_scratchpad_exec(session, tc_input, origin=origin, agent_cell=agent_cell)
         if isinstance(result, ToolOutcome):
             return result
         pad, code, description, estimated_time, estimated_seconds = result
@@ -4671,7 +4936,7 @@ def build_ask_request(tc_input: dict, timeout_s: "int | None"):
 
 _ASK_USER_UNAVAILABLE = (
     "Interactive questions are unavailable here, or the question was malformed "
-    "(it needs 2-10 options with unique values). Ask in plain text instead and "
+    "(it needs 2-20 options with unique values). Ask in plain text instead and "
     "end your turn."
 )
 _ASK_USER_LIMIT = (

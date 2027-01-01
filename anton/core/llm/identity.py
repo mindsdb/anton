@@ -174,7 +174,7 @@ _IDENTITY_RULE_LINE = (
 #:
 #: Deliberately a handful of lines, not a fact sheet. Everything that varies by
 #: platform or needs detail (install steps, editions, which features are
-#: web-only) lives in the ``cowork-product`` built-in skill, which the last line
+#: web-only) lives in the ``cowork-product`` skill the host supplies, which the last line
 #: points at — the same pointer-plus-skill split ``BACKEND_GENERATION_PROMPT``
 #: already uses, so the always-on cost stays fixed as the facts grow.
 _PRODUCT_HEADER = "PRODUCT (what you are — not what model is serving you):"
@@ -195,8 +195,8 @@ _PRODUCT_LINES = [
     # Linux is not an oversight to re-trim: `build-installers.yml` declares
     # linux_amd64 / linux_arm64 with `default: true`, and neither
     # staging-build-deploy.yml nor prod-build-deploy.yml passes those inputs, so
-    # .deb builds ship on every release. Keep this list in step with the
-    # `cowork-product` skill — a test asserts the two agree, because they drifted
+    # .deb builds ship on every release. Keep this list in step with cowork-server's
+    # `cowork-product` skill — a test there asserts the two agree, because they drifted
     # once already and this line is the one that ships unconditionally.
     "- Cowork runs as a desktop app on macOS, Windows and Linux, and in the browser. "
     "Some features exist on only one of those, so never assume a feature you know "

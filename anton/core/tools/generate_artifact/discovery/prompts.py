@@ -14,7 +14,7 @@ from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.utils.scratchpad import WriteGate
 
 from ..attachments import render_for_gathering
-from ..prompts import KNOWN_DATA_HEADER, READ_ONLY_CELLS, datasources_or_none
+from ..prompts import KNOWN_DATA_HEADER, READ_ONLY_CELLS, datasources_or_none, preferences_text
 from .state import PrdState
 
 
@@ -222,7 +222,7 @@ def build_call_kickoff(state: PrdState, *, include_connections: bool = True) -> 
         f"{KNOWN_DATA_HEADER}\n{state.known_data or '(none provided)'}\n\n"
         + (f"{attached}\n\n" if attached else "")
         + (f"{pads}\n\n" if pads else "")
-        + f"## User preferences\n{state.user_preferences or '(none known)'}"
+        + f"## User preferences\n{preferences_text(state) or '(none known)'}"
         + (f"\n\n{connections}\n" if connections else "\n")
     )
 

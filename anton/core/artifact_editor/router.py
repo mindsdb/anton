@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from anton.core.llm.jev import decisions_available, decisions_config
+from anton.core.llm.jev import JEV_MODEL, decisions_available, decisions_config
 
 __all__ = [
     "ACCEPT_P",
@@ -388,7 +388,7 @@ def _turns(entries: list[dict] | None, *, limit: int, chars: int) -> list[str]:
 
 def _state(message: str, *, files: list[str], kind: str, name: str, description: str, data: str,
            history: list[dict] | None, outline: str = "", recent_changes: list[str] | None = None,
-           chat: list[dict] | None = None) -> dict:
+           chat: list[dict] | None = None, anchor: dict | None = None) -> dict:
     artifact: dict[str, Any] = {"kind": kind, "files": [str(f) for f in files[:MAX_FILES]]}
     if len(files) > MAX_FILES:
         artifact["more_files"] = len(files) - MAX_FILES
@@ -404,6 +404,9 @@ def _state(message: str, *, files: list[str], kind: str, name: str, description:
     if changes:
         artifact["recent_changes"] = changes[-MAX_RECENT_CHANGES:]
     state: dict[str, Any] = {"request": message.strip(), "artifact": artifact}
+    scope = _time_scope(anchor)
+    if scope:
+        state["time_scope"] = scope
     earlier = _turns(history, limit=MAX_HISTORY, chars=MAX_HISTORY_CHARS)
     if earlier:
         state["earlier_messages"] = earlier
@@ -411,6 +414,22 @@ def _state(message: str, *, files: list[str], kind: str, name: str, description:
     if talk:
         state["chat"] = talk
     return state
+
+
+def _time_scope(anchor: dict | None) -> dict | None:
+    """The part of a video a request is scoped to, as Jev reads it (ENG-6072)."""
+    if not isinstance(anchor, dict) or anchor.get("kind") != "time" or anchor.get("start") is None:
+        return None
+    scope: dict[str, Any] = {"start": anchor.get("start")}
+    if anchor.get("end") is not None:
+        scope["end"] = anchor["end"]
+    scenes = [
+        {key: s[key] for key in ("id", "start", "end", "label") if key in s}
+        for s in (anchor.get("scenes") or [])[:MAX_FILES] if isinstance(s, dict)
+    ]
+    if scenes:
+        scope["scenes"] = scenes
+    return scope
 
 
 def _questions(allow_reply: bool = False) -> dict:
@@ -438,7 +457,7 @@ async def route_request(
     kind: str,
     base_url: str,
     api_key: str,
-    model: str | None = "jev-1.13.0",
+    model: str | None = JEV_MODEL,
     timeout_s: float = 3.0,
     http=None,
     name: str = "",
@@ -449,6 +468,7 @@ async def route_request(
     recent_changes: list[str] | None = None,
     chat: list[dict] | None = None,
     allow_reply: bool = False,
+    anchor: dict | None = None,
 ) -> RouteDecision:
     """``edit`` when Jev is sure the bar message only needs the artifact's own files; else ``agent``.
 
@@ -467,7 +487,10 @@ async def route_request(
     ``allow_reply`` (ENG-4455): also offer ``reply`` (small talk, or a
     question the artifact context answers), for a host that answers it with
     :func:`reply.answer_request`. Off, nothing sent or returned changes.
-    Never raises.
+    ``anchor`` (ENG-6072): the part of a video the message is scoped to,
+    ``{"kind": "time", "start", "end"?, "scenes": [...]}``; Jev reads it with
+    the request. One that names a ``track`` (music, voice, sfx; ENG-6108) goes
+    to the agent. Never raises.
     """
     started = time.monotonic()
 
@@ -486,6 +509,9 @@ async def route_request(
             return done("agent", 0.0, "empty_artifact")
         if _only_pdfs(files):
             return done("agent", 0.0, "pdf_only")
+        if isinstance(anchor, dict) and anchor.get("track"):
+            # A sound change (ENG-6108) needs the scratchpad's audio helpers and ffmpeg.
+            return done("agent", 1.0, "audio_track")
         if not base_url or not api_key:
             return done("agent", 0.0, "router_disabled")
 
@@ -494,7 +520,8 @@ async def route_request(
         decision = await jev.decide(
             base_url=_decisions_base(base_url), api_key=api_key, model=model,
             state=_state(text, files=list(files), kind=kind, name=name, description=description, data=data,
-                         history=history, outline=outline, recent_changes=recent_changes, chat=chat),
+                         history=history, outline=outline, recent_changes=recent_changes, chat=chat,
+                         anchor=anchor),
             questions=_questions(allow_reply), timeout_s=timeout_s, client=http,
             headers={"User-Agent": "anton-quick-edit-router"}, retry_policy_unavailable=True,
         )

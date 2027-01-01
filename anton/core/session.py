@@ -29,9 +29,18 @@ from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts.page_checker import PageChecker, page_checker_of
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 from anton.core.artifacts.styles.brand import parse_brand
+from anton.core.artifacts.turn_overlap import ArtifactTurn, begin_turn, end_turn
 from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
+from anton.core.backends.user_text import (
+    PRINT_TO_USER,
+    UserText,
+    merge_user_texts,
+    shown_line,
+    shown_note,
+    user_text_message,
+)
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
 from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
@@ -71,6 +80,20 @@ from anton.core.llm.images import (
     arm_turn_images,
     disarm_turn_images,
 )
+from anton.core.llm.audio import (
+    DEFAULT_MAX_AUDIO_CALLS,
+    SETTINGS_FIELDS as AUDIO_SETTINGS_FIELDS,
+    TurnAudioBudget,
+    arm_turn_audio,
+    disarm_turn_audio,
+)
+from anton.core.llm.videos import (
+    DEFAULT_MAX_VIDEO_CLIPS,
+    DEFAULT_MAX_VIDEO_SECONDS,
+    TurnVideoBudget,
+    arm_turn_videos,
+    disarm_turn_videos,
+)
 from anton.core.llm.liveness import (
     MODEL_WAIT_PHASE,
     ModelCallTracker,
@@ -78,15 +101,20 @@ from anton.core.llm.liveness import (
     disarm_turn_tracker,
 )
 from anton.core.llm.prompt_builder import (
+    DASHBOARD_SKILL,
     INLINE_PAGES_SKILL,
     ChatSystemPromptBuilder,
     SystemPromptContext,
     renders_chart_blocks,
 )
+from anton.core.browser.lesson_store import FileLessonStorage
+from anton.core.browser.lesson_writer import write_site_lessons
+from anton.core.browser.step_log import LessonJob, user_texts
 from anton.core.memory.acc import AnteriorCingulate
 from anton.core.root_cause import RootCauseLedger
 from anton.core.root_cause import classify as classify_root_cause
 from anton.core.memory.base import Engram, LearnedMemoryScope, MemoryRead
+from anton.core.memory.cortex import drop_forgotten_lines
 from anton.core.memory.cerebellum import Cerebellum
 from anton.core.memory.skills import SkillStore
 from anton.core.tools.recall_skill import RECALL_SKILL_TOOL
@@ -102,6 +130,7 @@ from anton.core.llm.prompts import (
     SCRATCHPAD_SILENT_TIMEOUT_NUDGE,
     SCRATCHPAD_STUCK_NUDGE,
     SCRATCHPAD_TIMEOUT_NUDGE,
+    WEB_SEARCH_DROPPED_NOTE,
 )
 from anton.core.llm.provider import (
     CURATED_PROVIDER_ERRORS,
@@ -124,6 +153,8 @@ from anton.core.llm.provider import (
     StreamToolResult,
     StreamServedModels,
     StreamTurnEnded,
+    StreamWebSources,
+    StreamWebToolsDropped,
     StructuredOutputError,
     TokenLimitExceeded,
     ToolCall,
@@ -150,6 +181,7 @@ from anton.core.llm.tracing import (
     set_trace_context,
 )
 from anton.core.backends.manager import ScratchpadManager
+from anton.core.tools.progress import renders_tool_messages
 from anton.core.tools.registry import ToolOutcome, ToolRegistry
 from anton.core.turn_cost import UNKNOWN_ROLE, TurnCost
 from anton.core.tools.run_command import RUN_COMMAND_TOOL
@@ -158,6 +190,7 @@ from anton.core.tools.tool_defs import (
     ask_user_tool,
     CREATE_ARTIFACT_TOOL,
     CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
+    FORGET_TOOL,
     GENERATE_ARTIFACT_TOOL,
     GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
     GENERATE_IMAGE_TOOL,
@@ -470,12 +503,12 @@ if TYPE_CHECKING:
     from rich.console import Console
     from anton.context.self_awareness import SelfAwarenessContext
     from anton.chat_ui import EscapeWatcher
-    from anton.core.browser.config import BrowserConfig
+    from anton.core.browser.config import BrowserConfig, SiteLessonsConfig
     from anton.core.computer.config import ComputerConfig
     from anton.core.artifacts.live_app_slots import LiveAppHost
     from anton.core.llm.client import LLMClient
     from anton.core.mcp.client import McpSession
-    from anton.core.memory.cortex import Cortex
+    from anton.core.memory.cortex import Cortex, MemoryMatch
     from anton.core.memory.episodes import EpisodicMemory
     from anton.memory.history_store import HistoryStore
     from anton.workspace import Workspace
@@ -514,6 +547,11 @@ def _scrub_user_input(user_input: str | list[dict]) -> str | list[dict]:
     ]
 
 
+# The leading time a host puts on a user turn: ``[2026-07-28 13:33]`` or the
+# ``... UTC]`` form.
+_HOST_STAMP = re.compile(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?: UTC)?\]")
+
+
 def _stamp_user_content(
     user_input: str | list[dict], now: datetime
 ) -> str | list[dict]:
@@ -527,12 +565,23 @@ def _stamp_user_content(
     MUST pass a UTC ``now`` to match that history stamp (built from the DB's
     UTC ``created_at``); a local-time stamp would drift by the TZ offset.
 
-    Only string content is stamped; mixed image/file turns pass through
-    unchanged, mirroring cowork-server's behaviour. Readers drop the stamp
-    with ``history_store.strip_user_stamp``; keep its regex in step.
+    A block list (an attachment or project-file turn) is stamped on its first
+    text block, so those turns carry the live clock too. Image blocks and the
+    rest of the list are left as they are, and a list whose first text already
+    starts with a stamp is left whole.
+    Readers drop the stamp with ``history_store.strip_user_stamp``.
     """
-    if isinstance(user_input, str) and user_input:
-        return f"[{now.strftime('%Y-%m-%d %H:%M')}] {user_input}"
+    stamp = f"[{now.strftime('%Y-%m-%d %H:%M')}]"
+    if isinstance(user_input, str):
+        return f"{stamp} {user_input}" if user_input else user_input
+    for i, block in enumerate(user_input):
+        if block.get("type") == "text" and block.get("text"):
+            # A host that stamps its own block list (cowork-server's in-process
+            # harness) already put the time there; stamping again would show two.
+            if _HOST_STAMP.match(block["text"]):
+                return user_input
+            stamped = {**block, "text": f"{stamp} {block['text']}"}
+            return [*user_input[:i], stamped, *user_input[i + 1 :]]
     return user_input
 
 
@@ -1581,6 +1630,14 @@ def _summarizer_input_budget(model: str, reserved: int = 0) -> int:
     return max(context_window(model) - reserved, 0)
 
 
+def _clip_tool_result(text: str, cap: int) -> str:
+    """``text`` clipped, led by what it says the cell showed the user: without
+    that line a reply that points at the shown text reads as an answer left out."""
+    clipped = _clip_keep_cause(text, cap)
+    shown = shown_line(text) if clipped != text else ""
+    return f"{shown}\n{clipped}" if shown else clipped
+
+
 def _render_tool_result_content(content, cap: int) -> str:
     """Render a tool_result's content as bounded plain text.
 
@@ -1591,7 +1648,7 @@ def _render_tool_result_content(content, cap: int) -> str:
     (ENG-836).
     """
     if isinstance(content, str):
-        return _clip_keep_cause(content, cap) or "(empty result)"
+        return _clip_tool_result(content, cap) or "(empty result)"
     if isinstance(content, list):
         parts: list[str] = []
         for block in content:
@@ -1602,7 +1659,7 @@ def _render_tool_result_content(content, cap: int) -> str:
             elif block.get("type") in ("image", "image_url"):
                 parts.append("[image]")
         joined = " ".join(p for p in parts if p)
-        return _clip_keep_cause(joined, cap) or "[non-text result]"
+        return _clip_tool_result(joined, cap) or "[non-text result]"
     return _clip_keep_cause(str(content), cap)
 
 
@@ -1841,6 +1898,11 @@ _EXC_UNSET = object()
 def _named_model(value: object) -> str | None:
     """``value`` when it names a model (a non-blank string), else None."""
     return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _int_setting(value: object, default: int) -> int:
+    """``value`` when it is a non-negative int (not a bool), else ``default``."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
 
 
 def _role_model(tc: TurnCost, role: str) -> str:
@@ -2111,6 +2173,15 @@ def _validated_account_id(value: str | None) -> str | None:
         return None
 
 
+def _has_native_web_search(provider: object) -> bool:
+    """Whether ``provider`` searches the web itself; True when it can't be told,
+    so a provider's key is never handed out on a guess."""
+    try:
+        return "web_search" in set(provider.native_web_tools())
+    except Exception:
+        return True
+
+
 @dataclass
 class ChatSessionConfig:
     """All construction parameters for a ChatSession.
@@ -2214,6 +2285,7 @@ class ChatSessionConfig:
     brand: dict | None = None
     # Trusted deployment facts supplied by the host. Omitted by desktop, hosted
     # web and CLI callers, whose identity and memory prompts stay unchanged.
+    # Shared memory must be labeled as shared even when the host has no branding.
     deployment_identity: DeploymentIdentity | None = None
     learned_memory_scope: LearnedMemoryScope | None = None
     # Whether this host renders a streaming tool's live tail — the last lines
@@ -2228,7 +2300,8 @@ class ChatSessionConfig:
     # `StreamToolResult(action="message")`, e.g. generate_artifact's brief when
     # the agent acts first — as an agent message. Declared by the host like
     # `live_tool_peek`; without it the relay drops the message and the tool
-    # hands the content to the agent instead.
+    # hands the content to the agent instead. It also offers the scratchpad's
+    # print_to_user().
     tool_messages: bool = False
     # Whether this host's chat draws in-reply visuals (ENG-4684): ```chartjs /
     # ```mermaid blocks, inline artifacts and widgets, with their page state.
@@ -2329,6 +2402,9 @@ class ChatSessionConfig:
     # registered. None means no computer tool, and nothing falls back to
     # settings or the environment.
     computer: "ComputerConfig | None" = None
+    # Per-site lessons the browser tool shows and learns, for the desktop
+    # host's user. None (cloud, CLI) reads and writes no lessons.
+    site_lessons: "SiteLessonsConfig | None" = None
     # Asks the user's open preview of an artifact whether it runs (ENG-4207):
     # `await preview_checker(artifact_slug, timeout_s)` returns the host's
     # answer, `{"status": "passed" | "failed" | "unavailable", "errors": [...],
@@ -2399,7 +2475,7 @@ class ChatSession:
         self._verify_min_tool_rounds = s.verify_min_tool_rounds
         # getattr: hosts may pass settings objects that predate these fields.
         self._jev_enabled = getattr(s, "verifier_jev", "on") == "on"
-        self._jev_model = getattr(s, "verifier_jev_model", "jev-1.13.0")
+        self._jev_model = getattr(s, "verifier_jev_model", _jev.JEV_MODEL)
         self._jev_timeout_s = getattr(s, "verifier_jev_timeout_s", 2.0)
         self._jev_min_p = getattr(s, "verifier_jev_min_p", 0.8)
         # Created on first use and reused, so later checks skip the TLS handshake.
@@ -2453,6 +2529,14 @@ class ChatSession:
         self._limits_passed_by_message: set[str] = set()
         # Memory text the conversation's prompt was first built with (see _memory_pin).
         self._memory_pin_values: dict | None = None
+        # The recalled rules and identity the latest system prompt held (see
+        # recalled_preferences). Kept apart from the pin, which a compaction drops.
+        self._prompt_preferences = ""
+        # The saved entries the forget tool asked the host to remove (a cloud
+        # turn). The host removes them after the turn, so the memory this
+        # session reads and its pin still hold them: every prompt it builds
+        # leaves their lines out of the recalled text.
+        self._forget_pending: list[MemoryMatch] = []
         # Tally of classified tool failures (ENG-1492). MEASUREMENT ONLY —
         # nothing reads this to change behaviour. The control that will
         # (ENG-1531) is deliberately unbuilt until this has reported real
@@ -2511,6 +2595,29 @@ class ChatSession:
             else DEFAULT_MAX_IMAGES
         )
         self._images_this_turn = 0
+        # The pad's generate_video() (ENG-6075): the configured model (no
+        # default; a clip is billed by the second) and this turn's clips and
+        # seconds, held to the two settings. Reset at each turn's start.
+        self._video_model = _named_model(getattr(s, "video_model", None))
+        self._max_video_clips_per_turn = _int_setting(
+            getattr(s, "max_video_clips_per_turn", DEFAULT_MAX_VIDEO_CLIPS), DEFAULT_MAX_VIDEO_CLIPS)
+        self._max_video_seconds_per_turn = _int_setting(
+            getattr(s, "max_video_seconds_per_turn", DEFAULT_MAX_VIDEO_SECONDS), DEFAULT_MAX_VIDEO_SECONDS)
+        self._video_clips_this_turn = 0
+        self._video_seconds_this_turn = 0
+        # The pad's generate_music(), generate_sfx() and speak() (ENG-6108): each
+        # kind's configured model (no defaults) and the remembered voice, and this
+        # turn's calls, held to one setting. Reset at each turn's start. A key the
+        # settings leave out may come from the host's ANTON_AUDIO_* / ANTON_VOICEOVER_*.
+        from anton.core.llm.audio import profile_from_env as audio_profile_from_env
+
+        self._audio_profile = {
+            **audio_profile_from_env(os.environ),
+            **{key: v for key, field in AUDIO_SETTINGS_FIELDS.items() if (v := _named_model(getattr(s, field, None)))},
+        }
+        self._max_audio_calls_per_turn = _int_setting(
+            getattr(s, "max_audio_calls_per_turn", DEFAULT_MAX_AUDIO_CALLS), DEFAULT_MAX_AUDIO_CALLS)
+        self._audio_calls_this_turn = 0
         # Whether `generate_image` is offered, and the pad's helper with it:
         # None until `_settle_image_offer` decides, at each turn's start.
         self._image_offer: bool | None = None
@@ -2545,6 +2652,8 @@ class ChatSession:
         self._computer_state = None
         self._turn_user_text: str | None = None
         self._tidy_browser = False
+        self._site_lessons_config = config.site_lessons
+        self._site_lessons_job = None
         self._data_vault = config.data_vault
         self._has_datasources_hint = config.has_datasources
         self._connector_usage_notes = config.connector_usage_notes
@@ -2620,10 +2729,11 @@ class ChatSession:
         )
         if config.learned_memory_scope not in (None, *get_args(LearnedMemoryScope)):
             raise ValueError("unrecognized learned_memory_scope")
-        self._learned_memory_scope = (
-            config.learned_memory_scope or "unavailable"
-            if self._deployment_identity is not None else None
-        )
+        # A host can share one memory store without naming a deployment.
+        self._memory_shared = config.learned_memory_scope == "shared"
+        self._learned_memory_scope = config.learned_memory_scope or "unavailable"
+        if self._deployment_identity is None and config.learned_memory_scope in (None, "personal"):
+            self._learned_memory_scope = None
         self.live_tool_peek = config.live_tool_peek
         self.tool_messages = config.tool_messages
         self.inline_visuals = config.inline_visuals is True
@@ -2733,6 +2843,28 @@ class ChatSession:
             and classify_base_url(coding_conn.base_url or "") == ENDPOINT_MINDSHUB
         )
         self._scratchpad_web_search_enabled = getattr(s, "scratchpad_web_search", "on") == "on"
+        # The host's own search provider (Exa, an Exa-compatible server, or
+        # Brave), for the fallback tool and the pad's web_search() on a model
+        # without native search (ENG-6076). Its key is scrubbed from all output.
+        from anton.core.tools.web_tools import SEARCH_KEY_LABELS, external_search_config, private_search_allowed
+        from anton.utils.datasources import register_provider_secret
+
+        external_search = external_search_config(
+            self._settings, allow_private=private_search_allowed(self._surface),
+        )
+        # The fallback tool reads the settings; only a pad whose model has no
+        # native search gets the provider, and with it the key, which is then
+        # scrubbed from all output until this session closes.
+        pad_search = (
+            external_search
+            if external_search is not None and not _has_native_web_search(coding_provider)
+            else None
+        )
+        self._release_search_secret = (
+            register_provider_secret(SEARCH_KEY_LABELS[pad_search.provider], pad_search.api_key)
+            if pad_search is not None
+            else None
+        )
         self._scratchpads = ScratchpadManager(
             runtime_factory=config.runtime_factory,
             coding_provider=coding_conn.provider,
@@ -2752,8 +2884,11 @@ class ChatSession:
             classify_enabled=self._classify_enabled,
             scratchpad_web_search_enabled=self._scratchpad_web_search_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
+            video_model=self._video_model,
+            audio_profile=self._audio_profile,
             artifact_staging_root=config.artifact_staging_root,
             preview_policy=self.preview_policy,
+            external_search=pad_search,
         )
         # Sandboxed without live apps, nothing starts an app backend, so the
         # artifact tools and the prompt offer html-apps only.
@@ -2779,11 +2914,12 @@ class ChatSession:
         # Slugs of artifacts this turn created, generated, updated or edited
         # through the scratchpad, recorded by the artifact tool handlers as
         # they run. A host builds the turn's artifact cards from this rather
-        # than diffing the artifacts directory: the set names what THIS turn
-        # actually touched, so a concurrent turn writing into the same (shared,
-        # project-wide) directory can never be mistaken for this turn's work.
+        # than diffing the artifacts directory, which other chats' turns write
+        # into as well (`tool_handlers.changed_by_others`).
         # Reset at the top of every turn.
         self._artifacts_touched: set[str] = set()
+        # The running turn, among the other chats' on the same artifacts folder.
+        self._artifact_turn: ArtifactTurn | None = None
         # False once a snapshot around one of this turn's cells could not
         # read the artifacts folder or an entry in it, so an edit there may
         # be missing from `_artifacts_touched`
@@ -2947,6 +3083,8 @@ class ChatSession:
         provider_native = self._llm.planning_provider.native_web_tools()
         self._native_web_tools: set[str] = desired_web & provider_native
         self._fallback_web_tools: set[str] = desired_web - provider_native
+        # Whether the gateway dropped web search from the last call that offered it.
+        self._web_search_dropped = False
 
     @property
     def history(self) -> list[dict]:
@@ -3033,24 +3171,47 @@ class ChatSession:
         pinned = self._memory_pin().get("read")
         return pinned if pinned is not None else self._cortex.memory_read
 
-    def _memory_pin(self) -> dict:
+    def recalled_preferences(self) -> str:
+        """The rules and identity this conversation's system prompt recalled
+        from memory (Cortex.prompt_preferences, pinned with the prompt).
+
+        The text the latest prompt was built with, so a compaction later in
+        the turn, which drops the pin, leaves it as the prompt still has it.
+        "" without a Cortex, before the first turn built its prompt, and when
+        the pin that prompt used holds no such text.
+        """
+        if self._cortex is None:
+            return ""
+        return self._prompt_preferences
+
+    def _memory_pin(self, *, refresh: bool = False) -> dict:
         """The memory and workspace text this conversation's prompt was first built with, by part.
 
         Both sit ahead of the whole conversation in the request, and end-of-turn
         consolidation or a new file changes them after most turns, which re-wrote the
         conversation to the prompt cache. Changes reach the prompt from the next conversation.
         """
-        if self._memory_pin_values is None:
+        if refresh or self._memory_pin_values is None:
             # Shared by id: the host builds a session per message.
             sid = self._session_id
-            pin = _MEMORY_PINS.get(sid) if sid else None
+            pin = self._memory_pin_values
+            if pin is None and sid:
+                pin = _MEMORY_PINS.get(sid)
             if pin is None and sid:
                 # A new process (every cloud turn, or after a restart) starts from the saved copy.
                 pin = self._load_memory_pin()
             # A change of learned-memory scope must reach the prompt at once.
             scope = getattr(self, "_learned_memory_scope", None)
+            # Read permission is independent of write mode (a comparison can
+            # read). A rewrite in another conversation invalidates memory,
+            # including the scratchpad text. Disk pins only contain file names.
+            revision_of = getattr(self._cortex, "pin_revision", None)
+            revision = revision_of(read_learned=scope not in ("off", "unavailable")) if revision_of else None
             if pin is None or pin.get("scope") != scope:
                 pin = {"scope": scope}
+            elif pin.get("revision") != revision:
+                pin = {k: pin[k] for k in ("scope", "workspace") if k in pin}
+            pin["revision"] = revision
             if sid:
                 _MEMORY_PINS[sid] = pin
                 _MEMORY_PINS.move_to_end(sid)
@@ -3698,7 +3859,7 @@ class ChatSession:
         memory_section = ""
         learned_memory_scope = getattr(self, "_learned_memory_scope", None)
         if self._cortex is not None:
-            pin = self._memory_pin()
+            pin = self._memory_pin(refresh=True)
             if "system" in pin:
                 memory_section = pin["system"]
             else:
@@ -3709,6 +3870,17 @@ class ChatSession:
                         user_message, learned_memory_scope=learned_memory_scope
                     )
                 self._set_memory_pin("system", memory_section)
+                # Pinned with the prompt it came from, so the page build reads
+                # the same rules the agent was given.
+                self._set_memory_pin("preferences", self._cortex.prompt_preferences)
+            # Kept on the session as well: the turn goes on with this prompt
+            # after a compaction drops the pin.
+            preferences = pin.get("preferences")
+            self._prompt_preferences = preferences if isinstance(preferences, str) else ""
+            if self._forget_pending:
+                self._prompt_preferences = drop_forgotten_lines(
+                    self._prompt_preferences, self._forget_pending
+                )
         elif learned_memory_scope is not None:
             from anton.core.memory.cortex import learned_memory_notice
 
@@ -3788,6 +3960,7 @@ class ChatSession:
             reading_files_offered=self._reading_files_offered(),
             direct_reports=self._direct_reports_enabled(),
             lean=self._lean_prompt_enabled(),
+            print_to_user=self.offers_user_text,
             proactive_dashboards=self._proactive_dashboards,
             act_first=self._act_first,
             proactive_mode=self._proactive_mode,
@@ -3805,6 +3978,7 @@ class ChatSession:
             # ENG-4684. Declared by the host and fixed for the session.
             chart_blocks=renders_chart_blocks(self),
             inline_pages_skill=self._skill_available(INLINE_PAGES_SKILL),
+            dashboard_skill=self._skill_available(DASHBOARD_SKILL),
             volatile_marker=True,
             code_mode=code_mode,
         )
@@ -4034,7 +4208,9 @@ class ChatSession:
             ]
         if self._lean_prompt_enabled():
             by_name = {t["name"]: t for t in tools}
-            return [dict(t, description=lean_tool_description(t, by_name) or t["description"]) for t in tools]
+            return [dict(t, description=lean_tool_description(
+                t, by_name, dashboard_skill=self._skill_available(DASHBOARD_SKILL),
+            ) or t["description"]) for t in tools]
         return [self._compact_host_tool(t) for t in tools]
 
     @staticmethod
@@ -4172,12 +4348,14 @@ class ChatSession:
             internet_research=getattr(self, "_internet_research_enabled", True),
             classify=getattr(self, "_classify_enabled", True),
             web_search=getattr(self, "_scratchpad_web_search_enabled", True),
+            print_to_user=self.offers_user_text,
         ))
         if self._lean_prompt_enabled():
             scratchpad_tool.description = lean_scratchpad_description(
                 internet_research=getattr(self, "_internet_research_enabled", True),
                 classify=getattr(self, "_classify_enabled", True),
                 web_search=getattr(self, "_scratchpad_web_search_enabled", True),
+                print_to_user=self.offers_user_text,
             )
         if self._code_mode_enabled():
             scratchpad_tool.description += (
@@ -4190,6 +4368,19 @@ class ChatSession:
                 "Batch multi-file workspace lookups with `tools.search_files`/`tools.read_files` in one cell; "
                 "keep full skills in RAM and print <=2 KB matches."
             )
+        # The pad's generate_video() (ENG-6075), named with its model, cost and limits
+        # wherever it can be offered. Fixed for the session, so the description stays
+        # cache-stable; the per-turn allowance is enforced in the pad.
+        if self._pad_video_offered():
+            from anton.core.llm.videos import video_offer_note
+
+            scratchpad_tool.description += "\n" + video_offer_note(
+                self._video_model, self._max_video_clips_per_turn, self._max_video_seconds_per_turn,
+            )
+        if self._pad_audio_offered():
+            from anton.core.llm.audio import audio_offer_note
+
+            scratchpad_tool.description += "\n" + audio_offer_note(self._audio_profile, self._max_audio_calls_per_turn)
         pkg_list = self._scratchpads.available_packages
         if pkg_list:
             notable = sorted(p for p in pkg_list if p.lower() in self._NOTABLE_PACKAGES)
@@ -4270,6 +4461,11 @@ class ChatSession:
 
         if self._cortex is not None or self._self_awareness is not None:
             self.tool_registry.register_tool(MEMORIZE_TOOL)
+        # Only with a Cortex: it is what finds and removes saved entries. The
+        # legacy self-awareness path offers memorize, which answers "not
+        # available" there.
+        if self._cortex is not None:
+            self.tool_registry.register_tool(FORGET_TOOL)
 
         if self._episodic is not None and self._episodic.enabled:
             self.tool_registry.register_tool(RECALL_TOOL)
@@ -4379,6 +4575,19 @@ class ChatSession:
 
             self.tool_registry.register_tool(build_computer_tool(self._computer_config.platform))
 
+    @property
+    def offers_user_text(self) -> bool:
+        """Whether the agent is told of the scratchpad's print_to_user().
+
+        A scheduled run's result also goes where only the answer is delivered,
+        such as Teams, so its answer has to hold everything.
+        """
+        return (
+            bool(getattr(self, "tool_messages", False))
+            and not getattr(self, "_scheduled_run", False)
+            and getattr(getattr(self, "_scratchpads", None), "pads_show_user_text", False) is True
+        )
+
     def _image_tool(self) -> ToolDef:
         """`generate_image`, advertising the pad's helper only where the pad
         can use it (`_settle_image_offer`)."""
@@ -4467,8 +4676,82 @@ class ChatSession:
     def _take_pad_image(self) -> None:
         self._images_this_turn += 1
 
+    def _pad_video_allowance(self) -> tuple[int, int] | None:
+        """(clips, seconds) the pad's generate_video() may still make this turn, or None
+        when it is not offered: no video model configured, zero data retention (video is
+        not covered by it), a coding provider off MindsHub, or a runtime without the protocol."""
+        if not self._video_model:
+            return None
+        if not getattr(self, "_scratchpad_web_search_enabled", True):
+            return None  # zero data retention
+        if not getattr(getattr(self, "_scratchpads", None), "pads_offer_videos", False):
+            return None
+        if not self._coding_on_mindshub():
+            return None
+        if self.spend_ceiling_reached():
+            return (0, 0)
+        return (
+            max(0, self._max_video_clips_per_turn - self._video_clips_this_turn),
+            max(0, self._max_video_seconds_per_turn - self._video_seconds_this_turn),
+        )
+
+    def _pad_video_offered(self) -> bool:
+        """Whether this session's pads can offer generate_video() at all (before the turn's allowance)."""
+        try:
+            return self._pad_video_allowance() is not None and self._max_video_clips_per_turn > 0
+        except Exception:  # noqa: BLE001 - a session built without the usual parts offers no video
+            return False
+
+    def _take_pad_video(self, seconds: int) -> None:
+        self._video_clips_this_turn += 1
+        self._video_seconds_this_turn += max(0, int(seconds))
+
+    def _pad_audio_allowance(self) -> int | None:
+        """Audio calls the pad may still make this turn, or None when not offered: no audio
+        model configured, zero data retention, a coding provider off MindsHub, or a runtime
+        without the protocol."""
+        if not any(key.endswith("_model") for key in self._audio_profile):
+            return None
+        if not getattr(self, "_scratchpad_web_search_enabled", True):
+            return None  # zero data retention
+        if not getattr(getattr(self, "_scratchpads", None), "pads_offer_audio", False):
+            return None
+        if not self._coding_on_mindshub():
+            return None
+        if self.spend_ceiling_reached():
+            return 0
+        return max(0, self._max_audio_calls_per_turn - self._audio_calls_this_turn)
+
+    def _pad_audio_offered(self) -> bool:
+        """Whether this session's pads can offer the audio helpers at all (before the turn's allowance)."""
+        try:
+            return self._pad_audio_allowance() is not None and self._max_audio_calls_per_turn > 0
+        except Exception:  # noqa: BLE001 - a session built without the usual parts offers no audio
+            return False
+
+    def _take_pad_audio(self) -> None:
+        self._audio_calls_this_turn += 1
+
+    def _coding_on_mindshub(self) -> bool:
+        """Whether the coding provider (whose endpoint and key the pad calls) is on MindsHub."""
+        from anton.core.llm.images import is_mindshub_endpoint
+        from anton.core.llm.openai import OpenAIProvider
+
+        provider = getattr(self._llm, "coding_provider", None)
+        if not isinstance(provider, OpenAIProvider):
+            return False
+        try:
+            conn = provider.export_connection_info()
+        except Exception:  # noqa: BLE001 - an odd provider simply doesn't offer video
+            return False
+        return is_mindshub_endpoint(conn.flavor, conn.base_url)
+
     async def close(self) -> None:
         """Clean up scratchpads and other resources."""
+        release_search_secret = getattr(self, "_release_search_secret", None)
+        if release_search_secret is not None:
+            # Its pads are closing; later sessions' output no longer hides it.
+            release_search_secret()
         try:
             await self._close_tool_bridge()
             await self._reap_tracked_backends()
@@ -6552,7 +6835,7 @@ class ChatSession:
             kwargs["native_web_tools"] = self._native_web_tools
 
         try:
-            async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
+            async for event in self._plan_stream_noting_drops(factory_validated, kwargs):
                 if book_filter:
                     self._book_content_filter(event)
                 self._confirm_user_inputs_read(event)
@@ -6570,7 +6853,7 @@ class ChatSession:
                 message="Context was getting long — older history has been summarized."
             )
         try:
-            async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
+            async for event in self._plan_stream_noting_drops(factory_validated, kwargs):
                 if book_filter:
                     self._book_content_filter(event)
                 self._confirm_user_inputs_read(event)
@@ -6583,11 +6866,39 @@ class ChatSession:
         yield StreamContextCompacted(
             message="Context still exceeded limits — older history was hard-truncated."
         )
-        async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
+        async for event in self._plan_stream_noting_drops(factory_validated, kwargs):
             if book_filter:
                 self._book_content_filter(event)
             self._confirm_user_inputs_read(event)
             yield event
+
+    async def _plan_stream_noting_drops(
+        self, messages: Callable[[], list[dict]], kwargs: dict
+    ) -> AsyncIterator[StreamEvent]:
+        """One planning stream; the model is told when the gateway dropped web search.
+
+        The first drop is reported before any output, so that call restarts once
+        with the note. The turn's later calls carry it until search runs again.
+        """
+        offered = "web_search" in (kwargs.get("native_web_tools") or ())
+        while True:
+            noted = offered and self._web_search_dropped
+            call = {**kwargs, "system": kwargs["system"] + WEB_SEARCH_DROPPED_NOTE} if noted else kwargs
+            dropped = False
+            events = self._llm.plan_stream(messages=messages(), **call)
+            async for event in events:
+                if isinstance(event, StreamWebToolsDropped):
+                    dropped = "web_search" in event.tools
+                    if dropped and not noted:
+                        break
+                    continue
+                yield event
+            if offered:
+                self._web_search_dropped = dropped
+            if not dropped or noted:
+                return
+            logger.info("Web search was dropped by the gateway; restarting the call with a note")
+            await events.aclose()
 
     def _book_content_filter(self, event: StreamEvent) -> None:
         """Note a call the provider's content filter stopped, so the turn ends naming it."""
@@ -7116,8 +7427,13 @@ class ChatSession:
         trace_tags: list[str] | None = None,
         trace_metadata: dict[str, str] | None = None,
         enable_interaction: bool = True,
+        request_text: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Streaming turn. Owns the out-of-band emitter's lifetime.
+
+        `request_text` is what the user typed, for a host whose `user_input`
+        also carries file listings. The style picker and geography check read
+        it so a file name never decides what gets saved or built.
 
         `enable_interaction=False` skips creating the emitter (used by
         `turn()`, which has no listener for a mid-turn question).
@@ -7136,6 +7452,11 @@ class ChatSession:
         # session per turn get the same result either way.
         self._artifacts_touched = set()
         self._images_this_turn = 0
+        self._video_clips_this_turn = 0
+        self._video_seconds_this_turn = 0
+        self._audio_calls_this_turn = 0
+        # Asked again each turn: search may be back.
+        self._web_search_dropped = False
         # Re-decided at this turn's start (`_settle_image_offer`).
         self._image_offer = None
         self._artifacts_touched_complete = True
@@ -7158,7 +7479,7 @@ class ChatSession:
         self._reset_user_inputs()
         # A style-cards pick with "don't ask again" is remembered in code,
         # before the model sees it (ENG-5738).
-        await remember_choice(self, user_input)
+        await remember_choice(self, request_text if request_text is not None else user_input)
         with self._user_input_lock:
             self._user_input_turn_running = True
         if self.on_user_input_ready is not None:
@@ -7181,7 +7502,12 @@ class ChatSession:
             turn_id=turn_id,
             trace_tags=trace_tags,
             trace_metadata=trace_metadata,
+            request_text=request_text,
         )
+        artifact_turn = None
+        if self._workspace is not None and self._session_id:
+            artifact_turn = begin_turn(self._workspace.artifacts_dir, str(self._session_id))
+        self._artifact_turn = artifact_turn
         try:
             async for event in inner:
                 yield event
@@ -7196,6 +7522,9 @@ class ChatSession:
             try:
                 await inner.aclose()
             finally:
+                # After the cleanup above, which can still write artifacts.
+                if artifact_turn is not None:
+                    end_turn(artifact_turn)
                 self._close_turn_segments()
                 self.emitter = None
 
@@ -7206,6 +7535,7 @@ class ChatSession:
         turn_id: int | None = None,
         trace_tags: list[str] | None = None,
         trace_metadata: dict[str, str] | None = None,
+        request_text: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """The turn implementation. Yields events as they arrive.
 
@@ -7217,7 +7547,8 @@ class ChatSession:
         """
         user_input = _scrub_user_input(user_input)
         self._artifact_geography_request = (
-            user_input if isinstance(user_input, str)
+            scrub_credentials(request_text) if request_text is not None
+            else user_input if isinstance(user_input, str)
             else "\n".join(block.get("text", "") for block in user_input if block.get("type") == "text")
         )
         # The user's own words this turn, recorded as the turn starts: the
@@ -7361,6 +7692,18 @@ class ChatSession:
             allowance=self._pad_image_allowance,
             take=self._take_pad_image,
             record_usage=functools.partial(_turn_cost_books.add, IMAGE_ROLE),
+            spend_limited=self.spend_ceiling_reached,
+        ))
+        # The pad's generate_video() shares the turn's video allowance the same way.
+        _videos_token = arm_turn_videos(TurnVideoBudget(
+            allowance=self._pad_video_allowance,
+            take=self._take_pad_video,
+            spend_limited=self.spend_ceiling_reached,
+        ))
+        # And its audio helpers share the turn's audio calls.
+        _audio_token = arm_turn_audio(TurnAudioBudget(
+            allowance=self._pad_audio_allowance,
+            take=self._take_pad_audio,
             spend_limited=self.spend_ceiling_reached,
         ))
         _tool_bridge = await self._ensure_tool_bridge()
@@ -7924,6 +8267,10 @@ class ChatSession:
                 pass
             with contextlib.suppress(ValueError):
                 disarm_turn_images(_images_token)
+            with contextlib.suppress(ValueError):
+                disarm_turn_videos(_videos_token)
+            with contextlib.suppress(ValueError):
+                disarm_turn_audio(_audio_token)
             if _bridge_token is not None:
                 with contextlib.suppress(ValueError):
                     disarm_tool_bridge(_bridge_token)
@@ -7947,8 +8294,16 @@ class ChatSession:
                 browser is not None and browser.used and not _turn_raised
                 and _turn_cost_books.ended_by == "completed"
             )
+            self._site_lessons_job = None
             if browser is not None:
+                # A Stop raises into the turn, and its wasted steps are worth
+                # the most: it learns, and starts the writer here, since the
+                # end-of-turn work below never runs for it.
+                stopped = isinstance(_turn_exc, (GeneratorExit, asyncio.CancelledError))
+                self._site_lessons_job = self._lesson_job(browser, raised=_turn_raised and not stopped)
                 browser.used = False
+                if stopped:
+                    self._schedule_site_lessons(_turn_trace)
             if _turn_raised and usage_log_enabled():
                 # A turn that raised starts no end-of-turn work, so it is done now.
                 log_background_done(_turn_trace)
@@ -7992,6 +8347,24 @@ class ChatSession:
         if _turn_cost_books.ended_by not in ("completed", "cancelled", "error"):
             yield StreamTurnEnded(ended_by=_turn_cost_books.ended_by)
 
+    def _lesson_job(self, browser, *, raised: bool) -> LessonJob | None:
+        """What the site lessons writer needs from this turn, and a clean step
+        log for the next one. Every ending learns but a turn that failed."""
+        steps = getattr(browser, "step_log", None)
+        if steps is None:
+            return None
+        job = None
+        config = getattr(browser, "site_lessons", None)
+        if browser.used and steps and config is not None and not raised:
+            job = LessonJob(
+                steps=list(steps), user_texts=user_texts(self._history, _NOTE_PREFIXES, _COMPACTED_MARKER), config=config,
+                run_inputs=list(browser.run_inputs),
+            )
+        steps.clear()
+        browser.lesson_sites_shown.clear()
+        browser.run_inputs.clear()
+        return job
+
     def _start_background_work(self, user_input: str | list[dict], trace: TraceContext) -> None:
         """Schedule the end-of-turn memory passes of the turn `trace` names; none blocks the reply."""
         # Identity extraction (Default Mode Network — every 5 turns)
@@ -8017,6 +8390,21 @@ class ChatSession:
         # immediately while supervised error learning runs in the background.
         self._schedule_cerebellum_flush(trace)
         self._schedule_acc_flush()
+        self._schedule_site_lessons(trace)
+
+    def _schedule_site_lessons(self, trace: TraceContext | None) -> None:
+        """Start the site lessons writer for the turn's job. Site lessons have
+        their own setting, apart from memory."""
+        job, self._site_lessons_job = self._site_lessons_job, None
+        if job is None or not job.config.write:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # An abandoned turn finalized with no loop: learning is best-effort.
+            logger.info("site lessons skipped: no event loop")
+            return
+        self._spawn_background(write_site_lessons(job, FileLessonStorage(job.config.dir), self._llm), trace)
 
     def _turn_max_tokens(self) -> int:
         """Output-token budget the turn's planning calls actually run with.
@@ -8649,6 +9037,10 @@ class ChatSession:
                                 )
 
                                 cell = None
+                                user_texts: list[UserText] = []
+                                # Only where the message below reaches the user:
+                                # turn() has no emitter and drops its events.
+                                shows_text = self.offers_user_text and renders_tool_messages(self)
                                 # Closed with the turn, so a turn closed at its
                                 # own yield closes the pad's stream at once,
                                 # and the runtime records the cell it stopped.
@@ -8657,6 +9049,7 @@ class ChatSession:
                                     description=description,
                                     estimated_time=estimated_time,
                                     estimated_seconds=estimated_seconds,
+                                    **({"user_text": True} if shows_text else {}),
                                 )
                                 try:
                                     async for item in run:
@@ -8670,6 +9063,12 @@ class ChatSession:
                                             yield StreamTaskProgress(
                                                 phase="scratchpad", message=scrub_output(item), id=tc.id,
                                             )
+                                        elif isinstance(item, UserText):
+                                            user_texts.append(item)
+                                        elif isinstance(item, StreamWebSources):
+                                            # What the cell's web_search() found,
+                                            # under this cell's step (ENG-6076).
+                                            yield replace(item, tool_use_id=tc.id)
                                         elif isinstance(item, Cell):
                                             cell = item
                                 finally:
@@ -8677,6 +9076,7 @@ class ChatSession:
                                 if self.emitter is not None:
                                     while not self.emitter.empty():
                                         yield self.emitter.get_nowait()
+                                user_texts = merge_user_texts(user_texts)
                                 _sp_elapsed = _time.monotonic() - _sp_t0
                                 yield StreamTaskProgress(
                                     phase="scratchpad_done",
@@ -8685,7 +9085,9 @@ class ChatSession:
                                     id=tc.id,
                                 )
                                 result_text = (
-                                    format_cell_result(cell)
+                                    format_cell_result(cell, shown_to_user=shown_note(
+                                        user_texts, failed=bool((cell.error or "").strip()),
+                                    ))
                                     if cell
                                     else "No result produced."
                                 )
@@ -8756,6 +9158,14 @@ class ChatSession:
                                         content=json.dumps(asdict(cell)),
                                         id=tc.id,
                                     )
+                                    # Under its own name: hosts read a message
+                                    # named "scratchpad" as the cell's result.
+                                    for user_text in user_texts:
+                                        if user_text.text.strip():
+                                            yield StreamToolResult(
+                                                name=PRINT_TO_USER, action="message",
+                                                content=user_text_message(user_text), id=tc.id,
+                                            )
                                 if self._episodic is not None and cell is not None:
                                     self._episodic.log_turn(
                                         self._turn_count + 1,
@@ -8853,6 +9263,11 @@ class ChatSession:
                                 # generator's finally.
                                 while not self.emitter.empty():
                                     yield self.emitter.get_nowait()
+                                _found = getattr(_outcome, "web_sources", None)
+                                if isinstance(_found, StreamWebSources):
+                                    # The pages a search tool found, under
+                                    # this call's step (ENG-6076).
+                                    yield replace(_found, tool_use_id=tc.id)
                                 result_text = _outcome.content
                                 tool_ok = _outcome.ok
                                 tool_reason = _outcome.reason

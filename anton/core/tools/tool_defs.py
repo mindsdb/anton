@@ -1,7 +1,10 @@
 from anton.core.tools.progress import ToolProgress as ToolProgress
 from anton.core.tools.tool_handlers import (
+    FORGET_MAX_ENTRIES,
+    MEMORY_ENTRY_KINDS,
     handle_ask_user,
     handle_create_artifact,
+    handle_forget,
     handle_generate_artifact,
     handle_generate_image,
     handle_inspect_artifact,
@@ -74,6 +77,9 @@ NO_INTERNET_SCRATCHPAD_TOOL = replace(
 )
 
 
+_PRINT_TO_USER_HELPER = "print_to_user(text, format) (shows long output to the user)"
+
+
 def _without_classify(tool: ToolDef) -> ToolDef:
     text = tool.description
     start = text.index("classify(texts, categories)")
@@ -88,8 +94,15 @@ NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL = _without_classify(NO_INTERNET_SCRATCHP
 
 
 def scratchpad_tool(
-    *, internet_research: bool = True, classify: bool = True, web_search: bool = True
+    *, internet_research: bool = True, classify: bool = True, web_search: bool = True, print_to_user: bool = False
 ) -> ToolDef:
+    """The scratchpad tool for a session with or without internet research, classify(), web_search() and
+    print_to_user()."""
+    if print_to_user:
+        tool = scratchpad_tool(internet_research=internet_research, classify=classify, web_search=web_search)
+        return replace(tool, description=cut_spans(
+            tool.description, ("progress(msg), ", "", f"progress(msg), {_PRINT_TO_USER_HELPER}, "),
+        ))
     if not internet_research:
         return NO_INTERNET_SCRATCHPAD_TOOL if classify else NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL
     if not web_search:
@@ -105,7 +118,10 @@ LEAN_TOOL_DESCRIPTIONS = {
         "Resolve a project path via candidates/glob (1 glob auto-resolves; else confirm). "
         "Files outside the project can't be reached: ask user to attach them."
     ),
-    "memorize": "Save a rule, lesson, or profile fact (scope='project' default).",
+    "memorize": (
+        "Save a rule or lesson (project by default), or a global profile fact. "
+        "A personal preference 'for my later chats' is a global always rule unless limited to this project."
+    ),
     "list_artifacts": "List workspace artifacts, newest first (`match` for full record).",
     "launch_backend": "Start/restart a hand-built backend (`build-fullstack-backend`; not needed after generate_artifact).",
     "edit_artifact": (
@@ -115,12 +131,12 @@ LEAN_TOOL_DESCRIPTIONS = {
     ),
     "connect_new_datasource": "Save user-pasted credentials via known_variables; use via DS_<ENGINE>_<NAME>__<FIELD>.",
     "publish_or_preview": "Check/preview/publish an HTML artifact ('publish' publishes directly when asked).",
-    "run_command": "Run one shell command line; get stdout+stderr and exit code. Not interactive. Use the scratchpad for Python.",
+    "run_command": "Run one shell command line; get stdout+stderr, exit code and the scratchpad it ran in (`main` if you have none: use it for Python too). Not interactive.",
     "create_skill_draft": "Claim a skill staging folder and write SKILL.md to skill_file (never project skills/).",
 }
 
 
-def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
+def lean_tool_description(tool: dict, tools: dict[str, dict], *, dashboard_skill: bool = True) -> str | None:
     name, props = tool["name"], tool["input_schema"].get("properties", {})
     fullstack, editor = "launch_backend" in tools, "edit_artifact" in tools
     single = "name" in tools.get("generate_artifact", {}).get("input_schema", {}).get("properties", {})
@@ -141,12 +157,13 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]
+        skills = " or ".join((["build-html-dashboard"] if dashboard_skill else [])
+                             + (["build-fullstack-backend"] if fullstack else []))
         return ("Register an artifact folder before writing files manually: document, dataset, image, mixed"
                 + (", or a fully specified report" if direct else "") + "."
                 + (" For a new web page/app call generate_artifact directly." if single
                    else " For web pages/apps, register here then call generate_artifact.")
-                + " Before hand-editing generator code, recall build-html-dashboard"
-                + (" or build-fullstack-backend" if fullstack else "") + ".")
+                + (f" Before hand-editing generator code, recall {skills}." if skills else ""))
     if name == "update_artifact":
         if "port" in props:
             return "Update artifact metadata: name (to rename), primary file, backend port, or backend datasources."
@@ -162,7 +179,7 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
 
 
 def lean_scratchpad_description(*, internet_research: bool = True, classify: bool = True,
-                                web_search: bool = True) -> str:
+                                web_search: bool = True, print_to_user: bool = False) -> str:
     helpers = ["get_llm() (system=, messages=)",
                "agentic_loop(system=, user_message=, tools=, handle_tool=)"]
     if classify:
@@ -170,6 +187,8 @@ def lean_scratchpad_description(*, internet_research: bool = True, classify: boo
     if internet_research and web_search:
         helpers.append("web_search(query)")
     helpers.append("sample(var)")
+    if print_to_user:
+        helpers.append(_PRINT_TO_USER_HELPER)
     text = (
         "Persistent Python scratchpad (set estimated_execution_time_seconds). Printed output over "
         "12,000 chars is cut to its first 6,000 and last 4,000 (only its start when lines are very long); "
@@ -185,7 +204,9 @@ MEMORIZE_TOOL = ToolDef(
     name="memorize",
     description=(
         "Save reusable rules (`always`/`never`/`when`), `lesson`, `profile` (who user is), or what user "
-        "asks to remember. Scope `'project'` unless all-projects/universal/`profile`."
+        "asks to remember. Scope `'project'` unless all-projects/universal/`profile`; a personal preference "
+        "'for my later chats' is an `always` rule with scope `'global'` unless limited to this project. "
+        "Only adds: to remove or replace a saved entry, call `forget` with its line."
     ),
     input_schema={
         "type": "object",
@@ -196,7 +217,7 @@ MEMORIZE_TOOL = ToolDef(
                     "type": "object",
                     "properties": {
                         "text": {"type": "string"},
-                        "kind": {"type": "string", "enum": ["always", "never", "when", "lesson", "profile"]},
+                        "kind": {"type": "string", "enum": list(MEMORY_ENTRY_KINDS)},
                         "scope": {"type": "string", "enum": ["global", "project"]},
                         "topic": {"type": "string"},
                     },
@@ -207,6 +228,60 @@ MEMORIZE_TOOL = ToolDef(
         "required": ["entries"],
     },
     handler=handle_memorize,
+)
+
+
+FORGET_TOOL = ToolDef(
+    name="forget",
+    description=(
+        "Remove saved rules, lessons and profile facts from long-term memory, or "
+        "ask the host that keeps memory to remove them. Use this when the user "
+        "asks you to forget something, or to stop applying a saved rule or "
+        "preference.\n\n"
+        "Copy each entry's line exactly as it appears under a 'Your Memory' "
+        "heading of your instructions, one entry per line to remove, at most "
+        f"{FORGET_MAX_ENTRIES} per call. Case, extra spaces, the '- ' that starts "
+        "the line, a trailing <!-- ... --> note and the line's final . ! ? ; or : "
+        "don't matter; any other change, such as a paraphrase or part of a line, "
+        "matches nothing. Lines "
+        "under an Operator Memory heading can't be removed.\n\n"
+        "The result says which entries were removed, which removals were only "
+        "asked of the host (it decides after this turn, and keeps an entry the "
+        "user may not change), and which lines matched nothing. Tell the user "
+        "only what it says: an asked-for removal is a request, not a removal, "
+        "and never say an entry is gone when the result doesn't say it was "
+        "removed. The user can also remove saved memory where the host's memory "
+        "settings allow it."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "entries": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": {
+                            "type": "string",
+                            "description": "The saved line, copied exactly from your instructions",
+                        },
+                        "scope": {
+                            "type": "string",
+                            "enum": ["global", "project", "any"],
+                            "description": (
+                                "'global' for a line under an Identity or Global heading, "
+                                "'project' for one under a Project heading, 'any' to "
+                                "search both."
+                            ),
+                        },
+                    },
+                    "required": ["text", "scope"],
+                },
+            },
+        },
+        "required": ["entries"],
+    },
+    handler=handle_forget,
 )
 
 
@@ -538,7 +613,10 @@ _IMAGES_PROMPT_HEAD = (
     "Generate/edit image (photos/illustrations/icons/logos; never fake with SVG; "
     "auto-registers or saves to `filename`; pass `absolute_path` in `attachments`)."
 )
-_IMAGES_PROMPT_PAD_HELPER = " For multiple images use scratchpad `generate_image()`."
+_IMAGES_PROMPT_PAD_HELPER = (
+    " For multiple images use scratchpad `generate_image()` (shares this turn's image allowance; "
+    "returns the saved file's path for later cells)."
+)
 _IMAGES_PROMPT_TAIL = " Generate only requested; relay failures."
 
 
@@ -629,7 +707,7 @@ SELECT_PATH_TOOL_PICK_ONLY = replace(
 ASK_USER_TOOL = ToolDef(
     name="ask_user",
     description=(
-        "Ask one closed-option question (2–10 options) in the SAME turn. On cancelled/timeout/error, end turn (on error, ask in text)."
+        "Ask one closed-option question (2–20 options) in the SAME turn. On cancelled/timeout/error, end turn (on error, ask in text)."
     ),
     prompt=None,
     input_schema={
@@ -639,7 +717,7 @@ ASK_USER_TOOL = ToolDef(
             "options": {
                 "type": "array",
                 "minItems": 2,
-                "maxItems": 10,
+                "maxItems": 20,
                 "items": {
                     "type": "object",
                     "properties": {

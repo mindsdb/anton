@@ -1,6 +1,7 @@
 """Built-in packaged skills: shipped content, store integration, hint-label drift."""
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,11 +14,9 @@ REAL_BUILTIN_ROOT = (
 )
 SHIPPED_LABELS = {
     "build-fullstack-backend",
-    "build-html-dashboard",
     "public-data-sources",
-    "cowork-product",
     "reading-files",
-    "inline-pages",
+    "promo-video",
 }
 
 
@@ -40,11 +39,6 @@ class TestShippedSkills:
         assert "Mangum(app, lifespan=\"off\")" in backend.declarative_md
         assert "/api/" in backend.declarative_md
         assert "requirements.txt" in backend.declarative_md
-
-        dashboard = store.load("build-html-dashboard")
-        assert dashboard is not None
-        assert dashboard.provenance == "builtin"
-        assert len(dashboard.declarative_md) > 5_000
 
         data_sources = store.load("public-data-sources")
         assert data_sources is not None
@@ -101,7 +95,11 @@ class TestStoreIntegration:
 
 class TestHintLabelDrift:
     """The prompts/tool descriptions reference skills by label; those labels
-    must exist as shipped built-ins or the recall hint dead-ends."""
+    must exist as shipped built-ins or the recall hint dead-ends. A host's
+    skill is the exception: its label is cut when the host supplies none
+    (test_optional_dashboard_skill.py)."""
+
+    FROM_THE_HOST = {"build-html-dashboard"}
 
     def _referenced_labels(self, *texts: str) -> set[str]:
         import re
@@ -127,7 +125,7 @@ class TestHintLabelDrift:
             VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
         )
         assert referenced  # hints actually exist
-        for label in referenced:
+        for label in referenced - self.FROM_THE_HOST:
             assert store.load(label) is not None, f"hinted skill missing: {label}"
 
     def test_tool_descriptions_reference_shipped_skills(self, store):
@@ -137,7 +135,7 @@ class TestHintLabelDrift:
             CREATE_ARTIFACT_TOOL.description, LAUNCH_BACKEND_TOOL.description
         )
         assert referenced
-        for label in referenced:
+        for label in referenced - self.FROM_THE_HOST:
             assert store.load(label) is not None, f"hinted skill missing: {label}"
 
 
@@ -192,7 +190,7 @@ class TestRecallIdempotence:
 
         history: list = []
         session = self._session(store, history)
-        first = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        first = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         # ENG-2248: both paths are successes — the stub is a success with a
         # deliberately short body, not a failure.
         assert first.ok is True
@@ -204,7 +202,7 @@ class TestRecallIdempotence:
             {"role": "user",
              "content": [{"type": "tool_result", "content": first.content}]}
         )
-        second = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        second = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         assert second.ok is True
         assert "already recalled" in second.content
         assert "## Procedure" not in second.content
@@ -214,9 +212,9 @@ class TestRecallIdempotence:
         from anton.core.tools.recall_skill import handle_recall_skill
 
         # a summary that mentions the skill but lacks the recall marker
-        history = [{"role": "user", "content": "[compacted] recalled build-html-dashboard earlier"}]
+        history = [{"role": "user", "content": "[compacted] recalled build-fullstack-backend earlier"}]
         session = self._session(store, history)
-        result = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        result = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         assert result.ok is True
         assert "## Procedure" in result.content
 
@@ -229,12 +227,12 @@ class TestRecallIdempotence:
 
         history: list = []
         session = self._session(store, history)
-        full = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        full = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         history.append(
             {"role": "user",
              "content": [{"type": "tool_result", "content": full.content}]}
         )
-        stub = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        stub = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         assert "already recalled" in stub.content
         # simulate compaction: full body evicted, stub survives
         history.clear()
@@ -242,7 +240,7 @@ class TestRecallIdempotence:
             {"role": "user",
              "content": [{"type": "tool_result", "content": stub.content}]}
         )
-        result = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        result = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         assert result.ok is True
         assert "## Procedure" in result.content
 
@@ -252,9 +250,9 @@ class TestRecallIdempotence:
         procedure) must not count as the contract being present."""
         from anton.core.tools.recall_skill import _recall_marker, handle_recall_skill
 
-        history = [{"role": "user", "content": f"[compacted] earlier: {_recall_marker('build-html-dashboard')}"}]
+        history = [{"role": "user", "content": f"[compacted] earlier: {_recall_marker('build-fullstack-backend')}"}]
         session = self._session(store, history)
-        result = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+        result = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
         assert result.ok is True
         assert "## Procedure" in result.content
 
@@ -446,7 +444,7 @@ class TestSkillDescriptionsSteerAway:
     descriptions — the gate is gone, the steering still matters.)
     """
 
-    LABELS = ("build-html-dashboard", "build-fullstack-backend")
+    LABELS = ("build-fullstack-backend",)
 
     def test_no_mandatory_trigger_words(self, store):
         for label in self.LABELS:
@@ -476,7 +474,6 @@ class TestSkillDescriptionsSteerAway:
         disclaimer in the tail.
         """
         markers = {
-            "build-html-dashboard": "ECharts",
             "build-fullstack-backend": "FastAPI",
         }
         for label, content_marker in markers.items():
@@ -489,8 +486,6 @@ class TestSkillDescriptionsSteerAway:
 
     def test_description_stays_findable_for_the_fallback(self, store):
         """Steering away is not hiding: the contents must stay recognisable."""
-        html = store.load("build-html-dashboard").description
-        assert "dashboard" in html.lower() and "chart" in html.lower()
         backend = store.load("build-fullstack-backend").description
         assert "backend" in backend.lower() and "fastapi" in backend.lower()
 
@@ -500,263 +495,9 @@ class TestSkillDescriptionsSteerAway:
 
     def test_skill_bodies_are_untouched(self, store):
         """Design decision 1: bodies are not rewritten, the manual path still needs them."""
-        from anton.core.artifacts.preview_policy import DEFAULT, fill_hosts
-
-        html = fill_hosts(store.load("build-html-dashboard").declarative_md, DEFAULT)
-        assert "REROUND DISCIPLINE" in html
-        assert "cdn.jsdelivr.net/npm/echarts" in html
         backend = store.load("build-fullstack-backend").declarative_md
         assert "handler = Mangum(app, lifespan=\"off\")" in backend
         assert "DS_<ENGINE>_<NAME>__<FIELD>" in backend
-
-
-class TestCoworkProductSkill:
-    """ENG-2423 — the facts the agent must not improvise.
-
-    Asserted on content, not just presence: a skill that ships but says the
-    wrong thing is the bug, not the fix. Each fact here was read out of the
-    code that implements it, and each is one a prod answer got wrong.
-    """
-
-    def test_recallable_by_the_label_the_system_prompt_names(self, store):
-        """The prompt tells the model to call `recall_skill("cowork-product")`.
-        If that label does not resolve, the pointer is dead and the model falls
-        back to exactly the priors this ticket exists to stop."""
-        skill = store.load("cowork-product")
-        assert skill is not None
-        assert skill.provenance == "builtin"
-
-    def test_names_the_installed_app_and_the_download_page(self, store):
-        """`productName` in cowork's package.json is "MindsHub Cowork" — the
-        string a user looks for in Applications. Getting this wrong is what
-        "drag ChatGPT to the Trash" was."""
-        body = store.load("cowork-product").declarative_md
-        assert "MindsHub Cowork" in body
-        assert "https://mindshub.ai/download" in body
-
-    def test_carries_every_platform_that_ships_an_installer(self, store):
-        """build-installers.yml uploads macOS .pkg, Windows .exe and Linux .deb
-        (amd64 + arm64). Omitting Linux would make a correct answer wrong for
-        the users who have it."""
-        body = store.load("cowork-product").declarative_md
-        for platform in ("macOS", "Windows", "Linux"):
-            assert platform in body
-
-    def test_states_the_harness_split_in_the_direction_the_code_implements(self, store):
-        """SettingsView gates the account-wide Agent Harness group on
-        `host.isWeb`, and Coding Mode (where desktop picks a harness) is
-        Electron-only. A fact sheet with this backwards would send the desktop
-        user who filed this ticket hunting for a setting that is not there."""
-        body = store.load("cowork-product").declarative_md
-        assert "Settings → Agent Harness" in body
-        assert "browser only" in body
-        assert "Coding Mode: **desktop only**" in body
-
-    def test_local_models_are_answered_per_surface(self, store):
-        """Three new users asked how to use local models and were told the
-        product information did not say, or were sent to the docs homepage.
-        The hosted browser build runs in org mode, which hides the LLM
-        Providers group, so the honest browser answer is "not here, use
-        desktop"; desktop takes any OpenAI-compatible base URL."""
-        body = store.load("cowork-product").declarative_md
-        section = body.split("\nLOCAL MODELS —")[1].split("\nHERMES —")[0]
-        assert "**not available**" in section
-        assert "https://mindshub.ai/download" in section
-        assert "**supported**" in section
-        assert "Settings → Agent → LLM Providers" in section
-        assert "OpenAI-compatible" in section
-        assert "http://localhost:11434/v1" in section
-        assert "Model Router" in section
-        # Cowork does not fetch models; the steps must not imply it does.
-        assert "Cowork does not download" in section
-        assert "tool (function) calling" in section
-
-    def test_local_models_name_every_router_role(self, store):
-        """Model Router has three independent roles, and one left alone keeps
-        its provider: with MindsHub signed in, that role stays on cloud models
-        while the user believes they are running locally."""
-        body = store.load("cowork-product").declarative_md
-        section = " ".join(body.split("\nLOCAL MODELS —")[1].split("\nHERMES —")[0].split())
-        for role in ("Planning model", "Routing and summarization model", "Coding model"):
-            assert role in section
-        assert "set all three" in section
-
-    def test_local_models_blame_the_server_not_the_model_size(self, store):
-        """Local servers reject the verifier's named tool_choice before the
-        model runs, so "use a larger model" is advice that cannot help."""
-        body = store.load("cowork-product").declarative_md
-        section = " ".join(body.split("\nLOCAL MODELS —")[1].split("\nHERMES —")[0].split())
-        assert "not a setup mistake" in section
-        assert "larger model does not fix it" in section
-
-    def test_maintainer_provenance_stays_out_of_the_loaded_body(self, store):
-        """The body ships to the model on every recall; notes on which code
-        each fact came from are for maintainers and live in SOURCES.md."""
-        body = store.load("cowork-product").declarative_md
-        assert "WHERE THESE FACTS COME FROM" not in body
-        assert "SettingsView.jsx" not in body
-
-    def test_fallback_answers_what_it_can_before_pointing_at_docs(self, store):
-        """A docs-homepage referral on its own is the failure, not the fix."""
-        body = store.load("cowork-product").declarative_md
-        fallback = body.split("IF THIS FILE DOES NOT ANSWER THE QUESTION")[1]
-        assert fallback.index("First give whatever part") < fallback.index(
-            "https://docs.mindshub.ai"
-        )
-
-    @staticmethod
-    def _section(body: str, start: str, end: str) -> str:
-        return " ".join(body.split(f"\n{start}")[1].split(f"\n{end}")[0].split())
-
-    def test_says_what_it_cannot_make_and_offers_something_real(self, store):
-        """New users asked for a video and got a code-drawn loop reported as
-        created, or asked whether it makes images and were told to check the
-        docs. The section must say no plainly, keep images conditional on a
-        tool (image generation is coming), and offer real alternatives."""
-        body = store.load("cowork-product").declarative_md
-        section = self._section(body, "WHAT COWORK CANNOT MAKE", "PLANS, ALLOWANCE AND MODELS")
-        assert "does not generate video or audio" in section
-        # Image generation exists where the tool is offered; the skill must say
-        # to use it there, not that Cowork cannot make images at all.
-        assert "Cowork generates images when a `generate_image` tool" in section
-        # The fast responder (cowork-server direct_answer) inlines this skill
-        # but has no tools, so without this it told users whose agent can make
-        # images that Cowork cannot.
-        assert "If you are replying without tools, do not say it cannot" in section
-        # The gateway bills images to credits only, never the free Air
-        # allowance, so a free user told "yes" must also hear where to add them.
-        assert ("On MindsHub's image models, image generation uses MindsHub credits; "
-                "the free Air allowance does not cover it") in section
-        assert ("give the link to add credits: "
-                "https://console.mindshub.ai/settings/organization/billing") in section
-        assert "When an image call is refused for MindsHub credits" in section
-        # generate_image is also offered on the user's own OpenAI key, which
-        # MindsHub credits do not pay for: the credits guidance must not be
-        # stated for every image provider.
-        assert "With the user's own OpenAI key in the desktop app, images are billed to" in section
-        assert "MindsHub credits do not pay for them" in section
-        assert "Image generation uses credits" not in section
-        assert "first sentence" in section
-        assert "Never describe a drawing made with code as the photo" in section
-        # Simple drawings are real output, not a substitute; the rule must not
-        # stop them. A bare "cannot make an image" made the agent refuse a
-        # coloring page.
-        assert "simple drawings made with code are real output too" in section
-        assert "a coloring page" in section and "data visualisations" in section
-        # Where generate_image is offered, its prompt sends icons and logos to
-        # it and forbids drawing them with code; this list must not disagree.
-        drawn = section.split("Charts, diagrams and data visualisations")[1].split("\n-")[0]
-        assert "Without an image tool" in drawn
-        assert "icon" not in drawn and "logo" not in drawn
-        assert "Do not make the simple version before the user picks it" in section
-
-    def test_answers_cost_from_rules_without_figures_that_go_stale(self, store):
-        """Asked about the free allowance or price, the agent said it could
-        not see them. Sizes and prices are server-side dials, so the skill
-        states the rules and where to look, never a number."""
-        body = store.load("cowork-product").declarative_md
-        section = self._section(body, "PLANS, ALLOWANCE AND MODELS", "WHAT COWORK CAN REACH")
-        assert "MindsHub Air is free up to a usage allowance that refills" in section
-        assert "credit balance" in section
-        assert "Every other MindsHub model needs credits" in section
-        assert "and so do MindsHub's image models" in section
-        assert "https://console.mindshub.ai/settings/organization/billing" in section
-        assert "Do not state an allowance size, a price or a refill time" in section
-        assert not re.search(r"[$€£]\s?\d|\d+\s?(?:M|million|k)\s+tokens", section)
-
-    def test_says_a_chat_subscription_is_not_an_api_key(self, store):
-        body = store.load("cowork-product").declarative_md
-        section = self._section(body, "PLANS, ALLOWANCE AND MODELS", "WHAT COWORK CAN REACH")
-        assert "chat subscription cannot be used in Cowork" in section
-        assert "Settings → Agent → LLM Providers" in section
-        assert "browser version uses MindsHub's models only" in section
-
-    def test_gives_a_route_to_a_local_folder_instead_of_a_bare_refusal(self, store):
-        """Desktop users asking to work in a folder were refused with no next
-        step, though the new-project dialog takes an existing folder."""
-        body = store.load("cowork-product").declarative_md
-        section = self._section(body, "WHAT COWORK CAN REACH", "SURFACES —")
-        assert "In the browser:" in section and "cannot reach the user's computer" in section
-        assert "In the desktop app:" in section
-        assert '"Use an existing folder"' in section
-
-    def test_forbids_answering_from_general_knowledge(self, store):
-        body = store.load("cowork-product").declarative_md
-        assert "Never answer a question about Cowork from general" in body
-        # And says what to do instead of inventing a missing fact.
-        assert "say you are not certain" in body
-
-
-class TestPromptAndSkillAgree:
-    """The always-on block and the on-demand skill must state the same facts.
-
-    They are two sources for one truth, and they have already drifted once: the
-    skill said macOS/Windows/Linux while the prompt line said macOS/Windows,
-    with Linux `.deb`s shipping on every release. That drift matters more in
-    one direction than the other — the prompt block ships unconditionally, the
-    skill only if the model recalls it — so the wrong fact was the one with the
-    higher authority, which is ENG-2423's own failure mode reproduced with our
-    fact instead of the base model's prior.
-    """
-
-    PLATFORMS = ("macOS", "Windows", "Linux")
-
-    def _named(self, text: str) -> set[str]:
-        low = text.lower()
-        return {p for p in self.PLATFORMS if p.lower() in low}
-
-    def test_platform_lists_match(self, store):
-        from anton.core.llm.identity import product_lines
-
-        in_prompt = self._named("\n".join(product_lines("desktop")))
-        in_skill = self._named(store.load("cowork-product").declarative_md)
-
-        assert in_prompt == in_skill, (
-            f"prompt names {sorted(in_prompt)}, skill names {sorted(in_skill)} — "
-            "the always-on block is the one users meet first, so it must not be "
-            "the narrower of the two"
-        )
-
-    def test_both_name_every_platform_that_ships_an_installer(self, store):
-        """Pinned to the build, not just to each other: two sources agreeing on
-        a wrong list would pass the test above."""
-        from anton.core.llm.identity import product_lines
-
-        for source in (
-            "\n".join(product_lines("desktop")),
-            store.load("cowork-product").declarative_md,
-        ):
-            assert self._named(source) == set(self.PLATFORMS)
-
-    def test_both_name_the_product_and_its_maker(self, store):
-        from anton.core.llm.identity import product_lines
-
-        for source in (
-            "\n".join(product_lines("web")),
-            store.load("cowork-product").declarative_md,
-        ):
-            assert "Cowork" in source
-            assert "MindsHub" in source
-
-
-class TestHermesIsNotStatedAsFact:
-    """ENG-2608 removed the Hermes harness from cowork-server while the Cowork
-    UI still renders its setting, so the two halves disagree. The fact sheet
-    must not assert either outcome — it is the highest-authority place a wrong
-    answer can sit, and this is the ticket's own fourth user case.
-    """
-
-    def test_no_claim_that_hermes_is_selectable_or_working(self, store):
-        body = store.load("cowork-product").declarative_md
-        assert "Do not state whether Hermes works" in body
-        assert "the supported agent is Anton" in body
-
-    def test_hermes_is_never_described_as_third_party(self, store):
-        """The user in the ticket had his logs troubleshot as if Hermes were a
-        Nous Research binary. Being wrong in the other direction is no better."""
-        body = store.load("cowork-product").declarative_md.lower()
-        for wrong in ("nous research", "third-party harness", "external agent"):
-            assert wrong not in body
 
 
 class TestPipelineContractMirrored:
@@ -779,6 +520,7 @@ class TestPipelineContractMirrored:
         # A path from the root drops the path prefix the page is served under.
         "API addresses go ONLY through `api()`",
     )
+    # The host's build-html-dashboard skill states these too; cowork-server tests its copy.
     FRONTEND_MARKERS = (
         "<body>",
         'name="viewport"',
@@ -793,10 +535,8 @@ class TestPipelineContractMirrored:
         "stable `id` attributes",
         "@tailwindcss/browser@4",
         "echarts@5",
-        'primary="index.html"',
         # S-04 / S-05: chart type by purpose, axes and units.
         "Chart type by purpose",
-        "never for comparison or change over time",
         "names the measure AND its unit",
         "never a raw float",
         # The preview frame's storage APIs throw, and a page that
@@ -819,14 +559,6 @@ class TestPipelineContractMirrored:
         "stays silent or uses `console.warn`",
     )
 
-    # FRONTEND_MARKERS minus the two the pipeline contract does not state
-    # today (they live only in the skill): pre-existing drift, recorded
-    # separately and not fixed here.
-    PIPELINE_MIRRORED_MARKERS = tuple(
-        m for m in FRONTEND_MARKERS
-        if m not in ('primary="index.html"', "never for comparison or change over time")
-    )
-
     def test_backend_skill_states_the_verifier_contract(self, store):
         body = store.load("build-fullstack-backend").declarative_md
         missing = [m for m in self.BACKEND_MARKERS if m not in body]
@@ -844,21 +576,14 @@ class TestPipelineContractMirrored:
             assert "access-control" not in template.lower()
             assert "Do NOT add `CORSMiddleware`" in text
 
-    def test_dashboard_skill_states_the_verifier_contract(self, store):
-        body = store.load("build-html-dashboard").declarative_md
-        missing = [m for m in self.FRONTEND_MARKERS if m not in body]
-        assert not missing, missing
-
     def test_the_pipeline_contract_states_what_the_skills_mirror(self):
-        """The markers are the pipeline's own phrases; a skill that states them
-        while `prompts.py` does not is drift in the other direction, and the
-        test above cannot see it."""
+        """The markers are the pipeline's own phrases, so `prompts.py` must state them."""
         from anton.core.tools.generate_artifact import prompts
 
         contract = "\n".join(
             value for value in vars(prompts).values() if isinstance(value, str)
         )
-        missing = [m for m in self.PIPELINE_MIRRORED_MARKERS if m not in contract]
+        missing = [m for m in self.FRONTEND_MARKERS if m not in contract]
         assert not missing, missing
 
     def test_fullstack_frontend_step_points_at_the_host_contract(self, store):
@@ -901,3 +626,125 @@ class TestInstructionsMatchTheSandbox:
         assert "install action" not in CHAT_SYSTEM_PROMPT
         assert "install packages on the fly" not in CHAT_SYSTEM_PROMPT
         assert "declare libs in `packages`" in CHAT_SYSTEM_PROMPT
+
+
+def test_the_promo_video_intake_card_is_a_valid_ask_user_question():
+    # The skill asks once with the existing ask_user card; its example must stay one it accepts.
+    import json
+
+    from anton.core.interaction.elicit import validate_request
+    from anton.core.tools.tool_handlers import build_ask_request
+
+    md = (Path(skills_mod.__file__).parent / "builtin_skills" / "promo-video" / "SKILL.md").read_text()
+    card = json.loads(re.search(r"```json\n(.*?)```", md, re.S)[1])
+    request = build_ask_request(card, timeout_s=None)
+    assert request is not None and validate_request(request)
+    assert request.select == "many" and request.allow_custom
+    # One compact form (ENG-6108): every option named by its row, the rows in order.
+    rows = [o.value.split(":", 1)[0] for o in request.options]
+    assert list(dict.fromkeys(rows)) == ["length", "look", "shape", "sound", "music"]
+    assert [o.value for o in request.options if o.value.startswith("length:")][0] == "length:30"
+    # The sidecar's size is the {width, height} object the server and cowork read.
+    assert '"size": {"width": width, "height": height}' in md
+
+
+def _promo_audio_recipes() -> dict:
+    """The promo-video skill's `ff`, `lay` and `mix`, taken from its code blocks as the agent copies them."""
+    import ast
+    import shutil
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        ffmpeg = pytest.importorskip("imageio_ffmpeg").get_ffmpeg_exe()
+    md = (Path(skills_mod.__file__).parent / "builtin_skills" / "promo-video" / "SKILL.md").read_text()
+    wanted = {"ff", "lay", "mix"}
+    ns: dict = {"FF": ffmpeg}
+    exec("import subprocess\nfrom pathlib import Path", ns)
+    for block in re.findall(r"```python\n(.*?)```", md, re.S):
+        for node in ast.parse(block).body:
+            if isinstance(node, ast.FunctionDef) and node.name in wanted:
+                exec(ast.get_source_segment(block, node), ns)
+    assert wanted <= set(ns), wanted - set(ns)
+    return ns
+
+
+@pytest.mark.slow
+def test_the_promo_mix_keeps_the_voice_over_audible_over_music(tmp_path):
+    # Owner report (ENG-6108): voice-over inaudible with music on. Speech arrives far under a
+    # loud bed, and a hit lands on the last line; the mix must still carry every line.
+    import array
+
+    ns = _promo_audio_recipes()
+    ff, sr, duration = ns["ff"], 16000, 9.0
+    # A loud bed (chords plus noise) with a hit at 6 s, and quiet speech-like lines (a voiced
+    # buzz with syllable-rate bursts), each made by ffmpeg so the test needs no NumPy.
+    ff("-f", "lavfi", "-i", f"aevalsrc='0.25*sin(2*PI*196*t)+0.25*sin(2*PI*247*t)+0.25*sin(2*PI*294*t)"
+       f"+if(between(t,6,6.8),0.9*sin(2*PI*55*t)*exp(-4*(t-6)),0)':s=44100:d={duration}",
+       "-f", "lavfi", "-i", f"anoisesrc=a=0.08:d={duration}", "-filter_complex", "amix=inputs=2:normalize=0",
+       tmp_path / "music.wav")
+    lines = []
+    for k in range(3):
+        f0 = 140 + 15 * k
+        ff("-f", "lavfi", "-i", f"aevalsrc='0.04*sgn(sin(2*PI*{f0}*t))*pow(0.5+0.5*sin(2*PI*4*t),2)':s=44100:d=1.6",
+           "-af", "lowpass=3000", tmp_path / f"line{k}.wav")
+        lines.append((0.3 + 3 * k, tmp_path / f"line{k}.wav"))
+    ns["lay"](lines, tmp_path / "voice.wav", duration)
+    ns["mix"](tmp_path / "mix.wav", duration, {"music": tmp_path / "music.wav", "voiceover": tmp_path / "voice.wav"})
+
+    def pcm(path):
+        raw = subprocess.run([ns["FF"], "-hide_banner", "-loglevel", "error", "-i", str(path), "-f", "s16le",
+                              "-ac", "1", "-ar", str(sr), "-"], capture_output=True, check=True).stdout
+        return array.array("h", raw)
+
+    final, voice = pcm(tmp_path / "mix.wav"), pcm(tmp_path / "voice.wav")
+    for start, _ in lines:   # the voice's share of the final mix in each line's window (least-squares fit)
+        y, v = final[int(start * sr):int((start + 1.6) * sr)], voice[int(start * sr):int((start + 1.6) * sr)]
+        vv = sum(x * x for x in v)
+        gain = sum(a * b for a, b in zip(v, y)) / vv
+        rest = sum((b - gain * a) ** 2 for a, b in zip(v, y))
+        assert gain * gain * vv > 4 * rest, f"voice buried at {start} s"   # voice at least 6 dB over the rest
+
+
+def test_the_promo_sidecar_puts_every_stem_beside_the_mp4(tmp_path, monkeypatch):
+    # The preview plays `audio.*.file` (and voice-over lines) as bare names beside the MP4 (ENG-6108),
+    # on the first write and again after an Apply that rewrites the sidecar from its own audio block.
+    import ast
+    import json
+
+    md = (Path(skills_mod.__file__).parent / "builtin_skills" / "promo-video" / "SKILL.md").read_text()
+    ns: dict = {}
+    exec("import json, shutil\nfrom pathlib import Path", ns)
+    for block in re.findall(r"```python\n(.*?)```", md, re.S):
+        for node in ast.parse(block).body:
+            if isinstance(node, ast.FunctionDef) and node.name == "write_sidecar":
+                exec(ast.get_source_segment(block, node), ns)
+    work, out = tmp_path / "work" / "audio", tmp_path / "artifact"
+    work.mkdir(parents=True); out.mkdir()
+    for name in ("music.mp3", "voice.wav", "line1.mp3", "sfx.wav"):
+        (work / name).write_bytes(name.encode())
+    mp4 = out / "acme.mp4"
+    mp4.write_bytes(b"mp4")
+    audio = {"music": {"file": work / "music.mp3", "on": True, "volume": 0.8},
+             "voiceover": {"file": str(work / "voice.wav"), "on": True, "volume": 1.0,
+                           "lines": [{"start": 0.3, "end": 2.6, "text": "Meet Acme.", "file": str(work / "line1.mp3")}]},
+             "sfx": {"file": str(work / "sfx.wav"), "on": True, "volume": 0.5}}
+    scenes = [{"id": "s1", "start": 0, "end": 3, "label": "Intro"}]
+
+    def check():
+        sidecar = json.loads((out / "acme.video.json").read_text())
+        files = [t["file"] for t in sidecar["audio"].values()]
+        files += [line["file"] for line in sidecar["audio"]["voiceover"]["lines"]]
+        for name in files:
+            assert "/" not in name and (out / name).is_file(), name
+        return sidecar
+
+    monkeypatch.chdir(tmp_path)
+    ns["write_sidecar"](mp4, scenes, ["filmed"], 30, 1920, 1080, "16:9", {}, ["en"], [], audio=audio)
+    first = check()
+    assert (out / "acme.voiceover.wav").read_bytes() == b"voice.wav"
+    # Apply: a new music stem, the rest passed back from the sidecar as it is.
+    (work / "music2.mp3").write_bytes(b"new music")
+    again = dict(first["audio"], music=dict(first["audio"]["music"], file=str(work / "music2.mp3"), volume=0.5))
+    monkeypatch.chdir(work)   # bare names resolve beside the MP4, wherever the cell runs
+    ns["write_sidecar"](mp4, scenes, ["filmed"], 30, 1920, 1080, "16:9", {}, ["en"], [], audio=again)
+    assert check()["audio"]["music"]["volume"] == 0.5 and (out / "acme.music.mp3").read_bytes() == b"new music"

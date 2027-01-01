@@ -155,7 +155,7 @@ class HippocampusProtocol(Protocol):
 
     # --- update / delete ---
 
-    def del_rule(self, id: str) -> None:
+    def del_rule(self, id: str) -> bool | None:
         """Delete a rule by its Engram id."""
         ...
 
@@ -163,7 +163,7 @@ class HippocampusProtocol(Protocol):
         """Update a rule's text by its Engram id."""
         ...
 
-    def del_lesson(self, id: str) -> None:
+    def del_lesson(self, id: str) -> bool | None:
         """Delete a lesson by its Engram id."""
         ...
 
@@ -171,7 +171,7 @@ class HippocampusProtocol(Protocol):
         """Update a lesson's text by its Engram id."""
         ...
 
-    def del_identity(self, id: str) -> None:
+    def del_identity(self, id: str) -> bool | None:
         """Delete an identity entry by its Engram id."""
         ...
 

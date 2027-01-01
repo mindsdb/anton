@@ -144,7 +144,7 @@ def _require_lone_regular_file(fd: int, *, shown: Path | str) -> None:
         raise OSError(errno.EMLINK, "refused a file with another hard link", str(shown))
 
 
-def open_append_nofollow(root: Path | str, path: Path | str) -> int:
+def open_append_nofollow(root: Path | str, path: Path | str, *, mode: int = 0o644) -> int:
     """A descriptor for appending to and reading ``path`` below ``root``, created if missing.
 
     Refuses a symlink at ``path`` or any folder above it below ``root``, and
@@ -154,7 +154,7 @@ def open_append_nofollow(root: Path | str, path: Path | str) -> int:
     flag has no effect on a regular file. Readable, so the caller can read
     back what it wrote from this same file instead of reopening the name.
     """
-    fd = open_nofollow(root, path, os.O_RDWR | os.O_APPEND | os.O_CREAT | _O_NONBLOCK, 0o644)
+    fd = open_nofollow(root, path, os.O_RDWR | os.O_APPEND | os.O_CREAT | _O_NONBLOCK, mode)
     try:
         _require_lone_regular_file(fd, shown=path)
     except BaseException:

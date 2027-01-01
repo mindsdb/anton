@@ -3496,54 +3496,13 @@ async def test_a_session_seeded_with_a_refused_tool_image_reads_none(project):
 # ── What the generator and the skill tell the model ──────────────────────────
 
 
-def _skill() -> str:
-    """The skill as a session on the default preview policy reads it."""
-    from anton.core.artifacts.preview_policy import DEFAULT, fill_hosts
-
-    path = Path(__file__).resolve().parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    return fill_hosts(path.read_text(encoding="utf-8"), DEFAULT)
-
-
-@pytest.mark.parametrize("skill", ["build-html-dashboard", "refresh-artifact-data"])
-def test_the_skills_quote_the_host_line_for_a_deployment_with_no_browser_check(skill):
+def test_the_refresh_skill_quotes_the_host_line_for_a_deployment_with_no_browser_check():
     """The skill's exception names the host's exact sentence. A looser match
     would let a page's own console text in the same lint block trigger it."""
-    path = Path(__file__).resolve().parents[1] / f"anton/core/memory/builtin_skills/{skill}/SKILL.md"
+    path = Path(__file__).resolve().parents[1] / "anton/core/memory/builtin_skills/refresh-artifact-data/SKILL.md"
     sentence = tool_handlers._NO_PAGE_CHECK.split(". ")[0]
     assert f"`{sentence}`" in path.read_text(encoding="utf-8")
     assert "do what that line says" not in path.read_text(encoding="utf-8")
-
-
-def test_the_skill_names_the_preview_rules_and_the_tested_recipe():
-    skill = _skill()
-    for rule in (
-        "https://cdn.jsdelivr.net/npm/<package>@<exact version>/",
-        "no external stylesheet",
-        "No external images or map tiles",
-        "No `eval`/`new Function` and no web workers",
-        "d3@7.9.0 with topojson-client@3.1.0 and world-atlas@2.0.2",
-        "echarts.registerMap(name, geoJson)",
-        "globe.gl@2.34.2 with `polygonsData`",
-        "https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-110m.json",
-        "@tailwindcss/browser@4.3.3",
-        "echarts@5.5.1",
-    ):
-        assert rule in skill, rule
-
-
-def test_the_skill_embeds_everything_and_no_longer_splits_out_big_data():
-    """A sibling `dashboard_data.js` or image never loads in the preview."""
-    skill = _skill()
-    assert "Anything larger than 100KB is the exception" not in skill
-    assert "shutil.copy(src, dest_dir / name)" not in skill
-    assert "however large" in skill
-
-
-def test_the_skill_says_what_checks_a_hand_built_page_now():
-    skill = _skill()
-    assert "a hand-built page gets no automatic check" not in skill
-    assert "A hand-built page gets the browser check too" in skill
-    assert "not checked in a browser" in skill
 
 
 # ── Repairing a page that failed its browser check ───────────────────────────

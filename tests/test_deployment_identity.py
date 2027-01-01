@@ -22,7 +22,7 @@ from anton.core.memory import skills as skills_module
 from anton.core.memory.skills import SkillStore
 from anton.core.session import ChatSession, ChatSessionConfig
 from anton.core.tools.recall_skill import handle_recall_skill
-from tests.conftest import make_mock_llm, run_turn
+from tests.conftest import make_mock_llm, run_turn, write_host_skill
 
 
 def deployment(name="Acme Cowork"):
@@ -97,10 +97,10 @@ def test_default_product_lines_are_byte_identical(surface, line):
 
 
 @pytest.mark.parametrize(("surface", "digest"), [
-    (None, "1130fc07a0b86b07293e3eb1cbca551e4e20b062504c97f7af0b290a26c72218"),
-    ("desktop", "31fefa6c4b1faffeefd83386884f692221d39160d49d93fe12f05bef9af00500"),
-    ("web", "fa7d0977f87b55487b476d607272619b0c4502edc2f7a28fb03b71bb000e54eb"),
-    ("cli", "95536d674b07b13520e8e26b2aa1ddc8438e8788083251af8e22f7c7987d0d0e"),
+    (None, "3c47685f0a259e3657833fcd25cfdfe8753e1f2af85342259434279aee7c1e64"),
+    ("desktop", "9e3c05ee3042b4df5ac26917b260488dc18e2abf6a82e299d79c7f0ab255c214"),
+    ("web", "adf13ca4c15384656a3e01441ec3ce3aa26126e03751e4563cbfe29fd8c93de6"),
+    ("cli", "639e3fba1bcef7c5c979bd9aba37499551a04a46a080f3082b3d6be47429944a"),
 ])
 def test_complete_default_builder_output_is_byte_identical(surface, digest):
     # Snapshot the current complete default prompt for each surface (no host
@@ -181,16 +181,22 @@ async def test_missing_cortex_never_claims_empty_personal_memory(scope):
         await session.close()
 
 
-def builtin_skill_store(tmp_path):
+_PRODUCT_FACTS = "THE HOST'S PRODUCT FACTS\n- Get the app at https://mindshub.ai/download"
+
+
+def skill_store(tmp_path):
+    """anton's own skills, and `cowork-product` from the host."""
+    write_host_skill(tmp_path / "host", "cowork-product", _PRODUCT_FACTS)
     return SkillStore(
         root=tmp_path / "skills",
         builtin_root=Path(skills_module.__file__).parent / "builtin_skills",
+        extra_roots=[tmp_path / "host"],
     )
 
 
 @pytest.mark.parametrize("surface", ["desktop", "web", "cli", None])
 async def test_default_session_recalls_the_unchanged_product_skill(tmp_path, surface):
-    store = builtin_skill_store(tmp_path)
+    store = skill_store(tmp_path)
     session = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), surface=surface))
     session._skill_store = store
     try:
@@ -199,38 +205,32 @@ async def test_default_session_recalls_the_unchanged_product_skill(tmp_path, sur
         await session.close()
     assert result.ok
     text = result.content
-    assert "Use these facts verbatim." in text
     assert "TRUSTED DEPLOYMENT FACTS COME FIRST" not in text
     # Nothing sits between the procedure heading and the skill file's own text.
-    body = store.load("cowork-product").declarative_md.strip()
-    assert text.endswith("## Procedure (Stage 1 — declarative)\n\n" + body)
+    assert text.endswith("## Procedure (Stage 1 — declarative)\n\n" + _PRODUCT_FACTS)
 
 
 async def test_recalled_product_skill_defers_to_trusted_deployment(tmp_path):
-    store = builtin_skill_store(tmp_path)
+    store = skill_store(tmp_path)
     session = SimpleNamespace(_skill_store=store, history=[], _deployment_identity=deployment())
     result = await handle_recall_skill(session, {"label": "cowork-product"})
     assert result.ok
     text = result.content
-    assert text.index(DEPLOYMENT_PRODUCT_SKILL_PREFACE) < text.index("COWORK — PRODUCT FACTS")
+    assert text.index(DEPLOYMENT_PRODUCT_SKILL_PREFACE) < text.index("THE HOST'S PRODUCT FACTS")
     assert "take precedence" in text
     assert "Keep using that name after recalling this skill. MindsHub remains the maker." in text
     assert "The hosted browser's provider restrictions" in text
     assert "below do not describe self-hosted deployments" in text
     assert "When no self-hosted deployment is declared" not in text
     # The default facts follow the preface unchanged.
-    assert text.endswith(store.load("cowork-product").declarative_md.strip())
-    assert "Use these facts verbatim." in text
-    assert "https://mindshub.ai/download" in text
-    assert "Desktop updates itself" in text
-    assert "- In the browser, at https://cowork.mindshub.ai" in text
+    assert text.endswith(_PRODUCT_FACTS)
 
 
 async def test_deployment_preface_leads_only_the_product_skill(tmp_path):
     session = SimpleNamespace(
-        _skill_store=builtin_skill_store(tmp_path), history=[], _deployment_identity=deployment(),
+        _skill_store=skill_store(tmp_path), history=[], _deployment_identity=deployment(),
     )
-    result = await handle_recall_skill(session, {"label": "build-html-dashboard"})
+    result = await handle_recall_skill(session, {"label": "build-fullstack-backend"})
     assert result.ok
     assert "TRUSTED DEPLOYMENT FACTS COME FIRST" not in result.content
 
@@ -245,7 +245,7 @@ async def test_identity_remains_authoritative_in_model_call_after_recall(tmp_pat
         LLMResponse(content="Ask your operator about updates.", stop_reason="end_turn"),
     ]
     session = ChatSession(ChatSessionConfig(llm_client=llm, deployment_identity=deployment()))
-    session._skill_store = builtin_skill_store(tmp_path)
+    session._skill_store = skill_store(tmp_path)
     try:
         await run_turn(session, "How do I update this deployment?")
         assert llm.plan.call_count == 2
