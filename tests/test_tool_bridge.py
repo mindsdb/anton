@@ -1,5 +1,6 @@
 """What a scratchpad cell may call through the Code Mode bridge."""
 
+import asyncio
 from types import SimpleNamespace
 
 from anton.core.backends.local import LocalScratchpadRuntime
@@ -10,6 +11,7 @@ from anton.core.llm.audio import TurnAudioBudget, arm_turn_audio, disarm_turn_au
 from anton.core.llm.images import TurnImageBudget, arm_turn_images, disarm_turn_images
 from anton.core.llm.videos import TurnVideoBudget, arm_turn_videos, disarm_turn_videos
 from anton.core.tools.registry import ToolRegistry
+from anton.core.tools.tool_defs import MEMORIZE_TOOL
 
 
 async def test_a_cell_cannot_call_run_command(make_session):
@@ -67,3 +69,46 @@ async def test_a_cell_gets_the_bridge_beside_every_other_offer(tmp_path):
     assert cell.stdout.splitlines() == ["[]", "['generate_image', 'generate_video', 'generate_music']"]
     assert [item.text for item in items if isinstance(item, UserText)] == ["shown"]
     assert bridge._active_tokens == {}
+
+
+async def test_a_memory_saved_in_a_cell_is_kept_and_a_refused_one_is_printed(tmp_path):
+    """Nothing else tells the model that a memory it did not print was refused."""
+    saved, writes = [], []
+
+    async def encode(entries):
+        saved.extend((e.text, e.kind, e.scope) for e in entries)
+
+    registry = ToolRegistry()
+    registry.register_tool(MEMORIZE_TOOL)
+    bridge = ToolBridgeServer(SimpleNamespace(
+        tool_registry=registry, _cortex=SimpleNamespace(mode="copilot", encode=encode), _track_memory_write=writes.append,
+    ))
+    await bridge.start()
+    armed = arm_tool_bridge(bridge)
+    pad = LocalScratchpadRuntime(
+        name="memories", coding_provider="anthropic", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=tmp_path,
+    )
+    await pad.start()
+    try:
+        kept = await pad.execute(
+            "_ = tools.memorize('Name is Ana', kind='profile')\n"
+            "_ = tools.memorize(text='Amounts in EUR', kind='always')\n"
+            "_ = tools.memorize([{'text': 'Short answers', 'kind': 'always', 'scope': 'global'}])\n"
+        )
+        refused = await pad.execute("_ = tools.memorize('Use tabs', kind='rule')\n")
+        partly = await pad.execute(
+            "_ = tools.memorize([{'text': 'Use UTC', 'kind': 'always'}, {'text': 'No kind'}])\n"
+        )
+        await asyncio.gather(*writes)
+    finally:
+        await pad.close()
+        disarm_tool_bridge(armed)
+        await bridge.close()
+    assert [cell.error for cell in (kept, refused, partly)] == [None] * 3
+    assert kept.stdout == ""
+    assert "Not saved: 'Use tabs'" in refused.stdout and "Not saved: 'No kind'" in partly.stdout
+    assert saved == [
+        ("Name is Ana", "profile", "global"), ("Amounts in EUR", "always", "project"),
+        ("Short answers", "always", "global"), ("Use UTC", "always", "project"),
+    ]

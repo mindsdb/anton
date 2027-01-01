@@ -3276,21 +3276,29 @@ class _HostToolsProxy:
                         return hits
         return hits
 
-    def memorize(self, entries=None, *, text=None, kind="lesson", scope="project", topic=""):
-        """Save durable rules/facts/profile or user-requested memories."""
+    def memorize(self, entries=None, *, text=None, kind="lesson", scope=None, topic=""):
+        """Save durable rules/facts/profile or user-requested memories; prints what was not saved."""
         if entries is None and text is not None:
-            entry = {"text": text, "kind": kind, "scope": scope}
+            entry = {"text": text, "kind": kind}
+            if scope is not None:
+                entry["scope"] = scope
             if topic:
                 entry["topic"] = topic
             entries = [entry]
         elif isinstance(entries, dict):
             entries = [entries]
         elif isinstance(entries, str):
-            entry = {"text": entries, "kind": kind, "scope": scope}
+            entry = {"text": entries, "kind": kind}
+            if scope is not None:
+                entry["scope"] = scope
             if topic:
                 entry["topic"] = topic
             entries = [entry]
-        return self.call("memorize", entries=entries or [])
+        reply = self.call("memorize", entries=entries or [])
+        # A cell rarely prints this reply, and a refused memory must not pass for a saved one.
+        if not reply.startswith("Memory updated: ") or "\nNot saved: " in reply:
+            print(reply)
+        return reply
 
     def list_artifacts(self, match=None, fields=None):
         """List workspace artifacts, newest first."""
@@ -3470,7 +3478,7 @@ while True:
     _cell_audio_allowance = None
     if lines and lines[0].startswith(CELL_AUDIO_MARKER + " {"):
         try:
-            _audio_line = json.loads(lines.pop(0)[len(CELL_AUDIO_MARKER):])
+            _audio_line = _json_loads(lines.pop(0)[len(CELL_AUDIO_MARKER):])
             _a_calls, _a_cell = _audio_line.get("calls"), _audio_line.get("cell_seconds")
             if isinstance(_a_calls, int) and not isinstance(_a_calls, bool):
                 _cell_audio_allowance = (max(0, _a_calls), _audio_line.get("spend_limit") is True,
@@ -3481,7 +3489,7 @@ while True:
     _cell_video_allowance = None
     if lines and lines[0].startswith(CELL_VIDEOS_MARKER + " {"):
         try:
-            _videos_line = json.loads(lines.pop(0)[len(CELL_VIDEOS_MARKER):])
+            _videos_line = _json_loads(lines.pop(0)[len(CELL_VIDEOS_MARKER):])
             _v_clips, _v_seconds = _videos_line.get("clips"), _videos_line.get("seconds")
             if all(isinstance(v, int) and not isinstance(v, bool) for v in (_v_clips, _v_seconds)):
                 _v_cell = _videos_line.get("cell_seconds")
