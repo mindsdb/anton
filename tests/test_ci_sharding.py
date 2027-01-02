@@ -151,7 +151,10 @@ def test_workflow_runs_four_isolated_shards_and_concurrent_e2e(workflow: dict) -
     assert not e2e.get("needs")
     assert any("pytest tests/e2e/" in step.get("run", "") for step in e2e["steps"])
     # Derived, not copied: a test job left out of `needs` would never block the check.
-    assert set(jobs["run-tests"]["needs"]) == set(jobs) - {"run-tests"}
+    # formal-verification is the one deliberate exception: it is advisory and runs on
+    # pull_request only, so it must not gate the release roll-up.
+    advisory = {"formal-verification"}
+    assert set(jobs["run-tests"]["needs"]) == set(jobs) - {"run-tests"} - advisory
     condition = str(jobs["run-tests"]["if"]).replace("${{", "").replace("}}", "").strip()
     assert condition == "always()"
 
