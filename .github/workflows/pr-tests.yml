@@ -44,10 +44,12 @@ jobs:
             --group 'unit-tests / unit-tests (0)' --group 'unit-tests / unit-tests (1)' \
             --group 'unit-tests / unit-tests (2)' --group 'unit-tests / unit-tests (3)' \
             --group 'unit-tests / stub-e2e' --group 'unit-tests / sandbox-packages' \
-            --group 'unit-tests / native-browser' --group 'unit-tests / windows-installer' \
+            --group 'unit-tests / native-browser' --group 'unit-tests / windows-installer (3.12)' \
+            --group 'unit-tests / windows-installer (3.13)' \
             --group 'unit-tests / run-tests' \
             --runner 'unit-tests / native-browser=macos-15' \
-            --runner 'unit-tests / windows-installer=windows-latest'
+            --runner 'unit-tests / windows-installer (3.12)=windows-latest' \
+            --runner 'unit-tests / windows-installer (3.13)=windows-latest'
 
   fresh-tests:
     needs: evidence
