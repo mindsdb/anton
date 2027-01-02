@@ -60,7 +60,6 @@ PRELOAD_MODULES = (
     "anton.core.artifacts.office_open_check",
     "anton.core.artifacts.ooxml_lint",
     "anton.core.artifacts.report_tools",
-    "anton.core.artifacts.snapshot",
     "anton.core.artifacts.store",
     "anton.core.artifacts.style_reference",
     "anton.core.artifacts.styles.cards",

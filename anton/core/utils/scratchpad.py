@@ -1122,7 +1122,13 @@ def valid_workspace_names(value) -> dict | None:
 
 
 def render_workspace_discovery(names: dict) -> str:
-    """The workspace block for `names` (see `workspace_discovery_names`)."""
+    """The workspace block for `names` (see `workspace_discovery_names`).
+
+    This block sits inside the cached system prompt, ahead of the whole
+    conversation. Its bytes must depend only on the set of pad and file names:
+    anything that varies while that set is unchanged re-writes the conversation
+    cache on the next turn.
+    """
     pads_line = ""
     known = names.get("pads") or []
     if known:
@@ -1155,22 +1161,6 @@ def render_workspace_discovery(names: dict) -> str:
         return ""
     # The session pins this block for the conversation, so say when it is from.
     return "\n\nWorkspace state when this conversation started:" + pads_line + root_line
-
-
-def build_workspace_discovery_context(manager) -> str:
-    """Compact turn-start block: known pads + project-root names (ENG-578).
-
-    Cold-start blindness made the agent invent pad names and rebuild state it
-    already had on disk. Source of truth is agent_pads(), so system-created
-    pads never leak in. Best-effort by construction: any failure degrades to
-    omitting that part or the whole block, never to breaking the turn.
-
-    This block sits inside the cached system prompt, ahead of the whole
-    conversation. Its bytes must depend only on the set of pad and file names:
-    anything that varies while that set is unchanged re-writes the conversation
-    cache on the next turn.
-    """
-    return render_workspace_discovery(workspace_discovery_names(manager))
 
 
 def observe_scratchpad_cell(session, name: str, cell) -> None:

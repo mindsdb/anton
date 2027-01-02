@@ -2,8 +2,8 @@
 
 Covers `ChatSession.last_compaction` (what a host reads to persist the
 summary + cutoff) and the "skip if there's little new material" guard in
-`_summarize_history`. The once-per-turn guard (`_compacted_this_turn`) is
-already covered by `TestContextCompaction` in test_chat.py.
+`_summarize_history`. The handling of a failed compaction is already covered
+by `TestContextCompaction` in test_chat.py.
 """
 
 from __future__ import annotations
@@ -181,8 +181,8 @@ class TestLastCompaction:
         session = ChatSession(ChatSessionConfig(
             llm_client=mock_llm, initial_history=list(original),
         ))
-        # Returns False so callers skip `_compacted_this_turn` and the
-        # StreamContextCompacted event for a compaction that didn't happen.
+        # Returns False so callers skip the StreamContextCompacted event
+        # for a compaction that didn't happen.
         assert await session._summarize_history() is False
 
         assert session.last_compaction is None

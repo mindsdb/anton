@@ -523,12 +523,6 @@ class Hippocampus:
                 for text in existing_entries
             ])
 
-    def save_identities(self, entries: list[Engram]) -> None:
-        """Rewrite profile.md from `entries` under its writer lock. A caller that
-        already holds the lock uses `_save_identities_unlocked` instead."""
-        with self._file_lock(self._profile_path):
-            self._save_identities_unlocked(entries)
-
     def _save_identities_unlocked(self, entries: list[Engram]) -> None:
         """Rewrite profile.md from `entries`; the caller holds its writer lock."""
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -731,12 +725,6 @@ class Hippocampus:
             if not any(entry.id == id for entry in self.get_rules()):
                 return
             self._edit_entries_unlocked(self._rules_path, _rule_lines, id, text)
-
-    def save_rules(self, rules: list[Engram]) -> None:
-        """Rewrite rules.md from `rules` under its writer lock. A caller that
-        already holds the lock uses `_save_rules_unlocked` instead."""
-        with self._file_lock(self._rules_path):
-            self._save_rules_unlocked(rules)
 
     def _save_rules_unlocked(self, rules: list[Engram]) -> None:
         """Rewrite rules.md from `rules`; the caller holds its writer lock."""

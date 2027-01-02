@@ -226,9 +226,6 @@ def instructions(*, multi_file: bool = False, page: PagePolicy = DEFAULT.static)
     ).replace("{no_host_but}", no_host_but(page.connect_hosts))
 
 
-INSTRUCTIONS = instructions()
-
-
 REWRITE_INSTRUCTIONS = """You are the repair phase of the artifact editor. Your edits could not be placed in \
 the file, so supply the whole file instead.
 Return the named file's complete new contents in the content field, copied from the supplied current contents \

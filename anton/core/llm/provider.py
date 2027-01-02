@@ -2741,22 +2741,6 @@ class ProviderErrorFilter(logging.Filter):
         return True
 
 
-# The analytics vocabulary for WHY the provider failed, kept deliberately small
-# and closed (ENG-1361). `code` on the exception cannot serve this purpose: it
-# selects the client's error card (`provider_overloaded` / `rate_limited` are
-# matched literally in ChatView.jsx), so it is a wire contract with the
-# renderer, not a free label. And the raw codes mix cardinalities — `http_503`
-# next to `connection_error` — which would spread one failure mode across many
-# analytics rows. The HTTP status, when there is one, rides in its own field.
-PROVIDER_FAILURE_KINDS: frozenset[str] = frozenset({
-    "overload_signal",     # the provider SAID it was overloaded / erroring
-    "rate_limit",          # velocity 429 — waiting is the remedy
-    "http_5xx",            # request-time 5xx status
-    "connection_failure",  # never reached it, or the connection dropped
-    "bad_response",        # a 200 whose body was unusable
-    "no_output",           # the call sent nothing for its whole idle deadline
-})
-
 # Codes that mean "we got a 200 and the body was unusable": an unclassifiable
 # mid-stream error event, a stream that stopped early, or one that never
 # started. Distinct from `overload_signal` because the provider told us
@@ -2766,8 +2750,15 @@ _BAD_RESPONSE_CODES = frozenset({
 })
 
 
+# The analytics vocabulary for WHY the provider failed, kept deliberately small
+# and closed. `code` on the exception cannot serve this purpose: it
+# selects the client's error card (`provider_overloaded` / `rate_limited` are
+# matched literally in ChatView.jsx), so it is a wire contract with the
+# renderer, not a free label. And the raw codes mix cardinalities — `http_503`
+# next to `connection_error` — which would spread one failure mode across many
+# analytics rows. The HTTP status, when there is one, rides in its own field.
 def provider_failure_kind(code: str | None) -> str:
-    """Map a `TransientProviderError.code` to `PROVIDER_FAILURE_KINDS`.
+    """Map a `TransientProviderError.code` to that vocabulary.
 
     Returns "" for anything unrecognised rather than guessing — an empty value
     in analytics is a prompt to extend the vocabulary, whereas a wrong one is

@@ -24,13 +24,13 @@ import functools
 import inspect
 import json
 import logging
-from anton.diagnostics import configure_logging, make_formatter
+from anton.diagnostics import configure_logging
 from structlog.contextvars import bind_contextvars, bound_contextvars
 import os
 import sys
 import time
 from collections.abc import Callable, Iterator
-from typing import BinaryIO, TextIO
+from typing import BinaryIO
 
 from anton.cloud_turn.addons import CloudAddons
 from anton.cloud_turn.contract import ARTIFACTS_TOUCHED_KEY, MAX_ARTIFACTS_TOUCHED, TurnRequestV1
@@ -124,15 +124,6 @@ def _scrub(exc: Exception) -> str:
     if len(text) > MAX_ERROR_MESSAGE_CHARS:
         text = text[: MAX_ERROR_MESSAGE_CHARS - 1] + "…"
     return text
-
-
-def _stderr_log_handler(*, stream: TextIO) -> logging.Handler:
-    """The pod's root stderr handler. Its filter sees every record any logger
-    sends to it, so no logged traceback prints a provider error body."""
-    handler = logging.StreamHandler(stream)
-    handler.addFilter(ProviderErrorFilter())
-    handler.setFormatter(make_formatter())
-    return handler
 
 
 def _protocol_line(event: dict) -> bytes:

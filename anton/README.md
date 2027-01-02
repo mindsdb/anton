@@ -586,7 +586,7 @@ The Cerebellum operates via two observer hooks called from the two scratchpad ex
 ```
 handle_scratchpad / _stream_and_handle_tools (orchestration layer)
   ├─ preliminary_cell(...) from tool input
-  ├─ FIRE pre-execute observers ──→ Cerebellum.on_pre_execute (counter)
+  ├─ FIRE pre-execute observers ──→ Cerebellum.on_pre_execute (no-op)
   ├─ pad.execute(...) / pad.execute_streaming(...)   (pure execution — runtime never sees observers)
   ├─ FIRE post-execute observers ─→ Cerebellum.on_post_execute (buffer if errored)
   └─ return formatted result
@@ -905,7 +905,7 @@ The EpisodicMemory handles raw conversation logging and recall.
 
 | Method | Purpose |
 |---|---|
-| `on_pre_execute(cell)` | Pre-execute hook called by both scratchpad exec paths. Counter only. |
+| `on_pre_execute(cell)` | Pre-execute hook called by both scratchpad exec paths. Does nothing yet. |
 | `on_post_execute(cell)` | Post-execute hook. Cheap path skips clean cells; errored/warning cells get buffered. |
 | `flush()` | Run the batched diff pass on all buffered cells, encode or queue the lessons, clear buffer. Fire-and-forget at end-of-turn. |
 | `reset()` | Drop the buffer without encoding. `turn_stream` calls it when a turn is cancelled, and `_schedule_cerebellum_flush` calls it in place of a flush when automatic memory passes are off. |
@@ -1053,7 +1053,7 @@ The ACC is constructed with `has_similar_lesson=_acc_has_similar`, a closure tha
 6. Scratchpad exec observer dispatch, run by both handle_scratchpad (tool_handlers.py)
    and the inline streaming exec in _stream_and_handle_tools (session.py):
    → preliminary_cell(...) from tool input (code + description + estimated_time)
-   → _fire_pre_execute(session, prelim_cell) → cerebellum.on_pre_execute (counter)
+   → _fire_pre_execute(session, prelim_cell) → cerebellum.on_pre_execute (no-op)
    → pad.execute(...) or pad.execute_streaming(...): pure execution, runtime never sees observers
    → _fire_post_execute(session, cell) → cerebellum.on_post_execute (buffer if errored)
      (skipped when the exec is cancelled or raises, so no cell exists)

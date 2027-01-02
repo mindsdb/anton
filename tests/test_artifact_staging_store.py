@@ -175,7 +175,6 @@ def test_reads_never_write_into_a_read_only_folder(shared, monkeypatch):
     assert sorted(entry.path for entry in store.list()[0].files) == ["extra.csv", "index.html"]
     assert sorted(entry.path for entry in store.find([slug])[0][0].files) == ["extra.csv", "index.html"]
     assert sorted(entry.path for entry in store.rescan_files(slug).files) == ["extra.csv", "index.html"]
-    assert store.render_readme(slug).startswith("# Theirs")
     assert _bytes(shared / slug) == before
 
 

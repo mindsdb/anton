@@ -452,13 +452,6 @@ def _inspect_cowork_sections(
     return list(dict.fromkeys(invalid)), unknown_keys
 
 
-def _invalid_cowork_section_types(program: str) -> list[str]:
-    """Find unsupported literal `type` values on direct CoworkPage section objects."""
-    tokens, _ = _scan_js_range(program, 0, stop_on_rbrace=False)
-    invalid, _ = _inspect_cowork_sections(tokens)
-    return invalid
-
-
 def _has_injected_style(tokens: list[tuple[str, str]]) -> bool:
     """True when a CoworkPage program dynamically injects a `<style>` element via DOM APIs."""
     n = len(tokens)

@@ -24,35 +24,6 @@ class TestFolderStateChecks:
         ws.initialize()
         assert ws.is_initialized() is True
 
-    def test_has_non_anton_files_empty_folder(self, ws):
-        assert ws.has_non_anton_files() is False
-
-    def test_has_non_anton_files_with_regular_files(self, ws, tmp_path):
-        (tmp_path / "README.md").write_text("hello")
-        assert ws.has_non_anton_files() is True
-
-    def test_has_non_anton_files_ignores_anton_files(self, ws, tmp_path):
-        (tmp_path / ".anton").mkdir()
-        assert ws.has_non_anton_files() is False
-
-    def test_has_non_anton_files_ignores_hidden_files(self, ws, tmp_path):
-        (tmp_path / ".git").mkdir()
-        (tmp_path / ".gitignore").write_text("node_modules")
-        assert ws.has_non_anton_files() is False
-
-    def test_needs_confirmation_empty_folder(self, ws):
-        assert ws.needs_confirmation() is False
-
-    def test_needs_confirmation_non_empty_no_anton_md(self, ws, tmp_path):
-        (tmp_path / "index.js").write_text("console.log('hi')")
-        assert ws.needs_confirmation() is True
-
-    def test_needs_confirmation_non_empty_with_anton_md(self, ws, tmp_path):
-        (tmp_path / "index.js").write_text("console.log('hi')")
-        (tmp_path / ".anton").mkdir()
-        (tmp_path / ".anton" / "anton.md").write_text("context")
-        assert ws.needs_confirmation() is False
-
 
 class TestInitialization:
     def test_creates_anton_dir(self, ws, tmp_path):
@@ -140,20 +111,6 @@ class TestAntonMd:
         (tmp_path / ".anton" / "anton.md").write_text("project info")
         assert ws.read_anton_md() == "project info"
 
-    def test_tracked_read(self, ws, tmp_path):
-        (tmp_path / ".anton").mkdir(exist_ok=True)
-        (tmp_path / ".anton" / "anton.md").write_text("info")
-        content = ws.read_anton_md_tracked()
-        assert content == "info"
-        # After tracked read, modified_since returns False (unless file changes)
-        assert ws.anton_md_modified_since_last_read() is False
-
-    def test_modified_since_first_read(self, ws, tmp_path):
-        (tmp_path / ".anton").mkdir(exist_ok=True)
-        (tmp_path / ".anton" / "anton.md").write_text("info")
-        # Before any tracked read, should be True
-        assert ws.anton_md_modified_since_last_read() is True
-
     def test_build_context_empty(self, ws):
         assert ws.build_anton_md_context() == ""
 
@@ -183,7 +140,7 @@ class TestAntonMd:
 
     def test_build_context_keeps_user_text_and_drops_boilerplate(self, ws):
         ws.initialize()
-        with ws.anton_md_path.open("a", encoding="utf-8") as fh:
+        with (ws.base / ".anton" / "anton.md").open("a", encoding="utf-8") as fh:
             fh.write("\nUses Python 3.11 and pytest\n")
         context = ws.build_anton_md_context()
         assert "Python 3.11" in context
@@ -208,8 +165,8 @@ class TestSecretVault:
         ws.initialize()
         ws.set_secret("MY_TOKEN", "abc123")
         assert ws.get_secret("MY_TOKEN") == "abc123"
-        assert ws.has_secret("MY_TOKEN") is True
-        assert ws.has_secret("OTHER") is False
+        assert ws.get_secret("MY_TOKEN") is not None
+        assert ws.get_secret("OTHER") is None
 
     def test_set_secret_creates_env_dir(self, ws, tmp_path):
         # Even without initialize(), set_secret creates .anton/
@@ -257,10 +214,10 @@ class TestSecretVault:
     def test_remove_secret_existing(self, ws, tmp_path):
         ws.initialize()
         ws.set_secret("MY_KEY", "my_value")
-        assert ws.has_secret("MY_KEY") is True
+        assert ws.get_secret("MY_KEY") is not None
         result = ws.remove_secret("MY_KEY")
         assert result is True
-        assert ws.has_secret("MY_KEY") is False
+        assert ws.get_secret("MY_KEY") is None
 
     def test_remove_secret_missing(self, ws, tmp_path):
         ws.initialize()
@@ -277,7 +234,7 @@ class TestSecretVault:
         ws.set_secret("DROP", "no")
         ws.remove_secret("DROP")
         assert ws.get_secret("KEEP") == "yes"
-        assert ws.has_secret("DROP") is False
+        assert ws.get_secret("DROP") is None
 
     def test_remove_secret_pops_environ(self, ws, tmp_path):
         ws.set_secret("ANTON_TEST_REMOVE_XYZ", "val")
@@ -371,7 +328,7 @@ class TestSecretVaultEncoding:
 
     def test_anton_md_is_read_as_utf8(self, ws):
         ws.initialize()
-        ws.anton_md_path.write_text("café", encoding="utf-8")
+        (ws.base / ".anton" / "anton.md").write_text("café", encoding="utf-8")
         assert ws.read_anton_md() == "café"
 
     def test_workspace_file_io_never_relies_on_the_host_locale(self, tmp_path):

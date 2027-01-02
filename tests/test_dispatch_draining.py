@@ -189,9 +189,8 @@ async def test_a_raising_tool_still_becomes_a_tool_result_for_the_model(make_ses
         ToolDef(name="probe", description="", input_schema={}, handler=handler)
     )
 
-    # Scripted LLM. The seam is plan_stream_with_recovery — which
-    # _stream_and_handle_tools consumes — NOT the non-streaming
-    # plan_with_recovery, which turn_stream never reaches.
+    # Scripted LLM. The seam is plan_stream_with_recovery, which
+    # _stream_and_handle_tools consumes.
     calls = {"n": 0}
 
     async def _plan_stream(system=None, tools=None, **kwargs):
@@ -409,8 +408,7 @@ async def test_an_event_emitted_while_the_host_handles_the_result_is_not_lost(se
 
 def _script_one_tool_call(session, tool_name="probe", rounds=1):
     """Scripted `plan_stream_with_recovery`: call *tool_name* once per turn,
-    then end the turn. The seam is the streaming planner — `turn_stream` never
-    reaches the non-streaming `plan_with_recovery`."""
+    then end the turn. The seam is the streaming planner."""
     from anton.core.llm.provider import (
         LLMResponse,
         StreamComplete,

@@ -638,7 +638,7 @@ def update(path, changes: dict) -> dict:
             new = _json_text(content)
         edits.append((start, end, _with_eol(new, eol)))
     edits.sort()
-    for (s1, e1, _), (s2, _e2, _) in zip(edits, edits[1:]):
+    for (_, e1, _), (s2, _e2, _) in zip(edits, edits[1:]):
         if s2 < e1:
             raise ValueError("edited elements overlap")
     out = text

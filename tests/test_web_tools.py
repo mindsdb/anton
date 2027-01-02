@@ -652,13 +652,13 @@ class TestSessionWebToolResolution:
 
 
 class TestNativeWebToolsForwarded:
-    """plan_with_recovery / plan_stream_with_recovery must forward the resolved
+    """plan_stream_with_recovery must forward the resolved
     native_web_tools set to the LLM client without each call site needing to
     remember it."""
 
-    async def test_plan_with_recovery_forwards_native_set(self):
+    async def test_plan_stream_with_recovery_forwards_native_set(self):
         from anton.core.session import ChatSession, ChatSessionConfig
-        from anton.core.llm.provider import LLMResponse, ProviderConnectionInfo, Usage
+        from anton.core.llm.provider import LLMResponse, ProviderConnectionInfo, Usage, StreamComplete
 
         mock_llm = AsyncMock()
         mock_llm.coding_provider = MagicMock()
@@ -670,19 +670,24 @@ class TestNativeWebToolsForwarded:
         mock_llm.planning_provider.native_web_tools = MagicMock(
             return_value={"web_search", "web_fetch"}
         )
-        mock_llm.plan = AsyncMock(
-            return_value=LLMResponse(content="ok", usage=Usage())
-        )
+        calls = []
+
+        async def plan_stream(**kwargs):
+            calls.append(kwargs)
+            yield StreamComplete(response=LLMResponse(content="ok", usage=Usage()))
+
+        mock_llm.plan_stream = plan_stream
 
         session = ChatSession(ChatSessionConfig(llm_client=mock_llm))
-        await session.plan_with_recovery(system="sys")
+        async for _ in session.plan_stream_with_recovery(system="sys"):
+            pass
 
-        kwargs = mock_llm.plan.call_args.kwargs
+        kwargs = calls[-1]
         assert kwargs["native_web_tools"] == {"web_search", "web_fetch"}
 
-    async def test_plan_with_recovery_omits_kwarg_when_no_native(self):
+    async def test_plan_stream_with_recovery_omits_kwarg_when_no_native(self):
         from anton.core.session import ChatSession, ChatSessionConfig
-        from anton.core.llm.provider import LLMResponse, ProviderConnectionInfo, Usage
+        from anton.core.llm.provider import LLMResponse, ProviderConnectionInfo, Usage, StreamComplete
 
         mock_llm = AsyncMock()
         mock_llm.coding_provider = MagicMock()
@@ -692,14 +697,19 @@ class TestNativeWebToolsForwarded:
         mock_llm.coding_model = "x"
         mock_llm.planning_provider = MagicMock()
         mock_llm.planning_provider.native_web_tools = MagicMock(return_value=set())
-        mock_llm.plan = AsyncMock(
-            return_value=LLMResponse(content="ok", usage=Usage())
-        )
+        calls = []
+
+        async def plan_stream(**kwargs):
+            calls.append(kwargs)
+            yield StreamComplete(response=LLMResponse(content="ok", usage=Usage()))
+
+        mock_llm.plan_stream = plan_stream
 
         session = ChatSession(ChatSessionConfig(llm_client=mock_llm))
-        await session.plan_with_recovery(system="sys")
+        async for _ in session.plan_stream_with_recovery(system="sys"):
+            pass
 
-        kwargs = mock_llm.plan.call_args.kwargs
+        kwargs = calls[-1]
         # When the provider has no native web tools, the kwarg is left out
         # entirely so it doesn't even appear in older mocks' call_args.
         assert "native_web_tools" not in kwargs

@@ -118,9 +118,6 @@ def draft_brief_instruction(act_first: bool = False) -> str:
     return _DRAFT_BRIEF_TEMPLATE.format(**(_ACT_FIRST_SLOTS if act_first else _CONFIRM_SLOTS))
 
 
-_DRAFT_BRIEF_INSTRUCTION = draft_brief_instruction(False)
-
-
 async def draft_brief(state: PrdState) -> None:
     """Phase 2 step 1: draft the short brief. Continues `state.messages` —
     this is NOT a fresh conversation, so the model sees everything phase 1
@@ -180,7 +177,7 @@ async def show_and_confirm(state: PrdState) -> str:
         # `AskRequest` default of "cancelled".
         default_value="accept",
         # The brief itself ends with its own "continue, or changes?"
-        # sentence (see _DRAFT_BRIEF_INSTRUCTION) — a numbered "1. Accept /
+        # sentence (see draft_brief_instruction) — a numbered "1. Accept /
         # 2. Cancel" list underneath, plus the elicitor's own descriptive
         # caption, would just repeat what the sentence already said.
         compact=True,

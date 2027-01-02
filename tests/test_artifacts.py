@@ -22,9 +22,8 @@ from anton.core.artifacts import (
     Artifact,
     ArtifactStore,
     artifact_key,
-    diff_snapshots,
-    snapshot_dir,
 )
+from anton.core.artifacts.internal_files import METADATA_FILENAME, README_FILENAME
 
 
 @pytest.fixture
@@ -124,7 +123,7 @@ def test_confined_store_creates_its_root_and_updates_housekeeping_files(tmp_path
     store.update(artifact.slug, primary="index.md")
     folder = store.folder_for(artifact.slug)
     assert json.loads((folder / "metadata.json").read_text())["primary"] == "index.md"
-    assert store.render_readme(artifact.slug) == (folder / "README.md").read_text()
+    assert "Notes" in (folder / "README.md").read_text()
     workspace.artifacts_dir = tmp_path / "outside"
     with pytest.raises(PermissionError):
         resolve_artifact_store(session).create(name="Notes", description="first", type="document")
@@ -142,7 +141,7 @@ def test_create_persists_round_trip(store: ArtifactStore):
         description="A doc.",
         type="document",
     )
-    on_disk = json.loads(store.metadata_path(artifact.slug).read_text())
+    on_disk = json.loads((store.folder_for(artifact.slug) / METADATA_FILENAME).read_text())
     assert on_disk["name"] == "My Doc"
     assert on_disk["type"] == "document"
     assert on_disk["files"] == []
@@ -717,7 +716,7 @@ def test_reconcile_re_saves_and_persists_when_files_change(store: ArtifactStore)
     # A second file lands on disk → next read reconciles and persists it.
     (folder / "b.html").write_text("<html></html>")
     assert {f.path for f in store.open(artifact.slug).files} == {"a.html", "b.html"}
-    on_disk = json.loads(store.metadata_path(artifact.slug).read_text())
+    on_disk = json.loads((store.folder_for(artifact.slug) / METADATA_FILENAME).read_text())
     assert {f["path"] for f in on_disk["files"]} == {"a.html", "b.html"}
 
 
@@ -734,82 +733,13 @@ def test_readme_renders_provenance_section(store: ArtifactStore):
         conversation_id="conv_1", conversation_title="Build dashboard",
         turn_index=2, summary="rendered the dashboard", files_touched=["index.html"],
     )
-    readme = store.readme_path(artifact.slug).read_text()
+    readme = (store.folder_for(artifact.slug) / README_FILENAME).read_text()
     assert "My Dash" in readme
     assert "html-app" in readme
     assert "A dashboard." in readme
     assert "index.html" in readme
     assert "Build dashboard" in readme
     assert "rendered the dashboard" in readme
-
-
-def test_readme_re_render_is_idempotent(store: ArtifactStore):
-    artifact = store.create(name="X", description="x", type="document")
-    first = store.render_readme(artifact.slug)
-    second = store.render_readme(artifact.slug)
-    assert first == second
-
-
-# ─── Snapshot + diff ────────────────────────────────────────────────────────
-
-
-def test_snapshot_empty_when_dir_missing(tmp_path: Path):
-    assert snapshot_dir(tmp_path / "nope") == {}
-
-
-def test_snapshot_lists_files(tmp_path: Path):
-    (tmp_path / "a.txt").write_text("x")
-    (tmp_path / "sub").mkdir()
-    (tmp_path / "sub" / "b.txt").write_text("y")
-    snap = snapshot_dir(tmp_path)
-    assert "a.txt" in snap
-    assert "sub/b.txt" in snap
-
-
-def test_snapshot_keys_use_posix_separators(tmp_path: Path):
-    """Snapshot keys must be POSIX-separated on every platform.
-
-    The keys are split on "/" by `_files_by_artifact` and persisted in
-    provenance records, so a native-separator key silently groups to
-    nothing on Windows instead of failing loudly.
-    """
-    nested = tmp_path / "dashboard" / "data"
-    nested.mkdir(parents=True)
-    (nested / "prices.csv").write_text("a,b")
-    snap = snapshot_dir(tmp_path)
-    assert "dashboard/data/prices.csv" in snap
-    assert not any("\\" in key for key in snap)
-    assert diff_snapshots({}, snap) == ["dashboard/data/prices.csv"]
-
-
-def test_diff_picks_up_new_and_changed(tmp_path: Path):
-    (tmp_path / "a.txt").write_text("x")
-    before = snapshot_dir(tmp_path)
-    # Add a new file + modify the existing one (size change forces a diff
-    # even if mtime resolution is coarse on the host filesystem).
-    (tmp_path / "a.txt").write_text("xyz")
-    (tmp_path / "b.txt").write_text("y")
-    after = snapshot_dir(tmp_path)
-    changes = diff_snapshots(before, after)
-    assert changes == ["a.txt", "b.txt"]
-
-
-def test_diff_ignores_deletions(tmp_path: Path):
-    """diff_snapshots tracks creations and modifications. A file that
-    existed before and is gone after is NOT flagged — provenance is
-    about what got produced, not what got cleaned up."""
-    (tmp_path / "a.txt").write_text("x")
-    before = snapshot_dir(tmp_path)
-    (tmp_path / "a.txt").unlink()
-    after = snapshot_dir(tmp_path)
-    assert diff_snapshots(before, after) == []
-
-
-def test_diff_empty_when_unchanged(tmp_path: Path):
-    (tmp_path / "a.txt").write_text("x")
-    before = snapshot_dir(tmp_path)
-    after = snapshot_dir(tmp_path)
-    assert diff_snapshots(before, after) == []
 
 
 # ─── Primary file pointer ───────────────────────────────────────────────────
@@ -822,14 +752,14 @@ def test_create_with_primary(store: ArtifactStore):
         primary="dashboard.html",
     )
     assert artifact.primary == "dashboard.html"
-    on_disk = json.loads(store.metadata_path(artifact.slug).read_text())
+    on_disk = json.loads((store.folder_for(artifact.slug) / METADATA_FILENAME).read_text())
     assert on_disk["primary"] == "dashboard.html"
 
 
 def test_create_without_primary_defaults_none(store: ArtifactStore):
     artifact = store.create(name="X", description="x", type="document")
     assert artifact.primary is None
-    on_disk = json.loads(store.metadata_path(artifact.slug).read_text())
+    on_disk = json.loads((store.folder_for(artifact.slug) / METADATA_FILENAME).read_text())
     # Field is present in JSON (Pydantic dumps null) — whether it
     # appears as null or omitted depends on Pydantic version, but
     # we don't depend on the absence either way; the model loads
@@ -864,7 +794,7 @@ def test_update_renames_without_moving_the_folder(store: ArtifactStore):
     assert updated.slug == artifact.slug
     assert store.folder_for(artifact.slug).is_dir()
     assert store.open(artifact.slug).name == "Product Usage Overview"
-    assert "Product Usage Overview" in store.readme_path(artifact.slug).read_text(encoding="utf-8")
+    assert "Product Usage Overview" in (store.folder_for(artifact.slug) / README_FILENAME).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("name", ["", "   ", "x" * 201])

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from dotenv import dotenv_values
-from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
+from pydantic import Field, PrivateAttr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, DotEnvSettingsSource, PydanticBaseSettingsSource
 from pydantic_settings.sources.utils import parse_env_vars
 
@@ -90,8 +90,7 @@ def leave_out_env_files_not_own(*, refresh: bool = False) -> list[LeftOutEnvFile
     checked the same way. Its folder gets the full check from the caller
     first when the caller uses it: `anton.cli.main` checks ``~/.anton``, the
     working folder's ``.anton`` and a ``.anton`` the working folder is or
-    sits in, and `anton.core.runtime._check_settings_folders` checks
-    ``~/.anton`` and the workspace's. The working folder's own ``.env``, the
+    sits in. The working folder's own ``.env``, the
     relative name, is checked the same way where a folder anton or Cowork
     made holds it (`_checks_working_folder_env`). In any other folder it is a
     project's own file, as before. Callers run this before they build
@@ -117,9 +116,7 @@ def leave_out_env_files_not_own(*, refresh: bool = False) -> list[LeftOutEnvFile
     A check that couldn't finish (`CheckUnfinished`), such as on EIO, says
     nothing about who owns the file: the file is named in what this returns,
     but its folder isn't refused and nothing is recorded, so the next
-    settings read checks it again. A host such as Cowork's runs this at
-    every session (`anton.core.runtime._check_settings_folders`), so a
-    refusal there would last until the host restarts. The user's own file
+    settings read checks it again. The user's own file
     whose mode bits prove another account can write it, and a file outside
     a ``.anton`` on another account's FUSE mount, are left out until they
     change, as after the ``chmod`` the first message gives, and their folder

@@ -328,7 +328,6 @@ class Workspace:
         self._anton_dir = base / ".anton"
         self._anton_md = self._anton_dir / "anton.md"
         self._env_file = self._anton_dir / ".env"
-        self._anton_md_last_read: datetime | None = None
         # Set by initialize(refuse_links=True): the reads below refuse a link too.
         self._refuse_links = False
         # Standalone secret writes protect the directory. Managed initialization
@@ -346,10 +345,6 @@ class Workspace:
         return self._base
 
     @property
-    def anton_md_path(self) -> Path:
-        return self._anton_md
-
-    @property
     def env_path(self) -> Path:
         return self._env_file
 
@@ -358,28 +353,6 @@ class Workspace:
     def is_initialized(self) -> bool:
         """Check if this workspace has been initialized (anton.md exists)."""
         return self._anton_md.is_file()
-
-    def has_non_anton_files(self) -> bool:
-        """Check if the folder contains files that aren't part of Anton."""
-        if not self._base.exists():
-            return False
-        for item in self._base.iterdir():
-            name = item.name
-            # Skip Anton's own files/dirs
-            if name in (".anton", ".env"):
-                continue
-            # Skip common hidden files
-            if name.startswith("."):
-                continue
-            return True
-        return False
-
-    def needs_confirmation(self) -> bool:
-        """Check if the user should confirm before initializing.
-
-        Returns True if the folder is non-empty and doesn't have anton.md.
-        """
-        return not self.is_initialized() and self.has_non_anton_files()
 
     # ── Initialization ───────────────────────────────────────────
 
@@ -533,32 +506,13 @@ class Workspace:
         """Read anton.md content. Returns None if it doesn't exist."""
         return self._read_own_file(self._anton_md)
 
-    def anton_md_modified_since_last_read(self) -> bool:
-        """Check if anton.md has been modified since last read_anton_md_tracked()."""
-        if not self._anton_md.is_file():
-            return False
-        mtime = datetime.fromtimestamp(self._anton_md.stat().st_mtime)
-        if self._anton_md_last_read is None:
-            return True
-        return mtime > self._anton_md_last_read
-
-    def read_anton_md_tracked(self) -> str | None:
-        """Read anton.md and track the read timestamp."""
-        content = self.read_anton_md()
-        if content is not None:
-            self._anton_md_last_read = datetime.now()
-        return content
-
     def read_anton_md_user_text(self) -> str:
-        """anton.md without the template boilerplate, or "" when nothing is left.
-
-        Unlike ``read_anton_md_tracked`` it does not mark the file as read.
-        """
+        """anton.md without the template boilerplate, or "" when nothing is left."""
         return anton_md_user_text(self.read_anton_md())
 
     def build_anton_md_context(self) -> str:
         """Build a prompt section from anton.md content, if any."""
-        text = anton_md_user_text(self.read_anton_md_tracked())
+        text = self.read_anton_md_user_text()
         if not text:
             return ""
 
@@ -606,10 +560,6 @@ class Workspace:
         """Get a specific secret from .anton/.env."""
         env = self.load_env()
         return env.get(key)
-
-    def has_secret(self, key: str) -> bool:
-        """Check if a secret exists in .anton/.env."""
-        return self.get_secret(key) is not None
 
     def set_secret(self, key: str, value: str) -> None:
         """Store a secret in .anton/.env without passing it through the LLM.

@@ -55,9 +55,6 @@ class SQLiteDriver:
             return float(item[self._ttl])
         return None
 
-    def _row_to_item(self, row: sqlite3.Row) -> dict:
-        return json.loads(row["body"])
-
     # --- Driver protocol ---
     def get(self, pk: str, sk: str | None, *, consistent: bool) -> dict | None:
         validate_key(pk, sk, self.schema)

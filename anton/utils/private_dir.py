@@ -454,9 +454,8 @@ def require_private_home(*, home: Path) -> None:
         check_anton_dir(base=home.parent, at_home=True, closed_this_run=closed_this_run)
 
 
-#: Whether the host asked for private folders. The CLI does when it starts,
-#: and so does a host that passes ``private_workspace=True`` to
-#: `anton.core.runtime.build_chat_session`. The writers that only add a file
+#: Whether the host asked for private folders. The CLI does when it starts.
+#: The writers that only add a file
 #: to ``~/.anton`` (a custom engine, the default data vault and the
 #: installation id) follow it through `host_anton_home`.
 _private_home_requested: bool | None = None

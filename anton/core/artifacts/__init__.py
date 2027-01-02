@@ -28,11 +28,6 @@ from anton.core.artifacts.models import (
     canonical_artifact_id,
     resolve_artifact_id,
 )
-from anton.core.artifacts.snapshot import (
-    DirSnapshot,
-    diff_snapshots,
-    snapshot_dir,
-)
 from anton.core.artifacts.store import ArtifactStore
 
 __all__ = [
@@ -43,13 +38,10 @@ __all__ = [
     "ArtifactDisplay",
     "ArtifactStore",
     "ArtifactType",
-    "DirSnapshot",
     "FileEntry",
     "ProvenanceEntry",
     "TurnEntry",
     "artifact_key",
     "canonical_artifact_id",
-    "diff_snapshots",
     "resolve_artifact_id",
-    "snapshot_dir",
 ]

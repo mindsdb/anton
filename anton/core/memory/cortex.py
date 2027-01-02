@@ -216,9 +216,10 @@ You are a memory compaction system. The user message is a numbered list of memor
 An index you leave out is deleted. Be conservative — when in doubt, keep the entry: two overlapping entries cost less than losing what only one of them said.
 """
 
-# The `## ` headings of `rules.md`, in file order. `save_rules` writes exactly
-# these three and `get_rules` reads each entry's `kind` off them, so compaction
-# has to round-trip the same set. First one doubles as the fallback heading.
+# The `## ` headings of `rules.md`, in file order. `_save_rules_unlocked`
+# writes exactly these three and `get_rules` reads each entry's `kind` off them,
+# so compaction has to round-trip the same set. First one doubles as the
+# fallback heading.
 # They are also the only sections the system prompt renders, so a rule under
 # any other heading is neither shown nor counted in memory_read.
 _RULE_SECTIONS = ("always", "never", "when")

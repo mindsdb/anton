@@ -239,24 +239,6 @@ def check_draft_text(key: str, value: Any) -> str | None:
     return _check_text(value, key, cap, long_text=key in _LONG_TEXTS)
 
 
-def check_header_name(name: Any, where: str = "The template") -> None:
-    """Refuse a header name a connector template may not set, by the shared rule.
-
-    Args:
-        name: The header name as the template gives it.
-        where: Where the name sits, for the message.
-
-    Raises:
-        ConnectorDraftError: when ``connector_auth_rules.check_header_name``
-            refuses it, with the scrubber as its secret detector. The message
-            never quotes the name, which is model text.
-    """
-    try:
-        rules.check_header_name(name, where, _scrubbed)
-    except rules.AuthRuleError as e:
-        raise ConnectorDraftError(str(e)) from e
-
-
 def _check_keys(data: dict, allowed: frozenset[str], where: str) -> None:
     """Refuse keys outside ``allowed`` without naming them; a key is model text too."""
     if not set(data) <= allowed:

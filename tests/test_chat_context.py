@@ -218,7 +218,7 @@ class TestMemorizeTool:
 class TestAntonMdInjection:
     async def test_anton_md_injected_into_system_prompt(self, ws, cortex):
         """anton.md content is injected into the system prompt."""
-        ws.anton_md_path.write_text("This project uses Django and PostgreSQL")
+        (ws.base / ".anton" / "anton.md").write_text("This project uses Django and PostgreSQL")
 
         mock_llm = make_mock_llm()
         mock_llm.plan = AsyncMock(return_value=_text_response("Hello!"))
@@ -237,7 +237,7 @@ class TestAntonMdInjection:
 
     async def test_empty_anton_md_no_section(self, ws, cortex):
         """Empty anton.md doesn't add a section to the prompt."""
-        ws.anton_md_path.write_text("")
+        (ws.base / ".anton" / "anton.md").write_text("")
 
         mock_llm = make_mock_llm()
         mock_llm.plan = AsyncMock(return_value=_text_response("Hello!"))

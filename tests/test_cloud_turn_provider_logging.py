@@ -13,7 +13,7 @@ import openai
 import pytest
 from openai.types.chat import ChatCompletion
 
-from anton.cloud_turn.__main__ import _scrub, _stderr_log_handler, stream_turn
+from anton.cloud_turn.__main__ import _scrub, stream_turn
 from anton.core.llm.anthropic import AnthropicProvider
 from anton.core.llm.openai import OpenAIProvider
 from anton.core.llm.provider import (
@@ -21,6 +21,7 @@ from anton.core.llm.provider import (
     ProviderOverloadedError,
     TransientProviderError,
 )
+from anton.diagnostics import make_formatter
 
 
 PRIVATE = "provider-body-private-marker-3304"
@@ -32,7 +33,9 @@ CLOUD_LOGGER = "anton.cloud_turn.__main__"
 def pod_stderr() -> Iterator[io.StringIO]:
     """The pod's root stderr handler, writing to a buffer the test can read."""
     stream = io.StringIO()
-    handler = _stderr_log_handler(stream=stream)
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(ProviderErrorFilter())
+    handler.setFormatter(make_formatter())
     root = logging.getLogger()
     root.addHandler(handler)
     try:

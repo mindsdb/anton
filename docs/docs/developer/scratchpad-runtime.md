@@ -592,7 +592,7 @@ Each model call from these helpers builds its own provider client and closes it 
 handle_scratchpad(session, tc_input)             tool_handlers.py
   → prepare_scratchpad_exec(...)                 validate code/args
   → ACC observe: scratchpad_call
-  → _fire_pre_execute(session, prelim_cell)      cerebellum counter
+  → _fire_pre_execute(session, prelim_cell)      cerebellum hook (no-op)
   → pad.execute(code, ...)                       pure runtime execution
   → _fire_post_execute(session, cell)            cerebellum buffers errors
   → ACC observe: scratchpad_result | scratchpad_killed

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from anton.core.artifacts.ooxml_lint import lint_docx, lint_pptx
+from anton.core.artifacts.ooxml_lint import lint_ooxml
 from tests.ooxml_fixtures import (
     minimal_docx_parts,
     minimal_pptx_parts,
@@ -28,7 +28,7 @@ def _messages(findings) -> str:
 
 
 def test_minimal_valid_deck_is_clean(tmp_path: Path):
-    assert lint_pptx(write_minimal_pptx(tmp_path / "deck.pptx")) == []
+    assert lint_ooxml(write_minimal_pptx(tmp_path / "deck.pptx"), "pptx") == []
 
 
 def test_truncated_deck_is_reported(tmp_path: Path):
@@ -38,21 +38,21 @@ def test_truncated_deck_is_reported(tmp_path: Path):
     deck = tmp_path / "deck.pptx"
     deck.write_bytes(good[: len(good) // 2])
 
-    assert "not a valid" in _messages(lint_pptx(deck))
+    assert "not a valid" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_non_zip_is_reported(tmp_path: Path):
     deck = tmp_path / "deck.pptx"
     deck.write_text("<html><body>slides</body></html>")
 
-    assert "not a valid" in _messages(lint_pptx(deck))
+    assert "not a valid" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_empty_file_is_reported(tmp_path: Path):
     deck = tmp_path / "deck.pptx"
     deck.write_bytes(b"")
 
-    assert lint_pptx(deck)
+    assert lint_ooxml(deck, "pptx")
 
 
 def test_corrupt_member_is_reported(tmp_path: Path):
@@ -64,7 +64,7 @@ def test_corrupt_member_is_reported(tmp_path: Path):
     data[offset] ^= 0xFF
     deck.write_bytes(bytes(data))
 
-    assert lint_pptx(deck)
+    assert lint_ooxml(deck, "pptx")
 
 
 def test_missing_content_types_is_reported(tmp_path: Path):
@@ -72,7 +72,7 @@ def test_missing_content_types_is_reported(tmp_path: Path):
     del parts["[Content_Types].xml"]
     deck = write_package(tmp_path / "deck.pptx", parts)
 
-    assert "[Content_Types].xml" in _messages(lint_pptx(deck))
+    assert "[Content_Types].xml" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_missing_package_relationships_is_reported(tmp_path: Path):
@@ -80,7 +80,7 @@ def test_missing_package_relationships_is_reported(tmp_path: Path):
     del parts["_rels/.rels"]
     deck = write_package(tmp_path / "deck.pptx", parts)
 
-    assert "_rels/.rels" in _messages(lint_pptx(deck))
+    assert "_rels/.rels" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_slide_referenced_but_missing_is_reported(tmp_path: Path):
@@ -91,7 +91,7 @@ def test_slide_referenced_but_missing_is_reported(tmp_path: Path):
     del parts["ppt/slides/_rels/slide1.xml.rels"]
     deck = write_package(tmp_path / "deck.pptx", parts)
 
-    assert "ppt/slides/slide1.xml" in _messages(lint_pptx(deck))
+    assert "ppt/slides/slide1.xml" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_malformed_xml_part_is_reported(tmp_path: Path):
@@ -99,7 +99,7 @@ def test_malformed_xml_part_is_reported(tmp_path: Path):
     parts["ppt/slides/slide1.xml"] = parts["ppt/slides/slide1.xml"].replace("</p:sld>", "")
     deck = write_package(tmp_path / "deck.pptx", parts)
 
-    assert "ppt/slides/slide1.xml" in _messages(lint_pptx(deck))
+    assert "ppt/slides/slide1.xml" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_dangling_relationship_id_is_reported(tmp_path: Path):
@@ -110,7 +110,7 @@ def test_dangling_relationship_id_is_reported(tmp_path: Path):
     )
     deck = write_package(tmp_path / "deck.pptx", parts)
 
-    assert "rId9" in _messages(lint_pptx(deck))
+    assert "rId9" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_part_without_a_content_type_is_reported(tmp_path: Path):
@@ -118,14 +118,14 @@ def test_part_without_a_content_type_is_reported(tmp_path: Path):
     parts["ppt/media/image1.png"] = b"\x89PNG\r\n\x1a\n"
     deck = write_package(tmp_path / "deck.pptx", parts)
 
-    assert "ppt/media/image1.png" in _messages(lint_pptx(deck))
+    assert "ppt/media/image1.png" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_word_document_named_pptx_is_reported(tmp_path: Path):
     """A valid package of the wrong kind still will not open as a deck."""
     deck = write_package(tmp_path / "deck.pptx", minimal_docx_parts())
 
-    assert "presentation" in _messages(lint_pptx(deck))
+    assert "presentation" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_external_relationship_is_not_a_missing_part(tmp_path: Path):
@@ -138,30 +138,30 @@ def test_external_relationship_is_not_a_missing_part(tmp_path: Path):
     )
     deck = write_package(tmp_path / "deck.pptx", parts)
 
-    assert lint_pptx(deck) == []
+    assert lint_ooxml(deck, "pptx") == []
 
 
 def test_unreadable_file_means_could_not_check(tmp_path: Path):
-    assert lint_pptx(tmp_path / "does-not-exist.pptx") is None
+    assert lint_ooxml(tmp_path / "does-not-exist.pptx", "pptx") is None
 
 
 def test_minimal_valid_document_is_clean(tmp_path: Path):
-    assert lint_docx(write_minimal_docx(tmp_path / "report.docx")) == []
+    assert lint_ooxml(write_minimal_docx(tmp_path / "report.docx"), "docx") == []
 
 
 def test_deck_named_docx_is_reported(tmp_path: Path):
     doc = write_minimal_pptx(tmp_path / "report.docx")
 
-    assert "document" in _messages(lint_docx(doc))
+    assert "document" in _messages(lint_ooxml(doc, "docx"))
 
 
-@pytest.mark.parametrize("lint", [lint_pptx, lint_docx])
-def test_many_findings_are_capped(tmp_path: Path, lint):
+@pytest.mark.parametrize("kind", ["pptx", "docx"])
+def test_many_findings_are_capped(tmp_path: Path, kind):
     """A badly broken package must not flood the agent's tool result."""
     parts = minimal_pptx_parts()
     for i in range(60):
         parts[f"ppt/media/extra{i}.bin"] = b"x"
-    findings = lint(write_package(tmp_path / "x.pptx", parts))
+    findings = lint_ooxml(write_package(tmp_path / "x.pptx", parts), kind)
 
     assert findings is not None
     assert len(findings) <= 21
@@ -186,7 +186,7 @@ def test_corrupt_non_xml_member_is_reported(tmp_path: Path):
     data[data.find(b"pixels")] ^= 0xFF
     deck.write_bytes(bytes(data))
 
-    assert "checksum" in _messages(lint_pptx(deck))
+    assert "checksum" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_oversized_required_part_means_could_not_check(tmp_path: Path, monkeypatch):
@@ -199,7 +199,7 @@ def test_oversized_required_part_means_could_not_check(tmp_path: Path, monkeypat
     deck = write_package(tmp_path / "deck.pptx", parts)
     monkeypatch.setattr(ooxml_lint, "_MAX_XML_PART_BYTES", 1024)
 
-    assert lint_pptx(deck) is None
+    assert lint_ooxml(deck, "pptx") is None
 
 
 def test_package_too_large_in_total_means_could_not_check(tmp_path: Path, monkeypatch):
@@ -210,7 +210,7 @@ def test_package_too_large_in_total_means_could_not_check(tmp_path: Path, monkey
     deck = write_minimal_pptx(tmp_path / "deck.pptx")
     monkeypatch.setattr(ooxml_lint, "_MAX_TOTAL_UNCOMPRESSED_BYTES", 1024)
 
-    assert lint_pptx(deck) is None
+    assert lint_ooxml(deck, "pptx") is None
 
 
 _STRICT_REL = "http://purl.oclc.org/ooxml/officeDocument/relationships"
@@ -229,7 +229,7 @@ def _strict(parts: dict[str, str]) -> dict[str, str]:
 def test_strict_ooxml_deck_is_clean(tmp_path: Path):
     deck = write_package(tmp_path / "deck.pptx", _strict(minimal_pptx_parts()))
 
-    assert lint_pptx(deck) == []
+    assert lint_ooxml(deck, "pptx") == []
 
 
 def test_strict_ooxml_dangling_relationship_id_is_reported(tmp_path: Path):
@@ -237,7 +237,7 @@ def test_strict_ooxml_dangling_relationship_id_is_reported(tmp_path: Path):
     parts["ppt/presentation.xml"] = parts["ppt/presentation.xml"].replace('r:id="rId2"', 'r:id="rId9"')
     deck = write_package(tmp_path / "deck.pptx", parts)
 
-    assert "rId9" in _messages(lint_pptx(deck))
+    assert "rId9" in _messages(lint_ooxml(deck, "pptx"))
 
 
 def test_part_names_match_case_insensitively(tmp_path: Path):
@@ -253,4 +253,4 @@ def test_part_names_match_case_insensitively(tmp_path: Path):
     )
     deck = write_package(tmp_path / "deck.pptx", parts)
 
-    assert lint_pptx(deck) == []
+    assert lint_ooxml(deck, "pptx") == []

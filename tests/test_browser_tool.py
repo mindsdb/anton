@@ -24,13 +24,15 @@ from anton.core.browser.page import (
     DETAIL_BYTES,
     PAGE_TEXT_HEADING,
     PERIPHERY_BYTES,
+    SHORTLIST_SIZE,
     STOPPED_LINE,
     TEXT_CHANGES_HEADING,
+    candidates,
     format_diff,
     format_gone,
     format_page,
     human_check,
-    shortlist,
+    rank,
     signature,
 )
 from anton.core.browser.policy import parse_step, signed_in_request, step_request, target_request
@@ -1082,7 +1084,7 @@ def test_the_prompt_says_to_link_each_result_to_its_own_page():
 
 
 def test_shortlist_ranks_goal_words_and_drops_disabled():
-    ranked = shortlist(model(PAGE).elements, "open today's deals")
+    ranked = rank(candidates(model(PAGE).elements), "open today's deals")[:SHORTLIST_SIZE]
     assert ranked[0].id == 3
     assert 4 not in [el.id for el in ranked]
 
@@ -1103,7 +1105,7 @@ CALENDAR = {
 
 
 def test_with_a_dialog_open_the_shortlist_is_the_dialog_and_ranks_the_dates_day_by_its_month():
-    ranked = shortlist(model(CALENDAR).elements, "pick the departure date", {"depart": "2026-11-27"})
+    ranked = rank(candidates(model(CALENDAR).elements), "pick the departure date", {"depart": "2026-11-27"})[:SHORTLIST_SIZE]
     assert all(el.in_dialog for el in ranked)
     # November's 27 first: its name is the day and its month is around it; December's 27 next.
     assert [el.id for el in ranked[:2]] == [37, 77]

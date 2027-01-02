@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
-from typing import Any
 
 from . import errors
 from .base import Driver  # noqa: F401  (documents intent; Protocol is structural)

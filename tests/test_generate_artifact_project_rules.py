@@ -174,7 +174,7 @@ async def test_the_cold_api_spec_gets_the_run_rules(tmp_path, monkeypatch):
     assert seen["project_rules"] == RULES
 
 
-TEAL = "## Your Memory — Global Rules\n## Always\n- Always use teal (#008080) for chart bars"
+TEAL ="## Your Memory — Global Rules\n## Always\n- Always use teal (#008080) for chart bars"
 
 
 @pytest.mark.parametrize(
@@ -306,8 +306,7 @@ def test_nothing_recalled_leaves_the_page_writers_and_the_cold_spec_as_they_were
     )[0] == prompts.build_tech_spec_prompt(_state(tmp_path))[0]
 
 
-async def test_generate_reads_anton_md_into_the_run_without_marking_it_read(tmp_path, monkeypatch):
-    """The main agent's `anton_md_modified_since_last_read` stays its own."""
+async def test_generate_reads_anton_md_into_the_run(tmp_path, monkeypatch):
     seen = {}
 
     async def fake_run(state, *, entry):
@@ -318,7 +317,7 @@ async def test_generate_reads_anton_md_into_the_run_without_marking_it_read(tmp_
     monkeypatch.setattr(engine, "_scratchpads_context", lambda session: "")
     workspace = Workspace(tmp_path)
     workspace.initialize()
-    workspace.anton_md_path.write_text(RULE + "\n", encoding="utf-8")
+    (workspace.base / ".anton" / "anton.md").write_text(RULE + "\n", encoding="utf-8")
     session = _session()
     session._workspace = workspace
     art = tmp_path / "art"
@@ -332,7 +331,6 @@ async def test_generate_reads_anton_md_into_the_run_without_marking_it_read(tmp_
     state = seen["state"]
     assert state.project_rules == RULES
     assert RULE in state.pipeline_system
-    assert workspace.anton_md_modified_since_last_read() is True
 
 
 def test_an_untouched_template_workspace_has_no_rules(tmp_path):

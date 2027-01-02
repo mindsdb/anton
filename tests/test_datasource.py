@@ -515,44 +515,6 @@ class TestDatasourceRegistry:
         assert reg.get("mysql").display_name == "MySQL"
 
 
-class TestDeriveConnectionName:
-    def test_single_field_name_from(self, registry):
-        engine = registry.get("postgresql")  # name_from: database
-        name = registry.derive_name(engine, {"database": "prod_db", "host": "x"})
-        assert name == "prod_db"
-
-    def test_missing_name_from_field_returns_empty(self, registry):
-        engine = registry.get("postgresql")
-        assert registry.derive_name(engine, {"host": "x"}) == ""
-
-    def test_no_name_from_returns_empty(self):
-        engine = DatasourceEngine(engine="test", display_name="Test", name_from="")
-        reg = DatasourceRegistry.__new__(DatasourceRegistry)
-        reg._engines = {}
-        assert reg.derive_name(engine, {"host": "x"}) == ""
-
-    def test_list_name_from(self):
-        engine = DatasourceEngine(
-            engine="test",
-            display_name="Test",
-            name_from=["host", "database"],
-        )
-        reg = DatasourceRegistry.__new__(DatasourceRegistry)
-        reg._engines = {}
-        name = reg.derive_name(engine, {"host": "db.example.com", "database": "prod"})
-        assert name == "db.example.com_prod"
-
-    def test_list_name_from_skips_missing(self):
-        engine = DatasourceEngine(
-            engine="test",
-            display_name="Test",
-            name_from=["host", "database"],
-        )
-        reg = DatasourceRegistry.__new__(DatasourceRegistry)
-        reg._engines = {}
-        assert reg.derive_name(engine, {"host": "db.example.com"}) == "db.example.com"
-
-
 class TestDatasourceRegistryUserOverrides:
     def test_user_override_wins(self, tmp_path, datasources_md):
         """A user-defined engine with same slug overrides the builtin."""

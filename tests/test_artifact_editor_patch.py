@@ -24,8 +24,8 @@ from anton.core.artifact_editor.patch import (
     PatchParseError,
     _clip,
     _is_compact,
-    _lines_of,
     _similarity,
+    _split,
     _without_stray_removals,
     apply_patch,
     parse_patch,
@@ -200,7 +200,7 @@ def test_compact_failures_carry_the_same_diagnostics():
     ],
 )
 def test_is_compact_patch_tells_the_formats_apart(patch, compact):
-    assert _is_compact(_lines_of(patch)) is compact
+    assert _is_compact(_split(patch)[0]) is compact
 
 
 def test_compact_and_unified_still_coexist():

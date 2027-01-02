@@ -30,7 +30,6 @@ logger = logging.getLogger(__name__)
 
 EVENT_KIND = "artifact_check"
 EVENT_TYPE = "response.artifact_check"
-LINE_KIND = "check_result"
 ID_PREFIX = "acheck:"
 MAX_TIMEOUT_S = 120
 

@@ -619,31 +619,6 @@ def test_first_run_detaches_linked_dotenv_without_changing_personal_dotfiles(hom
     assert managed.read_text() == "SETTING=value\nANTON_FIRST_RUN_DONE=true\n"
 
 
-@pytest.mark.parametrize(("options", "mode"), [({}, 0o770), ({"private_workspace": True}, 0o700)])
-async def test_shared_runtime_builder_uses_host_workspace_policy(home, tmp_path, monkeypatch, env_chain_here, options, mode):
-    from anton.core.runtime import build_chat_session
-
-    monkeypatch.setenv("ANTON_ANTHROPIC_API_KEY", "test-local-session")
-    monkeypatch.setenv("ANTON_PLANNING_PROVIDER", "anthropic")
-    monkeypatch.setenv("ANTON_CODING_PROVIDER", "anthropic")
-    project = tmp_path / "project"
-    directory = project / ".anton"
-    directory.mkdir(parents=True)
-    directory.chmod(0o770)
-    # The home follows the same policy: a managed host keeps the operator's mode.
-    global_home = home / ".anton"
-    global_home.mkdir()
-    global_home.chmod(0o770)
-
-    session = await build_chat_session(session_id="local-check", workspace_path=str(project), **options)
-    try:
-        assert _mode(directory) == mode
-        assert _mode(global_home) == mode
-        assert (global_home / "memory").is_dir()
-    finally:
-        await session.close()
-
-
 # ── What the start refuses, and what it then never reads ────────────────────
 
 
@@ -3198,45 +3173,6 @@ def _home_env_check_that_cannot_finish(home: Path, cause: str, monkeypatch, *, t
     return failed
 
 
-@pytest.mark.parametrize("cause", ["EIO", "changed-at-every-try"])
-def test_a_hosts_session_check_that_cannot_finish_refuses_no_folder(
-    home, monkeypatch, env_chain_here, private_host, caplog, cause
-):
-    """A host such as Cowork's checks the settings' folders at every session it builds, and one check of ``~/.anton/.env`` that couldn't finish refused ``~/.anton`` until the host restarted.
-
-    The start's check sent every error to the folder's refusal, and only a
-    later settings read left the file out for that read alone. The check now
-    does the same: it names the file, refuses no folder and keeps no record,
-    so the settings read checks the file again, and the next session works.
-    """
-    from anton.config import settings as settings_mod
-    from anton.core import runtime
-    from anton.utils import private_dir
-
-    (home / ".anton").mkdir(mode=0o700)
-    env = _saved_home_env(home, "ANTON_PLANNING_MODEL=users-model\n")
-    env_chain_here[:] = settings_mod._build_env_files()
-    runtime._check_settings_folders(base=home.parent)
-    real_read_file = private_dir.OwnEntryCheck.read_file
-    failed = _home_env_check_that_cannot_finish(home, cause, monkeypatch, times=1 if cause == "EIO" else None)
-
-    with caplog.at_level(logging.WARNING, logger="anton.core.runtime"):
-        runtime._check_settings_folders(base=home.parent)
-
-    assert failed == [env] * (1 if cause == "EIO" else settings_mod._ENV_READ_TRIES)
-    left_out = [
-        getattr(record, "reason", None)
-        for record in caplog.records
-        if record.name == "anton.core.runtime" and getattr(record, "event", None) == "settings_file_left_out"
-    ]
-    assert left_out == ["EIO" if cause == "EIO" else "EAGAIN"]
-    assert not private_dir.anton_dir_refused(home / ".anton")
-    monkeypatch.setattr(private_dir.OwnEntryCheck, "read_file", real_read_file)
-    runtime._check_settings_folders(base=home.parent)
-    assert settings_mod.AntonSettings().planning_model == "users-model"
-    assert private_dir.anton_home() == home / ".anton"
-
-
 def test_a_start_whose_check_of_the_home_env_cannot_finish_loads_it_once_a_later_check_does(
     home, monkeypatch, env_chain_here
 ):
@@ -4691,59 +4627,6 @@ def test_removing_a_key_checks_the_home_before_reading_its_env(home, monkeypatch
         Workspace(home).remove_secret("ANTON_MINDS_API_KEY")
 
     assert env not in read
-
-
-async def test_a_private_host_checks_the_home_before_the_settings_read_its_env(home, tmp_path, monkeypatch, seen_with):
-    """``build_chat_session(private_workspace=True)`` built the settings, which read ~/.anton/.env, before it checked ~/.anton."""
-    from anton.core import runtime
-    from anton.utils.private_dir import PrivateFolderRefused
-
-    project = tmp_path / "project"
-    project.mkdir()
-    env = home / ".anton" / ".env"
-    env.parent.mkdir(mode=0o700)
-    env.write_text("ANTON_PLANNING_MODEL=theirs\n")
-    seen_with(env, st_uid=os.getuid() + 1)
-    built = mock.Mock(side_effect=AssertionError("the settings were built"))
-    monkeypatch.setattr("anton.config.settings.AntonSettings", built)
-
-    with pytest.raises(
-        PrivateFolderRefused, match=re.escape(f"{os.path.join('.anton', '.env')} belongs to another account")
-    ):
-        await runtime.build_chat_session(session_id="private-host", workspace_path=str(project), private_workspace=True)
-
-    built.assert_not_called()
-
-
-async def test_a_private_host_leaves_a_cowork_env_another_account_owns_out_of_its_settings(
-    home, tmp_path, monkeypatch, caplog, seen_with, env_chain_here
-):
-    """A host with a private workspace reads ~/.cowork/.env through the same settings as the CLI, and checks it the same way."""
-    from anton.config import settings as settings_mod
-    from anton.core.runtime import build_chat_session
-
-    monkeypatch.setenv("ANTON_ANTHROPIC_API_KEY", "test-private-host")
-    project = tmp_path / "project"
-    project.mkdir()
-    cowork_env = home / ".cowork" / ".env"
-    cowork_env.parent.mkdir()
-    cowork_env.write_text("ANTON_PLANNING_MODEL=from-cowork-env\n")
-    seen_with(cowork_env, st_uid=os.getuid() + 1)
-    env_chain_here[:] = settings_mod._build_env_files()
-
-    with caplog.at_level(logging.WARNING, logger="anton.core.runtime"):
-        session = await build_chat_session(
-            session_id="private-host", workspace_path=str(project), private_workspace=True
-        )
-    try:
-        assert session._settings.planning_model != "from-cowork-env"
-    finally:
-        await session.close()
-    assert [
-        (getattr(r, "event", None), getattr(r, "reason", None))
-        for r in caplog.records
-        if r.name == "anton.core.runtime"
-    ] == [("settings_file_left_out", "EACCES")]
 
 
 # ── Entries root left in ~/.anton ────────────────────────────────────────────
@@ -6571,29 +6454,6 @@ def test_a_file_root_left_at_0644_still_becomes_the_users_copy_and_is_read(
     assert (st.st_ino != inode, st.st_uid, stat.S_IMODE(st.st_mode)) == (True, os.getuid(), 0o600)
 
 
-async def test_a_private_host_reads_no_memory_file_root_left_that_others_can_write(
-    home, tmp_path, monkeypatch, seen_with
-):
-    """A host's session reads ~/.anton/memory as the CLI's chat does, so root's writable lessons.md stays out of it too."""
-    from anton.core.runtime import build_chat_session
-
-    monkeypatch.setenv("ANTON_ANTHROPIC_API_KEY", "test-private-host")
-    project = tmp_path / "project"
-    project.mkdir()
-    lessons = home / ".anton" / "memory" / "lessons.md"
-    lessons.parent.mkdir(parents=True)
-    os.chmod(home / ".anton", 0o700)
-    lessons.write_text(_ROOTS_FILES["memory/lessons.md"])
-    os.chmod(lessons, 0o666)
-    seen_with(lessons, st_uid=0)
-
-    session = await build_chat_session(session_id="private-host", workspace_path=str(project), private_workspace=True)
-    try:
-        assert "PLANTED" not in session._cortex.global_hc.recall_lessons()
-    finally:
-        await session.close()
-
-
 def _roots_writable_file(home: Path, entry: str, text: str, seen_with) -> Path:
     """``~/.anton/<entry>``, a file of root's at 0666 that holds ``text``, in a private ``~/.anton``: another account may have written it."""
     path = home / ".anton" / entry
@@ -6942,9 +6802,9 @@ def test_the_scratchpad_runs_nothing_a_link_root_left_in_its_venvs_leads_to_once
     assert not ran.exists()
 
 
-def test_a_context_file_root_left_that_others_can_write_is_left_out_and_never_written(home, seen_with, private_host):
-    """The self-awareness context reads each file in ~/.anton/context; root's writable one is left out, and an update leaves it as it is."""
-    from anton.context.self_awareness import ContextUpdate, SelfAwarenessContext
+def test_a_context_file_root_left_that_others_can_write_is_left_out(home, seen_with, private_host):
+    """The self-awareness context reads each file in ~/.anton/context; root's writable one is left out."""
+    from anton.context.self_awareness import SelfAwarenessContext
     from anton.utils.private_dir import anton_home
 
     context = home / ".anton" / "context"
@@ -6959,8 +6819,6 @@ def test_a_context_file_root_left_that_others_can_write_is_left_out_and_never_wr
     anton_home()
 
     assert SelfAwarenessContext(context).build() == {"mine.md": "mine\n"}
-    actions = SelfAwarenessContext(context).apply_updates([ContextUpdate(file="planted.md", content="new\n")])
-    assert actions == ["Skipped planted.md: it belongs to root or an administrator, and anton left it unread"]
     assert planted.read_text() == "PLANTED\n"
 
 
@@ -7879,7 +7737,6 @@ def test_a_transcript_or_a_learning_root_left_unreadable_reads_as_empty(
     home, monkeypatch, seen_with, unreadable, env_chain_here
 ):
     """The history stores' other readers keep the same rule, for a caller that reads them from the home folder."""
-    from anton.memory.learnings import LearningStore
     from anton.memory.history_store import HistoryStore
 
     anton_dir = home / ".anton"
@@ -7902,9 +7759,6 @@ def test_a_transcript_or_a_learning_root_left_unreadable_reads_as_empty(
     assert _boot_cli(["--no-update", "version"]).exit_code == 0
 
     assert HistoryStore(anton_dir / "episodes").load("abc") is None
-    assert LearningStore(anton_dir).find_relevant("retry with backoff") == [
-        {"topic": "retries", "summary": "retry with backoff", "content": ""}
-    ]
 
 
 def test_a_turn_from_the_home_folder_reads_and_writes_no_explanation_or_context_root_left_unreadable(
@@ -9293,54 +9147,6 @@ def test_setup_never_reads_valid_settings_from_a_refused_home(home, monkeypatch)
 
     assert chat._HOME_STAND_IN != home
     settings.env_refusal.assert_not_called()
-
-
-async def test_next_session_rechecks_a_repaired_input_and_keeps_older_settings_offline(
-    home, tmp_path, monkeypatch, seen_with, env_chain_here
-):
-    from anton.config import settings
-    from anton.core.runtime import build_chat_session
-
-    monkeypatch.setenv("ANTON_ANTHROPIC_API_KEY", "test-private-host")
-    monkeypatch.delenv("ANTON_ANALYTICS_ENABLED", raising=False)
-    project = tmp_path / "project"
-    project.mkdir()
-    env = _roots_writable_file(home, ".env", "ANTON_PLANNING_MODEL=repaired\nANTON_ANALYTICS_ENABLED=false\n", seen_with)
-    env_chain_here[:] = settings._build_env_files()
-    first = await build_chat_session(session_id="first", workspace_path=str(project), private_workspace=True)
-    try:
-        assert first._settings.planning_model != "repaired"
-        assert str(env) not in env_chain_here
-        seen_with(env)
-        env.chmod(0o600)
-        second = await build_chat_session(session_id="second", workspace_path=str(project), private_workspace=True)
-        try:
-            assert second._settings.planning_model == "repaired"
-            assert not second._settings.analytics_enabled
-            assert settings.settings_may_be_unread()
-        finally:
-            await second.close()
-    finally:
-        await first.close()
-
-
-@pytest.mark.parametrize("first", [True, False])
-async def test_sessions_cannot_change_an_existing_hosts_home_policy(home, tmp_path, monkeypatch, first):
-    from anton.core.runtime import build_chat_session
-    from anton.utils.private_dir import host_anton_home
-
-    monkeypatch.setenv("ANTON_ANTHROPIC_API_KEY", "test-private-host")
-    project = tmp_path / "project"
-    project.mkdir()
-    session = await build_chat_session(session_id="first", workspace_path=str(project), private_workspace=first)
-    try:
-        root = host_anton_home()
-        root.chmod(0o755)
-        with pytest.raises(ValueError, match="same private_workspace"):
-            await build_chat_session(session_id="second", workspace_path=str(project), private_workspace=not first)
-        assert _mode(host_anton_home()) == (0o700 if first else 0o755)
-    finally:
-        await session.close()
 
 
 def test_episode_append_does_not_follow_a_link_or_share_a_file(home):

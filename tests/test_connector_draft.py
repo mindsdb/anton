@@ -18,13 +18,14 @@ from pathlib import Path
 
 import pytest
 
+from anton.core.tools.connector_auth_rules import AuthRuleError, check_header_name
 from anton.core.tools.connector_draft import (
     MAX_DRAFTS_PER_TURN,
     MAX_FIELDS,
     ConnectorDraftBox,
     ConnectorDraftError,
+    _scrubbed,
     check_draft_text,
-    check_header_name,
     connector_draft_tool,
     parse_connector_draft,
 )
@@ -753,24 +754,24 @@ def test_the_shared_header_name_cases_are_pinned_and_canonical():
 @pytest.mark.parametrize("case", json.loads(_HEADER_CASES.read_text(encoding="ascii")), ids=repr)
 def test_the_header_name_rule_matches_the_shared_cases(case):
     if case["allowed"]:
-        check_header_name(case["name"])
+        check_header_name(case["name"], looks_secret=_scrubbed)
     else:
-        with pytest.raises(ConnectorDraftError, match="header name that is not allowed") as exc:
-            check_header_name(case["name"])
+        with pytest.raises(AuthRuleError, match="header name that is not allowed") as exc:
+            check_header_name(case["name"], looks_secret=_scrubbed)
         assert not case["name"] or case["name"] not in str(exc.value)
 
 
 def test_the_header_name_rule_refuses_a_held_value_on_its_own(held_value):
-    with pytest.raises(ConnectorDraftError, match="header name that is not allowed") as exc:
-        check_header_name(f"X-{held_value}")
+    with pytest.raises(AuthRuleError, match="header name that is not allowed") as exc:
+        check_header_name(f"X-{held_value}", looks_secret=_scrubbed)
 
     assert held_value not in str(exc.value)
 
 
 @pytest.mark.parametrize("name", [None, 7, b"Authorization"])
 def test_a_header_name_that_is_not_text_is_refused(name):
-    with pytest.raises(ConnectorDraftError, match=r"^auth\.headers has a header name"):
-        check_header_name(name, "auth.headers")
+    with pytest.raises(AuthRuleError, match=r"^auth\.headers has a header name"):
+        check_header_name(name, "auth.headers", looks_secret=_scrubbed)
 
 
 @pytest.mark.parametrize("name", ["base_url", "label", "user_label"])

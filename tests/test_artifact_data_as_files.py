@@ -243,7 +243,6 @@ def test_editor_masks_the_file_binding_like_the_inline_block(tmp_path):
 
 def test_editor_prompt_follows_the_flag():
     off, on = prompts.instructions(), prompts.instructions(multi_file=True)
-    assert prompts.INSTRUCTIONS == off
     assert "ONE self-contained page" in off and "ONE self-contained page" not in on
     assert "styles/site.css" in on and "never edit either" in on
 

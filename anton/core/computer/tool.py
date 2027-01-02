@@ -786,10 +786,6 @@ def planner_prompt(platform: str | None = None) -> str:
     return _PLANNER_TEMPLATE.format(**_words(platform))
 
 
-#: A Mac's planner prompt.
-PLANNER_PROMPT = planner_prompt()
-
-
 def _planner_stream(session: "ChatSession", system: str, messages: list[dict]):
     """The session's coding model, through its own client and provider (the
     fast model the host configured); its main model when no coding model is set."""
@@ -1085,11 +1081,6 @@ def computer_tool_schema(platform: str | None = None) -> dict:
         },
         "required": ["action"],
     }
-
-
-#: A Mac's tool prompt and schema.
-COMPUTER_TOOL_PROMPT = computer_tool_prompt()
-COMPUTER_TOOL_SCHEMA = computer_tool_schema()
 
 
 def build_computer_tool(platform: str | None = None):

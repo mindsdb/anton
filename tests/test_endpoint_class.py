@@ -21,9 +21,12 @@ from anton.core.llm.endpoints import (
     ENDPOINT_MINDSHUB,
     ENDPOINT_THIRD_PARTY,
     ENDPOINT_UNKNOWN,
-    VALID_ENDPOINT_CLASSES,
     classify_base_url,
     classify_endpoint,
+)
+
+VALID_ENDPOINT_CLASSES = frozenset(
+    {ENDPOINT_LOCAL, ENDPOINT_MINDSHUB, ENDPOINT_THIRD_PARTY}
 )
 
 
