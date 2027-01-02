@@ -990,7 +990,9 @@ if _scratchpad_model:
                         model=_llm_model,
                         system=_WEB_SEARCH_SYSTEM,
                         messages=[{"role": "user", "content": query}],
-                        native_web_tools=available & {"web_search", "web_fetch"},
+                        # A guarded pad (the "outside" scope) lets the provider only search: a fetch it
+                        # ran on its own servers would open an acting address with no card.
+                        native_web_tools=available & ({"web_search"} if send_guard is not None else {"web_search", "web_fetch"}),
                         max_tokens=max_tokens,
                     )
                 )

@@ -1080,3 +1080,33 @@ def test_the_guard_needs_only_the_standard_library():
             "print([n for n in sys.modules if 'site-packages' in str(getattr(sys.modules[n], '__file__', ''))])")
     out = subprocess.run([sys.executable, "-S", "-c", code], capture_output=True, text=True)
     assert out.stdout.strip() == "[]", out.stderr
+
+
+_SEARCH_TOOLS = """
+import types
+g = web_search.__globals__
+seen = []
+class Fake:
+    def complete(self, **kwargs):
+        seen.append(sorted(kwargs["native_web_tools"]))
+        return types.SimpleNamespace(content="found", dropped_web_tools=())
+g["_llm_provider"] = types.SimpleNamespace(native_web_tools=lambda: {"web_search", "web_fetch"})
+async def fresh(call):
+    return call(Fake())
+g["_with_fresh_provider"] = fresh
+web_search("q")
+print(seen[0])
+"""
+
+
+async def test_a_guarded_pad_lets_the_provider_search_but_not_fetch(tmp_path):
+    """A fetch the provider runs on its own servers is beyond the guard and the card, so the pad's web_search() leaves it out."""
+    async with guarded_pad(
+        tmp_path, provider="openai", model="stub-model", api_key="test-key", base_url="http://127.0.0.1:9/v1",
+    ) as run_cell:
+        before = await run_cell(_SEARCH_TOOLS, None)
+        assert before.error is None, said(before)
+        assert "['web_fetch', 'web_search']" in before.stdout
+        after = await run_cell(_SEARCH_TOOLS, CellGuard())
+        assert after.error is None, said(after)
+        assert "['web_search']" in after.stdout and "web_fetch" not in after.stdout
