@@ -1530,12 +1530,16 @@ def _click_is_free(step: dict, el: Element) -> bool:
     return el.role == "button" and el.name in _SHOW_MORE_BUTTONS
 
 
-def _key_is_free(step: dict, page: Page) -> bool:
+def _key_is_free(step: dict, page: Page, in_app: bool = False) -> bool:
     keys = _chord_keys(step.get("key"))
     if len(keys) != 1:
         return False
     key = keys[0]
     el = _element(page, step.get("element"))
+    # The desktop app clicks the element a press names first, so the press is
+    # free only if a plain click on that element would be too.
+    if in_app and step.get("element") is not None and (el is None or not (_is_text_entry(el) or _click_is_free({}, el))):
+        return False
     if key in _MOVING_KEYS:
         return key in ("Escape", "Tab") or not _picks_by_key(el or _focused(page))
     # With no element the key goes to whatever holds the focus when it lands.
@@ -1546,7 +1550,7 @@ def _key_is_free(step: dict, page: Page) -> bool:
     return _search_field(el) and (key == " " or _is_editing_key(key))
 
 
-def _asks(state: _BrowserState, step: dict, page: Page) -> bool:
+def _asks(state: _BrowserState, step: dict, page: Page, in_app: bool = False) -> bool:
     """Whether the step waits for the user's approval on a host that asks
     before every control (``BrowserConfig.ask_every_control``). It does unless
     it is known to change nothing, so a control, a key or a step this rule
@@ -1566,7 +1570,7 @@ def _asks(state: _BrowserState, step: dict, page: Page) -> bool:
     if _grants(page.url, _requested(state, page)) or _has_position(step):
         return True
     if action == "press":
-        return not _key_is_free(step, page)
+        return not _key_is_free(step, page, in_app)
     el = _element(page, step.get("element"))
     if el is None:
         return True
@@ -2446,7 +2450,7 @@ async def _gate_every_control(
     session: "ChatSession", *, state: _BrowserState, body: dict, page: Page, risky: bool,
 ) -> ToolOutcome | None:
     """``_gate`` on a host that asks before every control."""
-    asks = risky or _asks(state, body, page)
+    asks = risky or _asks(state, body, page, session._browser_config.in_app)
     if not asks and not state.refused:
         return None
     shown = await _shown(state, body, page)

@@ -173,7 +173,8 @@ async def test_any_other_click_on_a_plain_link_asks(more, elicit_answers):
 SELECT = el("combobox", "Assignee", options=["Ada", "Bo"])
 KEYS = [
     *[(None, key, False) for key in ("Escape", "Tab", "PageUp", "PageDown", "Home", "End")],
-    *[(el("button", "Comment"), key, False) for key in ("Escape", "Tab", "PageDown")],
+    # The desktop app clicks the element a press names first, so these ask as a click on it does.
+    *[(el("button", "Comment"), key, True) for key in ("Escape", "Tab", "PageDown")],
     *[(None, key, True) for key in ("Enter", " ", "a", "ArrowDown", "Delete", "F5", "Shift+Tab", "Control+Enter")],
     # Home and End pick an option of a select, as a select step does.
     *[(SELECT, key, True) for key in ("Home", "End", "PageUp", "PageDown", "b", "ArrowDown")],
@@ -182,7 +183,7 @@ KEYS = [
     ({**SELECT, "role": "button"}, "End", True),
     # So do they on a slider, on an option of a list, and on a number field.
     *[(el(role, "Price"), key, True) for role in ("slider", "option", "spinbutton") for key in ("Home", "End", "PageUp", "PageDown")],
-    *[(el("slider", "Price"), key, False) for key in ("Escape", "Tab")],
+    *[(el("slider", "Price"), key, True) for key in ("Escape", "Tab")],
     *[(el("slider", "Price", focused=True, unnamed=True), key, asks) for key, asks in (("End", True), ("Tab", False))],
     (el("slider", "Price"), "ArrowRight", True),
     (el("textbox", "Title"), "End", False),
@@ -215,6 +216,21 @@ async def test_a_key_asks_unless_it_only_moves_around(element, key, asks, elicit
     page = page_with(element or el("button", "Comment"))
     step = {"action": "press", "key": key, **({"element": 1} if named else {})}
     assert await cards_for(page, step, elicit_answers) == int(asks)
+
+
+@pytest.mark.parametrize("key", ["Escape", "Tab", "PageDown"])
+async def test_a_moving_key_on_a_named_control_is_free_on_the_web(key, elicit_answers):
+    """The web pod presses the key without clicking the control first."""
+    page = page_with(el("button", "Comment"))
+    config = asks_every_control(base_url=BASE, token=None)
+    step = {"action": "press", "key": key, "element": 1}
+    assert await cards_for(page, step, elicit_answers, config=config) == 0
+
+
+@pytest.mark.parametrize("key", ["Escape", "Tab"])
+async def test_a_moving_key_on_a_plain_link_is_free_on_the_desktop(key, elicit_answers):
+    page = page_with(el("link", "Commits", **PLAIN_LINK))
+    assert await cards_for(page, {"action": "press", "key": key, "element": 1}, elicit_answers) == 0
 
 
 FORM_FIELD = el("textbox", "Comment", in_form=True)

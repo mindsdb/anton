@@ -31,12 +31,21 @@ from anton.core.utils.acting_address import address_acts
     "https://shop.example.com/cancelOrder",
     "https://shop.example.com/admin?task=run",
     "http://[bad",
+    "https://shop.example.com/admin?op=DELETE&id=4",
+    "https://shop.example.com/admin?action=Delete&id=4",
+    "https://shop.example.com/orders/7/Delete",
+    "https://api.telegram.org/bot1:x/sendmessage?chat_id=1&text=hi",
+    "https://api.telegram.org/bot1:x/SendMessage?chat_id=1&text=hi",
 ])
 def test_an_address_that_says_it_acts(url: str) -> None:
     assert address_acts(url)
 
 
 @pytest.mark.parametrize("url", [
+    "https://shop.example.com/admin?action=setup",
+    "https://shop.example.com/admin?action=address",
+    "https://shop.example.com/pinterest",
+    "https://shop.example.com/postcard",
     "https://github.example.com/ada/shop/commits",
     "https://wiki.example.com/index.php?title=Home&action=edit",
     "https://wiki.example.com/index.php?title=Home&action=history",

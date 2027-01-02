@@ -21,6 +21,13 @@ _ACTING_NAME = re.compile(
     r"(send|post|delete|publish|trigger|cancel|approve|reject|ban|unban|kick|pin|unpin|forward|restart|invite|revoke|leave)[A-Z]\w*"
     r"|(send|delete|trigger|publish|unsubscribe|restart)"
 )
+#: The same bare words in any letter case, and the all-lowercase spellings a bot API takes (`/sendmessage`, `/Delete`).
+_ACTING_WORD = re.compile(
+    r"(send|delete|trigger|publish|unsubscribe|restart"
+    r"|(send|delete|forward|pin|unpin|ban|unban|kick|approve)(chat)?"
+    r"(message|messages|photo|video|audio|document|sticker|poll|invoice|contact|location|animation|voice|member|post|comment)s?)",
+    re.I,
+)
 #: The same for a method an API has and a code library too, as `createStore` is: it counts where the address is an API's.
 _LIBRARYS_NAME = re.compile(r"(create|remove|update|edit|stop|set|add)[A-Z]\w*")
 _API_HOSTS = re.compile(
@@ -43,10 +50,10 @@ _STARTS: tuple[tuple[Optional[str], str], ...] = (
 #: The names a query gives the action it asks for, and the actions that change something. `edit` opens an editor.
 _ACTION_NAMES = frozenset({"action", "act", "do", "op", "cmd", "task", "operation"})
 _ACTING_VALUE = re.compile(
-    r"(delete|remove|trash|untrash|restore|destroy|drop|purge|clear|approve|unapprove|reject|spam|unspam|activate"
+    r"((?i:delete|remove|trash|untrash|restore|destroy|drop|purge|clear|approve|unapprove|reject|spam|unspam|activate"
     r"|deactivate|enable|disable|install|uninstall|publish|unpublish|send|resend|submit|confirm|cancel|refund|pay"
     r"|add|create|update|save|set|unsubscribe|subscribe|logout|revoke|invite|merge|close|reopen|archive|unarchive"
-    r"|restart|start|stop|run|trigger)([-_A-Z]\w*|\b)"
+    r"|restart|start|stop|run|trigger))([-_A-Z]\w*|\b)"
 )
 #: One-time tokens a site puts only on an address that acts. A bare `token` isn't one: links that only read carry it.
 _ONE_TIME_TOKENS = frozenset({
@@ -93,4 +100,4 @@ def address_acts(url: str) -> bool:
     name = path.rpartition("/")[2]
     if _LIBRARYS_NAME.fullmatch(name):
         return bool(asked or _API_HOSTS.fullmatch(host) or _API_PATHS.fullmatch(path))
-    return _ACTING_NAME.fullmatch(name) is not None
+    return _ACTING_NAME.fullmatch(name) is not None or _ACTING_WORD.fullmatch(name) is not None
