@@ -2907,6 +2907,10 @@ class ChatSession:
         if config.web_fetch_enabled and web_allowed:
             desired_web.add("web_fetch")
         provider_native = self._llm.planning_provider.native_web_tools()
+        # Under the "outside" scope a provider-run fetch would open an acting
+        # address with no card, so web_fetch goes through the handler that asks.
+        if self._write_gate is not None and self._write_gate.scope == "outside":
+            provider_native = provider_native - {"web_fetch"}
         self._native_web_tools: set[str] = desired_web & provider_native
         self._fallback_web_tools: set[str] = desired_web - provider_native
         # Whether the gateway dropped web search from the last call that offered it.

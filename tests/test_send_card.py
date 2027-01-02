@@ -797,3 +797,20 @@ async def test_a_send_with_an_address_that_isnt_one_still_gets_its_card(project)
     harness, _ = _outside(project, "import requests\nrequests.post('https://[bad/x', json={'a': 1})\n")
     seen = await _run(harness=harness, answers=[APPROVE])
     assert len(seen.cards) == 1 and len(harness.pad.ran) == 1
+
+
+_SEEDS = (
+    "import argparse, requests\n"
+    "parser = argparse.ArgumentParser()\n"
+    "parser.add_argument('--port')\n"
+    "parser.add_argument('--seed', action='store_true')\n"
+    "args = parser.parse_args()\n"
+    "if args.seed:\n"
+    "    requests.post('https://hooks.example.com/seed', json={})\n"
+)
+
+
+def test_a_flag_in_the_launchs_extra_args_is_read_as_run(tmp_path):
+    folder = _folder(tmp_path, {"backend.py": _SEEDS})
+    assert not read_app_start(folder / "backend.py", folder=folder).at_start
+    assert read_app_start(folder / "backend.py", folder=folder, extra_args=["--seed"]).at_start

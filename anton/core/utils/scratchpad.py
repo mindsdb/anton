@@ -1113,7 +1113,7 @@ async def hold_unapproved_write(
 
 async def hold_backend_launch(
     session: ChatSession, *, app: str, file: Path, connections: Sequence[str], folder: Path | None = None,
-    allowed: set[str] | None = None,
+    allowed: set[str] | None = None, extra_args: Sequence[str] = (),
 ) -> RefusalCause | None:
     """Ask before a page's own server starts, when its code changes something
     outside this computer as it starts, when it has saved connections'
@@ -1123,14 +1123,15 @@ async def hold_backend_launch(
 
     `folder` is the app's own, `file`'s unless given. `allowed` names what the
     earlier cards of one build covered, and gains what this one does: a
-    rewritten server asks again only for something new."""
+    rewritten server asks again only for something new. `extra_args` are the
+    launch's arguments after `--port`, which the start-up read runs with."""
     gate = getattr(session, "_write_gate", None)
     if not isinstance(gate, WriteGate) or gate.scope != "outside":
         return None
     from anton.core.utils.app_start import read_app_start
     from anton.core.utils.send_card import app_card
 
-    start = await asyncio.to_thread(read_app_start, file, folder=folder or file.parent)
+    start = await asyncio.to_thread(read_app_start, file, folder=folder or file.parent, extra_args=extra_args)
     covers = start.covers(connections)
     if not start.needs_card(connections) or allowed is not None and covers <= allowed:
         return None

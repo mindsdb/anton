@@ -50,16 +50,17 @@ class AppStart:
         ])
 
 
-def read_app_start(file: Path, *, folder: Path) -> AppStart:
+def read_app_start(file: Path, *, folder: Path, extra_args: Sequence[str] = ()) -> AppStart:
     """Read a server three times, with the project files it imports: as the
     command that starts it, as code whose routes are called, since a request's
     own text may be the SQL or the address a route uses, and as a test client
-    asks it, which reaches the routes that another file has."""
+    asks it, which reaches the routes that another file has. `extra_args` are
+    the launch's own arguments after `--port`, so the start is read as run."""
     source = ""
     try:
         source = file.read_text(encoding="utf-8", errors="replace")
         writes = _check(_with_routes_called(source), folder)
-        started = _check(_command(["python", os.path.relpath(file, folder), "--port", "8000"], folder), folder)
+        started = _check(_command(["python", os.path.relpath(file, folder), "--port", "8000", *map(str, extra_args)], folder), folder)
         answers = _check(f"import {file.stem}\nfrom starlette.testclient import TestClient\nTestClient({file.stem}).request(input(), '/')\n", folder)
         if answers.needs_approval():
             writes = _with_its_files(writes, file, folder)
