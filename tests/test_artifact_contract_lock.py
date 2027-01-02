@@ -18,7 +18,7 @@ from pathlib import Path
 
 from anton.core.artifacts import geography as geography_mod
 from anton.core.tools.generate_artifact import orchestrator as orchestrator_mod
-from anton.core.tools.generate_artifact import prompts
+from anton.core.tools.generate_artifact import page_data, prompts
 from anton.core.tools.generate_artifact import verifiers as verifiers_mod
 
 KEY_LEN = 60
@@ -326,7 +326,7 @@ def test_squash_does_not_truncate_but_normalize_does():
 # ── Rule table ───────────────────────────────────────────────────────────────
 
 _VERIFIER_FUNCS = (
-    "verify_frontend", "verify_frontend_live", "verify_app_live", "_browser_verdict",
+    "verify_frontend", "verify_reads_page_data", "verify_frontend_live", "verify_app_live", "_browser_verdict",
     "_render_verdict", "evaluate_backend", "verify_backend",
 )
 _ORCHESTRATOR_FUNCS = ("_gen_verify_backend", "_gen_verify_frontend")
@@ -339,6 +339,7 @@ def _prompts() -> dict[str, str]:
     return {
         "html": prompts.build_subagent_system_prompt(_ARTIFACT_PATH),
         "deck": prompts.build_subagent_system_prompt(_ARTIFACT_PATH, presentation=True),
+        "page_data": page_data.section(page_data.PageData(data={"rows": []}, contract="")),
         "frontend": prompts.build_frontend_system_prompt(_ARTIFACT_PATH),
         "backend_stateless": prompts.build_backend_system_prompt(
             _ARTIFACT_PATH, stateless=True
@@ -503,6 +504,13 @@ RULES: tuple[Rule, ...] = (
          _both(_BACKEND_BOTH, "DS_<ENGINE>_<NAME>__<FIELD>")),
     Rule("errors", "No HTML entry file was written. Write static/index.html (or the html-app page).",
          (("html", "index.html"), ("frontend", "static/index.html"))),
+    # ── the data the host binds (html-app): its rules travel in the kickoff ──
+    Rule("errors", "The page never reads window.ARTIFACT_DATA, where the host puts its ",
+         (("page_data", "Read the complete arrays from these keys"),)),
+    Rule("warnings", "The page does not read the data saved for it: its figures were ",
+         (("page_data", "DO NOT transcribe or invent those arrays"),)),
+    Rule("errors", "The host could not put the data into the page: ",
+         (("html", '<html lang="'),)),
 )
 
 # Infrastructure failures: the generator cannot comply with them, so they have no

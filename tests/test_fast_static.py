@@ -400,13 +400,13 @@ async def test_a_refused_static_exec_on_an_edit_builds_from_the_known_data_not_t
     """An edit whose one-call static exec is refused read-only, finished from
     the rows the chat passed as known data. The previous build's
     observed-data.json is still in the folder, and the page it built binds
-    the same data. Neither is this build's data: the page binds none of it,
-    and the writer builds from the caller's rows."""
+    the same data. The writer is told that the caller's rows win, and a page
+    built from them alone binds none of the previous data."""
     import json
     from unittest.mock import AsyncMock
 
     from anton.core.llm.provider import ToolCall, Usage
-    from anton.core.tools.generate_artifact import observed_data, static_gathering
+    from anton.core.tools.generate_artifact import component_page, observed_data, static_gathering
     from anton.core.utils.scratchpad import WRITE_REFUSED_READ_ONLY, ReadOnlyRefusal
     from tests.streaming_llm import StreamingLLM
 
@@ -428,6 +428,7 @@ async def test_a_refused_static_exec_on_an_edit_builds_from_the_known_data_not_t
         LLMResponse(content="", usage=usage, tool_calls=[ToolCall(id="done", name="finish_gathering", input={
             "artifact_type": "html-app", "summary": "sites", "data_sources": ["sites"],
             "data_findings": [{"source": "sites", "verified_by": "known_data"}]})]),
+        LLMResponse(content=component_page.FALLBACK, usage=usage),
         LLMResponse(content=page.replace("sites", "Toronto 4, Austin 7"), usage=usage),
     ])
     model = AsyncMock(side_effect=lambda **kwargs: next(rounds))
@@ -442,12 +443,9 @@ async def test_a_refused_static_exec_on_an_edit_builds_from_the_known_data_not_t
     result = await fast_static.run(state)
     assert result["status"] == "generated"
     assert observed_data.previous_data((tmp_path / "index.html").read_text()) == {}
-    writer = model.await_args_list[2].kwargs
-    assert model.await_count == 3, "the ordinary HTML writer, since no data is bound"
+    writer = model.await_args_list[3].kwargs
     assert "Caller-provided data: site,qty\nToronto,4\nAustin,7" in writer["messages"][0]["content"]
-    assert "window.ARTIFACT_DATA" not in writer["messages"][0]["content"]
-    assert '"qty":3' not in writer["messages"][0]["content"], "the previous build's data is not shown"
-    assert "replaces that data with the caller-provided data" in writer["system"]
+    assert "may be older than what this run read or was given" in writer["system"]
     assert "observed-data.json" not in state.internal_files
 
 
@@ -507,7 +505,7 @@ async def test_an_edit_whose_gathering_marks_nothing_keeps_the_pages_data(tmp_pa
 
     bound = {"sites": [{"site": "Toronto", "qty": 3}]}
     page = ('<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width"></head>'
-            '<body>Toronto 3</body></html>')
+            '<body><script>show(window.ARTIFACT_DATA)</script></body></html>')
     (tmp_path / "index.html").write_text(observed_data.bind(page, {observed_data.identity(bound): bound}))
 
     async def gather(received):
@@ -533,7 +531,6 @@ async def test_an_edit_whose_gathering_marks_nothing_keeps_the_pages_data(tmp_pa
     assert state.known_data_verified == []
     assert (await fast_static.run(state))["status"] == "generated"
     assert observed_data.previous_data((tmp_path / "index.html").read_text()) == {observed_data.identity(bound): bound}
-    assert not any("replaces that data with the caller-provided data" in call["system"] for call in calls)
 
 
 @pytest.mark.parametrize("last_exec_failed", [False, True], ids=["last exec passed", "last exec failed"])

@@ -39,7 +39,7 @@ from anton.core.artifacts.presentation_guidance import is_presentation_request
 from anton.core.artifacts.page_checker import app_checker, page_checker_of
 from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.artifacts.staging import owned_artifact_roots
-from . import attachments, design, engine, prompts, style, verifiers
+from . import attachments, design, engine, observed_data, page_data, places, prompts, static_gathering, style, sub_tools, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
 from .discovery.notes import (  # noqa: F401  (EXEC_* re-exported: tests import them from here)
@@ -126,6 +126,8 @@ async def _fetch_data_sample(*, state: GenState, required_text: str = "") -> Fet
                 artifact_skills=state.artifact_skills,
                 user_language=state.user_language,
                 read_only=isinstance(getattr(state.session, "_write_gate", None), WriteGate),
+                saves_page_data=settled_artifact_type(state) == "html-app",
+                keeps_file=page_data.file_in_use(state),
             ),
             kickoff=prompts.build_fetch_data_kickoff(state, required_text),
             artifact_path=state.artifact_path,
@@ -333,6 +335,23 @@ def _data_stop(*, state: GenState, reasoning: str, required: RequiredData | None
 
 # Unlabelled, like the specs below: the router reads each call's own prompt, as before.
 async def _data_phase(state: GenState) -> str | None:
+    """Run the data loop. A source marked `known_data` whose text also names a
+    scratchpad goes through it to get its rows saved. When the loop cannot
+    read one, the text may still hold every row: the build goes on, and the
+    result names the source."""
+    error = await _data_loop(state)
+    pending = list(state.unverified_sources)
+    if (error is None or not pending or not known_data_usable(state)
+            or not set(pending) <= set(state.known_data_verified)):
+        return error
+    state.record("data_check", "known_data_stands_in", error)
+    state.error = None
+    state.unsaved_sources += [s for s in pending if s not in state.unsaved_sources]
+    _mark_data_covered(state)
+    return None
+
+
+async def _data_loop(state: GenState) -> str | None:
     """The emergency data loop: define -> can-fetch -> fetch, bounded.
 
     `is_data_enough` used to stand in front of this as an LLM call. It is
@@ -353,6 +372,8 @@ async def _data_phase(state: GenState) -> str | None:
     last_reasoning = "the gathering phase did not verify the data it declared"
     last_required: RequiredData | None = None
     fetched_ok = False
+    # Unsaved before this loop; each fetch replaces what it says about its own sources.
+    carried = list(state.unsaved_sources)
     while state.data_iterations < DATA_LOOP_MAX:
         if state.winding_down():
             # Not an error: whatever was fetched stays in `data_notes` and
@@ -384,6 +405,9 @@ async def _data_phase(state: GenState) -> str | None:
             # this call already read data.
             pending = list(state.unverified_sources)
             if not pending or known_data_usable(state) or fetched_ok:
+                if not fetched_ok and not page_data.known_data_holds_values(state):
+                    # The known data may only say where these rows are.
+                    state.unsaved_sources += [s for s in pending if s not in state.unsaved_sources]
                 state.record("define_required_data", "nothing_missing", required.reasoning)
                 _mark_data_covered(state)
                 return None
@@ -420,6 +444,7 @@ async def _data_phase(state: GenState) -> str | None:
             state.record("is_possible_to_fetch", "yes", can.reasoning)
 
         state.step_started("fetch_data_sample", attempt=state.data_iterations)
+        handoff_before = static_gathering.fingerprint(state.artifact_path)
         fetched = await _fetch_data_sample(state=state, required_text=required_text)
         state.data_iterations += 1
         state.data_notes = (state.data_notes + "\n\n" + fetched.notes).strip()
@@ -437,6 +462,13 @@ async def _data_phase(state: GenState) -> str | None:
             continue
         state.record("fetch_data_sample", "done", fetched.notes[:200])
         fetched_ok = True
+        if settled_artifact_type(state) == "html-app":
+            read = list(state.unverified_sources) or [it.name for it in required.items]
+            if page_data.save_problem(state, handoff_before):
+                state.unsaved_sources = [*(s for s in carried if s not in read), *read]
+            else:
+                # After a gathering that never finished, this fetch was sent for all the page needs.
+                state.unsaved_sources = [s for s in carried if s not in read] if state.gathering_complete else []
         if forced:
             # The decisions said the data was not there; the next define
             # and can-fetch judge what this fetch actually found.
@@ -1146,6 +1178,12 @@ async def _gen_verify_frontend(
     loop_failures = 0
     verify_failures = 0
     extra = ("\n\n" + extra_context) if extra_context else ""
+    page = page_data.PageData()
+    if not state.is_fullstack:
+        # Before the first attempt, which overwrites the page whose data an edit keeps.
+        existing = state.artifact_path / (state.primary or HTML_APP_DEFAULT_PRIMARY)
+        page = page_data.collect(state, page_data.existing_page(state, existing))
+    data_section, must_be_read = page_data.section(page), page.must_be_read
     # The render check's screenshot of the page the previous attempt wrote,
     # when the check failed that page: the next kickoff shows it beside the
     # findings in `extra`. Only from the attempt just before.
@@ -1184,8 +1222,9 @@ async def _gen_verify_frontend(
         if state.is_fullstack:
             kickoff = prompts.build_frontend_kickoff(_spec_context(state), state.api_spec or "{}") + extra
         else:
+            context = "\n\n".join(part for part in (_spec_context(state), data_section) if part)
             kickoff = _kickoff_with_screenshot(
-                state, text=prompts.build_user_kickoff(_spec_context(state)) + extra, screenshot=failed_shot,
+                state, text=prompts.build_user_kickoff(context) + extra, screenshot=failed_shot,
             )
             # The site whose look the page follows, when the call named one (ENG-5524).
             kickoff = style.with_kickoff_image(state, kickoff)
@@ -1218,6 +1257,9 @@ async def _gen_verify_frontend(
 
         state.step_started("verify_frontend", attempt=attempt)
         entry_file = _frontend_entry(state, result["files_written"])
+        unbound = ""
+        if entry_file is not None and page.data:
+            unbound = await asyncio.to_thread(_bind_page_data, state, entry_file, page)
         if entry_file is not None and not state.is_fullstack:
             # Off the event loop, like the browser check below: the page and
             # each asset can be megabytes, and every conversation in the
@@ -1231,6 +1273,8 @@ async def _gen_verify_frontend(
                 "No HTML entry file was written. Write static/index.html "
                 "(or the html-app page)."
             ])
+        elif unbound:
+            verdict = VerifyResult(errors=[f"The host could not put the data into the page: {unbound}"])
         else:
             # In a thread: the static checks scan the whole page, which an
             # embedded asset can grow to tens of megabytes.
@@ -1238,18 +1282,25 @@ async def _gen_verify_frontend(
 
             if not state.is_fullstack:
                 await asyncio.to_thread(_fit_deck, state, entry_file)
+            html = entry_file.read_text(encoding="utf-8")
+            deck = not state.is_fullstack and is_presentation_request(state.user_request, state.agent_understanding)
             verdict = await asyncio.to_thread(
-                verifiers.verify_frontend,
-                entry_file.read_text(encoding="utf-8"), is_fullstack=state.is_fullstack,
+                verifiers.verify_frontend, html, is_fullstack=state.is_fullstack,
                 api_paths=verifiers.contract_paths(
                     verifiers.contract_operations(state.api_spec)
                 ) if state.is_fullstack else None,
                 live_app=state.is_fullstack and _runs_live_apps(state),
-                presentation=not state.is_fullstack
-                and is_presentation_request(state.user_request, state.agent_understanding),
+                presentation=deck,
                 geography=generated_requirement(state, entry_file),
                 policy=preview_policy_of(state.session),
             )
+            # A deck may quote a few figures in its text and read no rows.
+            if must_be_read and not deck:
+                read = await asyncio.to_thread(
+                    verifiers.verify_reads_page_data, html, retry=verify_failures < GEN_VERIFY_MAX_RETRIES,
+                )
+                verdict.errors.extend(read.errors)
+                verdict.warnings.extend(read.warnings)
             if verdict.ok and not state.is_fullstack:
                 # Second gate, only once the text checks pass and only for the
                 # single-file page — see `verify_frontend_live` for why not the
@@ -1298,6 +1349,7 @@ async def _gen_verify_frontend(
             # A full-stack app's too: one registered as a page keeps the
             # page's "index.html", which names nothing beside static/.
             _adopt_entry_as_primary(state, entry_file)
+            page_data.drop_unread_files(state, page, html)
             state.record("verify_frontend", "ok", "; ".join(verdict.warnings))
             state.verify_warnings.extend(f"frontend: {w}" for w in verdict.warnings)
             # Compared with the site it should look like, and repaired once
@@ -1326,6 +1378,7 @@ async def _gen_verify_frontend(
             screenshot=live.screenshot,
             error=state.error,
             comparison=live.comparison,
+            warnings=page_data.data_warnings([*state.verify_warnings, *verdict.warnings]),
         )
     return state.error
 
@@ -1803,6 +1856,40 @@ def _stage_attachments(state: GenState) -> None:
         )
 
 
+def _bind_page_data(state: GenState, entry_file: Path, page: page_data.PageData) -> str:
+    """Put the gathered data into the html-app page the generator wrote, before
+    its checks, or take it out of a page that goes without it
+    (`PageData.bound_in`). Written the way `_embed_attachments` writes, for
+    the same reasons. Returns why the data is not in the page, or "": unlike
+    an asset, a page without its data is not worth checking."""
+    policy = read_policy_of(getattr(state.session, "_scratchpads", None))
+    as_files = multi_file_artifacts_enabled(state.session)
+    try:
+        root, folder = artifact_io_paths(state.artifact_path, policy)
+        target = folder.joinpath(*relative_parts(state.artifact_path, entry_file))
+        html = observed_data.strip_binding(read_text_nofollow(root, target))
+        if not re.search(r"<(?:html|head)\b", html, re.IGNORECASE):
+            # Both tags are optional in HTML, and `bind` needs one of them.
+            html = re.sub(r"\A\s*(?:<!doctype[^>]*>)?", r"\g<0><head></head>", html, flags=re.IGNORECASE)
+        data = page.bound_in(html)
+        found = places.index(data) if data and places.needed(html) else None
+        bound = observed_data.bind(html, data, found, as_files=as_files)
+        with state.page_lock:
+            if state.abandoned.is_set():
+                return ""
+            # The data files first: the page that includes them lands after.
+            for rel, text in (observed_data.data_file_texts(data) if data and as_files else {}).items():
+                done = sub_tools.write_file(state.artifact_path, rel, text, policy=policy)
+                if not done.get("ok"):
+                    return done["message"]
+                if done["written"] not in state.files_written:
+                    state.files_written.append(done["written"])
+            write_text_nofollow(root, target, bound)
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    return ""
+
+
 def _embed_attachments(state: GenState, entry_file: Path) -> None:
     """Put each staged asset the html-app page references into the page as a
     `data:` URI (`attachments.embed_assets`), before the page is verified:
@@ -1911,7 +1998,7 @@ def with_skipped_steps(
         return f"{result}\n{_skipped_steps_list(state=state)}"
     warning = _skipped_steps_warning(state=state, built=False)
     if isinstance(result, BrowserCheckFailed):
-        return dataclasses.replace(result, warnings=(warning,))
+        return dataclasses.replace(result, warnings=(*result.warnings, warning))
     if "warnings" not in result:
         return {**result, "warnings": [warning]}
     return result
@@ -2021,6 +2108,11 @@ def _save_checkpoint(state: GenState, stage: str) -> None:
             known_data=state.known_data,
             known_data_verified=list(state.known_data_verified),
             skipped_steps=[step.model_dump() for step in state.skipped_steps],
+            data_handoff=page_data.handoff_id(state),
+            data_handoff_known_data=(
+                cp.fingerprint(state.known_data) if page_data.saved_now(state) else state.saved_known_data
+            ),
+            unsaved_sources=list(state.unsaved_sources),
         ),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )

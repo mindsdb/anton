@@ -25,9 +25,8 @@ from anton.core.llm.tracing import in_subpipeline
 from anton.core.llm.prompt_builder import with_session_context
 from anton.core.llm.structured import looks_truncated
 from anton.utils.datasources import scrub_output
-from anton.utils.nofollow import read_bytes_nofollow
 
-from . import attachments, design, style, sub_tools, verifiers
+from . import attachments, design, page_data, style, sub_tools, verifiers
 from .engine import _drain_stream
 from .orchestrator import _finish, _stopped_over_budget
 from .prompts import preferences_text
@@ -101,13 +100,6 @@ def _needs_places_contract(state, existing: str) -> bool:
     return bool(_GEO_REQUEST_RE.search(request_text))
 
 
-def _existing_page(state, path):
-    try:
-        return read_bytes_nofollow(state.artifact_path, path, limit=8 * 1024 * 1024).decode("utf-8")
-    except (OSError, UnicodeError):
-        return ""
-
-
 def reset_discovery(state):
     """Before the normal pipeline runs: its gathering must not continue or trust this one."""
     state._pipeline_system, state._pipeline_tools = "", None
@@ -118,7 +110,7 @@ def reset_discovery(state):
     state.gathering_notes, state.web_notes, state.final_artifact_type = "", "", ""
     state.assumptions, state.open_points, state.declared_sources = [], [], []
     state.unverified_sources, state.known_data_verified = [], []
-    state.gathering_complete = False
+    state.gathering_complete = state.data_save_requested = False
 
 
 def fits(state):
@@ -128,7 +120,7 @@ def fits(state):
     path = sub_tools._sandboxed_path(state.artifact_path, state.primary or "index.html")
     if path is None:
         return False
-    page = observed_data.strip_binding(_existing_page(state, path))
+    page = observed_data.strip_binding(page_data.existing_page(state, path))
     program = component_page.existing_program(page)
     return len(program if program is not None else page) <= MAX_EXISTING_CHARS
 
@@ -496,6 +488,7 @@ async def prepare(state):
                     static_gathering.validate_handoff(state.artifact_path, state.handoff_before)
                     state.final_artifact_type = "html-app"
                     state.gathering_complete = True
+                    state.unsaved_sources = []
                     state.record("fast_static_recover", "done", "recovered from fresh validated observed-data.json after nudge")
                 except (OSError, ValueError, RecursionError):
                     pass
@@ -516,7 +509,7 @@ async def prepare(state):
 async def run(state):
     from anton.core.tools.tool_handlers import render_screenshots_refused
 
-    from . import component_page, observed_data, places, static_gathering
+    from . import component_page, observed_data, places
     from .orchestrator import _cell_sandbox
     from .state import BrowserCheckFailed
 
@@ -529,53 +522,25 @@ async def run(state):
     previous = sub_tools._sandboxed_path(state.artifact_path, primary)
     if previous is None:
         return "Error: the primary page must be inside the artifact folder."
-    existing = _existing_page(state, previous)
-    handoff = None
-    # An earlier build's hand-off holds that build's data, not this one's.
-    if static_gathering.fingerprint(state.artifact_path) != state.handoff_before:
-        try:
-            handoff = observed_data.read_handoff(state.artifact_path)
-            state.internal_files.append("observed-data.json")
-            if observed_data.credential_bearing(handoff):
-                handoff = None
-                (state.artifact_path / "observed-data.json").unlink(missing_ok=True)
-                state.verify_warnings.append("The structured source handoff contained credentials and was deleted, not embedded.")
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, RecursionError):
-            state.verify_warnings.append("The structured source handoff could not be read; only observed tool output was used.")
-    # A source the gathering verified by the caller's known data ran no cell
-    # (`_complete_gathering`), so the data the existing page binds is the
-    # previous build's: the edit binds none of it, and the writer builds the
-    # page from the caller's rows.
-    from_known_data = bool(state.known_data_verified)
-    # Data refreshed by the dashboard refresh skill sits under the page's old key;
-    # the unchanged hand-off vouches for it, so the rebuild keeps it.
-    trusted = None
-    if handoff is None:
-        try:
-            trusted = observed_data.read_handoff(state.artifact_path)
-        except (OSError, ValueError, RecursionError):
-            pass
-    # A page bound as files (ENG-5509) keeps its data in data/<name>.json; either form is read back.
-    file_data = observed_data.read_bound_file(
-        state.artifact_path, existing, policy=read_policy_of(getattr(session, "_scratchpads", None)),
-    )
+    existing = page_data.existing_page(state, previous)
+    page = page_data.collect(state, existing)
+    bound_data = page.data
     as_files = multi_file_artifacts_enabled(session)
-    replaced = from_known_data and bool(observed_data.previous_data(existing, trusted, file_data=file_data))
-    bound_data, contract = observed_data.collect(
-        handoff, "" if from_known_data else existing, trusted, file_data=file_data,
-    )
-    if bound_data or replaced:
-        existing = observed_data.strip_binding(existing)
     if bound_data:
-        evidence = contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
+        existing = observed_data.strip_binding(existing)
+        contract = page.contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
+        # What this run itself read, when the bound data lacks it.
+        observed = source_evidence(None, state.messages) if page.may_be_older else ""
+        evidence = f"{contract}\n\n{observed}" if observed else contract
     # The component program reads window.ARTIFACT_DATA, so it needs bound data.
     # A deck is never a component page: it goes straight to the HTML writer
     # with the deck rules, without a round trip that answers USE_HTML_WRITER.
     deck = is_presentation_request(state.user_request, state.agent_understanding)
     # A site's look to follow (ENG-5524) is CSS the component runtime cannot take.
-    components = bool(bound_data) and not deck and state.style_reference is None
+    # A program that went without older data holds its own rows and stays a program.
+    program = component_page.existing_program(existing)
+    holds_rows = not bound_data and program is not None and "ARTIFACT_DATA" not in program
+    components = (bool(bound_data) or holds_rows) and not deck and state.style_reference is None
     # Its files go into the artifact before the page that names them is written.
     style.stage(state)
     # One catalog style, the top-ranked one when nothing fixed it (ENG-5738).
@@ -586,10 +551,11 @@ async def run(state):
     if not components:
         design.stage_logo(state)
     existing_html = existing
-    if components and (program := component_page.existing_program(existing)):
+    if components and program:
         existing = "Existing presentation program (preserve correct views and interactions):\n" + program
     known_data_for_writer = state.known_data or ""
-    if bound_data and not from_known_data and len(known_data_for_writer) > MAX_BOUND_KNOWN_DATA_CHARS:
+    if (bound_data and not page.may_be_older and not state.known_data_marked
+            and len(known_data_for_writer) > MAX_BOUND_KNOWN_DATA_CHARS):
         known_data_for_writer = _compact_head_tail(
             known_data_for_writer,
             MAX_BOUND_KNOWN_DATA_CHARS,
@@ -639,28 +605,7 @@ async def run(state):
     )
     if deck:
         system += "\n## Slide presentation\n" + PRESENTATION_GUIDANCE
-    if bound_data:
-        system += (
-            "\nThe host inserts all observed JSON verbatim before your scripts run, at "
-            "window.ARTIFACT_DATA. The source contracts name every stable data key and show "
-            "the full shape and sample rows. Read the complete arrays from these keys to "
-            "build the views. The contract shows actual runtime access expressions: an "
-            "ARRAY is the array itself, not an object with a sample/array_length wrapper. "
-            "Descriptive example elements are not extra fields on that runtime value. "
-            "DO NOT transcribe or invent those arrays, include sample rows "
-            "as substitutes, or create a script that assigns ARTIFACT_DATA. Generate only "
-            "the presentation and interaction code around the host-provided values. "
-            "Use compact CSS and DOM rendering rather than repeated row markup. "
-            "For a map, window.ARTIFACT_PLACES[name] gives {lat, lon, name, country} for a place "
-            "name exactly as in the data (a record's town and region joined as \"town, region\"), "
-            "when it has one known match; list the names it lacks instead of guessing positions."
-        )
-    if replaced:
-        system += (
-            "\nThe existing page read the previous build's data from window.ARTIFACT_DATA. This edit "
-            "replaces that data with the caller-provided data, and the host inserts no "
-            "window.ARTIFACT_DATA: embed the caller-provided data in the page and build every view from it."
-        )
+    system += page.rules
     html_rules = system
     system = with_session_context(html_rules, design.system_section(state))
     component_system = component_page.SYSTEM + (
@@ -678,6 +623,12 @@ async def run(state):
         "D3 maps take routeMotion:true and globes take autoRotate:true with an optional "
         "rotationSpeed between -4 and 4. Motion respects the reader's reduced-motion setting."
     )
+    component_system += page.older_rules
+    if holds_rows:
+        component_system += (
+            "\nException: this page has no window.ARTIFACT_DATA. The existing program holds the rows: keep "
+            "them, and write new values into the program."
+        )
     component_system += "\n\n" + geography_guidance(preview) + (
         "\nFor component output, satisfy this geography guidance through the supported map/globe "
         "sections in CoworkPage(config). The runtime owns atlas loading and geographic rendering; "
@@ -727,10 +678,11 @@ async def run(state):
                 component_page.document(response.content, library_base=preview.library_base)
                 if components else document(response.content)
             )
-            if bound_data:
+            data = page.bound_in(response.content)
+            if data:
                 # Only a page with a map or globe pays for the place lookup
-                found = places.index(bound_data) if places.needed(response.content) else None
-                html = observed_data.bind(html, bound_data, found, checks=components, as_files=as_files)
+                found = places.index(data) if places.needed(response.content) else None
+                html = observed_data.bind(html, data, found, checks=components, as_files=as_files)
             # The host's fit script, not the model's (ENG-5521); taken off a
             # page that is not a deck.
             html = settle_deck_fit(html, not components and (deck or looks_like_deck(html)))
@@ -757,6 +709,11 @@ async def run(state):
             )
             if js_errors:
                 verdict.errors.extend(js_errors)
+        # A deck may quote a few figures in its text and read no rows.
+        if page.must_be_read and not deck:
+            read = verifiers.verify_reads_page_data(response.content, retry=attempt == 0)
+            verdict.errors.extend(read.errors)
+            verdict.warnings.extend(read.warnings)
         if not verdict.ok:
             state.record("fast_static_check", "failed", "; ".join(verdict.errors))
             messages += [{"role": "assistant", "content": response.content},
@@ -765,9 +722,9 @@ async def run(state):
             continue
         policy = read_policy_of(getattr(state.session, "_scratchpads", None))
         data_written = []
-        if bound_data and as_files:
+        if data and as_files:
             # The data files first: the page that includes them lands after.
-            for rel, text in observed_data.data_file_texts(bound_data).items():
+            for rel, text in observed_data.data_file_texts(data).items():
                 done = sub_tools.write_file(state.artifact_path, rel, text, policy=policy)
                 if not done.get("ok"):
                     return done["message"]
@@ -814,7 +771,9 @@ async def run(state):
             # Same ending as the normal pipeline: the page stays on disk for the agent to repair.
             state.error = "frontend: browser check failed: " + "; ".join(live.verdict.errors)
             return BrowserCheckFailed(page=primary, findings=tuple(live.verdict.errors), views=live.views,
-                                      screenshot=live.screenshot, error=state.error, comparison=live.comparison)
+                                      screenshot=live.screenshot, error=state.error, comparison=live.comparison,
+                                      warnings=page_data.data_warnings(state.verify_warnings))
+        page_data.drop_unread_files(state, page, response.content)
         if live.status == "unverified":
             state.checks_skipped.append(live.reason)
         # Compared with the site it should look like; one repair at most (ENG-5524).

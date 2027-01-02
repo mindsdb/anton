@@ -34,7 +34,7 @@ from anton.core.llm.effort import WRITE_BUDGET_BY_EFFORT, client_stream_budget
 from anton.core.llm.structured import looks_truncated
 from anton.core.utils.scratchpad import CELL_NOT_RUN_REASONS, scratchpad_action
 
-from . import sub_tools
+from . import static_gathering, sub_tools
 from .debug_trace import NullTrace
 from .spend import WIND_DOWN_ROUNDS
 from .state import (
@@ -534,10 +534,12 @@ async def generate(
             "; ".join([*(f"{a.name} ({a.kind})" for a in kept), *dropped]),
         )
 
+    state.handoff_before = static_gathering.fingerprint(artifact_path)
     stored = cp.load(artifact_path, policy=read_policy_of(getattr(session, "_scratchpads", None)))
     entry = cp.decide_entry(
         stored, request_fp=cp.request_fingerprint(user_request)
     )
+    state.entry = entry
     state.record("entry", entry, "" if stored is None else stored.pipeline_stage)
     if entry != cp.ENTRY_FULL and stored is not None:
         _restore(state, stored, entry=entry)
@@ -552,6 +554,7 @@ async def generate(
     # draining the progress queue, so the two have to be told about each
     # other; the channel is the only thing they share.
     session._artifact_progress = progress
+    restored = {name: list(getattr(state, name)) for name in _SOURCE_LISTS}
     result = None
     try:
         from . import fast_static
@@ -562,12 +565,14 @@ async def generate(
             result = await fast_static.run(state)
             if result is None:
                 fast_static.reset_discovery(state)
+                _put_back_sources(state, restored)
                 result = await run(state, entry=entry)
         elif state.unanswered_question:
             # Asked by `prepare`, before anything was written: the repeat call
             # carrying the answer starts over.
             result = {"status": "question_unanswered", "unanswered_question": state.unanswered_question}
         else:
+            _put_back_sources(state, restored)
             result = await run(state, entry=entry)
     except BaseException as exc:
         # A crash is a run outcome too. Without this the trace file simply
@@ -666,6 +671,29 @@ def _record_page_check(session, *, state, result: "dict | str | BrowserCheckFail
     )
 
 
+_SOURCE_LISTS = ("declared_sources", "unverified_sources", "known_data_verified", "unsaved_sources")
+
+
+def _put_back_sources(state, restored: dict[str, list[str]]) -> None:
+    """Undo what the direct writer's gathering said about the sources, before
+    the normal pipeline runs. A call that continues a run does not gather
+    again, so it needs what `_restore` brought back. What that gathering
+    saved, or read without saving, stays true."""
+    from . import page_data
+    from .state import settled_artifact_type
+
+    if settled_artifact_type(state) != "html-app":
+        return
+    unsaved = list(state.unsaved_sources)
+    if page_data.saved_now(state):
+        restored = {**restored, "unverified_sources": []}
+    else:
+        unsaved += [s for s in restored["unsaved_sources"] if s not in unsaved]
+    for name, sources in restored.items():
+        setattr(state, name, list(sources))
+    state.unsaved_sources = unsaved
+
+
 def _restore(state, stored, *, entry: str = "") -> None:
     """Rebuild in memory what the discovery phases produced last time.
 
@@ -686,7 +714,11 @@ def _restore(state, stored, *, entry: str = "") -> None:
 
     if entry in (cp.ENTRY_CONFIRM, cp.ENTRY_SPEC, cp.ENTRY_GENERATE):
         state.skipped_steps = _saved_skipped_steps(records=stored.skipped_steps)
+        state.saved_handoff = stored.data_handoff
+        state.saved_known_data = stored.data_handoff_known_data
 
+    # Also for a new iteration: it starts from the page that shows those rows.
+    state.unsaved_sources = list(stored.unsaved_sources)
     state.brief = stored.brief_markdown
     state.data_notes = stored.data_notes
     state.web_notes = stored.web_notes

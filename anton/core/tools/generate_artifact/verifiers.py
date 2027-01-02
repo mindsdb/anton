@@ -39,6 +39,7 @@ from anton.utils.datasources import scrub_output
 
 from anton.core.artifacts.live_data_guidance import data_service_in_page
 
+from . import observed_data
 from .state import BrowserCheck, VerifyResult
 
 _FETCH_CALL = re.compile(r"""fetch\s*\(\s*(?:api\s*\(\s*)?['"]([^'"]+)['"]""")
@@ -812,6 +813,25 @@ _EXEC_JS_SCRIPT_TYPES = frozenset({
     "text/ecmascript",
     "module",
 })
+
+
+def verify_reads_page_data(code: str, *, retry: bool) -> VerifyResult:
+    """Whether `code`, the page or component program as the model wrote it,
+    reads the data the host binds. Only for data the model saw in part
+    (`page_data.PageData.must_be_read`): a page that reads none of it shows
+    rows the model made up. An error while a `retry` is left, then a warning:
+    a page may still be right without reading the data."""
+    if "ARTIFACT_DATA" in observed_data.strip_binding(code):
+        return VerifyResult()
+    if retry:
+        return VerifyResult(errors=[
+            "The page never reads window.ARTIFACT_DATA, where the host puts its data. You were shown only "
+            "sample rows of it: take every row and figure from there instead of writing them into the page."
+        ])
+    return VerifyResult(warnings=[
+        "The page does not read the data saved for it: its figures were written by the model. "
+        "Check them against the source."
+    ])
 
 
 def _extract_inline_scripts(html: str) -> list[tuple[str, str]]:

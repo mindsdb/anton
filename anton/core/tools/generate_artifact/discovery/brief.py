@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from anton.core.llm.client import asked_model
 
+from .. import page_data
 from . import sub_tools
 from ..state import known_data_usable
 from .notes import known_data_sources, source_key, string_list
@@ -313,21 +314,29 @@ async def redraw_brief(state: PrdState) -> None:
         # loop: after a correction the notes are full of the PREVIOUS
         # gathering's cells, and an emptiness check would read that as
         # "everything is covered".
-        covered = known_data_sources(finish_inp, usable=known_data_usable(state))
+        marked = known_data_sources(finish_inp, usable=known_data_usable(state))
+        # A text that only says where the rows are covers no source: the data
+        # loop reads those, unless the saved file goes with that same text.
+        covered = marked if page_data.known_data_holds_values(state) else set()
+        pointed = marked - covered if not page_data.file_is_current(state) else set()
         still_unverified = set(state.unverified_sources)
         by_known_data = set(state.known_data_verified)
         state.unverified_sources = [
             s for s in declared
-            if (s not in previous or s in still_unverified) and source_key(s) not in covered
+            if (s not in previous or s in still_unverified or source_key(s) in pointed)
+            and source_key(s) not in covered
         ]
         # Marked now or vouched for by the rows on an earlier call. A source
         # some executed code also read may land here too; reading it again
         # costs a fetch, not a page built without its rows.
         state.known_data_verified = [
             s for s in declared
-            if s not in state.unverified_sources
-            and (source_key(s) in covered or s in by_known_data)
+            if source_key(s) in marked or (s in by_known_data and s not in state.unverified_sources)
         ]
+        if declared:
+            state.unsaved_sources = [
+                s for s in state.unsaved_sources if s in declared and source_key(s) not in covered
+            ]
     else:
         state.trace_log.node(
             "redraw_brief", "no_finish_gathering",

@@ -250,9 +250,9 @@ class BrowserCheckFailed:
     it comes from the last build's own check: an earlier build's browser
     fields on `GenState` can name a page a later build deleted.
     `comparison` is that check's comparison with the page as the turn found
-    it, when there was one. `warnings` holds the line that names the steps
-    the page builder skipped, when it skipped any
-    (`orchestrator.with_skipped_steps`).
+    it, when there was one. `warnings` says which data was not saved for the
+    page (`page_data.data_warnings`) and names the steps the page
+    builder skipped (`orchestrator.with_skipped_steps`), when there are any.
     """
 
     page: str
@@ -524,8 +524,12 @@ class GenState:
     unverified_sources: list[str] = field(default_factory=list)
     # Declared sources that only the `known_data` mark verified. A new
     # iteration that brings no `known_data` puts them back in
-    # `unverified_sources`: nothing else vouches for them.
+    # `unverified_sources`: nothing else vouches for them. One that is in both
+    # lists is read first, and stands on the mark only when that fails.
     known_data_verified: list[str] = field(default_factory=list)
+    # Gathering marked a source `known_data`, also beside cells that read
+    # others: the data file may lack its rows. Not persisted.
+    known_data_marked: bool = False
     # Raw material for the deterministic renderers in discovery/notes.py.
     scratchpad_execs: list[dict] = field(default_factory=list)
     # True while the latest scratchpad exec of this gathering failed. A later
@@ -557,10 +561,21 @@ class GenState:
     # because the page builder only reads. The result names them. Saved in
     # the checkpoint, so a call that continues the run names them too.
     skipped_steps: list[SkippedStep] = field(default_factory=list)
-    # The fast path's `observed-data.json` (`static_gathering.fingerprint`)
-    # before its gathering ran, so `fast_static.run` binds only a hand-off
-    # that gathering wrote. None when there was no file, or no gathering ran.
+    # `observed-data.json` (`static_gathering.fingerprint`) as this call found
+    # it, so a page binds only a hand-off this call wrote. None when there was
+    # no file.
     handoff_before: "tuple | None" = None
+    # `page_data.handoff_id` from the checkpoint of the run this call
+    # continues: that run's hand-off may be bound too.
+    saved_handoff: str = ""
+    # The fingerprint of the `known_data` that hand-off was saved beside:
+    # other text in this call came later than the file.
+    saved_known_data: str = ""
+    # Gathering was already sent back once to save its data. Not persisted.
+    data_save_requested: bool = False
+    # Sources gathering or the data loop read without saving. Persisted: when
+    # the next call builds the page, its result must still warn.
+    unsaved_sources: list[str] = field(default_factory=list)
     # Installed by the entry point. None on the bench harness and in unit
     # tests that construct a state directly, so every read goes through
     # `winding_down()`.

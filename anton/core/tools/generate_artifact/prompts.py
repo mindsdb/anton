@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_TEMPLATE, geography_guidance
+from anton.core.artifacts.internal_files import OBSERVED_DATA_FILENAME
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_BACKEND, LIVE_DATA_PAGE, LIVE_DATA_POLLING
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
 from anton.core.artifacts.preview_policy import DEFAULT, PreviewPolicy, fill_hosts, preview_policy_of
@@ -1775,21 +1776,43 @@ def build_fetch_data_system_prompt(
     artifact_skills: str = "",
     user_language: str = "",
     read_only: bool = False,
+    saves_page_data: bool = False,
+    keeps_file: bool = False,
 ) -> str:
     """The fetch node's system prompt. `read_only` is true when write
     approval is on, so the write gate refuses a builder cell that would need
-    the user's approval (`hold_unapproved_write`)."""
+    the user's approval (`hold_unapproved_write`). `saves_page_data` is true
+    for an html-app: its page gets the rows this step saves. `keeps_file` is
+    `page_data.file_in_use`."""
+    if saves_page_data:
+        goal = (
+            "run Python that reads ALL the rows and fields of the required data the page shows (query the "
+            "DB, call the API, read the file), calculates the requested figures from them, and saves both "
+            f"as one JSON document to `{artifact_path / OBSERVED_DATA_FILENAME}`: the pipeline puts that "
+            "file into the page, in place of all the data the page had. "
+            + ("Keep what the file holds for sources this step does not read. " if keeps_file else "")
+            + "Use `json.dumps(..., allow_nan=False)`, save no "
+            "credentials, and print only the shape, types and row counts."
+        )
+    else:
+        goal = (
+            "run Python that pulls a small SAMPLE of the required data (query the "
+            "DB, call the API, read the file). Confirm the shape and types. Do NOT "
+            "write any artifact files."
+        )
     parts = [
         _ROLE_COMMON,
         _DATA_CONTEXT_HEADER
         + "You are the `fetch_data_sample` node. Use the `scratchpad` tool to "
-        "run Python that pulls a small SAMPLE of the required data (query the "
-        "DB, call the API, read the file). Confirm the shape and types. Do NOT "
-        "write any artifact files."
+        + goal
         + (" " + READ_ONLY_CELLS if read_only else "")
+        + (" Save the data file in a cell of its own, so a refused save does not stop the read."
+           if read_only and saves_page_data else "")
         + "\n\n"
         "Fetch ONLY WHAT IS MISSING. `## Data gathered so far` may already show "
-        "cells the main agent ran — do not repeat them.\n\n"
+        "cells the main agent ran — do not repeat them"
+        + ("; save the rows they read, too, when the data file does not hold them" if saves_page_data else "")
+        + ".\n\n"
         "Work in the SAME scratchpad the brief names, not a new one: a fresh "
         "name is an isolated environment, so its variables, imports and working "
         "connection code do not exist there and you would rebuild them from "
@@ -1808,7 +1831,9 @@ def build_fetch_data_system_prompt(
     parts.extend(p for p in (project_rules, artifact_skills) if p)
     parts.append(
         "## Output folder\n"
-        f"(You will NOT write files here in this step.) Artifact folder: `{artifact_path}`"
+        + ("(You will write only the data file here in this step.)" if saves_page_data
+           else "(You will NOT write files here in this step.)")
+        + f" Artifact folder: `{artifact_path}`"
     )
     return "\n\n".join(parts)
 
@@ -1825,7 +1850,7 @@ def build_fetch_data_kickoff(state, required_text: str = "") -> str:
     if pads:
         parts.append(pads)
     parts.append(
-        "Use the `scratchpad` tool to fetch a data sample, then call "
+        "Use the `scratchpad` tool to fetch the data as your instructions say, then call "
         "`finish` with a precise summary of the scratchpads/cells and the "
         "schema/sample you observed."
     )
