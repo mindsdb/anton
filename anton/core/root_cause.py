@@ -363,6 +363,9 @@ _SENTINEL_REASONS = {
     # Any other error the browser reported, or an answer the tool couldn't
     # read; its code doesn't say whose fault.
     "browser_error": (TIER_UNCLASSIFIED, "unclassified"),
+    # The host has no inspect route (404 not_found). The agent falls back to
+    # pixels, so this is neither its mistake nor a wall.
+    "browser_inspect_unsupported": (TIER_UNCLASSIFIED, "unclassified"),
     # The computer tool (the user's Mac or PC, through the desktop app's bridge). A
     # malformed action or line: the agent fixes it itself.
     "computer_bad_input": (TIER_SELF, "invalid_argument"),

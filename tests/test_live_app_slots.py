@@ -2234,7 +2234,9 @@ def test_trusted_approval_supports_fifteen_apps_without_widening_model_questions
     from anton.core.interaction.elicit import ApprovalRequest, AskOption, AskRequest, validate_request
     options = tuple(AskOption(value=str(i), label=str(i)) for i in range(16))
     assert validate_request(ApprovalRequest(prompt="Pick", options=options))
-    assert not validate_request(AskRequest(prompt="Pick", options=options))
+    # A model question has its own cap (MAX_OPTIONS), not the approval card's.
+    many = tuple(AskOption(value=str(i), label=str(i)) for i in range(21))
+    assert not validate_request(AskRequest(prompt="Pick", options=many))
     assert not validate_request(ApprovalRequest(prompt="Pick", options=options, default_value="0"))
     assert not validate_request(ApprovalRequest(prompt="Pick", options=options, allow_custom=True))
     assert not validate_request(ApprovalRequest(prompt="Pick", options=options + (AskOption(value="17", label="x"),)))

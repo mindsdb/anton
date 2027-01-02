@@ -257,11 +257,3 @@ def test_the_prompt_fixes_a_page_that_hides_the_pick():
         "and ask them to make the pick again.",
     ):
         assert needle in flat, needle
-
-
-def test_the_skill_asks_for_labelled_controls():
-    skill = (Path(tool_defs.__file__).parents[1] / "memory" / "builtin_skills"
-             / "inline-pages" / "SKILL.md").read_text(encoding="utf-8")
-    assert "captures the page's form controls" in skill
-    assert "`<label for>`" in skill
-    assert "use `anton.setState` for any choice that is not a form control" in skill

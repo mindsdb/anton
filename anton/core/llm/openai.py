@@ -36,6 +36,7 @@ from .provider import (
     StreamToolUseDelta,
     StreamToolUseEnd,
     StreamToolUseStart,
+    StreamWebToolsDropped,
     TokenLimitExceeded,
     ToolCall,
     TransientProviderError,
@@ -55,6 +56,12 @@ from .provider import (
     mindshub_model_restriction,
     raise_on_empty_response,
     ensure_replayable_tool_call,
+)
+from .web_sources import (
+    WebSourcesCollector,
+    chat_annotations_cite,
+    responses_output_sources,
+    responses_search_call,
 )
 
 if TYPE_CHECKING:
@@ -1372,6 +1379,22 @@ def _native_web_entries_for_flavor(
     return []
 
 
+# The gateway's names for a web tool it dropped, and ours.
+_DROPPED_WEB_TOOL_LABELS = {
+    "tools.web_search.unavailable": "web_search",
+    "tools.fetch.unavailable": "web_fetch",
+}
+
+
+def _dropped_web_tools(headers) -> frozenset[str]:
+    """The web tools the gateway's ``X-MindsHub-Dropped-Params`` header says did not run."""
+    value = headers.get("x-mindshub-dropped-params") if headers is not None else None
+    if not isinstance(value, str):
+        return frozenset()
+    labels = (label.strip() for label in value.split(","))
+    return frozenset(_DROPPED_WEB_TOOL_LABELS[label] for label in labels if label in _DROPPED_WEB_TOOL_LABELS)
+
+
 def build_chat_completion_kwargs(
     *,
     model: str,
@@ -1839,17 +1862,24 @@ class OpenAIProvider(LLMProvider):
             return {**kwargs, "messages": unmarked_messages}
         return None
 
-    async def _create_chat(self, kwargs: dict, model: str, unmarked_messages: list[dict]):
-        """chat.completions.create, sent again without each field the endpoint refuses."""
+    async def _create_chat(
+        self, kwargs: dict, model: str, unmarked_messages: list[dict], *, raw: bool = False
+    ):
+        """chat.completions.create, sent again without each field the endpoint refuses.
+
+        ``raw`` returns the SDK's raw response, for a caller that reads the headers.
+        """
+        completions = self._client.chat.completions
+        create = completions.with_raw_response.create if raw else completions.create
         for _ in range(2):  # `user` and `cache_control`, in either order
             try:
-                return await self._client.chat.completions.create(**kwargs)
+                return await create(**kwargs)
             except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
                 retry_kwargs = self._chat_retry_kwargs(kwargs, exc, model, unmarked_messages)
                 if retry_kwargs is None:
                     raise
                 kwargs = retry_kwargs
-        return await self._client.chat.completions.create(**kwargs)
+        return await create(**kwargs)
 
     async def complete(
         self,
@@ -1905,7 +1935,11 @@ class OpenAIProvider(LLMProvider):
             merged_tools.extend(_translate_tools(tools))
         # Native server-tool entries (mdb.ai passthrough) are appended *raw* so
         # they aren't routed through the function-shape translation.
-        merged_tools.extend(_native_web_entries_for_flavor(self._flavor, native_web_tools))
+        web_entries = _native_web_entries_for_flavor(self._flavor, native_web_tools)
+        merged_tools.extend(web_entries)
+        # Only the gateway takes these entries here, and only its headers say it dropped one.
+        reads_drops = bool(web_entries)
+        dropped_web_tools: frozenset[str] = frozenset()
         if merged_tools:
             kwargs["tools"] = merged_tools
         if tool_choice:
@@ -1923,7 +1957,10 @@ class OpenAIProvider(LLMProvider):
             kwargs["extra_headers"] = trace_headers
 
         try:
-            response = await self._create_chat(kwargs, model, unmarked_messages)
+            response = await self._create_chat(kwargs, model, unmarked_messages, raw=reads_drops)
+            if reads_drops:
+                dropped_web_tools = _dropped_web_tools(response.headers)
+                response = response.parse()
         except openai.BadRequestError as exc:
             _raise_for_bad_request(exc)
             raise
@@ -1944,6 +1981,11 @@ class OpenAIProvider(LLMProvider):
 
         content_text = message.content or ""
         tool_calls: list[ToolCall] = []
+        # Display only (ENG-6076): the pages the answer cites, which the
+        # MindsHub passthrough reports as `annotations` in the url_citation shape.
+        web_sources = WebSourcesCollector()
+        chat_annotations_cite(web_sources, getattr(message, "annotations", None))
+        web_sources.finish()
 
         if message.tool_calls:
             for tc in message.tool_calls:
@@ -1991,6 +2033,8 @@ class OpenAIProvider(LLMProvider):
             usage=usage,
             stop_reason=choice.finish_reason,
             model=getattr(response, "model", None),
+            dropped_web_tools=dropped_web_tools,
+            web_sources=tuple(web_sources.events),
         )
 
     async def stream(
@@ -2054,7 +2098,8 @@ class OpenAIProvider(LLMProvider):
         merged_tools: list[dict] = []
         if tools:
             merged_tools.extend(_translate_tools(tools))
-        merged_tools.extend(_native_web_entries_for_flavor(self._flavor, native_web_tools))
+        web_entries = _native_web_entries_for_flavor(self._flavor, native_web_tools)
+        merged_tools.extend(web_entries)
         if merged_tools:
             kwargs["tools"] = merged_tools
         trace_headers = self._build_trace_headers()
@@ -2081,6 +2126,9 @@ class OpenAIProvider(LLMProvider):
 
         # Track tool call deltas by index
         tc_state: dict[int, dict] = {}
+        # Display only (ENG-6076): pages the answer cites, from `annotations`
+        # on a delta, yielded once the text is complete.
+        web_sources = WebSourcesCollector()
 
         # True once the 200 stream has been established. Anything that fails
         # AFTER this point is mid-stream: the SDK's retry wrapper already
@@ -2093,6 +2141,10 @@ class OpenAIProvider(LLMProvider):
         try:
             stream = await self._create_chat(kwargs, model, unmarked_messages)
             stream_started = True
+            if web_entries:
+                dropped = _dropped_web_tools(getattr(getattr(stream, "response", None), "headers", None))
+                if dropped:
+                    yield StreamWebToolsDropped(tools=dropped)
             async for chunk in stream:
                 served_model = getattr(chunk, "model", None) or served_model
                 if chunk.usage:
@@ -2135,6 +2187,8 @@ class OpenAIProvider(LLMProvider):
                 )
                 if isinstance(reasoning_delta, str) and reasoning_delta:
                     yield StreamReasoningDelta(text=reasoning_delta)
+
+                chat_annotations_cite(web_sources, getattr(delta, "annotations", None))
 
                 # Tool call deltas
                 if delta.tool_calls:
@@ -2305,6 +2359,10 @@ class OpenAIProvider(LLMProvider):
                     provider="The model provider", code="truncated_stream",
                     session_backoff=False, model=model,
                 )
+
+        cited = web_sources.finish()
+        if cited is not None:
+            yield cited
 
         yield StreamComplete(
             response=LLMResponse(
@@ -2541,6 +2599,9 @@ class OpenAIProvider(LLMProvider):
         # Map output_index → in-flight function-call state. Responses API uses
         # a per-output_index stable handle for streaming arguments.
         fc_state: dict[int, dict] = {}
+        # Display only (ENG-6076): web_search_call items as they finish, then
+        # the url_citation annotations on the final response.
+        web_sources = WebSourcesCollector()
 
         # See the chat-completions path: True once the 200 stream is established;
         # a failure after this is mid-stream and was never SDK-retried (ENG-673).
@@ -2590,6 +2651,13 @@ class OpenAIProvider(LLMProvider):
                         if call_id and name:
                             fc_state[idx]["started"] = True
                             yield StreamToolUseStart(id=call_id, name=name)
+
+                elif etype == "response.output_item.done":
+                    item = getattr(event, "item", None)
+                    if getattr(item, "type", None) == "web_search_call":
+                        found = responses_search_call(web_sources, item)
+                        if found is not None:
+                            yield found
 
                 # Function-call argument deltas
                 elif etype == "response.function_call_arguments.delta":
@@ -2651,6 +2719,10 @@ class OpenAIProvider(LLMProvider):
                             output_tokens = getattr(usage, "output_tokens", 0) or 0
                         stop_reason = _responses_stop_reason(final_response)
                         served_model = getattr(final_response, "model", None) or served_model
+                        for found in responses_output_sources(
+                            web_sources, getattr(final_response, "output", None),
+                        ):
+                            yield found
 
                 # A failed response and a stream `error` event both arrive as
                 # ordinary events (the SDK only raises on a top-level `error`
@@ -2779,6 +2851,10 @@ class OpenAIProvider(LLMProvider):
                     session_backoff=False, model=model,
                 )
 
+        cited = web_sources.finish()
+        if cited is not None:
+            yield cited
+
         yield StreamComplete(
             response=LLMResponse(
                 content=content_text,
@@ -2858,7 +2934,8 @@ def _parse_response_object(response, model: str) -> LLMResponse:
                 parse_error=parse_error, repaired=repaired,
             )))
         # Other item types (web_search_call, reasoning, etc.) are skipped —
-        # the model's output_text already incorporates their effects.
+        # the model's output_text already incorporates their effects. Their
+        # sources are read below for display only (ENG-6076).
 
     if getattr(response, "status", None) == "failed":
         body = _responses_error_body(getattr(response, "error", None))
@@ -2877,12 +2954,16 @@ def _parse_response_object(response, model: str) -> LLMResponse:
         content=content_text, tool_calls=tool_calls, stop_reason=status, model=model,
     )
 
+    web_sources = WebSourcesCollector()
+    responses_output_sources(web_sources, getattr(response, "output", None))
+    web_sources.finish()
     return LLMResponse(
         content=content_text,
         tool_calls=tool_calls,
         usage=_responses_usage(response, model),
         stop_reason=status,
         model=getattr(response, "model", None),
+        web_sources=tuple(web_sources.events),
     )
 
 

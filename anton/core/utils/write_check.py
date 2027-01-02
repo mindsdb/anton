@@ -1816,7 +1816,7 @@ _EXECUTE = frozenset({
 _READ_SQL = frozenset({"read_sql", "read_sql_query"})
 # The keywords that pass an execute's or read_sql's statement, beside the first argument.
 _STATEMENT_KEYWORDS = frozenset({"query", "sql", "statement", "operation", "sql_script"})
-_HARMLESS_CALLS = frozenset({"print", "pprint", "display", "len", "input"})
+_HARMLESS_CALLS = frozenset({"print", "pprint", "display", "len", "input", "print_to_user"})
 _HARMLESS_METHODS = frozenset({
     "write", "write_text", "writelines", "debug", "info", "warning", "warn",
     "error", "exception", "critical", "log", "startswith", "endswith", "find",

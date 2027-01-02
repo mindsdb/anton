@@ -54,9 +54,9 @@ from bench_artifact_edit import (  # noqa: E402 — the #790 harness's helpers, 
     _pct,
     _usage_hook,
 )
+from anton.core.llm.jev import JEV_MODEL  # noqa: E402
 
 ROUTING = FIXTURES / "routing.json"
-JEV_MODEL = "jev-1.13.0"
 # The #790 benchmark (docs/benchmarks/artifact-edit-2026-11.md), mindshub_air, the same 28 tasks.
 PR790 = {
     "A baseline turn (flag off)": (34.3, 50.5, "82/84"),
