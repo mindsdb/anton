@@ -19,18 +19,23 @@ SDK's own test pattern — no sockets, no threads, no subprocess).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 import sys
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx2
 import mcp
+from mcp_types import INVALID_PARAMS, METHOD_NOT_FOUND
 from mcp_types import Tool as McpTool
 
-from anton.core.mcp.egress import EgressGuard, check_server_url
-from anton.core.mcp.errors import McpPermanentError, McpTokenRejected, classify_mcp_error
+from anton.core.mcp.egress import ANSWERED_HERE, EgressGuard, check_server_url
+from anton.core.mcp.errors import McpOutcomeUnknown, McpPermanentError, McpTokenRejected, classify_mcp_error
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +49,55 @@ _SLOW_ROUND_TRIP_MS = 500.0
 
 #: A server that never stops handing out a next cursor is cut off here.
 _MAX_TOOL_PAGES = 20
+
+
+#: What the SDK says for itself, as an error like any the server sends, when no answer came or it couldn't read the one that did.
+_NOT_THE_SERVERS = re.compile(
+    r"Connection closed|SSE stream ended|Request '[^']*' timed out|Failed to parse|Unexpected content type|server answered a request with 202|transport context")
+
+
+def _answered(exc: BaseException) -> str:
+    """The error a server sent back for a call, "" where it sent none."""
+    return exc.message.strip() if isinstance(exc, mcp.MCPError) and not _NOT_THE_SERVERS.match(exc.message) else ""
+
+
+@dataclass
+class _Delivery:
+    """How far one tool call got on the wire. The SDK reports every failure
+    after the request was made as the same few errors, so this is noted by the
+    HTTP client's own hooks."""
+
+    posted: bool = False
+    sent: bool = False  # Its bytes started to go out.
+    unreached: bool = False  # No connection to the server opened for it.
+    refused: bool = False  # The answer's status says the request was not taken.
+
+    async def note_step(self, name: str, info: dict[str, Any]) -> None:  # noqa: ARG002 - the trace's contract
+        """One step of the HTTP client, as `httpcore` names it to a request's `trace`."""
+        if name.endswith("send_request_headers.started"):
+            self.sent = True
+        elif name in ("connection.connect_tcp.failed", "connection.start_tls.failed"):
+            self.unreached = True
+
+
+#: The tool call being made. The SDK sends each request in the context of the
+#: call that made it, so calls that run at the same time keep their own.
+_delivery: ContextVar[_Delivery | None] = ContextVar("mcp_tool_call_delivery", default=None)
+
+
+def _is_tool_call(request: httpx2.Request) -> bool:
+    """Whether `request` carries the call itself, not the notice that it was given up on."""
+    try:
+        return json.loads(request.content).get("method") == "tools/call"
+    except (httpx2.RequestNotRead, ValueError, AttributeError):
+        return False
+
+
+async def _record_call(request: httpx2.Request) -> None:
+    delivery = _delivery.get()
+    if delivery is not None and _is_tool_call(request):
+        delivery.posted = True
+        request.extensions["trace"] = delivery.note_step
 
 
 class McpSession:
@@ -94,6 +148,19 @@ class McpSession:
     async def _record_status(self, response: Any) -> None:
         if response.status_code in (401, 403):
             self._rejected_status = response.status_code
+        delivery = _delivery.get()
+        not_taken = 300 <= response.status_code < 500 or ANSWERED_HERE in response.extensions
+        if delivery is not None and not_taken and _is_tool_call(response.request):
+            delivery.refused = True
+
+    def _may_have_acted(self, delivery: _Delivery, exc: BaseException) -> bool:
+        """Whether the server may have run a call that failed with `exc`."""
+        if isinstance(exc, mcp.MCPError) and exc.code in (INVALID_PARAMS, METHOD_NOT_FOUND):
+            return False
+        if delivery.refused or (delivery.unreached and not delivery.sent):
+            return False
+        # A call to a server in this process makes no request to watch.
+        return delivery.posted or self._server is not None
 
     def _raise_if_rejected(self, exc: BaseException) -> None:
         if self._rejected_status is not None:
@@ -118,7 +185,7 @@ class McpSession:
             target: Any = self._server
         else:
             headers = {"Authorization": f"Bearer {self._access_token}"} if self._access_token else {}
-            event_hooks = {"response": [self._record_status]}
+            event_hooks = {"request": [_record_call], "response": [self._record_status]}
             if self._egress is not None:
                 self._raise_if_refused()
                 host, port = check_server_url(self._url)
@@ -220,7 +287,9 @@ class McpSession:
         self._log_round_trip("tools/list()", started)
         return tools
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str | list[dict], bool]:
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], *, only_reads: bool = False
+    ) -> tuple[str | list[dict], bool]:
         """Call one tool. Returns (content, is_error).
 
         `is_error=True` means the *tool itself* reported a failure (per the
@@ -237,6 +306,13 @@ class McpSession:
         one task in the transport's task group has failed, the whole group —
         and the `Client` built on it — is unusable. A permanent failure
         (rejected/expired token) is never retried.
+
+        `only_reads` says the tool changes nothing (`access.only_reads`). Any
+        other call is repeated only when the server can't have run it: no
+        connection opened, no request was made on a dead session, or the
+        server refused the request. When it may have run, as after a timeout
+        or a lost connection, `McpOutcomeUnknown` is raised instead, and the
+        next call reconnects if it has to.
 
         Verified by hand (ENG-1816): killing the server mid-session surfaces
         here as anything from a plain `httpx2.ConnectError` to an
@@ -273,25 +349,28 @@ class McpSession:
         for attempt in (1, 2):
             self._raise_if_refused()
             self._rejected_status = None
+            delivery = _Delivery()
+            current = _delivery.set(delivery)
             try:
                 result = await self._require_client().call_tool(name, arguments)
                 return _flatten_content(result.content), result.is_error
             except (KeyboardInterrupt, SystemExit, GeneratorExit):
                 raise
             except BaseException as exc:  # noqa: BLE001 - reclassified/reraised below
+                current_task = asyncio.current_task()
+                if not isinstance(exc, Exception) and current_task is not None and current_task.cancelling() > 0:
+                    raise
+                classified = classify_mcp_error(exc) if isinstance(exc, Exception) else exc
+                if not only_reads and not isinstance(classified, McpPermanentError) and self._may_have_acted(delivery, exc):
+                    # Ahead of a rejected token or a refused address, which another request may have met.
+                    answered = _answered(exc)
+                    raise McpOutcomeUnknown(f"MCP tool {name} got {'an error' if answered else 'no answer'}", answered=answered) from exc
+                self._raise_if_refused(exc)
                 if isinstance(exc, Exception):
-                    self._raise_if_refused(exc)
                     self._raise_if_rejected(exc)
-                    classified = classify_mcp_error(exc)
                     if isinstance(classified, McpPermanentError):
                         raise classified from exc
-                    last_error = classified
-                else:
-                    current_task = asyncio.current_task()
-                    if current_task is not None and current_task.cancelling() > 0:
-                        raise
-                    self._raise_if_refused(exc)
-                    last_error = exc
+                last_error = classified
                 if attempt == 2:
                     break
                 logger.info(
@@ -304,6 +383,8 @@ class McpSession:
                 except Exception:
                     log_session_failure(logger, self, "MCP tool %s: reconnect failed after a transport failure", name)
                     break
+            finally:
+                _delivery.reset(current)
         assert last_error is not None
         raise last_error
 

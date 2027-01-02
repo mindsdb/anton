@@ -1695,6 +1695,7 @@ async def verify_backend(
     api_operations: set[str] | None = None,
     ds_env: dict[str, str] | None = None,
     live_app: bool = False,
+    may_import: bool = True,
 ) -> tuple[VerifyResult, list[str]]:
     """Install the backend's requirements, compile it, then import it in its venv.
 
@@ -1704,6 +1705,8 @@ async def verify_backend(
     with none, the import inherits them. For a live app nothing is
     installed, since its app slot installs nothing: a requirement the
     slot lacks fails the check instead, before any launch card.
+    Without `may_import` the code is compiled and not imported, since the
+    import would run it before the user is asked.
     """
     from anton.core.artifacts.backend_launcher import read_artifact_text
 
@@ -1758,6 +1761,10 @@ async def verify_backend(
     if compile_error is not None:
         return VerifyResult(errors=[f"backend.py failed to compile:\n{compile_error}"]), \
             _ds_keys(source)
+    if not may_import:
+        return VerifyResult(warnings=[
+            "backend.py changes something outside this computer as it is imported, so it wasn't imported to check it."
+        ]), _ds_keys(source)
 
     # Import + introspect in a subprocess with a timeout. The env matters:
     # `build_backend_env` puts `anton_state` on PYTHONPATH exactly like the

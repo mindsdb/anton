@@ -486,6 +486,33 @@ TOOL_OUTPUT: dict[str, dict[str, ToolOutput]] = {
 }
 
 
+#: Tools that only read and that `TOOL_ACCESS` leaves out, so a read-only
+#: connection doesn't offer them. A caller that asks before each write, such
+#: as a Factory chat's card, runs them without asking (`only_reads`). Linear's
+#: server also serves this second set of names; they were rated 2026-12-30 by
+#: their descriptions, which say they only read. The set's other tools, its
+#: writes included, stay unlisted and so count as writes.
+CARD_READS: dict[str, frozenset[str]] = {
+    "linear": frozenset({
+        "AggregateCustomerRequests", "AggregateInitiatives", "AggregateProjects", "CheckTriageResponsibility",
+        "DescribeEntityTypes", "ExtractImages", "GetCurrentUser", "GetProjectUpdateDraft", "GetPullRequestCheckLogs",
+        "GetPullRequestDiff", "GetPullRequestFile", "GetRiskAssessment", "ListAutomationRepositories",
+        "ListAutomations", "ListCodingSessions", "ListCustomerRequests", "ListCustomers", "ListCycles",
+        "ListDocumentTemplates", "ListDocuments", "ListEligibleTeamsForSkillSharing", "ListInboxNotifications",
+        "ListInitiativeLabels", "ListInitiativeUpdates", "ListInitiativeViews", "ListInitiativesInView",
+        "ListIssueLabels", "ListIssueTemplates", "ListIssueViews", "ListIssues", "ListProjectLabels",
+        "ListProjectTemplates", "ListProjectUpdates", "ListProjectViews", "ListProjects", "ListPullRequests",
+        "ListReleaseNotes", "ListReleasePipelines", "ListReleases", "ListReviewCriteria", "ListTeamMembers",
+        "ListTeamResources", "ListTeams", "ListUserSkills", "ListUsers", "ListWorkspaceResources",
+        "QueryInitiativeActivity", "QueryIssueActivity", "QueryProjectActivity", "ReadCodingSessionTrace", "ReadFile",
+        "ReadSkillGuide", "RetrieveEntities", "SearchDocumentation", "SearchEntities", "SuggestCustomerProperties",
+        "SuggestCustomerRequestProperties", "SuggestDocumentProperties", "SuggestIconProperties",
+        "SuggestInitiativeProperties", "SuggestIssueProperties", "SuggestProjectProperties",
+        "SuggestReleaseProperties", "ViewImage",
+    }),
+}
+
+
 def allowed_for_mode(engine: str, tool_name: str, access_mode: AccessMode) -> bool:
     """Whether `tool_name` should be registered for a connection at `access_mode`.
 
@@ -499,6 +526,16 @@ def allowed_for_mode(engine: str, tool_name: str, access_mode: AccessMode) -> bo
     if access_mode == "write":
         return True
     return TOOL_ACCESS.get(engine, {}).get(tool_name) == "read"
+
+
+def only_reads(engine: str, tool_name: str) -> bool:
+    """Whether `tool_name` only reads, so a call to it changes nothing.
+
+    True for the tools a read-only connection offers and for those in
+    `CARD_READS`. Any other name counts as a write. This says nothing about
+    which tools a connection offers: `allowed_for_mode` does.
+    """
+    return allowed_for_mode(engine, tool_name, "read") or tool_name in CARD_READS.get(engine, frozenset())
 
 
 def returns_records(*, engine: str, tool: str) -> bool:

@@ -47,7 +47,9 @@ from anton.core.utils.scratchpad import (
     format_cell_result,
     observe_scratchpad_cell,
     cell_failure_reason,
+    hold_backend_launch,
     install_call_installed_something,
+    refusal_why,
     refuse_pad_name,
     reject_invalid_packages,
     send_package_install_event,
@@ -1887,6 +1889,17 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
     # (generate_artifact/orchestrator.py), which never reaches this handler.
     from anton.core.artifacts.backend_launcher import backend_owner_of, build_datasource_env
 
+    # A pool with a sandbox policy starts no backend (`launch_artifact_backend`), so there is nothing to ask about.
+    cause = None if cell_sandbox_of(getattr(session, "_scratchpads", None)) is not None else await hold_backend_launch(
+        session, app=artifact.name or slug, file=store.folder_for(slug) / rel_path, folder=store.folder_for(slug),
+        connections=[ref.slug for ref in artifact.datasources], extra_args=extra_args,
+    )
+    if cause is not None:
+        return SideEffectResult.failed(
+            f"Not started: this app needs the user's approval to start, and {refusal_why(cause)}. Tell the user so. "
+            "Don't start it another way.",
+            reason="live_app_not_approved",
+        )
     ds_env = build_datasource_env(
         getattr(session, "_data_vault", None), artifact.datasources, slug=slug
     )

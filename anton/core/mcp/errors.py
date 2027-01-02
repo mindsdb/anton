@@ -17,11 +17,21 @@ import mcp
 
 
 class McpError(Exception):
-    """Base for the two classified MCP failure kinds."""
+    """Base for the classified MCP failure kinds."""
 
 
 class McpTransientError(McpError):
     """A rate limit or transport hiccup — worth one retry with a fresh call."""
+
+
+class McpOutcomeUnknown(McpError):
+    """A call that may change something got no answer, or an error for one, so
+    the server may have run it. Not a transient error: it is never repeated, and
+    the caller says so. `answered` is the error the server sent, "" for none."""
+
+    def __init__(self, message: str, *, answered: str = "") -> None:
+        super().__init__(message)
+        self.answered = answered
 
 
 class McpPermanentError(McpError):
@@ -64,7 +74,7 @@ _AUTH_FAILURE_STATUS_CODES = frozenset({401, 403})
 def classify_mcp_error(exc: Exception) -> McpError:
     """Classify `exc` as `McpPermanentError` or `McpTransientError`.
 
-    Idempotent: an exception that's already one of the two is returned
+    Idempotent: an exception that's already an `McpError` is returned
     as-is. Everything else defaults to transient — an exception type this
     function doesn't recognize (a new httpx2 error, a library upgrade
     changing a type) is far more likely to be a transport blip than a

@@ -7,6 +7,8 @@ from anton.core.llm.jev import JEV_MODEL
 
 # The values of `write_approval_unchecked`.
 UncheckedMode = Literal["all", "own", "off"]
+# The values of `write_approval_scope`.
+WriteScope = Literal["all", "outside"]
 
 
 #
@@ -105,6 +107,19 @@ class CoreSettings(BaseSettings):
     # refuses the cell. ANTON_WRITE_APPROVAL. Off by default: the host that
     # needs it turns it on.
     write_approval: bool = False
+    # Which changes `write_approval` holds a cell for (ANTON_WRITE_APPROVAL_SCOPE).
+    # "all": the database, file and HTTP changes named above. "outside": only
+    # what leaves this computer, and all of it: a POST as well as a PUT, a
+    # message, an email, a library's write, a change to a server's data, and a
+    # program that sends, such as `gh pr comment`. A file changed here, a test,
+    # an install, git and a server on this computer never hold a cell, and
+    # each card waits on its own, whether or not an earlier one was answered.
+    # The scratchpad then also refuses a send that no allowed card lists, and
+    # withholds the saved connections' credentials (`DS_*`) from a program the
+    # check didn't clear (`send_guard`). A step the check can't read always
+    # asks: `write_approval_http`, `write_approval_unchecked` and the write
+    # relay belong to "all" alone.
+    write_approval_scope: WriteScope = "all"
     # HTTP endpoints that count as writes under `write_approval`, whatever
     # their method, so a POST that changes data is held too
     # (ANTON_WRITE_APPROVAL_HTTP). Entries separated by newlines or commas,

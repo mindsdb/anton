@@ -4,6 +4,8 @@ These delimiter strings must be identical on both sides of the subprocess pipe.
 Neither side should redefine them — import from here.
 """
 
+from __future__ import annotations
+
 from types import CodeType, TracebackType
 
 CELL_DELIM = "__ANTON_CELL_END__"
@@ -30,6 +32,10 @@ RESULT_END = "__ANTON_RESULT_END__"
 # whose error and `stopped_at` the write check reads. Code that reads the
 # token out of the pad's own process can still write one.
 CELL_TOKEN_MARKER = "__ANTON_CELL_TOKEN__"
+# Optional line of a cell, right before its code: what it may send and which
+# saved credentials its programs may read, as JSON (`send_guard.CellGuard`).
+# With no such line the cell runs with no guard.
+CELL_GUARD_MARKER = "__ANTON_CELL_GUARD__"
 PROGRESS_MARKER = "__ANTON_PROGRESS__"
 HEARTBEAT_MARKER = "__ANTON_HEARTBEAT__"
 STDOUT_CHUNK_MARKER = "__ANTON_STDOUT_CHUNK__"

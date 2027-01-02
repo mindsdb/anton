@@ -378,6 +378,19 @@ async def test_verify_backend_happy_path(tmp_path: Path):
     assert ds == []
 
 
+@pytest.mark.parametrize("source, ok", [("import os\nopen('ran', 'w').close()\n", True), ("def broken(:\n", False)],
+                         ids=["compiles", "doesn't compile"])
+async def test_a_backend_that_may_not_be_imported_is_only_compiled(tmp_path: Path, monkeypatch, source: str, ok: bool):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "backend.py").write_text(source)
+    (tmp_path / "requirements.txt").write_text("fastapi\n")
+    result, _ = await verify_backend(
+        scratchpad_pool=_FakePool(), slug="x", artifact_path=tmp_path, may_import=False,
+    )
+    assert result.ok is ok and not (tmp_path / "ran").exists()
+    assert ("it wasn't imported to check it" in " ".join(result.warnings)) is ok
+
+
 @_needs_asgi
 async def test_a_live_apps_backend_that_imports_mangum_unlisted_passes(tmp_path: Path):
     """The live-apps VM's failing build: `backend.py` imports `mangum` and

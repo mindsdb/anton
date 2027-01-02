@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from anton.core.mcp.access import TOOL_ACCESS, TOOL_OUTPUT, allowed_for_mode, returns_records
+from anton.core.mcp.access import CARD_READS, TOOL_ACCESS, TOOL_OUTPUT, allowed_for_mode, only_reads, returns_records
 
 
 def test_none_mode_allows_nothing():
@@ -164,6 +164,34 @@ def test_reads_that_list_picker_data_homes_and_review_criteria_are_reads(engine,
 def test_linears_home_review_and_sharing_writes_stay_writes(tool):
     assert TOOL_ACCESS["linear"][tool] == "write"
     assert allowed_for_mode("linear", tool, "read") is False
+
+
+@pytest.mark.parametrize(("read", "write"), [
+    ("RetrieveEntities", "UpdateIssue"), ("SearchEntities", "CreateIssue"), ("ListIssues", "BulkUpdateIssue"),
+    ("QueryIssueActivity", "PostComment"), ("GetPullRequestDiff", "MergePullRequest"), ("ListTeams", "CreateTeam"),
+    ("ListReleases", "CreateRelease"), ("ListCustomerRequests", "CreateCustomerRequest"), ("ListAutomations", "RunAutomation"),
+    ("ListInboxNotifications", "UpdateInboxNotification"), ("ListEligibleTeamsForSkillSharing", "CreateUserSkill"),
+    ("SuggestIssueProperties", "UpsertProjectUpdateDraft"), ("SuggestReleaseProperties", "GenerateReleaseNoteContent"),
+])
+def test_linears_second_set_of_names_only_reads_by_name_and_writes_by_default(read, write):
+    assert only_reads("linear", read) is True
+    assert only_reads("linear", write) is False
+    assert only_reads("hubspot", read) is False
+
+
+def test_a_read_only_connection_offers_none_of_the_tools_rated_for_the_card_alone():
+    """Rating a tool for the card must not hand a read-only connection a tool
+    it didn't offer, or count its output as evidence for a figure."""
+    for engine, tools in CARD_READS.items():
+        assert not tools & TOOL_ACCESS[engine].keys()
+        for tool in tools:
+            assert allowed_for_mode(engine, tool, "read") is False
+            assert returns_records(engine=engine, tool=tool) is False
+
+
+def test_only_reads_follows_the_access_table_for_the_tools_it_lists():
+    for engine, tools in TOOL_ACCESS.items():
+        assert {tool for tool in tools if only_reads(engine, tool)} == {t for t, kind in tools.items() if kind == "read"}
 
 
 def test_a_read_tool_with_no_output_classification_does_not_return_records(monkeypatch):

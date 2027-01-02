@@ -220,12 +220,18 @@ _JOB_CASES = {
     ),
 }
 
+# The scratchpad's send guard runs in a step of its own, with HTTP clients that no dependency group holds.
+_GUARD_CASES = (
+    "tests/test_send_guard.py",
+    "tests/test_child_guard.py::test_a_refusal_looks_like_a_connection_error_and_is_always_printed",
+)
 
-@pytest.mark.parametrize("job", sorted(_JOB_CASES))
-def test_a_job_that_runs_what_the_shards_skip_fails_on_a_skip(workflow: dict, job: str) -> None:
-    (step,) = [step for step in workflow["jobs"][job]["steps"] if "pytest" in step.get("run", "")]
-    command = step["run"]
-    for case in _JOB_CASES[job]:
+
+@pytest.mark.parametrize(("job", "cases"), [*sorted(_JOB_CASES.items()), ("sandbox-packages", _GUARD_CASES)],
+                         ids=[*sorted(_JOB_CASES), "sandbox-packages-send-guard"])
+def test_a_job_that_runs_what_the_shards_skip_fails_on_a_skip(workflow: dict, job: str, cases: tuple[str, ...]) -> None:
+    (command,) = [step["run"] for step in workflow["jobs"][job]["steps"] if f"{cases[0]} " in step.get("run", "") and "junitxml" in step["run"]]
+    for case in cases:
         assert f"{case} " in command or f'"{case}"' in command, f"{job} no longer runs {case}"
     assert " -rs " in command
     report = re.search(r'--junitxml="([^"]+)"', command)
@@ -243,7 +249,7 @@ def test_the_native_browser_job_hands_pytest_the_pinned_electron(workflow: dict)
     # The fresh binary's slow first page load happens in a step of its own,
     # through the call the tests make, before any timed case.
     (warm_up,) = [index for index, run in enumerate(steps) if "lint_html(page, cell_sandbox=None)" in run]
-    (cases,) = [index for index, run in enumerate(steps) if "pytest" in run]
+    (cases,) = [index for index, run in enumerate(steps) if "tests/test_html_lint.py" in run]
     assert install < warm_up < cases
 
 

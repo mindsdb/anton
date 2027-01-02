@@ -533,10 +533,11 @@ def _log_fetch(
     )
 
 
-async def _fetch_url(url: str, max_chars: int) -> _FetchResult:
+async def _fetch_url(url: str, max_chars: int, *, attempts: int = _MAX_FETCH_ATTEMPTS) -> _FetchResult:
     """GET a URL with bounded retry on transient failures.
 
-    GET is idempotent, so retrying is safe. Permanent failures (4xx, NXDOMAIN,
+    GET is idempotent, so retrying is safe, but for an address that acts when
+    it is opened, which gets one attempt. Permanent failures (4xx, NXDOMAIN,
     SSL) short-circuit inside ``_fetch_once`` and never reach a second attempt.
     Emits exactly one structured log line per call, whatever the outcome.
 
@@ -548,12 +549,12 @@ async def _fetch_url(url: str, max_chars: int) -> _FetchResult:
     """
     started = time.monotonic()
     last_error = ""
-    for attempt in range(1, _MAX_FETCH_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         try:
             outcome = await _fetch_once(url, max_chars)
         except _TransientFetchError as exc:
             last_error = str(exc)
-            if attempt < _MAX_FETCH_ATTEMPTS:
+            if attempt < attempts:
                 await asyncio.sleep(_FETCH_BACKOFF_BASE_S * 2 ** (attempt - 1))
             continue
         _log_fetch(
@@ -562,10 +563,10 @@ async def _fetch_url(url: str, max_chars: int) -> _FetchResult:
         return outcome
 
     _log_fetch(
-        url, "transient_giveup", 0, _MAX_FETCH_ATTEMPTS, started, level=logging.WARNING
+        url, "transient_giveup", 0, attempts, started, level=logging.WARNING
     )
     return _FetchResult(
-        f"{last_error} (gave up after {_MAX_FETCH_ATTEMPTS} attempts)",
+        f"{last_error} (gave up after {attempts} attempt{'s' if attempts > 1 else ''})",
         status="transient_giveup",
     )
 
@@ -712,6 +713,40 @@ async def handle_web_search_fallback(
     )
 
 
+def _asks_to_open(session: "ChatSession | None", url: str) -> bool:
+    """Whether opening `url` waits for the user: the address acts when it is
+    opened, in a chat that asks before it changes anything outside this computer."""
+    from anton.core.utils.acting_address import address_acts
+    from anton.core.utils.scratchpad import WriteGate
+
+    gate = getattr(session, "_write_gate", None)
+    return isinstance(gate, WriteGate) and gate.scope == "outside" and address_acts(url)
+
+
+async def _hold_acting_address(session: "ChatSession", url: str) -> ToolOutcome | None:
+    """Ask before `url` is opened. None when the user allows it, else the refusal."""
+    from anton.core.utils.scratchpad import ask_approval_card, refusal_why
+    from anton.core.utils.send_card import address_card
+
+    cause = await ask_approval_card(
+        session, address_card(url),
+        approve_label="Allow", cancel_label="Don't allow",
+        approve_detail="Open this address once", cancel_detail="Leave it unopened",
+        log_label="web fetch", summary="open an address that may change something outside this computer",
+    )
+    if cause is None:
+        return None
+    # ok=True: a refusal is the user's decision, not a tool failure.
+    return ToolOutcome(
+        content=(
+            f"Not opened: this address may change something when it is opened, so it needs the user's approval, "
+            f"and {refusal_why(cause)}. Don't open it another way. Go on without it, or tell the user what it was for."
+        ),
+        ok=True,
+        reason="write_not_approved",
+    )
+
+
 async def handle_web_fetch_fallback(
     session: "ChatSession", tc_input: dict
 ) -> "str | ToolOutcome":
@@ -749,7 +784,6 @@ async def handle_web_fetch_fallback(
     cohort after release. That is the noise leaving, not tool health improving
     — do not read the drop as fewer real failures.
     """
-    del session  # unused — fetch needs no settings
     url = (tc_input.get("url") or "").strip()
     if not url:
         return "web_fetch requires a `url`."
@@ -757,7 +791,10 @@ async def handle_web_fetch_fallback(
         return f"web_fetch only supports http(s) URLs; got: {url!r}"
     max_chars = int(tc_input.get("max_chars") or 20000)
     max_chars = max(500, min(max_chars, 200_000))
-    result = await _fetch_url(url, max_chars)
+    acts = _asks_to_open(session, url)
+    if acts and (refused := await _hold_acting_address(session, url)) is not None:
+        return refused
+    result = await _fetch_url(url, max_chars, **({"attempts": 1} if acts else {}))
     served = isinstance(result.status, int) and 200 <= result.status < 300
     return ToolOutcome(content=result.text, ok=True if served else None)
 

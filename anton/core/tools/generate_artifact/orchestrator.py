@@ -30,7 +30,8 @@ from anton.core.llm.client import asked_model
 from anton.core.llm.tracing import in_subpipeline
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
 from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, CellSandbox, cell_sandbox_of, read_policy_of
-from anton.core.utils.scratchpad import WriteGate
+from anton.core.utils.app_start import sends_as_imported
+from anton.core.utils.scratchpad import WriteGate, hold_backend_launch, refusal_why
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
@@ -640,6 +641,12 @@ def _verify_datasource_env(state: GenState) -> dict[str, str]:
     )
 
 
+def _asks_before_sends(state: GenState) -> bool:
+    """Whether this chat asks before anything it changes outside this computer."""
+    gate = getattr(state.session, "_write_gate", None)
+    return isinstance(gate, WriteGate) and gate.scope == "outside"
+
+
 def _vault(session):
     """The session's vault, or a local one. Mirrors handle_update_artifact."""
     from anton.core.datasources.data_vault import LocalDataVault
@@ -981,6 +988,9 @@ async def _gen_verify_backend(state: GenState, extra_context: str = "") -> str |
         state.record("generate_backend", "done", result.get("summary", ""))
 
         state.step_started("verify_backend", attempt=attempt)
+        # The check imports the backend before any card: the launch asks.
+        sends = _asks_before_sends(state) and await asyncio.to_thread(
+            sends_as_imported, state.artifact_path / "backend.py")
         verdict, ds_keys = await verifiers.verify_backend(
             scratchpad_pool=state.session._scratchpads,
             slug=state.slug, artifact_path=state.artifact_path,
@@ -991,6 +1001,7 @@ async def _gen_verify_backend(state: GenState, extra_context: str = "") -> str |
             ds_env=_verify_datasource_env(state),
             # A live app's slot installs nothing, so nothing is installed here either.
             **({"live_app": True} if _runs_live_apps(state) else {}),
+            **({"may_import": False} if sends else {}),
         )
         state.trace_log.verifier(
             node="verify_backend", ok=verdict.ok,
@@ -1422,6 +1433,19 @@ async def _tail_log(state: GenState, limit: int = 2000) -> str:
     return await asyncio.to_thread(_read)
 
 
+def _launched_artifact(state: GenState):
+    """The artifact whose backend starts, or None when its metadata can't be read."""
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    store = resolve_artifact_store(state.session)
+    if store is None:
+        return None
+    try:
+        return store.open(state.slug)
+    except Exception:  # noqa: BLE001 — a metadata read must not fail the launch
+        return None
+
+
 def _launch_datasource_env(state: GenState) -> dict[str, str]:
     """The `DS_*` set this artifact's backend is entitled to.
 
@@ -1438,15 +1462,8 @@ def _launch_datasource_env(state: GenState) -> dict[str, str]:
     datasource gets the inherited `DS_*` stripped instead of inheriting them.
     """
     from anton.core.artifacts.backend_launcher import build_datasource_env
-    from anton.core.tools.tool_handlers import resolve_artifact_store
 
-    store = resolve_artifact_store(state.session)
-    if store is None:
-        return {}
-    try:
-        artifact = store.open(state.slug)
-    except Exception:  # noqa: BLE001 — a metadata read must not fail the launch
-        return {}
+    artifact = _launched_artifact(state)
     if artifact is None:
         return {}
     # `_data_vault` and not the module's `_vault()` helper: this must resolve
@@ -1473,15 +1490,32 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
     from anton.core.artifacts.backend_launcher import backend_owner_of
 
     problem = ""
+    # What the person allowed this run's app to start with and to change: a
+    # rewritten backend asks again only for something new.
+    allowed: set[str] = set()
     for attempt in range(RUNAPP_MAX_RETRIES + 1):
         state.step_started("run_app", attempt=attempt)
+        asks = _asks_before_sends(state)
+        artifact = _launched_artifact(state) if asks else None
+        if asks:
+            cause = await hold_backend_launch(
+                state.session, app=getattr(artifact, "name", None) or state.slug,
+                file=state.artifact_path / "backend.py", allowed=allowed,
+                connections=[ref.slug for ref in getattr(artifact, "datasources", None) or ()],
+            )
+            if cause is not None:
+                refused = f"Not started: the app needs the user's approval to start, and {refusal_why(cause)}."
+                state.record("run_app", "fail", refused)
+                state.launch_failure = live_app_slots.LiveAppLaunchError(refused, cause="launch_not_approved")
+                return NOT_LAUNCHED
         # Rebuilt on every attempt, not once before the loop: the retry below
         # regenerates `backend.py`, and `_gen_verify_backend` writes the
         # datasources the new code reads into metadata via
         # `_declare_datasources`. An env built before that has no `DS_*` for a
         # namespace the rewrite introduced, and the relaunch fails on the
         # first query with correct code (I-42).
-        ds_env = _launch_datasource_env(state)
+        # An app whose connections its card couldn't name gets none of them.
+        ds_env = {} if asks and artifact is None else _launch_datasource_env(state)
         launch = await _launch_backend(
             slug=state.slug,
             artifact_folder=state.artifact_path,

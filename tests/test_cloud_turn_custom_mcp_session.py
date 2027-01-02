@@ -369,6 +369,10 @@ _FIXED = {
     "unauthorized": 'The custom server "Issues" cannot be called for the rest of this reply, so do not try this tool again.',
 }
 _UNAVAILABLE = 'The custom server "Issues" is temporarily unavailable. Try again shortly.'
+_NO_ANSWER = (
+    'The custom server "Issues" didn\'t answer, so this call may have gone through. '
+    "If it changes something, check whether it did before you call it again."
+)
 #: The exact reason per gateway code. Codes the desktop MCP path shares keep its reasons.
 _REASON = {
     "unauthorized": "custom_mcp_turn_key_refused",
@@ -434,8 +438,8 @@ def test_a_gateway_that_cannot_be_reached_reads_as_temporarily_unavailable(cloud
     assert outcome.content == _UNAVAILABLE
 
 
-def test_an_answer_streamed_past_the_call_deadline_reads_as_temporarily_unavailable(cloud, gateway, monkeypatch):
-    """Each piece arrives well within the deadline, but the whole answer does not."""
+def test_an_answer_streamed_past_the_call_deadline_may_have_gone_through(cloud, gateway, monkeypatch):
+    """Each piece arrives well within the deadline, but the whole answer does not. The gateway has passed the call on by then."""
     monkeypatch.setattr("anton.cloud_turn.custom_mcp.CALL_TIMEOUT_SECONDS", 0.2)
     _, answers = gateway
     answer = json.dumps(_CALL["call_response"]).encode()
@@ -452,7 +456,7 @@ def test_an_answer_streamed_past_the_call_deadline_reads_as_temporarily_unavaila
     outcome = _call(cloud(_request()), _EXAMPLE["tool"], _EXAMPLE["arguments"])
 
     assert outcome.ok is False
-    assert outcome.content == _UNAVAILABLE
+    assert outcome.content == _NO_ANSWER
     assert outcome.reason == "mcp_transient_error"
 
 

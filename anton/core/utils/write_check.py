@@ -4,6 +4,11 @@ The host holds a cell that has any of them until the user approves it
 (`hold_unapproved_write` in `anton.core.utils.scratchpad`). This module only
 reads the cell's code; it never runs it.
 
+Under the "outside" scope `anton.core.utils.outside_sends` reads the same cell
+for what leaves this computer, and a statement for a server elsewhere asks
+unless it is known to read (`anton.core.utils.server_statements`). The rules
+below are those of the default scope.
+
 What it finds:
 
 - **SQL writes**, in every conversation: each statement whose first word is a
@@ -268,6 +273,7 @@ from anton.core.backends.wire import (
     NOTHING_KEPT,
     heal_surrogate_source,
 )
+from anton.core.settings import WriteScope
 from anton.utils.datasources import scrub_output
 
 __all__ = [
@@ -403,6 +409,83 @@ class HttpWrite(BaseModel):
     script: str = ""
 
 
+#: How something leaves this computer, as the card says it.
+SendRoute = Literal["http", "program", "mail", "library", "database", "remote_file", "socket", "script"]
+
+
+class SentPart(BaseModel):
+    """One argument of a send: its name, and its text as the code writes it,
+    scrubbed and whole: the card cuts what it has no room for, and says so.
+    With `shown` false the step makes the value when it runs, and the text is
+    the code that makes it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    text: str
+    shown: bool = True
+    # The pieces of a value that isn't `shown` that only the run knows, as the code writes them.
+    run_time: tuple[str, ...] = ()
+
+
+class OutsideSend(BaseModel):
+    """One thing a cell sends outside this computer, as the card names it:
+    what it does (`action`: a method, a command line or a call), where it
+    goes, when the code says, and each part of what it sends."""
+
+    model_config = ConfigDict(frozen=True)
+
+    route: SendRoute
+    action: str
+    target: str = ""
+    call: str
+    line: int
+    parts: tuple[SentPart, ...] = ()
+    # A sentence the card adds, as why a command the check can't judge holds the cell.
+    note: str = ""
+    # What the check couldn't read, in the step's own words, such as a file's name. The card writes it as code, where `note` has `{}`.
+    named: str = ""
+    # The script the send sits in, as `CallWrite.script`.
+    script: str = ""
+    # The last line of the call that starts at `line`, and the installed
+    # library whose method it is (`stripe`), "" for none. After an Allow the
+    # pad lets a send out only where it comes from one the card named, which
+    # it tells by these (`send_guard.NamedSend`).
+    end_line: int = 0
+    library: str = ""
+
+
+class CheckedLaunch(BaseModel):
+    """A place in the checked cell that starts programs, every command of
+    which the check read: the lines of the call, the programs' names as they
+    are started (`bash` and `curl` for `bash -c "curl ..."`), and the saved
+    connections' variables (`DS_*`) those programs may be handed, since the
+    check read each one, and the code it runs, and found that it only reads.
+    The pad lets a program start from here without judging it again, and
+    hands no other one a credential (`send_guard`)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    line: int
+    end_line: int
+    programs: tuple[str, ...]
+    credentials: tuple[str, ...] = ()
+
+
+class CheckedRead(BaseModel):
+    """A call of an installed library's method in the checked cell that the
+    check knows to only read: the lines of the call, and the library. The pad
+    lets that library's requests out from here (`send_guard`), since many a
+    service reads by a POST that no list of addresses names. A call whose name
+    says nothing either way isn't one, so the pad still judges what it sends."""
+
+    model_config = ConfigDict(frozen=True)
+
+    line: int
+    end_line: int
+    library: str
+
+
 _HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
 
@@ -494,6 +577,14 @@ class CellWrites(BaseModel):
     calls: tuple[CallWrite, ...] = ()
     files: tuple[FileChange, ...] = ()
     http: tuple[HttpWrite, ...] = ()
+    # What leaves this computer, under the "outside" scope alone, which reads
+    # each request here and none in `http`.
+    sends: tuple[OutsideSend, ...] = ()
+    # Where the cell starts programs whose commands the check read whole, under
+    # the "outside" scope alone. The pad judges every other program as it
+    # starts, and hands it no saved connection's variable (`send_guard`).
+    launches: tuple[CheckedLaunch, ...] = ()
+    reads: tuple[CheckedRead, ...] = ()
     unchecked: bool = False
     stopped: bool = False
     unread_here: bool = False
@@ -518,7 +609,7 @@ class CellWrites(BaseModel):
         return tuple(f for f in self.files if not f.held)
 
     def needs_approval(self) -> bool:
-        return bool(self.sql or self.calls or self.held_files or self.http or self.unchecked)
+        return bool(self.sql or self.calls or self.held_files or self.http or self.sends or self.unchecked)
 
     def kinds(self) -> tuple[str, ...]:
         """What the card holds, for the log."""
@@ -527,6 +618,7 @@ class CellWrites(BaseModel):
         kinds += sorted({f.action for f in self.held_files})
         if self.http:
             kinds.append("http")
+        kinds += sorted({f"send_{s.route}" for s in self.sends})
         if self.unchecked:
             kinds.append("unchecked")
         return tuple(kinds)
@@ -4520,6 +4612,52 @@ def _loop_holds_both(node: ast.AST, binding: _Binding) -> bool:
     )
 
 
+class OutsideRule(Protocol):
+    """What the "outside" scope asks of a cell (`outside_sends.OutsideSends`)."""
+
+    # Where the cell starts programs whose commands it read whole (`CellWrites.launches`).
+    launches: list[CheckedLaunch]
+    # The library calls it knows to only read (`CellWrites.reads`).
+    reads: list[CheckedRead]
+
+    def sends(
+        self, reader: _Reader, cell: _Cell, *, root: ast.AST | None, report: _Report | None,
+    ) -> list[OutsideSend]:
+        """What `cell`, or the function `root` in it, sends outside this
+        computer, reported at `report` as `_http_findings` reports."""
+
+    def made_here(self, node: ast.AST, reader: _Reader) -> bool:
+        """Whether a database handle is on a server on this computer."""
+
+    def stays_here(self, node: ast.Call, reader: _Reader) -> bool:
+        """Whether a data change with no SQL text is made on this computer."""
+
+    def attaches_to_read(self, cells: Sequence[_Cell]) -> bool:
+        """Whether every database the code attaches to one in the pad is attached to be read only."""
+
+    def follows(self, node: ast.AST, reader: _Reader) -> bool:
+        """Whether the library a value comes from is known, so `sends` lists what it changes there."""
+
+    def holds_unread(self, node: ast.AST, reader: _Reader, cell: _Cell) -> bool:
+        """Whether a place that runs code the check can't read holds the cell."""
+
+    def never_runs(self, cell: _Cell) -> AbstractSet[int]:
+        """The code in the cell's functions that nothing in it calls, which `sends` lists nothing for either, by node id."""
+
+    def statements(self, text: str, *, prose: bool) -> tuple[str, ...]:
+        """The statements of `text` that may change a server, in place of `write_statements`."""
+
+    def with_project(self, writes: CellWrites, reader: _Reader, *, code: str, earlier: Sequence[EarlierCell], swaps: bool) -> CellWrites:
+        """`writes`, with what leaves this computer by the project's code that the cells import."""
+
+
+#: The methods of an object that Python runs where the code names none of them: as it is made, entered, walked, or a part of it is set.
+RUN_BY_PYTHON = (
+    "__new__", "__post_init__", "__enter__", "__exit__", "__aenter__", "__aexit__", "__iter__", "__next__", "__aiter__", "__anext__",
+    "__getattr__", "__setattr__", "__getitem__", "__setitem__", "__delitem__", "__del__",
+)
+
+
 class _Reader:
     """Reads one cell against the conversation's earlier cells."""
 
@@ -4527,9 +4665,12 @@ class _Reader:
         self, cells: list[_Cell], *, current: _Cell, project_root: Path | None = None,
         errored: frozenset[int] = frozenset(), errored_paths: Literal["any", "unknown"] = "any",
         stopped_early: frozenset[int] = frozenset(), stopped_at: Mapping[int, int] | None = None,
-        tainted_contexts: frozenset[str] = frozenset(), swaps: bool = False,
+        tainted_contexts: frozenset[str] = frozenset(), swaps: bool = False, outside: OutsideRule | None = None,
     ) -> None:
         self.cells = cells
+        # What reads the sends under the "outside" scope, and which code the
+        # check can't read holds the cell there; None under "all".
+        self.outside = outside
         self.current = current
         # Whether the pad runs the code the check hands it in place of a
         # cell's own (`CellWrites.run_code`), so the check may read a script
@@ -4539,6 +4680,7 @@ class _Reader:
         # What each name holds where a node reads it, by the name, the node's
         # id and `partly_run`, read once per check (`bindings_of`).
         self._bindings_read: dict[tuple[str, int, bool], tuple[_Binding, ...]] = {}
+        self._own_parts: dict[tuple[int, str], _Binding] = {}
         # The binding of each name a dict literal gives the code exec() runs
         # in it, by the cell's id and the name, made once (`given_binding`).
         self._given_bindings: dict[tuple[int, str], _Binding] = {}
@@ -4649,6 +4791,10 @@ class _Reader:
         # have replaced, as it may not have run before the cell stopped
         # (`ran_before_stop`), by the later one's id.
         self.replaced: dict[int, list[Function | ast.ClassDef]] = {}
+        # The names any cell binds: a call through any other name reaches no
+        # pad function. Set before the loop below, which reads it for a cell
+        # that stopped early (`ran_before_stop`).
+        self.bound_names = {name for cell in cells for name in cell.bindings}
         # The cells that define each function name, in the order they run.
         self._definers: dict[str, list[_Cell]] = {}
         for cell in self.in_order:
@@ -4663,9 +4809,8 @@ class _Reader:
             self.functions.update(cell.functions)
             self.classes.update(cell.classes)
         self.function_names = {*self.functions, *(n for names in self.lambda_names.values() for n in names)}
-        # The names any cell binds, and the members the pad's classes define:
-        # a call through any other name or attribute reaches no pad function.
-        self.bound_names = {name for cell in cells for name in cell.bindings}
+        # The members the pad's classes define: a call through any other
+        # attribute reaches no pad function.
         self.method_names: set[str] = set()
         for cls in self.classes.values():
             for item in cls.body:
@@ -4700,6 +4845,10 @@ class _Reader:
         # asks (`afresh`), the cache key of its reads, which no read before
         # it used.
         self.call_asks = 0
+        # The turns of a loop read so far (`passing`), and whether a command whose words
+        # hold many texts is read with each of one beside each of another (`uncrossed`).
+        self._turns_read: list[Mapping[tuple[int, str], _Arg | None]] = []
+        self.crosses = True
         self._fresh_key: tuple[tuple[int, str, int], ...] | None = None
         self._fresh_scans = 0
         # What the pad's cells write (`_made`), for a snapshot past its cap.
@@ -4723,6 +4872,8 @@ class _Reader:
                 if full in _CHDIR_FUNCS:
                     target = None if full in _FD_CHDIR_FUNCS else _target_arg(node, keywords=("path",))
                     self.cwds = self.changed_into(self.cwds, target, cell=cell)
+        if self.attaches and outside is not None and outside.attaches_to_read(cells):
+            self.attaches = False
         # A sentence-case `Attach '...' AS pg` attaches where a SQL runner,
         # on any handle, gets it. Read last: the read needs the rest.
         if not self.attaches:
@@ -4996,9 +5147,13 @@ class _Reader:
         if key not in self._held:
             texts = _held_texts(name, binding, self, depth=0)
             self._held[key] = tuple(
-                s for t in texts if write_statements(t, prose=prose) for s in _quoted_statements(t)
+                s for t in texts if self.statements(t, prose=prose) for s in _quoted_statements(t)
             )
         return self._held[key]
+
+    def statements(self, text: str, *, prose: bool) -> tuple[str, ...]:
+        """`write_statements`, or under the "outside" scope that rule's own."""
+        return write_statements(text, prose=prose) if self.outside is None else self.outside.statements(text, prose=prose)
 
     def call_key(self) -> tuple[tuple[int, str, int], ...]:
         """What the call being read passes for each parameter, as a cache key;
@@ -5229,9 +5384,36 @@ class _Reader:
         finally:
             self.param_args, self.returns_to, self.called_from_script = saved
 
+    @contextmanager
+    def passing(self, turn: Mapping[tuple[int, str], _Arg | None]) -> Iterator[None]:
+        """Read names as one turn of the loops around a call gives them: each value under the name and
+        the `id` of what the loop walks, or of the function whose parameter it is."""
+        saved, self.param_args = self.param_args, {**self.param_args, **turn}
+        self._turns_read.append(turn)  # A value the reader made keeps its id its own.
+        try:
+            yield
+        finally:
+            self.param_args = saved
+
+    @contextmanager
+    def uncrossed(self) -> Iterator[None]:
+        """Read a command in which several words hold many texts, with only the first of them read as each of its own."""
+        with self.afresh():
+            self.crosses = False
+            try:
+                yield
+            finally:
+                self.crosses = True
+
+    @property
+    def reads_one_call(self) -> bool:
+        """Whether it reads a function as one call of it runs it, so what a
+        name holds may differ at the next (`calling`)."""
+        return bool(self.param_args) or self._fresh_key is not None
+
     def argument_of(self, node: ast.Name) -> _Arg | None:
         """What the call being read passes for the parameter `node` reads."""
-        if not self.param_args and self._fresh_key is None:
+        if not self.reads_one_call:
             return None
         for b in self.bindings_of(node.id, node=node):
             if b.how == "param" and self.given(b.value, node.id):
@@ -5315,8 +5497,11 @@ class _Reader:
             cls = self._earlier_class(node=node)
             if cls is not None:
                 # Calling a class runs its __init__ on the new instance.
-                return [c for k in (cls, *self.replaced.get(id(cls), ())) if isinstance(k, ast.ClassDef)
-                        for c in self._methods(cls=k, name="__init__", bound=call or node, call=call, use=use)]
+                kinds = [k for k in (cls, *self.replaced.get(id(cls), ())) if isinstance(k, ast.ClassDef)]
+                made = [c for k in kinds for c in self._methods(cls=k, name="__init__", bound=call or node, call=call, use=use)]
+                if self.outside is None or call is None:
+                    return made
+                return [*made, *(c for k in kinds for name in RUN_BY_PYTHON for c in self._methods(cls=k, name=name, bound=call, call=None, use=use))]
             if node.id not in self.bound_names:
                 return []
             return [c for b in self.bindings_of(node.id, node=node) if b.how == "value"
@@ -5397,7 +5582,8 @@ class _Reader:
             gets_bound = kind == "class" or kind == "plain" and not on_class
             return [_Callee(func=func, call=call, use=use, bound=bound if gets_bound else None)]
         for base in cls.bases:
-            parent = self._earlier_class(node=base)
+            named = base.value if self.outside is not None and isinstance(base, ast.Subscript) else base  # `Repo` in `class Orders(Repo[Order])`
+            parent = self._earlier_class(node=named)
             if parent is not None and parent is not cls and not self.stops("methods", base, depth=depth, limit=5):
                 found = self._methods(cls=parent, name=name, bound=bound, call=call, use=use, on_class=on_class, depth=depth + 1)
                 if found:
@@ -5607,8 +5793,39 @@ class _Reader:
         key = (name, id(node), partly_run)
         found = self._bindings_read.get(key)
         if found is None:
-            found = self._bindings_read[key] = tuple(self._bindings_afresh(name, node=node, partly_run=partly_run))
-        return list(found)
+            found = tuple(self._bindings_afresh(name, node=node, partly_run=partly_run))
+            if self.outside is not None:
+                found = tuple(self._own_part(name, b) for b in found)
+            self._bindings_read[key] = found
+        return [self._on_this_turn(name, b) for b in found] if self.outside is not None and self.param_args else list(found)
+
+    def _on_this_turn(self, name: str, binding: _Binding) -> _Binding:
+        """`binding` with what a loop, or an assignment that unpacks a value, gives `name` on the turn
+        being read (`passing`); as it is for any other."""
+        given = self.param_args.get((id(binding.value), name)) if binding.how in ("element", "unpacked") else None
+        if given is None:
+            return binding
+        key = id(binding), f"{name} {id(given)}"
+        if key not in self._own_parts:
+            self._own_parts[key] = replace(binding, value=given.node, how="value", cell=given.cell)
+        return self._own_parts[key]
+
+    def _own_part(self, name: str, binding: _Binding) -> _Binding:
+        """Under the "outside" scope, `binding` as the assignment `name` gets on its own in
+        `s3, sqs = boto3.client("s3"), boto3.client("sqs")`; any other binding as it is."""
+        assign = binding.cell.parents.get(binding.value) if binding.how == "unpacked" else None
+        if not isinstance(assign, ast.Assign) or not isinstance(binding.value, ast.Tuple):
+            return binding
+        target, values = assign.targets[0], binding.value.elts
+        if not isinstance(target, ast.Tuple) or len(target.elts) != len(values) or not all(
+            isinstance(v, ast.Call) for v in values
+        ):
+            return binding
+        held = next((v for t, v in zip(target.elts, values, strict=True) if isinstance(t, ast.Name) and t.id == name), None)
+        if held is not None and (id(binding), name) not in self._own_parts:
+            # Kept, since a read tells one binding from another by which object it is.
+            self._own_parts[id(binding), name] = replace(binding, value=held, how="value")
+        return self._own_parts.get((id(binding), name), binding)
 
     def _bindings_afresh(self, name: str, *, node: ast.AST, partly_run: bool) -> list[_Binding]:
         """`bindings_of`, read afresh."""
@@ -5768,9 +5985,12 @@ class _Reader:
         ahead = self.in_order[: bisect.bisect_left(self._places, self.position(node))]
         return ahead if cell.shared else [*ahead, cell]
 
-    @staticmethod
-    def _module_bindings(cell: _Cell, name: str) -> list[_Binding]:
-        return [b for b in cell.bindings.get(name, ()) if b.scope is None]
+    def _module_bindings(self, cell: _Cell, name: str) -> list[_Binding]:
+        """What binds a name at module level, and under the "outside" scope in
+        a function that declares it `global`, since that scope takes a name
+        with one value for a sure address."""
+        inside = [cell.scope_of(g) for g in cell.signs.globals_declared if name in g.names] if self.outside is not None else []
+        return [b for b in cell.bindings.get(name, ()) if b.scope is None or b.scope in inside]
 
     def binds(self, node: ast.Name, *, surely: bool = False) -> bool:
         """Whether read code gives the name `node` reads a value where it
@@ -6518,7 +6738,9 @@ class _Reader:
 
     def call_sites(self, func: Function, param: str) -> list[_Arg | None]:
         """What each call of `func` in the pad's cells passes as `param`, its
-        default when the call passes nothing; None where the check can't read it."""
+        default when the call passes nothing; None where the check can't read it.
+        Under the "outside" scope, code that is handed the function, as
+        `retry(func)` is, is one more call the check can't read."""
         names = [func.name] if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) else (
             self.lambda_names.get(id(func), [])
         )
@@ -6528,6 +6750,11 @@ class _Reader:
             for node in cell.calls:
                 if isinstance(node.func, ast.Name) and node.func.id in names:
                     out.append(_call_arguments(func, node, call_cell=cell, func_cell=home).get(param))
+        if out and self.outside is not None and any(
+            not (isinstance(up := cell.parents.get(use), ast.Call) and up.func is use)
+            for cell in self.cells for name in names for use in cell.loads.get(name, ())
+        ):
+            out.append(None)
         return out
 
     # ── depth limits ─────────────────────────────────────────────────────
@@ -7249,6 +7476,8 @@ class _Reader:
                 for b in found
             )
         if isinstance(node, ast.Call):
+            if self.outside is not None and self.outside.made_here(node, self):
+                return True
             name = self.dotted(node.func)
             if name in ("duckdb.connect", "sqlite3.connect"):
                 target = node.args[0] if node.args else next(
@@ -8076,6 +8305,8 @@ def _reaches_a_runner(
     """
     if depth > _FLOW_DEPTH:
         return _Reach.ELSEWHERE
+    if not any_handle and _taken_here(node, reader):
+        return _Reach.NOWHERE
     followed = set() if followed is None else followed
     cell = reader.cell_of(node)
     parent = cell.parents.get(node)
@@ -8230,7 +8461,7 @@ def _reaches_a_runner(
         func = parent.func
         if isinstance(func, ast.Attribute) and func.attr == "join":
             joined = _sql_text(parent, reader) if not reader.earlier(parent) else None
-            if joined is not None and write_statements(joined, prose=False):
+            if joined is not None and reader.statements(joined, prose=False):
                 # The literal pass reports this join whole, as its own statement.
                 return _Reach.NOWHERE
             return on(parent)
@@ -8428,6 +8659,15 @@ def _to_sql_statement(call: ast.Call) -> str:
     return f"to_sql into {label}"
 
 
+def _taken_here(node: ast.AST, reader: _Reader) -> bool:
+    """Whether the "outside" scope says that the call a statement is handed to runs it on this computer, or runs none of it."""
+    parents = reader.cell_of(node).parents
+    taker = parents.get(node)
+    while isinstance(taker, (ast.List, ast.Tuple, ast.keyword)):
+        taker = parents.get(taker)
+    return reader.outside is not None and isinstance(taker, ast.Call) and taker.func is not node and reader.outside.stays_here(taker, reader)
+
+
 def _sql_findings(
     reader: _Reader, cell: _Cell, *, root: ast.AST | None = None, report: _Report | None = None,
 ) -> list[SqlWrite]:
@@ -8438,6 +8678,8 @@ def _sql_findings(
     script = report.script if report else cell.script
 
     def add(statements: Sequence[str], node: ast.AST) -> None:
+        if _taken_here(node, reader):
+            return
         parent = cell.parents.get(node)
         if isinstance(parent, ast.keyword):
             parent = cell.parents.get(parent)
@@ -8454,14 +8696,14 @@ def _sql_findings(
         parts: list[ast.AST] = []
         text = _sql_text(node, reader, parts=parts)
         read.update(id(p) for p in parts)
-        if text is None or not write_statements(text, prose=False):
+        if text is None or not reader.statements(text, prose=False):
             continue
         # A string that holds a write is held whole: the card quotes every
         # statement in it, since one Approve runs them all. Where it goes
         # decides how it reads: a SQL runner runs it whatever its case, and
         # anywhere else it may be English (`write_statements`).
         reach = _reaches_a_runner(node, reader)
-        if reach is _Reach.RUNNER or reach is _Reach.ELSEWHERE and write_statements(text):
+        if reach is _Reach.RUNNER or reach is _Reach.ELSEWHERE and reader.statements(text, prose=True):
             add(_quoted_statements(text), node)
     # A name an earlier cell bound to a statement, or one this cell builds up.
     for use in (u for uses in cell.loads.values() for u in uses) if root is None else cell.loads_in(root):
@@ -8483,7 +8725,7 @@ def _sql_findings(
         con = node.args[1] if len(node.args) > 1 else next(
             (k.value for k in node.keywords if k.arg == "con"), None
         )
-        if con is not None and reader.is_local_handle(con):
+        if con is not None and reader.is_local_handle(con) or reader.outside is not None and reader.outside.stays_here(node, reader):
             continue
         out.append(_sql_write(_to_sql_statement(node), reader=reader,
                               line=report.line if report else cell.host_line or node.lineno, script=script))
@@ -8641,8 +8883,9 @@ def _is_sa_session(node: ast.AST, reader: _Reader, *, depth: int = 0) -> bool:
     if isinstance(node, ast.Call):
         if reader.dotted(node.func).split(".")[-1] in _SA_SESSION_MAKERS:
             return True
-        # A session a maker built, as in `sessionmaker(engine)()`.
-        return isinstance(node.func, ast.Call) and _is_sa_session(node.func, reader, depth=depth + 1)
+        # A session a maker built, as in `sessionmaker(engine)()`, or, under the outside scope, `SessionLocal()`.
+        maker = isinstance(node.func, ast.Call) or reader.outside is not None and isinstance(node.func, ast.Name)
+        return maker and _is_sa_session(node.func, reader, depth=depth + 1)
     return False
 
 
@@ -8845,7 +9088,10 @@ def _call_write_kind(call: ast.Call, reader: _Reader, *, commits: bool) -> CallV
 def _store_kind(recv: ast.AST, reader: _Reader) -> CallVia | None:
     """`_client_kind` of a receiver whose method changes data only on a store
     of the right kind: a read the depth limit stopped short of the store's
-    constructor leaves the cell unchecked (`_Reader.read_past`)."""
+    constructor leaves the cell unchecked (`_Reader.read_past`), unless the
+    "outside" scope follows the receiver to its library, whose writes it lists."""
+    if reader.outside is not None and reader.outside.follows(recv, reader):
+        return _client_kind(recv, reader)
     return reader.read_through(lambda: _client_kind(recv, reader))
 
 
@@ -8913,7 +9159,8 @@ def _call_findings(
             continue
         via = _call_write_kind(node, reader, commits=commits)
         if via is not None:
-            add(via, node)
+            if reader.outside is None or not reader.outside.stays_here(node, reader):
+                add(via, node)
         elif isinstance(node.func, ast.Attribute) and node.func.attr in _FILE_READERS:
             path = _sql_file_path(node, reader)
             if path is not None and reader.oversized_sql_file(path) and _reaches_a_runner(node, reader):
@@ -10076,7 +10323,7 @@ def _written_statements(node: ast.AST, reader: _Reader, *, depth: int = 0) -> tu
     (`_Reader.stops`)."""
     text = _sql_text(node, reader)
     if text is not None:
-        return _quoted_statements(text) if write_statements(text, prose=False) else ()
+        return _quoted_statements(text) if reader.statements(text, prose=False) else ()
     if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
         # An item of what a parameter is passed, as `stmts[0]` of `*stmts`,
         # or of the list or dict a name holds, as `Q["purge"]`.
@@ -11407,7 +11654,8 @@ def _listed_commands(node: ast.List | ast.Tuple, reader: _Reader, *, depth: int)
     then up to `_COMMAND_LIMIT` commands; so none when the program's word
     holds none, or a word or a spread reads a parameter of a function
     nothing calls (`_never_given`). Code handed to a `-c` stays a word the
-    check can't read: code through a name isn't read as a literal."""
+    check can't read: code through a name isn't read as a literal. The
+    "outside" scope reads it as any other word."""
     commands: list[list[str]] = [[]]
     for at, e in enumerate(node.elts):
         if isinstance(e, ast.Starred):
@@ -11425,15 +11673,17 @@ def _listed_commands(node: ast.List | ast.Tuple, reader: _Reader, *, depth: int)
             commands = [[*c, *words] for c in commands]
             continue
         word = _command_word(e, reader)
-        code = at > 0 and bool(_CODE_FLAG.fullmatch(commands[0][-1] if commands[0] else ""))
+        code = reader.outside is None and at > 0 and bool(_CODE_FLAG.fullmatch(commands[0][-1] if commands[0] else ""))
         texts = _literal_texts(e, reader) if _unreadable_word(word) and not code else None
+        if texts is None and reader.outside is not None and _unreadable_word(word):
+            texts = _partly_read(e, reader)
         if texts == [] and _never_given(e, reader):
             # A word a function nothing calls takes from its parameters: the
             # command never runs.
             return []
         # One command for each text of the first word that holds many, as a
         # loop over a literal list of names gives; past that, up to the limit.
-        fits = texts and (len(commands) == 1 or len(commands) * len(texts) <= _COMMAND_LIMIT)
+        fits = texts and (len(commands) == 1 or len(commands) * len(texts) <= _COMMAND_LIMIT and reader.crosses)
         options = list(dict.fromkeys(texts)) if fits else [word]
         commands = [[*c, option] for c in commands for option in options]
     return commands
@@ -11598,7 +11848,7 @@ def _joined_texts(parts: Sequence[ast.AST], reader: _Reader, *, depth: int) -> l
     out = [""]
     for part in parts:
         texts = _literal_texts(part, reader, depth=depth)
-        if texts is None or len(out) * len(texts) > _COMMAND_LIMIT:
+        if texts is None or len(out) * len(texts) > _COMMAND_LIMIT or not reader.crosses and len(out) > 1 and len(texts) > 1:
             return None
         out = [a + b for a in out for b in texts]
     return out
@@ -11717,7 +11967,9 @@ def _grown_words(
     list for each text it can hold, up to `_COMMAND_LIMIT` lists. None when
     an addition isn't literal texts; when it may move the program, as an
     `insert` or a store at an index may; or when it hands code to a `-c`
-    through a name, which isn't read as a literal."""
+    through a name, which isn't read as a literal. Under the "outside" scope
+    an element that isn't literal text is a word of its own, and code reads
+    as any other word."""
     out = [list(words)]
     for grown, _ in sorted(growth, key=lambda g: reader.position(g[0].site)):
         site, value = grown.site, grown.value
@@ -11727,16 +11979,19 @@ def _grown_words(
         if _spreads(grown):
             texts = _sequence_texts(value, reader, depth=depth + 1)
             options = None if texts is None else [texts]
+            if options is None and reader.outside is not None and isinstance(value, (ast.List, ast.Tuple)):
+                options = _listed_commands(value, reader, depth=depth + 1) or None
         else:
             word = _command_word(value, reader)
             texts = [word] if not _unreadable_word(word) else _literal_texts(value, reader, depth=depth + 1)
-            options = [[t] for t in dict.fromkeys(texts)] if texts else None
+            options = [[t] for t in dict.fromkeys(texts)] if texts else None if reader.outside is None else [
+                [t] for t in _partly_read(value, reader) or [word]]
         literal = all(isinstance(n, (ast.Constant, ast.List, ast.Tuple, ast.Set)) for n in ast.walk(value)
                       if isinstance(n, ast.expr))
         if options is None or len(out) * len(options) > _COMMAND_LIMIT:
             return None
         out = [[*w, *option] for w in out for option in options]
-        if not literal and any(_CODE_FLAG.fullmatch(w) for w in out[0]):
+        if not literal and reader.outside is None and any(_CODE_FLAG.fullmatch(w) for w in out[0]):
             return None
     return out
 
@@ -11904,10 +12159,14 @@ def _unreadable_text(text: str) -> bool:
 
 
 def _command_word(node: ast.AST, reader: _Reader) -> str:
+    """A command's word, or `_NOT_LITERAL` for one the code picks a part of.
+    Under the "outside" scope such a word keeps the part it writes out."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     text = _command_text(node, reader)
-    return _NOT_LITERAL if text is None or _HOLE in text else text
+    if text is None or _HOLE in text and (reader.outside is None or not _NUMBERED_HOLE.sub("", text).strip()):
+        return _NOT_LITERAL
+    return text
 
 
 def _command_text(node: ast.AST, reader: _Reader) -> str | None:
@@ -11922,23 +12181,46 @@ def _command_text(node: ast.AST, reader: _Reader) -> str | None:
     return None if text is None else _executable_filled(text, reader)
 
 
-def _program_filled(text: str, reader: _Reader) -> list[str]:
+# How many names and texts deep `_partly_read` looks for the parts of a word.
+_PARTS_DEPTH = 8
+
+
+def _partly_read(node: ast.AST, reader: _Reader, *, depth: int = 0) -> list[str] | None:
+    """The texts a word can be whose code writes out a part of it, with a
+    placeholder for the rest, read through a name that holds one value as
+    `url = f"http://localhost/{port}"` does; None where it writes out none."""
+    while isinstance(node, ast.Name) and depth < _PARTS_DEPTH:
+        arg, found = reader.argument_of(node), reader.bindings_of(node.id, node=node)
+        if arg is None and (len(found) != 1 or found[0].how != "value" or reader.growth(node.id, found[0])):
+            return None
+        node, depth = found[0].value if arg is None else arg.node, depth + 1
+    text = _command_text(node, reader)
+    if text is None and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        text = reader.hole(node.left) + reader.hole(node.right)
+    filled = [] if text is None else _program_filled(text, reader, depth=depth + 1)
+    return filled if filled and all(_NUMBERED_HOLE.sub("", one).strip() for one in filled) else None
+
+
+def _program_filled(text: str, reader: _Reader, *, depth: int = 0) -> list[str]:
     """`text`, a command's text, with `sys.executable` read as `python`
     (`_executable_filled`), and each placeholder whose code holds only
     literal texts read as each of them (`_literal_texts`), up to
-    `_COMMAND_LIMIT` texts. Code handed to a `-c` stays unread."""
+    `_COMMAND_LIMIT` texts. Code handed to a `-c` stays unread, but under
+    the "outside" scope."""
     texts = [_executable_filled(text, reader).lstrip()]
     for m in _NUMBERED_HOLE.finditer(texts[0]):
-        if _CODE_FLAG_BEFORE.search(texts[0][: m.start()]):
+        if reader.outside is None and _CODE_FLAG_BEFORE.search(texts[0][: m.start()]):
             # Code handed to a `-c` through a name isn't read as a literal.
             continue
         node = reader.hole_node(m.group())
         options = None if node is None else _literal_texts(node, reader)
+        if options is None and node is not None and reader.outside is not None and depth < _PARTS_DEPTH:
+            options = _partly_read(node, reader, depth=depth + 1)
         if options == [] and node is not None and _never_given(node, reader):
             # A part a function nothing calls takes from its parameters: the
             # command never runs.
             return []
-        if options and len(texts) * len(options) <= _COMMAND_LIMIT:
+        if options and len(texts) * len(options) <= _COMMAND_LIMIT and (reader.crosses or len(texts) == 1):
             texts = [t.replace(m.group(), option, 1) for t in texts for option in dict.fromkeys(options)]
     return texts
 
@@ -14912,7 +15194,10 @@ def _http_findings(
     """The requests `cell` sends that may change data on a server: every
     PUT, PATCH and DELETE, one whose method the code picks when it runs, and
     one that matches a rule in `rules`. With `root`, the ones a function of
-    that cell sends, reported at `report`, the call in the checked cell."""
+    that cell sends, reported at `report`, the call in the checked cell.
+    None under the "outside" scope, which reads requests in `_outside_sends`."""
+    if reader.outside is not None:
+        return []
     out: list[HttpWrite] = []
     for node in ast.walk(cell.tree if root is None else root):
         if not isinstance(node, ast.Call):
@@ -14951,6 +15236,13 @@ def _http_findings(
             for method in held
         ]
     return out
+
+
+def _outside_sends(
+    reader: _Reader, cell: _Cell, *, root: ast.AST | None = None, report: _Report | None = None,
+) -> list[OutsideSend]:
+    """What `cell` sends outside this computer, under the "outside" scope alone."""
+    return [] if reader.outside is None else reader.outside.sends(reader, cell, root=root, report=report)
 
 
 def _may_send_held(call: ast.Call, rules: Sequence[HttpWriteRule]) -> bool:
@@ -18855,6 +19147,8 @@ def _unread_code(
             site = node
         if site is not None and not (spelled_only and _rebound_member(node, reader) is not None):
             out.append(site)
+    if reader.outside is not None:
+        return [site for site in out if reader.outside.holds_unread(site, reader, cell)]
     return out
 
 
@@ -20195,12 +20489,15 @@ def _earlier_function_uses(
     a depth limit stopped `callees` short of comes with them, read on past
     the limit (`_Callee.past`)."""
     for node in cell.nodes_run_by(root) if ran_only else ast.walk(root):
-        if not (isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Load)):
-            continue
         parent = cell.parents.get(node)
         call = parent if isinstance(parent, ast.Call) and parent.func is node else None
+        made = reader.outside is not None and call is not None and isinstance(node, ast.Call)  # `App()()`
+        if not (made or isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Load)):
+            continue
         if ran_only and call is None:
             continue
+        if reader.outside is not None and call is None and isinstance(parent, ast.Call) and reader.dotted(parent.func).startswith("inspect."):
+            continue  # `inspect.getsource(push)` reads a function, and runs none of it.
         if isinstance(node, ast.Name) and node.id in reader.function_names:
             func = reader.earlier_function(node)
             if func is not None:
@@ -20209,7 +20506,7 @@ def _earlier_function_uses(
                     if not isinstance(f, ast.ClassDef):
                         yield _Callee(func=f, call=call, use=node)
                 continue
-        if call is not None or isinstance(parent, ast.Call) and node in parent.args:
+        if call is not None or isinstance(parent, ast.Call) and node in parent.args or reader.outside is not None and isinstance(parent, ast.keyword):
             mark = reader.cuts
             found = reader.callees(node=node, call=call, use=node)
             if reader.cuts > mark:
@@ -20302,6 +20599,7 @@ class _CellRead:
         self.sql: list[SqlWrite] = []
         self.calls: list[CallWrite] = []
         self.http: list[HttpWrite] = []
+        self.sends: list[OutsideSend] = []
         self.unread: list[ast.AST] = []
         self.reaches_defined: list[ast.AST] = []
         # Each use of a member a store in an earlier cell rebound, with that store (`_DefinedUses.rebound`).
@@ -20337,12 +20635,16 @@ class _CellRead:
                 self.sql.extend(_sql_findings(reader, cell))
                 self.calls.extend(_call_findings(reader, cell))
                 self.http.extend(_http_findings(reader, cell, rules=inputs.http_rules))
+                self.sends.extend(_outside_sends(reader, cell))
                 self.unread.extend(_unread_code(reader, cell.tree, cell, read=inputs.literal_code,
                                                 modules=inputs.modules))
                 self.reaches_defined.extend(uses.sites)
                 self.rebound.extend(uses.rebound)
+            unused = reader.outside.never_runs(cell) if reader.outside is not None else frozenset()
             for callee in (*_earlier_function_uses(reader, cell.tree, cell), *uses.callees):
                 use = callee.use
+                if id(use) in unused:
+                    continue
                 report = _Report(line=cell.host_line or use.lineno, call=scrub_output(cell.source(use)),
                                  script=cell.script, script_may_call=_script_may_call(use, cell, reader),
                                  script_paths=cell.script_paths)
@@ -20403,6 +20705,7 @@ class _CellRead:
                     self.sql.extend(_sql_findings(reader, cell, root=root, report=report))
                     self.calls.extend(_call_findings(reader, cell, root=root, report=report))
                     self.http.extend(_http_findings(reader, cell, rules=inputs.http_rules, root=root, report=report))
+                    self.sends.extend(_outside_sends(reader, cell, root=root, report=report))
                     self.unread.extend(_unread_code(reader, code.root, cell, read=inputs.literal_code,
                                                     modules=inputs.modules))
                     self.reaches_defined.extend(uses.sites)
@@ -20462,6 +20765,7 @@ class _CellRead:
             if (_sql_findings(reader, cell, root=root, report=report)
                     or _call_findings(reader, cell, root=root, report=report)
                     or _http_findings(reader, cell, rules=inputs.http_rules, root=root, report=report)
+                    or _outside_sends(reader, cell, root=root, report=report)
                     or _unread_code(reader, code.root, cell, read=inputs.literal_code, modules=inputs.modules)):
                 return _Scan(writes=True, calls=())
             uses = _defined_uses(reader, code.root, cell, inputs.defined, inputs.modules)
@@ -20486,8 +20790,23 @@ def find_cell_writes(
     snapshots: Sequence[ProjectSnapshot],
     http_rules: Sequence[HttpWriteRule] = (),
     swaps: bool = False,
+    scope: WriteScope = "all",
+    project_root: Path | None = None,
+    guarded: bool = False,
 ) -> CellWrites:
     """What `code` would change, read against the conversation's `earlier` cells.
+
+    With `scope` "outside", only what leaves this computer counts: data
+    changes on a server (`sql`, `calls`), and every other send, a POST
+    included, in `sends` (`outside_sends.OutsideSends`). No file change is
+    read, so neither a link nor a restart of the pad leaves the cell
+    unchecked, and code the check can't read does only where that rule says
+    it may send (`OutsideRule.holds_unread`). `http_rules` aren't read: that
+    scope holds every request that isn't known to only read. It needs no
+    snapshot, so `project_root` names the folder its scripts are found in.
+    `guarded` says the pad refuses a send the check let through
+    (`ScratchpadRuntime.guards_sends`), which frees a few that likely never
+    leave (`OutsideSends`).
 
     A function or lambda an earlier cell defined is read again at each place
     this cell calls it or passes it on, with its parameters read from that
@@ -20552,7 +20871,10 @@ def find_cell_writes(
         tree = _parse(code)
     except (SyntaxError, ValueError):
         if earlier and earlier[-1].ended_process:
-            return find_cell_writes(code="", earlier=earlier, snapshots=snapshots, http_rules=http_rules, swaps=swaps)
+            return find_cell_writes(
+                code="", earlier=earlier, snapshots=snapshots, http_rules=http_rules, swaps=swaps, scope=scope,
+                project_root=project_root, guarded=guarded,
+            )
         return CellWrites()
     except (RecursionError, MemoryError):
         # Too deep for this Python's parser, and the pad may run another Python (remote backend): hold it.
@@ -20579,9 +20901,15 @@ def find_cell_writes(
     current = _Cell(tree, code, len(cells))
     cells.append(current)
     project = next((s for s in snapshots if s.label == "project"), None)
-    project_root = project.root if project is not None else None
+    project_root = project.root if project is not None else project_root
+    outside: OutsideRule | None = None
+    if scope == "outside":
+        # Imported here: that module reads code with this one's reader.
+        from anton.core.utils.outside_sends import OutsideSends
+
+        outside = OutsideSends(project_root=project_root, guarded=guarded)
     reader = _Reader(cells, current=current, project_root=project_root, stopped_early=frozenset(errored),
-                     stopped_at=stopped_at, swaps=swaps)
+                     stopped_at=stopped_at, swaps=swaps, outside=outside)
     # A literal exec in an earlier cell is read as more cells, placed right
     # after the cell that ran it, so a later call to what it defined is read.
     # Then the literal code the cell runs through exec() and its kin is read
@@ -20607,7 +20935,7 @@ def find_cell_writes(
             return old
         new = _Reader([*old.cells, *read.cells], current=current, project_root=project_root,
                       stopped_early=frozenset(errored), stopped_at=stopped_at,
-                      tainted_contexts=old.tainted_contexts | tainted, swaps=swaps)
+                      tainted_contexts=old.tainted_contexts | tainted, swaps=swaps, outside=outside)
         new.stopped = old.stopped
         new.made = old.made
         return new
@@ -20679,7 +21007,8 @@ def find_cell_writes(
         # read whole does on its Approve. Such a step may still have run the
         # text the check reads, so a card the reading of that text raises
         # stands when the reading without it raises none.
-        plain = find_cell_writes(code=code, earlier=earlier, snapshots=snapshots, http_rules=http_rules)
+        plain = find_cell_writes(code=code, earlier=earlier, snapshots=snapshots, http_rules=http_rules, scope=scope,
+                                 project_root=project_root)
         if here or plain.needs_approval():
             return plain
     inputs = _ReadInputs(
@@ -20690,7 +21019,7 @@ def find_cell_writes(
     read.run()
 
     unsafe_script_write = reader.unsafe_script_write
-    link = _write_through_link(reader)
+    link = _write_through_link(reader) if outside is None else None
     if link is not None:
         # A change of the step may pass, through a link it makes, to a file
         # the turn began with, which the check doesn't follow: the step is
@@ -20698,14 +21027,15 @@ def find_cell_writes(
         read.unread.append(link)
     # A write to a path the check can't place in code exec() runs in a dict
     # that gives names, whose values it doesn't read, may reach any file.
-    read.unread.extend(reader.unplaced_given_writes)
-    files = read.files
+    if outside is None:
+        read.unread.extend(reader.unplaced_given_writes)
+    files = read.files if outside is None else []
     # Where the cell runs code the check can't read (`_unread_code`).
     unread = read.unread
     # A function the read stopped at for depth is its own reason, not code the check can't read.
     runs = [node for node in read.unread if node not in read.past_depth]
     stops = list(read.past_depth)
-    if _errored_names_read(reader.cells, errored=frozenset(errored)):
+    if outside is None and _errored_names_read(reader.cells, errored=frozenset(errored)):
         # Read again with each errored cell as maybe stopped anywhere, for
         # the files only that reading holds. Nothing else is taken from it:
         # a wider set of paths may hold less somewhere, never more. Past
@@ -20729,7 +21059,7 @@ def find_cell_writes(
         unread += read.reaches_defined
     # A use of a member a store in an earlier cell rebound reaches what the store put there.
     unread += [use for use, _ in read.rebound]
-    restarts = bool(earlier) and earlier[-1].ended_process and modules.hooks_may_run
+    restarts = outside is None and bool(earlier) and earlier[-1].ended_process and modules.hooks_may_run
     if restarts:
         # The pad starts a new process before this cell runs, and that start
         # runs the startup hooks a cell wrote, which the check doesn't read.
@@ -20739,6 +21069,9 @@ def find_cell_writes(
         calls=tuple(sorted(read.calls, key=lambda c: c.line)),
         files=tuple(files),
         http=tuple(sorted(read.http, key=lambda w: w.line)),
+        sends=tuple(dict.fromkeys(sorted(read.sends, key=lambda s: s.line))),
+        launches=() if outside is None else tuple(dict.fromkeys(outside.launches)),
+        reads=() if outside is None else tuple(dict.fromkeys(outside.reads)),
         # A depth limit that may have stopped a read short of a write
         # (`_Reader.stopped`) leaves the cell unchecked too.
         unchecked=bool(unread) or reader.stopped,
@@ -20751,16 +21084,20 @@ def find_cell_writes(
         ),
         scripts=tuple(dict.fromkeys(script.name for script in scripts if script.name)),
     )
+    if outside is not None:
+        writes = outside.with_project(writes, reader, code=code, earlier=earlier, swaps=swaps)
     if unsafe_script_write:
         # Approval covers the original step. A policy that waives unread-only
         # cards must still hold the operations the saved-source analysis found.
-        plain = find_cell_writes(code=code, earlier=earlier, snapshots=snapshots, http_rules=http_rules)
+        plain = find_cell_writes(code=code, earlier=earlier, snapshots=snapshots, http_rules=http_rules, scope=scope,
+                                 project_root=project_root)
         return plain.model_copy(update={
             "unchecked": True,
             "files": (*plain.files, *_added_holds(found=list(plain.files), maybe=files)),
             "sql": tuple(dict.fromkeys((*plain.sql, *writes.sql))),
             "calls": tuple(dict.fromkeys((*plain.calls, *writes.calls))),
             "http": tuple(dict.fromkeys((*plain.http, *writes.http))),
+            "sends": tuple(dict.fromkeys((*plain.sends, *writes.sends))),
             "stopped": plain.stopped or writes.stopped,
             "writes_startup_hook": plain.writes_startup_hook or writes.writes_startup_hook,
         })

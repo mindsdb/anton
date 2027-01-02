@@ -2741,10 +2741,13 @@ class ChatSession:
             relayed = getattr(s, "write_relay_hosts", "") if self._write_relay_url else ""
             http_rules = parse_http_write_rules(listed if isinstance(listed, str) else "")
             relayed_hosts = parse_relay_hosts(relayed if isinstance(relayed, str) else "")
+            outside = getattr(s, "write_approval_scope", "all") == "outside"
             self._write_gate = WriteGate(
+                scope="outside" if outside else "all",
                 http_rules=http_rules,
                 relayed_hosts=relayed_hosts,
-                unchecked=unchecked_mode(
+                # "outside" asks about every step the check can't read, whatever the setting says.
+                unchecked="all" if outside else unchecked_mode(
                     getattr(s, "write_approval_unchecked", "all"), relay_url=self._write_relay_url,
                     relayed_hosts=relayed_hosts, http_rules=http_rules,
                 ),
@@ -3017,6 +3020,15 @@ class ChatSession:
         if config.web_fetch_enabled and web_allowed:
             desired_web.add("web_fetch")
         provider_native = self._llm.planning_provider.native_web_tools()
+        # Under the "outside" scope a provider-run fetch would open an acting
+        # address with no card, so web_fetch goes through the handler that asks. Where the
+        # provider's one search tool also opens pages (OpenAI), search goes through the
+        # handler (Exa/Brave) too.
+        if self._write_gate is not None and self._write_gate.scope == "outside":
+            provider_native = provider_native - {"web_fetch"}
+            opens_pages = getattr(self._llm.planning_provider, "native_search_opens_pages", lambda: False)
+            if opens_pages() is True:
+                provider_native = provider_native - {"web_search"}
         self._native_web_tools: set[str] = desired_web & provider_native
         self._fallback_web_tools: set[str] = desired_web - provider_native
         # Whether the gateway dropped web search from the last call that offered it.

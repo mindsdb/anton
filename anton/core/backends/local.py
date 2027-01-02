@@ -48,6 +48,7 @@ from anton.core.backends.wire import (
     CELL_VIDEOS_MARKER,
     CELL_AUDIO_MARKER,
     CELL_TOKEN_MARKER,
+    CELL_GUARD_MARKER,
     CELL_TRACE_MARKER,
     CELL_ACCOUNTING_MARKER,
     CALL_RECORD_MARKER,
@@ -785,6 +786,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
     # The payload sends `code_to_run`, so a script a cell writes and runs
     # runs as the text the write check read.
     runs_checked_code = True
+    guards_sends = True
 
     _MAX_VENV_RETRIES = 3
     # ENG-1273: how many times in a row execute_streaming() will silently
@@ -2243,6 +2245,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         await self._refresh_credential()
         payload = self.code_to_run(code) + "\n" + CELL_DELIM + "\n"
+        guard = self.guard_for(code)
+        if guard is not None:
+            payload = f"{CELL_GUARD_MARKER} {guard.to_json()}\n" + payload
         trace = get_trace_context()
         if trace is not None:
             payload = f"{CELL_TRACE_MARKER} {trace_context_to_json(trace)}\n" + payload

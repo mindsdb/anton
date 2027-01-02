@@ -2945,6 +2945,14 @@ class LLMProvider(ABC):
         """
         return set()
 
+    def native_search_opens_pages(self) -> bool:
+        """Whether this provider's server-side web search can also open pages it is pointed at.
+
+        True where one search tool covers fetch too (OpenAI's Responses ``web_search``): offering
+        search there offers fetch, so a chat that asks before opening an acting address can't use it.
+        """
+        return False
+
     @abstractmethod
     async def complete(
         self,

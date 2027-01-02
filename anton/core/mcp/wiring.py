@@ -49,7 +49,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from anton.core.mcp.access import AccessMode
+from anton.core.mcp.access import AccessMode, only_reads
 from anton.core.mcp.client import McpSession, log_session_failure
 from anton.core.mcp.egress import check_server_url, resolve_public
 from anton.core.mcp.errors import McpEgressBlocked
@@ -321,7 +321,7 @@ async def call_mcp_tool(engine: str, access_token: str, tool_name: str, **kwargs
     if url is None:
         raise ValueError(f"no known MCP server URL for engine {engine!r}")
     async with McpSession(url=url, access_token=access_token) as mcp_session:
-        content, is_error = await mcp_session.call_tool(tool_name, kwargs)
+        content, is_error = await mcp_session.call_tool(tool_name, kwargs, only_reads=only_reads(engine, tool_name))
         if is_error:
             raise RuntimeError(f"{engine} MCP tool {tool_name!r} returned an error: {content!r}")
         return content

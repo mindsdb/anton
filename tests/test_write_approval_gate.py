@@ -238,7 +238,7 @@ class _TurnSeen:
 
 def _session(
     project: Path, *cells: str, write_approval: bool = True, packages: tuple[str, ...] = (), http: str = "",
-    relay_hosts: str = "", unchecked: str = "all",
+    relay_hosts: str = "", unchecked: str = "all", scope: str = "all",
 ) -> _Harness:
     workspace = MagicMock(base=project)
     workspace.artifacts_dir = project / "artifacts"
@@ -248,7 +248,7 @@ def _session(
         settings=CoreSettings(
             write_approval=write_approval, write_approval_http=http, write_relay_hosts=relay_hosts,
             write_relay_url=RELAY_URL if relay_hosts else None,
-            write_approval_unchecked=unchecked,
+            write_approval_unchecked=unchecked, write_approval_scope=scope,
         ),
     ))
     pad = _Pad()
@@ -2440,3 +2440,47 @@ def test_the_read_only_refusal_maps_like_a_refused_write():
     from anton.core.root_cause import _SENTINEL_REASONS, TIER_SELF
 
     assert _SENTINEL_REASONS[READ_ONLY] == _SENTINEL_REASONS["write_not_approved"] == (TIER_SELF, "invalid_argument")
+
+
+@pytest.mark.parametrize(("scope", "native"), [("outside", {"web_search"}), ("all", {"web_search", "web_fetch"})])
+def test_outside_scope_routes_web_fetch_through_the_handler_that_asks(tmp_path, scope, native):
+    """A provider-run fetch opens an acting address with no card, so under "outside" web_fetch isn't native."""
+    harness = _session(tmp_path, scope=scope)
+    llm = harness.session._llm
+    llm.planning_provider.native_web_tools = MagicMock(return_value={"web_search", "web_fetch"})
+    fresh = ChatSession(ChatSessionConfig(
+        llm_client=llm, workspace=harness.session._workspace,
+        settings=CoreSettings(write_approval=True, write_approval_scope=scope),
+    ))
+    assert fresh._native_web_tools == native
+    assert ("web_fetch" in fresh._fallback_web_tools) == (scope == "outside")
+
+
+@pytest.mark.parametrize(("scope", "opens", "native"), [
+    ("outside", True, set()),
+    ("outside", False, {"web_search"}),
+    ("all", True, {"web_search", "web_fetch"}),
+])
+def test_outside_scope_drops_a_provider_search_that_also_opens_pages(tmp_path, scope, opens, native):
+    """OpenAI's one search tool covers fetch, so under "outside" search goes through the handler too."""
+    harness = _session(tmp_path, scope=scope)
+    llm = harness.session._llm
+    llm.planning_provider.native_web_tools = MagicMock(return_value={"web_search", "web_fetch"})
+    llm.planning_provider.native_search_opens_pages = MagicMock(return_value=opens)
+    fresh = ChatSession(ChatSessionConfig(
+        llm_client=llm, workspace=harness.session._workspace,
+        settings=CoreSettings(write_approval=True, write_approval_scope=scope),
+    ))
+    assert fresh._native_web_tools == native
+
+
+def test_only_direct_openai_search_opens_pages():
+    from anton.core.llm.openai import OpenAIProvider
+
+    def flavor(name):
+        provider = OpenAIProvider.__new__(OpenAIProvider)
+        provider._flavor = name
+        return provider.native_search_opens_pages()
+
+    assert flavor(OpenAIProvider.FLAVOR_OPENAI) is True
+    assert flavor(OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH) is False

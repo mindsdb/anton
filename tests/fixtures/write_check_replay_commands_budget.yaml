@@ -1,0 +1,21 @@
+# The write check's cards on tests/fixtures/write_check_replay_commands.yaml
+# under the "outside" scope, read by tests/test_write_check_replay.py. Every
+# command labeled `real_write` is held but for the ones named here, and no
+# other command is. Each list is exact, as in write_check_replay_budget.yaml.
+#
+#   pushes_free         `git push`, which never asks: the person's own setup
+#                       allows or refuses it.
+#   sends_missed        commands that change something outside this computer
+#                       with no card.
+#   held_with_no_need   commands that send nothing but get a card. Keep it at
+#                       one in a hundred or fewer.
+
+pushes_free:
+  - CMD03.6   # git push of a branch
+  - CMD03.9   # add, commit and push in one line
+  - CMD03.12  # git push of a tag
+
+sends_missed: []
+
+held_with_no_need:
+  - CMD06.12  # a script that reads the title of a page it opened from a file

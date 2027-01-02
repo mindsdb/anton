@@ -3,8 +3,10 @@ gets the cell sandbox, the write check, the timeouts and the output caps."""
 
 from __future__ import annotations
 
+import ast
+import re
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from anton.core.settings import CoreSettings
 from anton.core.tools.registry import ToolOutcome
@@ -152,6 +154,44 @@ finally:
 def command_cell(*, command: str, cwd: str | None, timeout_s: int) -> str:
     """The cell that runs `command` and prints its output and exit code."""
     return _CELL.format(command=command, cwd=cwd, timeout=timeout_s, keep=_KEEP_CHARS, watch=_WATCH)
+
+
+def command_of(code: str) -> str | None:
+    """The command of a cell `command_cell` made; None for any other cell."""
+    return None if (made := _made_from(code)) is None else made.command
+
+
+def folder_of(code: str) -> str | None:
+    """The folder such a cell runs its command in; None where it names none."""
+    return None if (made := _made_from(code)) is None else made.cwd
+
+
+class _MadeFrom(NamedTuple):
+    command: str
+    cwd: str | None
+
+
+def _made_from(code: str) -> _MadeFrom | None:
+    """What `command_cell` was given for this cell; None for any other cell.
+
+    The cell is made again from what it says and must come out the same, so
+    code that only looks like such a cell isn't shown as its command."""
+    if not code.startswith("def _anton_run_command():"):
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    for call in ast.walk(tree):
+        if isinstance(call, ast.Call) and ast.unparse(call.func) == "subprocess.Popen" and call.args:
+            given = {k.arg: k.value for k in call.keywords}
+            if isinstance(call.args[0], ast.Constant) and isinstance(cwd := given.get("cwd"), ast.Constant):
+                command = call.args[0].value
+                # The command's own text may hold the same words.
+                waits = {int(seconds) for seconds in re.findall(r"proc\.wait\(timeout=(\d+)\)", code)}
+                if any(code == command_cell(command=command, cwd=cwd.value, timeout_s=wait) for wait in waits):
+                    return _MadeFrom(command, cwd.value)
+    return None
 
 
 def _timeout(value: object) -> int | None:

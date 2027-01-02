@@ -45,6 +45,8 @@ _REFUSED_STATUS = 421
 #: What a request is answered with when the host did not resolve, for the
 #: same reason: a transient failure the session classifies and retries.
 _UNRESOLVED_STATUS = 503
+#: Set on that answer, which looks like the server's own but means nothing was sent.
+ANSWERED_HERE = "anton_answered_here"
 
 
 #: IPv6 ranges refused on every Python version. Python 3.12.4 and later
@@ -272,7 +274,7 @@ class PinnedHostTransport(httpx2.AsyncBaseTransport):
         except McpHostUnresolved:
             # A lookup can fail for a moment: an outage, not a refusal, so it
             # is not recorded and the session's retry looks the name up again.
-            return httpx2.Response(_UNRESOLVED_STATUS, request=request)
+            return httpx2.Response(_UNRESOLVED_STATUS, request=request, extensions={ANSWERED_HERE: True})
         except McpEgressBlocked as exc:
             return self._refuse(exc, request)
         timeouts = request.extensions.get("timeout", {})

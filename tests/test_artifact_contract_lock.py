@@ -523,6 +523,11 @@ ALLOWLIST: tuple[str, ...] = (
     "requirements.txt names a package a live app can't have: ",
 )
 
+# A warning about the run, not a rule: the import waits for the launch's card.
+WARNING_ALLOWLIST: tuple[str, ...] = (
+    "backend.py changes something outside this computer as it is imported, so it wasn't imported to check it.",
+)
+
 
 def _extract_all() -> ExtractResult:
     merged = ExtractResult()
@@ -557,6 +562,7 @@ def test_rule_table_matches_verifier_source():
     expected_errors = {normalize(r.head) for r in RULES if r.tier == "errors"}
     expected_errors |= {normalize(a) for a in ALLOWLIST}
     expected_warnings = {normalize(r.head) for r in RULES if r.tier == "warnings"}
+    expected_warnings |= {normalize(a) for a in WARNING_ALLOWLIST}
 
     assert found.errors == expected_errors, (
         f"\nin the code only: {sorted(found.errors - expected_errors)}"

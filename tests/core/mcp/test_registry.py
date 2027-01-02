@@ -8,7 +8,7 @@ from mcp_types import ToolAnnotations
 
 from anton.core.mcp.access import TOOL_ACCESS
 from anton.core.mcp.client import McpSession
-from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError
+from anton.core.mcp.errors import McpEgressBlocked, McpOutcomeUnknown, McpPermanentError
 from anton.core.mcp.names import (
     ToolNameParts,
     namespaced_tool_name,
@@ -138,7 +138,7 @@ async def test_handler_reports_permanent_failure_as_reconnect_message(stub_mcp_s
 
         from anton.core.mcp.errors import McpPermanentError
 
-        async def rejected(name, arguments):
+        async def rejected(name, arguments, **kwargs):
             raise McpPermanentError("token rejected")
 
         monkeypatch.setattr(session, "call_tool", rejected)
@@ -352,7 +352,7 @@ async def test_a_refused_address_has_its_own_message_naming_the_server(stub_mcp_
             display_name="Acme Tracker",
         )
 
-        async def refused(name, arguments):
+        async def refused(name, arguments, **kwargs):
             raise McpEgressBlocked("not public")
 
         monkeypatch.setattr(session, "call_tool", refused)
@@ -373,7 +373,7 @@ async def test_a_rejected_token_message_names_the_server_by_its_label(stub_mcp_s
             display_name="Acme Tracker",
         )
 
-        async def rejected(name, arguments):
+        async def rejected(name, arguments, **kwargs):
             raise McpPermanentError("token rejected")
 
         monkeypatch.setattr(session, "call_tool", rejected)
@@ -381,3 +381,48 @@ async def test_a_rejected_token_message_names_the_server_by_its_label(stub_mcp_s
     assert outcome.reason == "mcp_permanent_error"
     assert "The Acme Tracker connection needs to be reconnected" in outcome.content
     assert "custom_mcp" not in outcome.content
+
+
+@pytest.mark.parametrize("answered, says", [
+    ("", "Acme Tracker gave no answer that can be read, so this call may have gone through. "
+         "Before you try it again, check in Acme Tracker whether it did, and tell the user if you can't."),
+    ("Entity not found: Issue 1", "Acme Tracker answered with an error: Entity not found: Issue 1\nPart of this call may still have gone through. "
+                                  "Before you try it again, check in Acme Tracker whether any of it did, and tell the user if you can't."),
+])
+async def test_a_call_that_may_have_gone_through_tells_the_agent_to_check_first(stub_mcp_server, monkeypatch, answered, says):
+    async with McpSession(server=stub_mcp_server) as session:
+        [tool] = await discover_tool_defs(
+            session, engine="custom_mcp", access_mode="write", allowed_tools=frozenset({"add"}), display_name="Acme Tracker",
+        )
+
+        async def unanswered(name, arguments, **kwargs):
+            raise McpOutcomeUnknown("no answer", answered=answered)
+
+        monkeypatch.setattr(session, "call_tool", unanswered)
+        outcome = await tool.handler(None, {"a": 1, "b": 1})
+    assert outcome.ok is False and outcome.reason == "mcp_outcome_unknown"
+    assert outcome.content == says
+
+
+@pytest.mark.parametrize(("engine", "allowed_tools", "read_only"), [
+    ("linear", None, {"ListReleases", "list_issues"}),
+    ("custom_mcp", frozenset({"ListReleases", "list_issues", "save_issue", "search"}), {"search"}),
+])
+async def test_only_a_tool_rated_or_marked_as_a_read_may_be_repeated(monkeypatch, engine, allowed_tools, read_only):
+    server = MCPServer(name="tracker")
+    for name in ("ListReleases", "list_issues", "save_issue"):
+        server.tool(name=name)(lambda: "ok")
+    server.tool(name="search", annotations=ToolAnnotations(read_only_hint=True))(lambda: "ok")
+    may_repeat = set()
+
+    async def called(name, arguments, *, only_reads=False):
+        if only_reads:
+            may_repeat.add(name)
+        return "ok", False
+
+    async with McpSession(server=server) as session:
+        defs = await discover_tool_defs(session, engine=engine, access_mode="write", allowed_tools=allowed_tools)
+        monkeypatch.setattr(session, "call_tool", called)
+        for tool in defs:
+            await tool.handler(None, {})
+    assert may_repeat == read_only
