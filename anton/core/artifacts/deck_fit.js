@@ -65,14 +65,63 @@
      body is never scaled (its fixed controls stay as they are), and each slide keeps its own
      translate and transform. */
   function wrap(slides) {
-    var box = document.createElement('div');
-    box.setAttribute(WRAP, '');
-    box.style.setProperty('position', 'relative');
-    box.style.setProperty('width', W + 'px');
-    box.style.setProperty('height', H + 'px');
-    slides[0].parentNode.insertBefore(box, slides[0]);
-    for (var i = 0; i < slides.length; i++) box.appendChild(slides[i]);
+    var box = document.querySelector('[' + WRAP + ']'), i;
+    if (!box) {
+      /* No style of its own: until it is fitted, and while printing, it is a plain block. */
+      box = document.createElement('div');
+      box.setAttribute(WRAP, '');
+      slides[0].parentNode.insertBefore(box, slides[0]);
+      rehomeSheets();
+    }
+    /* A slide added to the body later joins the same wrapper. */
+    for (i = 0; i < slides.length; i++) if (slides[i] !== box && slides[i].parentNode !== box) box.appendChild(slides[i]);
     return box;
+  }
+
+  /* CSS written for the slides as children of the body ("body > .slide") is copied, right after each
+     such rule, for the same slides inside the wrapper. :where() keeps its specificity, and its place
+     keeps its order in the cascade, so it wins and loses exactly where the original did. A stylesheet
+     from another origin cannot be read and is left as it is. */
+  var WHERE = ' > :where([' + WRAP + ']) > ';
+  var BODY_CHILD = /(^|[\s>+~(])((?:html(?![\w-])[^\s>+~,]*\s*>\s*)?body(?![\w-])[^\s>+~,]*)\s*>\s*/i;
+  function selectors(text) {
+    var out = [], depth = 0, cur = '';
+    for (var i = 0; i < text.length; i++) {
+      var ch = text.charAt(i);
+      if (ch === '(' || ch === '[') depth++;
+      else if (ch === ')' || ch === ']') depth--;
+      if (ch === ',' && !depth) { out.push(cur); cur = ''; } else cur += ch;
+    }
+    out.push(cur);
+    return out;
+  }
+  function rehome(text) {
+    var parts = selectors(text), out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var m = BODY_CHILD.exec(parts[i]);
+      if (!m) continue;
+      var at = m.index + m[1].length;
+      out.push(parts[i].slice(0, at) + m[2] + WHERE + parts[i].slice(m.index + m[0].length));
+    }
+    return out.length ? out.join(', ') : '';
+  }
+  function rehomeRules(list, owner) {
+    for (var i = list.length - 1; i >= 0; i--) {
+      var rule = list[i];
+      if (rule.selectorText) {
+        var text = rehome(rule.selectorText);
+        if (text) { try { owner.insertRule(text + ' {' + rule.style.cssText + '}', i + 1); } catch (e) {} }
+      } else if (rule.cssRules && rule.insertRule) {
+        rehomeRules(rule.cssRules, rule);
+      }
+    }
+  }
+  function rehomeSheets() {
+    for (var i = 0; i < document.styleSheets.length; i++) {
+      var sheet = document.styleSheets[i], rules = null;
+      try { rules = sheet.cssRules; } catch (e) {}
+      if (rules) rehomeRules(rules, sheet);
+    }
   }
 
   /* The stages: the outermost marked elements, or else the outermost 1920x1080 elements that are not
@@ -273,7 +322,7 @@
     if (on) release(); else later();
   }
 
-  /* A mutation that marks or adds a stage makes the last scan stale at once. */
+  /* A mutation that marks or adds a stage, or adds anything to the body, makes the last scan stale at once. */
   function marks(records) {
     for (var i = 0; i < records.length; i++) {
       var rec = records[i];
@@ -282,6 +331,8 @@
       for (var j = 0; j < rec.addedNodes.length; j++) {
         var n = rec.addedNodes[j];
         if (n.nodeType !== 1) continue;
+        /* An element added straight to the body may be one more slide for the wrapper. */
+        if (rec.target === document.body) return true;
         if (n.hasAttribute('data-deck-stage') || (n.querySelector && n.querySelector('[data-deck-stage]'))) return true;
       }
     }
