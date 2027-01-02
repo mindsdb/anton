@@ -38,7 +38,6 @@ from anton.core.backends.user_text import (
     UserText,
     merge_user_texts,
     shown_line,
-    shown_note,
     user_text_message,
 )
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
@@ -225,7 +224,7 @@ from anton.core.utils.scratchpad import (
     workspace_discovery_names,
     cell_failure_reason,
     prepare_scratchpad_exec,
-    format_cell_result,
+    cell_result_for_model,
     observe_scratchpad_cell,
     fill_in_scratchpad_action,
     scratchpad_action,
@@ -8783,9 +8782,7 @@ class ChatSession:
                                     id=tc.id,
                                 )
                                 result_text = (
-                                    format_cell_result(cell, shown_to_user=shown_note(
-                                        user_texts, failed=bool((cell.error or "").strip()),
-                                    ))
+                                    cell_result_for_model(cell, pad, user_texts=user_texts)
                                     if cell
                                     else "No result produced."
                                 )
