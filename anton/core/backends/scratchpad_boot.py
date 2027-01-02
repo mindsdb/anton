@@ -977,6 +977,14 @@ if _scratchpad_model:
             message is returned instead of raising.
             """
             available = _llm_provider.native_web_tools()
+            if send_guard is not None and getattr(_llm_provider, "native_search_opens_pages", lambda: False)():
+                # This provider's search tool also opens pages on its own servers, beyond the guard
+                # and the card, so a guarded pad can't use it.
+                return (
+                    "web_search is unavailable here: the provider's search can also open addresses, "
+                    "and this chat asks before anything is sent outside this computer. "
+                    "Go on without it, or tell the user web search is off."
+                )
             if "web_search" not in available:
                 return (
                     "web_search is unavailable: the configured LLM "

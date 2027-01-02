@@ -1724,6 +1724,11 @@ class OpenAIProvider(LLMProvider):
             return {"web_search", "web_fetch"}
         return set()
 
+    def native_search_opens_pages(self) -> bool:
+        # The Responses API ``web_search`` also opens pages (see ``_native_web_entries_for_flavor``),
+        # so asking for search alone still lets the provider fetch an address.
+        return self._flavor == self.FLAVOR_OPENAI
+
     @staticmethod
     def resolve_web_flavor(provider_name: str, base_url: str) -> str:
         """Flavor for the scratchpad's web_search(), from provider name + base URL.

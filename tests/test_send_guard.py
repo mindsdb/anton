@@ -1110,3 +1110,28 @@ async def test_a_guarded_pad_lets_the_provider_search_but_not_fetch(tmp_path):
         after = await run_cell(_SEARCH_TOOLS, CellGuard())
         assert after.error is None, said(after)
         assert "['web_search']" in after.stdout and "web_fetch" not in after.stdout
+
+
+_SEARCH_OPENS_PAGES = """
+import types
+g = web_search.__globals__
+class Fake:
+    def complete(self, **kwargs):
+        raise AssertionError("the provider must not be asked")
+g["_llm_provider"] = types.SimpleNamespace(
+    native_web_tools=lambda: {"web_search", "web_fetch"}, native_search_opens_pages=lambda: True)
+async def fresh(call):
+    return call(Fake())
+g["_with_fresh_provider"] = fresh
+print(web_search("q"))
+"""
+
+
+async def test_a_guarded_pad_does_not_offer_a_search_that_also_opens_pages(tmp_path):
+    """OpenAI's one search tool covers fetch, so under the guard the pad says search is unavailable."""
+    async with guarded_pad(
+        tmp_path, provider="openai", model="stub-model", api_key="test-key", base_url="http://127.0.0.1:9/v1",
+    ) as run_cell:
+        out = await run_cell(_SEARCH_OPENS_PAGES, CellGuard())
+        assert out.error is None, said(out)
+        assert "web_search is unavailable here" in out.stdout
