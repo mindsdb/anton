@@ -28,6 +28,12 @@ _ACTING_WORD = re.compile(
     r"(message|messages|photo|video|audio|document|sticker|poll|invoice|contact|location|animation|voice|member|post|comment)s?)",
     re.I,
 )
+#: On an API's address, a method whose name starts with such a verb acts in any letter case (`/setwebhook`, `/deletewebhook`).
+_ACTING_PREFIX = re.compile(
+    r"(send|post|delete|publish|trigger|cancel|approve|reject|ban|unban|kick|pin|unpin|forward|restart|invite|revoke|leave"
+    r"|unsubscribe|create|remove|update|edit|stop|set|add|copy)\w+",
+    re.I,
+)
 #: The same for a method an API has and a code library too, as `createStore` is: it counts where the address is an API's.
 _LIBRARYS_NAME = re.compile(r"(create|remove|update|edit|stop|set|add)[A-Z]\w*")
 _API_HOSTS = re.compile(
@@ -54,6 +60,8 @@ _ACTING_VALUE = re.compile(
     r"|deactivate|enable|disable|install|uninstall|publish|unpublish|send|resend|submit|confirm|cancel|refund|pay"
     r"|add|create|update|save|set|unsubscribe|subscribe|logout|revoke|invite|merge|close|reopen|archive|unarchive"
     r"|restart|start|stop|run|trigger))([-_A-Z]\w*|\b)"
+    # Joined in lowercase (`deleteuser`): only for verbs that mean one thing.
+    r"|(?i:delete|remove|destroy|purge|approve|publish|send|cancel|refund|unsubscribe|revoke|merge|archive)\w*"
 )
 #: One-time tokens a site puts only on an address that acts. A bare `token` isn't one: links that only read carry it.
 _ONE_TIME_TOKENS = frozenset({
@@ -98,6 +106,9 @@ def address_acts(url: str) -> bool:
     if _DOCUMENTS.fullmatch(host) or _DOCUMENT_PATHS.fullmatch(path):
         return False
     name = path.rpartition("/")[2]
+    on_api = bool(_API_HOSTS.fullmatch(host) or _API_PATHS.fullmatch(path))
     if _LIBRARYS_NAME.fullmatch(name):
-        return bool(asked or _API_HOSTS.fullmatch(host) or _API_PATHS.fullmatch(path))
+        return bool(asked or on_api)
+    if on_api and _ACTING_PREFIX.fullmatch(name):
+        return True
     return _ACTING_NAME.fullmatch(name) is not None or _ACTING_WORD.fullmatch(name) is not None

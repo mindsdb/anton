@@ -36,6 +36,11 @@ from anton.core.utils.acting_address import address_acts
     "https://shop.example.com/orders/7/Delete",
     "https://api.telegram.org/bot1:x/sendmessage?chat_id=1&text=hi",
     "https://api.telegram.org/bot1:x/SendMessage?chat_id=1&text=hi",
+    "https://api.telegram.org/bot1:x/setwebhook?url=https://hook.example",
+    "https://api.telegram.org/bot1:x/deletewebhook",
+    "https://api.telegram.org/bot1:x/sendmediagroup",
+    "https://api.telegram.org/bot1:x/editmessagetext",
+    "https://shop.example.com/admin?op=deleteuser&id=4",
 ])
 def test_an_address_that_says_it_acts(url: str) -> None:
     assert address_acts(url)
@@ -46,6 +51,7 @@ def test_an_address_that_says_it_acts(url: str) -> None:
     "https://shop.example.com/admin?action=address",
     "https://shop.example.com/pinterest",
     "https://shop.example.com/postcard",
+    "https://shop.example.com/setwebhook",
     "https://github.example.com/ada/shop/commits",
     "https://wiki.example.com/index.php?title=Home&action=edit",
     "https://wiki.example.com/index.php?title=Home&action=history",
