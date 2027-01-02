@@ -123,21 +123,33 @@ class CloudHostTools:
                         # A line that landed as the timer fired still counts.
                         lines = self._drain(queue)
                         timed_out = True
-                for line in lines:
-                    if line is _CLOSED:
+                recovering = False
+                while True:
+                    closed_seen = False
+                    for line in lines:
+                        if line is _CLOSED:
+                            closed_seen = True
+                            break
+                        if line["kind"] == PROGRESS_KIND:
+                            # Past the deadline only the first batch may report progress; the
+                            # recovery pass below never suspends, so it cannot extend the call.
+                            if not recovering:
+                                yield ToolProgress(text=line["text"])
+                            continue
+                        outcome = parts.add(line)
+                        if outcome is not None:
+                            yield outcome
+                            return
+                    if closed_seen or not timed_out or recovering:
                         break
-                    if line["kind"] == PROGRESS_KIND:
-                        yield ToolProgress(text=line["text"])
-                        continue
-                    outcome = parts.add(line)
-                    if outcome is not None:
-                        yield outcome
-                        return
-                else:
-                    if timed_out:
+                    # A final result part may have landed while suspended at `yield ToolProgress`:
+                    # take one last snapshot before giving up.
+                    recovering = True
+                    lines = self._drain(queue)
+                    if not lines:
                         break
-                    continue
-                break
+                if closed_seen or timed_out:
+                    break
             # The name passed the contract's name rule, so the formatter may keep it.
             logger.info("cloud turn: host tool %s got no complete answer", tool,
                         extra={"event": "host_tool_unanswered", "reason": NO_ANSWER_REASON,
