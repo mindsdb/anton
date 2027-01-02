@@ -84,7 +84,7 @@ scratchpad = [
     "lxml==6.1.3",
     "pdfplumber==0.11.10",
     "pillow==13.0.0",
-    "pypdf==6.21.4",
+    "pypdf==7.4.2",
     # Declared, not inherited: the reading-files skill renders scanned pages with
     # it directly, and it would otherwise arrive only through pdfplumber.
     "pypdfium2==5.14.0",
@@ -120,7 +120,7 @@ source = "vcs"
 fallback-version = "2.0.0-dev"
 
 [tool.uv]
-exclude-newer = "2026-11-05T00:00:00Z"
+exclude-newer = "2026-12-20T00:00:00Z"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
