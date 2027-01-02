@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from types import SimpleNamespace
@@ -336,4 +336,100 @@ class TestDeleteFromTheMemoryCommand:
         await manage.episodes("delete", "1")
         assert manage.session._history is history and history == rebuilt
         assert manage.session.history_generation == 1
+
+
+def _write_raw(path: Path, records: list[dict], newline: str = "\n") -> None:
+    """Write session lines the way log() does (ensure_ascii=False)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = "".join(json.dumps(r, ensure_ascii=False) + newline for r in records)
+    path.write_bytes(data.encode("utf-8"))
+
+
+def _rec(ts: object, session: str, turn: int, content: str, role: str = "user") -> dict:
+    return {"ts": ts, "session": session, "turn": turn, "role": role, "content": content, "meta": {}}
+
+
+def _session_started(days_ago: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y%m%d_%H%M%S")
+
+
+class TestRecallDaysBackPerMessage:
+    def test_resumed_session_finds_todays_message(self, episodes_dir: Path):
+        sid = _session_started(10)
+        started = datetime.strptime(sid, "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)
+        _write_raw(episodes_dir / f"{sid}.jsonl", [_rec(started.isoformat(), sid, 1, "old kiwi note")])
+        em = EpisodicMemory(episodes_dir)
+        em.resume_session(sid)
+        em.log_turn(2, "user", "fresh kiwi note")
+
+        assert [r.content for r in em.recall("kiwi", days_back=7)] == ["fresh kiwi note"]
+        assert [r.content for r in em.recall("kiwi")] == ["fresh kiwi note", "old kiwi note"]
+
+    @pytest.mark.parametrize("suffix,shift", [("Z", 0), ("+00:00", 0), ("", 0), ("+05:30", 330)])
+    def test_timestamp_formats_count_as_recent(self, episodes_dir: Path, suffix: str, shift: int):
+        sid = _session_started(10)
+        local = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=shift)
+        _write_raw(episodes_dir / f"{sid}.jsonl", [_rec(local.isoformat() + suffix, sid, 1, "plum")])
+        em = EpisodicMemory(episodes_dir)
+        assert [r.content for r in em.recall("plum", days_back=7)] == ["plum"]
+
+    @pytest.mark.parametrize("ts", [None, 12345, "", "not a date", "2026-13-45T99:99:99", ["x"]])
+    def test_unusable_timestamp_falls_back_to_file_name(self, episodes_dir: Path, ts: object):
+        old = _session_started(10)
+        new = _session_started(1)
+        _write_raw(episodes_dir / f"{old}.jsonl", [_rec(ts, old, 1, "pear in old")])
+        _write_raw(episodes_dir / f"{new}.jsonl", [_rec(ts, new, 1, "pear in new")])
+        em = EpisodicMemory(episodes_dir)
+        assert [r.content for r in em.recall("pear", days_back=7)] == ["pear in new"]
+        assert [r.content for r in em.recall("pear")] == ["pear in new", "pear in old"]
+
+    def test_unusable_timestamp_and_file_name_is_kept(self, episodes_dir: Path):
+        _write_raw(episodes_dir / "notes.jsonl", [_rec("garbage", "notes", 1, "fig")])
+        em = EpisodicMemory(episodes_dir)
+        assert [r.content for r in em.recall("fig", days_back=7)] == ["fig"]
+
+
+SEPARATORS = [chr(0x85), chr(0x2028), chr(0x2029)]
+
+
+class TestUnicodeLineSeparators:
+    @pytest.mark.parametrize("sep", SEPARATORS)
+    def test_logged_entry_round_trips(self, em: EpisodicMemory, sep: str):
+        em.start_session()
+        text = f"pasted{sep}from a web page"
+        em.log_turn(1, "user", text)
+        em.log_turn(1, "assistant", "ok")
+
+        assert [r.content for r in em.recall("pasted")] == [text, "ok"]
+        assert [r.content for r in em.get_items()] == [text, "ok"]
+        assert [r.content for r in em.get_conversation()] == [text, "ok"]
+
+    @pytest.mark.parametrize("sep", SEPARATORS)
+    def test_delete_removes_entry_from_file(self, em: EpisodicMemory, episodes_dir: Path, sep: str):
+        sid = em.start_session()
+        em.log_turn(1, "user", "keep me")
+        em.log_turn(2, "user", f"drop{sep}me")
+        em.log_turn(3, "user", "keep me too")
+
+        assert em.del_episode_entry(2) is True
+
+        raw = (episodes_dir / f"{sid}.jsonl").read_text(encoding="utf-8")
+        assert sep not in raw
+        assert [r.content for r in em.get_items()] == ["keep me", "keep me too"]
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    def test_existing_files_are_read(self, episodes_dir: Path, newline: str):
+        sid = "20261201_120000"
+        text = "a" + "b".join(SEPARATORS)
+        _write_raw(
+            episodes_dir / f"{sid}.jsonl",
+            [_rec("2026-12-01T12:00:00", sid, 1, text), _rec("2026-12-01T12:00:01", sid, 2, "plain")],
+            newline=newline,
+        )
+        em = EpisodicMemory(episodes_dir)
+        em.resume_session(sid)
+        assert [r.content for r in em.recall(text)] == [text]
+        assert [r.content for r in em.get_items()] == [text, "plain"]
+        assert em.del_episode_entry(2) is True
+        assert [r.content for r in em.get_items()] == [text]
 
