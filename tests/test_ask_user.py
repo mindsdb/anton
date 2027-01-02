@@ -586,9 +586,8 @@ async def test_an_unanswered_question_tells_the_model_to_end_its_turn(make_sessi
 def test_the_tool_text_no_longer_says_to_proceed_on_an_assumption():
     from anton.core.tools.tool_defs import ASK_USER_TOOL
 
-    for text in (ASK_USER_TOOL.description, ASK_USER_TOOL.prompt):
-        assert "proceed on an assumption" not in text
-        assert "End your turn" in text or "end your turn" in text
+    assert "proceed on an assumption" not in ASK_USER_TOOL.description
+    assert "end turn" in ASK_USER_TOOL.description
 
 
 async def test_handler_maps_internal_statuses_onto_error(make_session):
@@ -1213,7 +1212,7 @@ def test_neither_discipline_commands_a_tool_that_may_be_absent():
     """The discipline text is injected unconditionally (see prompt_builder), but
     `ask_user` is registered only when an elicitor advertises "choice" — goal
     mode explicitly unregisters it, and headless/telegram runs never had it. So
-    the carve-out lives in `ASK_USER_TOOL.prompt`, which is emitted only for
+    the carve-out lives in the tool's description, which is sent only for
     registered tools, and the discipline text keeps only the unconditional
     STOP-on-text rule."""
     from anton.core.llm.prompts import (
@@ -1224,29 +1223,19 @@ def test_neither_discipline_commands_a_tool_that_may_be_absent():
     for discipline in (CONVERSATION_DISCIPLINE_ACT_FIRST, CONVERSATION_DISCIPLINE_ASK_FIRST):
         assert "ask_user" not in discipline
         assert "STOP" in discipline
-    assert "ask_user" in ASK_USER_TOOL.prompt
-    assert "SAME turn" in ASK_USER_TOOL.prompt
+    assert "SAME turn" in ASK_USER_TOOL.description
 
 
 def test_ask_first_discipline_scopes_its_later_turn_rule_to_text_questions():
-    """The unqualified "ask first, then act in a LATER turn" bullet re-imposed
-    exactly the stop that `ask_user` removes, and was the more categorical of
-    the two rules. It has to name text as the thing that defers."""
+    """An unqualified stop re-imposes what `ask_user` removes, so the rule names text."""
     from anton.core.llm.prompts import CONVERSATION_DISCIPLINE_ASK_FIRST
 
-    later_turn = [
-        line
-        for line in CONVERSATION_DISCIPLINE_ASK_FIRST.splitlines()
-        if "LATER turn" in line
-    ]
-    assert len(later_turn) == 1
-    assert "text" in later_turn[0]
+    [stop] = [line for line in CONVERSATION_DISCIPLINE_ASK_FIRST.splitlines() if "STOP" in line]
+    assert "in text" in stop
 
 
-def test_the_ask_user_carve_out_reaches_the_prompt_only_when_the_tool_is_there():
-    """End to end through the real builder: with the tool registered the
-    carve-out is present; without it, the built prompt never mentions
-    `ask_user`."""
+def test_the_built_prompt_never_names_ask_user():
+    """The tool's own description carries how to ask, so no prompt can name an absent tool."""
     from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
 
     def _build(tool_defs):
@@ -1258,12 +1247,8 @@ def test_the_ask_user_carve_out_reaches_the_prompt_only_when_the_tool_is_there()
             tool_defs=tool_defs,
         )
 
-    with_tool = _build([ASK_USER_TOOL])
-    assert "ask_user" in with_tool
-    assert "SAME turn" in with_tool
-
-    without_tool = _build([])
-    assert "ask_user" not in without_tool
+    assert "ask_user" not in _build([])
+    assert "ask_user" not in _build([ASK_USER_TOOL])
 
 
 # ── validate_answer ──────────────────────────────────────────────────────────
@@ -1352,21 +1337,18 @@ def test_ask_first_keeps_the_card_exactly_as_it_was(make_session):
     assert _ask_user_def(session)["description"] == ASK_USER_TOOL.description + "\n\nhint"
 
 
-async def test_act_first_puts_the_whether_rule_and_the_default_in_the_prompt(make_session):
-    from anton.core.tools.tool_defs import ASK_USER_ACT_FIRST_PROMPT
+def test_act_first_puts_the_whether_rule_and_the_default_on_the_card(make_session):
+    from anton.core.tools.tool_defs import ASK_USER_ACT_FIRST_DESCRIPTION
 
     on = make_session(elicitor=_RecordingElicitor(), act_first=True)
     on._build_tools()
-    prompt = await on._build_system_prompt("my laptop is slow, fix it")
-    assert ASK_USER_ACT_FIRST_PROMPT in prompt
-    assert ASK_USER_TOOL.prompt in prompt  # how to ask is unchanged
-    assert prompt.index(ASK_USER_ACT_FIRST_PROMPT) < prompt.index(ASK_USER_TOOL.prompt)
+    card = _ask_user_def(on)["description"]
+    assert card.startswith(ASK_USER_TOOL.description)  # how to ask is unchanged
+    assert "governs whether to ask" in card and "default first" in card
 
     off = make_session(elicitor=_RecordingElicitor(), act_first=False)
     off._build_tools()
-    off_prompt = await off._build_system_prompt("my laptop is slow, fix it")
-    assert ASK_USER_ACT_FIRST_PROMPT not in off_prompt
-    assert ASK_USER_TOOL.prompt in off_prompt
+    assert ASK_USER_ACT_FIRST_DESCRIPTION not in _ask_user_def(off)["description"]
 
 
 def test_ask_user_tool_never_mutates_the_singleton():
@@ -1384,8 +1366,6 @@ def test_act_first_discipline_covers_a_missing_detail_and_the_default():
         CONVERSATION_DISCIPLINE_ASK_FIRST,
     )
 
-    assert "A MISSING DETAIL IS NOT A REASON TO ASK FIRST" in CONVERSATION_DISCIPLINE_ACT_FIRST
-    assert "as text or shown as" in CONVERSATION_DISCIPLINE_ACT_FIRST.replace("whether written ", "")
-    assert "what you would do by default" in CONVERSATION_DISCIPLINE_ACT_FIRST
-    for rule in ("MISSING DETAIL", "by default"):
+    for rule in ("Missing details", "blocking question or choice card", "stated default"):
+        assert rule in CONVERSATION_DISCIPLINE_ACT_FIRST
         assert rule not in CONVERSATION_DISCIPLINE_ASK_FIRST

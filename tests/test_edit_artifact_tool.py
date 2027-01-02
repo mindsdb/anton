@@ -174,7 +174,6 @@ def test_a_data_refresh_is_sent_to_its_skill_wherever_edits_are_routed_to_the_ed
     from anton.core.tools.edit_artifact import DATA_REFRESH_RULE, EDIT_ARTIFACT_TOOL
 
     assert 'recall_skill("refresh-artifact-data")' in DATA_REFRESH_RULE
-    assert DATA_REFRESH_RULE in EDIT_ARTIFACT_TOOL.prompt
     assert "refresh-artifact-data" in EDIT_ARTIFACT_TOOL.description
     for section in (ARTIFACTS, STATIC_ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, prompts.ARTIFACTS_PROMPT,
                     prompts.STATIC_ARTIFACTS_PROMPT, prompts.ARTIFACTS_PROMPT_PUBLISHED_APPS):
@@ -200,7 +199,6 @@ async def test_session_offers_the_editor_and_routes_generate(make_session, tmp_p
     assert editor_offered(on)
     prompt = await on._build_system_prompt("make the chart blue")
     assert "edit_artifact(slug, task)" in prompt
-    assert "EDITING AN EXISTING ARTIFACT" in prompt
 
     off = make_session(workspace=workspace, settings=CoreSettings(artifact_editor="off"))
     assert "edit_artifact" not in _tool_names(off)
@@ -208,7 +206,8 @@ async def test_session_offers_the_editor_and_routes_generate(make_session, tmp_p
     off_prompt = await off._build_system_prompt("make the chart blue")
     assert "edit_artifact" not in off_prompt
     assert "directly in the scratchpad" in off_prompt
-    assert "never for plain project files" in prompt
+    edit = next(t for t in on.tool_registry.get_tool_defs() if t.name == "edit_artifact")
+    assert "Never plain project files" in edit.description
 
 
 def test_base_artifacts_prompts_keep_plain_project_files_out_of_artifact_tools_without_leaking_editor():

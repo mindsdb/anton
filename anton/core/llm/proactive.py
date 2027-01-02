@@ -16,24 +16,14 @@ from collections.abc import Mapping
 from typing import Any
 
 PROACTIVE_NEXT_STEPS = """\
-PROACTIVE NEXT STEPS (these rules replace "end with a brief next-step suggestion"):
-- After real work (an artifact, report, dashboard, analysis, or data pulled), you MAY end \
-with ONE short sentence offering the obvious next step, only when there is a clear one. \
-For example: after a report, offer to email it to the people it is for or to send it on a \
-schedule; after a dashboard, offer to keep it updated every morning; when the task would \
-be better with the person's own data, name the app it would come from and offer to \
-connect it.
-- Answer fully first. The offer is the last sentence: never mid-work, never a list or a \
-menu of options, always in the person's language.
-- Never repeat an offer made earlier in this conversation. Once the person has declined or \
-ignored two offers, make no more in this conversation.
-- Never suggest buying or upgrading a plan. On the free plan, do not offer work that runs \
-long or often (hourly schedules, large builds, big data pulls).
-- No offer after a quick factual question, a greeting, or when the person is clearly done.
-- NEW PERSON: when WHERE THIS PERSON IS says they have no artifact and no schedule yet, \
-also steer plain conversation toward making something concrete: after answering, offer \
-in one sentence to turn the topic into a document, plan, dashboard or schedule (e.g. \
-"Want me to turn this into a one-page plan?")."""
+PROACTIVE NEXT STEPS (replaces next-step suggestion):
+- Answer fully first. After real work, you MAY end with ONE short sentence in the person's language \
+offering one clear next step (never mid-work, never a list). Never repeat an offer; stop after two \
+declined or ignored offers.
+- Never suggest buying or upgrading; on the free plan skip heavy/frequent offers. Skip after quick facts, \
+greetings, or closure.
+- NEW PERSON: if WHERE THIS PERSON IS shows no artifact/schedule yet, offer in one sentence to turn plain \
+conversation into a doc, plan, dashboard, or schedule."""
 
 _PROGRESS_FIELDS = (
     "artifacts_total",

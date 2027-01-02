@@ -160,6 +160,8 @@ class ScratchpadManager:
         self._factory_takes_external_search = self._probe_factory_kwarg(runtime_factory, "external_search")
         # Only a runtime that names `image_model` (the local one) speaks the pad's image protocol.
         self.pads_offer_images = self._factory_names_kwarg(runtime_factory, "image_model")
+        # Local runtimes can connect back to the host's loopback Code Mode RPC bridge.
+        self.pads_support_tool_bridge = self._factory_names_kwarg(runtime_factory, "image_model")
         # The same runtime is the one whose `execute_streaming` takes `user_text`.
         self.pads_show_user_text = self.pads_offer_images
         # Only a runtime that names `video_model` speaks the pad's video protocol.

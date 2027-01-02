@@ -172,7 +172,7 @@ class TestMemorizeTool:
         assert "scratchpad" in tool_names
 
     async def test_cortex_includes_memorize_tool(self, cortex):
-        """With cortex, memorize tool is included."""
+        """With cortex, memorize is registered; Code Mode keeps its schema out of the request."""
         mock_llm = make_mock_llm()
         mock_llm.plan = AsyncMock(return_value=_text_response("Hi!"))
 
@@ -182,8 +182,9 @@ class TestMemorizeTool:
         call_kwargs = mock_llm.plan.call_args
         tools = call_kwargs.kwargs.get("tools", [])
         tool_names = [t["name"] for t in tools]
-        assert "memorize" in tool_names
-        assert "scratchpad" in tool_names
+        assert "memorize" in {t.name for t in session.tool_registry.get_tool_defs()}
+        scratchpad = next(t for t in tools if t["name"] == "scratchpad")
+        assert "memorize" in tool_names or "tools.memorize" in scratchpad["description"]
 
     async def test_tool_result_in_history(self, cortex, memory_dirs):
         """memorize tool result appears in conversation history."""
@@ -301,7 +302,7 @@ class TestRuntimeContext:
 
         call_kwargs = mock_llm.plan.call_args
         system_prompt = call_kwargs.kwargs.get("system", "")
-        assert "never ask in text and act in the same turn" in system_prompt
+        assert "When asking in text, STOP and wait" in system_prompt
 
 
 class TestMindsSetupRecovery:

@@ -40,6 +40,7 @@ from anton.core.backends.sandbox import (
     parent_value_passes,
     validate_pad_name,
 )
+from anton.core.backends.tool_bridge import current_tool_bridge
 from anton.core.backends.user_text import UserText, UserTextReader
 from anton.core.backends.uv_config import routed_uv_config
 from anton.core.backends.wire import (
@@ -48,6 +49,7 @@ from anton.core.backends.wire import (
     CELL_VIDEOS_MARKER,
     CELL_AUDIO_MARKER,
     CELL_TOKEN_MARKER,
+    CELL_TOOL_BRIDGE_MARKER,
     CELL_TRACE_MARKER,
     CELL_USER_TEXT_MARKER,
     ARTIFACTS_ROOT_ENV,
@@ -2245,6 +2247,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             if audio_left == 0 and audio.spend_limited():
                 aline["spend_limit"] = True
             payload = f"{CELL_AUDIO_MARKER} {json.dumps(aline)}\n" + payload
+        # Per-cell loopback host-tool RPC bridge (`tools.*` Code Mode namespace).
+        bridge = current_tool_bridge()
+        bridge_token: str | None = None
+        if bridge is not None and bridge.running and bridge.url:
+            bridge_token = bridge.activate_cell()
+            bridge_line = {"url": bridge.url, "token": bridge_token}
+            payload = f"{CELL_TOOL_BRIDGE_MARKER} {json.dumps(bridge_line)}\n" + payload
         # A child process the cell starts shares the pad's stdout, so only the
         # result block under this cell's own token is its result (`CELL_TOKEN_MARKER`).
         token = secrets.token_hex(16)
@@ -2258,6 +2267,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             self._running_code = code
             await self._proc.stdin.drain()  # type: ignore[union-attr]
         except (BrokenPipeError, ConnectionResetError):
+            if bridge is not None and bridge_token is not None:
+                bridge.deactivate_cell(bridge_token)
             self._running_code = None
             if self._cell_sandbox is None:
                 raise
@@ -2379,6 +2390,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             cell = self._record_cell(cell)
             yield cell
             return
+        finally:
+            if bridge is not None and bridge_token is not None:
+                bridge.deactivate_cell(bridge_token)
 
         if result_data is None:
             # The process died mid-cell: the next cell gets the namespace as

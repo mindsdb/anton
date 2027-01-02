@@ -14,7 +14,7 @@ from anton.core.artifact_editor.checkers import ChainChecker, StaticChecker, sel
 from anton.core.artifact_editor.editor import ArtifactEditor
 from anton.core.artifact_editor.records import LOG_ENV_VAR
 from anton.core.artifact_editor.workspace import ArtifactWorkspace
-from anton.core.artifacts.geography_guidance import geography_guidance
+from anton.core.artifacts.geography_guidance import GEOGRAPHY_MAIN_CHAT_RULE, geography_guidance
 from anton.core.artifacts.live_app_slots import SLOTS_ENV_VAR
 from anton.core.artifacts.preview_policy import (
     DEFAULT,
@@ -26,7 +26,6 @@ from anton.core.artifacts.preview_policy import (
 )
 from anton.core.backends.manager import ScratchpadManager
 from anton.core.backends.wire import PREVIEW_POLICY_ENV
-from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
 from anton.core.llm.provider import LLMResponse, StreamComplete
 from anton.core.tools.generate_artifact import component_page, fast_static, orchestrator, prompts
 from anton.core.tools.generate_artifact.state import BrowserCheck, GenState, VerifyResult
@@ -124,14 +123,6 @@ def test_a_page_with_no_data_host_is_not_told_of_one():
         assert "{data_files}" not in system and "data files from ." not in system
 
 
-def test_the_chat_prompt_carries_the_geography_recipe_for_the_policy():
-    system = ChatSystemPromptBuilder().build(
-        conversation_started="2026-12-18", system_prompt_context=SystemPromptContext(),
-        proactive_dashboards=False, output_dir="/tmp/artifacts", preview_policy=POLICY,
-    )
-    assert geography_guidance(POLICY) in system
-
-
 def test_the_discovery_prompt_carries_the_geography_recipe_for_the_policy(tmp_path):
     state = GenState(session=SimpleNamespace(preview_policy=POLICY, question_count=0, _scratchpads=None),
                      artifact_type="html-app", artifact_path=tmp_path, slug="globe")
@@ -227,8 +218,9 @@ async def test_an_edit_holds_a_live_app_to_its_own_data_hosts(tmp_path, monkeypa
     assert [f.kind for f in findings] == ["data_service"] and f"no host but {allowed}" in findings[0].message
 
 
-async def test_a_sessions_own_system_prompt_carries_the_geography_recipe_for_its_policy(make_session):
-    assert geography_guidance(POLICY) in await make_session(preview_policy=POLICY)._build_system_prompt("hi")
+async def test_a_sessions_own_system_prompt_names_no_host_its_policy_refuses(make_session):
+    system = await make_session(preview_policy=POLICY)._build_system_prompt("hi")
+    assert GEOGRAPHY_MAIN_CHAT_RULE in system and JSDELIVR not in system
 
 
 def _lint_spy(seen: list):
@@ -365,6 +357,19 @@ async def test_the_fast_static_path_gets_the_skill_as_recalled(tmp_path):
     section, cached = fast_static.recalled_static_skills(session)
 
     assert cached == {"t1"}
+    assert "https://static.example.test/npm/" in section and "{library_base}" not in section
+
+
+async def test_a_skill_recalled_inside_a_cell_reaches_the_fast_static_path_with_the_policys_hosts(tmp_path):
+    import anton.core.memory
+    from anton.core.memory.skills import SkillStore
+
+    store = SkillStore(root=tmp_path / "skills", builtin_root=Path(anton.core.memory.__file__).parent / "builtin_skills")
+    session = SimpleNamespace(_skill_store=store, _app_backends_reachable=True, preview_policy=_SKILL_POLICY, history=[],
+                              _bridge_recalled_skills={"build-fullstack-backend"})
+
+    section, _ = fast_static.recalled_static_skills(session)
+
     assert "https://static.example.test/npm/" in section and "{library_base}" not in section
 
 

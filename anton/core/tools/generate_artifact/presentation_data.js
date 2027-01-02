@@ -69,7 +69,8 @@
         rows.push(dimensions.map(info => {
           const value = data.get(info.name, i);
           if (info.ordinalMeta) return info.ordinalMeta.categories[value] ?? value;
-          if (info.type === 'time' && Number.isFinite(value)) {
+          const axis = series.coordinateSystem?.getAxis?.(info.coordDim);
+          if ((info.type === 'time' || axis?.type === 'time') && Number.isFinite(value)) {
             const iso = new Date(value).toISOString();
             if (iso.endsWith('T00:00:00.000Z')) return iso.slice(0, 10);
             if (iso.endsWith(':00.000Z')) return iso.slice(0, 16).replace('T', ' ') + ' UTC';
@@ -96,9 +97,15 @@
     const panel = node('div', null, 'data-panel'); panel.id = 'values-' + id;
     panel.setAttribute('role', 'region'); panel.setAttribute('aria-label', labels.data);
     button.setAttribute('aria-controls', panel.id);
-    const formatter = new Intl.NumberFormat(language, {maximumSignificantDigits: 15});
-    const format = value => value == null || typeof value === 'number' && !Number.isFinite(value)
-      ? '—' : typeof value === 'number' ? formatter.format(value) : String(value);
+    const intFormatter = new Intl.NumberFormat(language, {maximumFractionDigits: 0});
+    const decFormatter = new Intl.NumberFormat(language, {maximumFractionDigits: 2});
+    const tinyFormatter = new Intl.NumberFormat(language, {maximumSignificantDigits: 2});
+    const format = value => {
+      if (value == null || typeof value === 'number' && !Number.isFinite(value)) return '—';
+      if (typeof value !== 'number') return String(value);
+      if (Number.isInteger(value)) return intFormatter.format(value);
+      return value && Math.abs(value) < .01 ? tinyFormatter.format(value) : decFormatter.format(value);
+    };
     function render(groups) {
       panel.replaceChildren();
       for (const group of groups) {

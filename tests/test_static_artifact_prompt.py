@@ -54,8 +54,8 @@ def test_a_file_the_user_names_goes_to_the_project_not_an_artifact(text):
 
 _SINGLE_CALL_URL = (" For a fullstack app, use the running backend URL, never the standalone\n"
                     "static HTML path, which cannot reach the app's API.")
-_SINGLE_CALL_LAUNCH = " (and launches it; do not call\n`launch_backend`)"
-_SINGLE_CALL_PREVIEW = ", and a fullstack app opens in the artifact card's preview once published"
+_SINGLE_CALL_LAUNCH = " and launches web apps (never `launch_backend`)"
+_SINGLE_CALL_PREVIEW = " web apps, and a fullstack app opens in the artifact card's preview once published"
 _REGISTER_FIRST_URL = "the entry point is the `url`"
 
 

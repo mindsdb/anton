@@ -335,20 +335,17 @@ class TestMemorizeScope:
         from anton.core.tools.tool_defs import LEAN_TOOL_DESCRIPTIONS, MEMORIZE_TOOL
 
         entry = MEMORIZE_TOOL.input_schema["properties"]["entries"]["items"]["properties"]
-        assert entry["scope"]["description"].startswith("'project' by default")
+        assert entry["scope"]["enum"] == ["global", "project"]
+        assert "Scope `'project'` unless all-projects/universal/`profile`" in MEMORIZE_TOOL.description
+        assert "scope `'project'`, even for an \"always\" rule" in CHAT_SYSTEM_PROMPT
+        assert "never memorize `anton.md`" in CHAT_SYSTEM_PROMPT
         for description in (
-            entry["scope"]["description"], MEMORIZE_TOOL.description, LEAN_TOOL_DESCRIPTIONS["memorize"], CHAT_SYSTEM_PROMPT,
+            MEMORIZE_TOOL.description, LEAN_TOOL_DESCRIPTIONS["memorize"], CHAT_SYSTEM_PROMPT,
         ):
             assert "for my later chats" in description
             assert "always" in description and "global" in description
             assert "this project" in description
-        assert "is 'project', even when it says 'always'" in MEMORIZE_TOOL.description
-        assert "'Always show amounts in EUR' is 'project'" in MEMORIZE_TOOL.description
-        assert "Choose 'global' only when the user says it applies to all their projects" in MEMORIZE_TOOL.description
-        assert "An instruction on how to answer or work is a rule, not a profile entry." in MEMORIZE_TOOL.description
-        assert 'Default other rules to "project"' in CHAT_SYSTEM_PROMPT
-        assert "Never memorize what the project's own instructions in anton.md already say" in CHAT_SYSTEM_PROMPT
-        assert "Choose \"global\" for universal knowledge" not in CHAT_SYSTEM_PROMPT
+        assert "call `forget`" in MEMORIZE_TOOL.description
 
     async def test_a_rule_kept_to_one_project_never_reaches_another(self, tmp_path):
         g, a, b = (tmp_path / name for name in ("global", "a", "b"))

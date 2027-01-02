@@ -28,11 +28,9 @@ from tests.conftest import make_mock_llm, run_turn
 
 # Phrases only the internet guidance has.
 _INTERNET_GUIDANCE = (
-    "You DO have access to the internet",
-    "FULL internet access",
-    "PUBLIC DATA AND WORLD EVENTS",
+    "**Internet**: Full access via scratchpad",
+    "For public data/news/markets",
     "archive.org",
-    "web scraping",
 )
 
 
@@ -68,9 +66,9 @@ async def test_without_internet_research_a_turn_has_no_web_tools_or_internet_gui
     assert not any(phrase in system for phrase in _INTERNET_GUIDANCE)
     assert "web_search" not in system
     assert "public-data-sources" not in system
-    assert "Internet research is turned off for this session" in system
+    assert "Internet research is off for this session" in system
     # The public-dataset follow-ups go with the internet section; the data sources note replaces it.
-    assert "PROACTIVE FOLLOW-UP SUGGESTIONS" not in system
+    assert "after public-data analysis" not in system
     assert "DATA SOURCES:" in system
 
 
@@ -85,7 +83,7 @@ async def test_web_tools_off_with_internet_research_on_keeps_the_guidance_and_he
     assert "web_search(query)" in system
     assert "- `public-data-sources` — " in system
     assert "web_search(query)" in tools["scratchpad"]["description"]
-    assert "Internet research is turned off" not in system
+    assert "Internet research is off" not in system
 
 
 async def test_by_default_the_web_tools_stay_native(tmp_path):
@@ -102,7 +100,7 @@ async def test_the_prompt_variant_differs_only_where_it_cuts(tmp_path):
         ARTIFACTS.splitlines()[0],
         "CONVERSATION DISCIPLINE (critical):",
         "RUNTIME IDENTITY:",
-        "GENERAL RULES:",
+        "\nRULES:\n",
     ):
         assert section in system, section
     generic = _nudges(internet_research=False, tool_name="web_fetch", error="Fetch returned HTTP 403")

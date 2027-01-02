@@ -118,9 +118,8 @@ async def test_a_call_with_neither_action_nor_code_names_the_actions():
     assert unknown.content.startswith("`run` is not a scratchpad action.")
 
 
-def test_the_schema_describes_the_action():
+def test_the_schema_lists_the_actions():
     from anton.core.tools.tool_defs import SCRATCHPAD_TOOL
 
     action = SCRATCHPAD_TOOL.input_schema["properties"]["action"]
     assert action["enum"] == ["exec", "view", "reset", "remove", "dump", "install"]
-    assert "`exec` runs `code`" in action["description"]

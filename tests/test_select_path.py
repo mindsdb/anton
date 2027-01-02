@@ -387,12 +387,11 @@ def test_pathless_host_gets_the_pick_only_definition(make_session):
     # "• BROWSE —" bullet, which must be gone. It may still be *named* in order
     # to say it does not exist here, so match the advertisement, not the word.
     assert "• BROWSE" not in tool.description
-    assert "there is no BROWSE mode" in tool.description
-    # ...and the injected system prompt names attachment instead of steering
-    # the model at a picker that cannot render. This is the sentence whose
+    assert "No BROWSE mode" in tool.description
+    # ...and it names attachment instead of steering the model at a picker
+    # that cannot render. This is the sentence whose
     # absence produced the fabrication.
-    assert "attach" in tool.prompt.lower()
-    assert "no file browser" in tool.prompt.lower()
+    assert "ask user to attach" in tool.description
     # ...and the FUNCTION-CALLING SCHEMA must agree with the prose. `replace()`
     # copies input_schema by reference, so without an explicit override the
     # model reads "there is no BROWSE mode" in the description while the schema
@@ -407,14 +406,13 @@ def test_pathless_host_gets_the_pick_only_definition(make_session):
 def test_host_with_a_path_elicitor_keeps_browse_mode(make_session):
     tool = _registered_select_path(make_session(elicitor=_FakeElicitor(None)))
     assert "BROWSE" in tool.description
-    assert "Browse mode" in tool.prompt
     # The browse-only parameter belongs here, and only here.
     assert "start_dir" in tool.input_schema["properties"]
 
 
 def test_no_elicitor_at_all_gets_the_pick_only_definition(make_session):
     tool = _registered_select_path(make_session())
-    assert "there is no BROWSE mode" in tool.description
+    assert "No BROWSE mode" in tool.description
 
 
 def test_picker_unavailable_is_a_documented_status_in_both_definitions():
@@ -615,7 +613,6 @@ def test_needs_confirmation_is_a_documented_status_in_both_definitions():
     # The pick-only host is where the failure lived: its definition must also
     # forbid substituting an in-project path for an out-of-project request.
     assert "substitute" in SELECT_PATH_TOOL_PICK_ONLY.description
-    assert "substitute" in SELECT_PATH_TOOL_PICK_ONLY.prompt
 
 
 def test_module_singletons_are_not_mutated(make_session):

@@ -34,11 +34,11 @@ async def test_web_search_is_offered_only_when_on(tmp_path, monkeypatch, setting
     tools = {tool["name"]: tool for tool in kwargs["tools"]}
 
     assert session._scratchpad_web_search_enabled is offered
-    assert ("`web_search(query)`:" in kwargs["system"]) is offered
+    assert ("`web_search(query)`" in kwargs["system"]) is offered
     assert ("web_search(query), " in tools["scratchpad"]["description"]) is offered
     assert session._scratchpads._scratchpad_web_search_enabled is offered
     # Only the helper goes: the internet guidance stays.
-    assert "INTERNET & LIVE INFORMATION:" in kwargs["system"]
+    assert "**Internet**: Full access via scratchpad" in kwargs["system"]
 
 
 @pytest.mark.parametrize("classify", [True, False])
@@ -51,8 +51,8 @@ def test_the_prompt_without_web_search_cuts_only_its_item(classify):
         )
 
     on, off = build(True), build(False)
-    assert "`web_search(query)`:" in on
-    assert "`web_search(query)`:" not in off
+    assert "`web_search(query)`" in on
+    assert "`web_search(query)`" not in off
     lines = on.splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith("  - `web_search(query)`"))
     end = next(i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("- "))
@@ -72,7 +72,7 @@ def test_the_prompt_with_internet_research_and_web_search_off_is_the_no_internet
     both_off = build(internet_research=False, web_search=False)
     assert both_off == build(internet_research=False)
     assert "web_search(" not in both_off
-    assert "INTERNET & LIVE INFORMATION:" not in both_off
+    assert "**Internet**: Full access via scratchpad" not in both_off
 
 
 @pytest.mark.parametrize("classify", [True, False])

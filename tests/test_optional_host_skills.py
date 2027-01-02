@@ -98,7 +98,7 @@ async def test_a_missing_inline_pages_skill_is_never_named(host_session, over):
     assert created.ok is True
     assert "inline-pages" not in taught and "inline-pages" not in created.content
     # Widgets stay on offer, with the host's page skill.
-    assert 'display="widget"' in taught and "`build-html-dashboard` and write" in taught
+    assert 'display="widget"' in taught and "(recall `build-html-dashboard`)" in taught
     assert "build-html-dashboard" in created.content
 
 
@@ -109,8 +109,8 @@ async def test_an_inline_pages_skill_from_the_host_is_named(host_session):
         created = await handle_create_artifact(session, _WIDGET)
     finally:
         await session.close()
-    assert "Uses `anton` API (`inline-pages` skill)." in taught
-    assert taught.count("`inline-pages` + `build-html-dashboard` and write") == 2
+    assert "`inline-pages` `anton` API" in taught
+    assert "(recall `inline-pages` + `build-html-dashboard`)" in taught
     assert "inline-pages" in created.content
 
 
@@ -120,10 +120,8 @@ async def test_an_inline_pages_skill_from_the_host_is_named(host_session):
     tool_defs.CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
     tool_defs.STATIC_CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
 ])
-def test_every_create_artifact_variant_can_drop_the_name(tool):
-    bare = tool_defs.without_inline_pages_skill(tool)
-    assert bare.description == tool.description.replace("`inline-pages` + ", "")
-    assert bare.input_schema == tool.input_schema
+def test_no_create_artifact_variant_names_the_skill(tool):
+    assert "inline-pages" not in tool.description
 
 
 @pytest.mark.parametrize("label", HOST_SKILLS)

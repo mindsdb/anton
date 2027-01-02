@@ -68,8 +68,7 @@ async def test_a_dashboard_skill_from_the_host_is_named(page_session):
         created = await handle_create_artifact(session, WIDGET)
     finally:
         await session.close()
-    assert f'call `recall_skill("{LABEL}")` for an html-app' in taught
-    assert f"recall `inline-pages` + `{LABEL}` and write the offline page yourself" in taught
+    assert f"(recall `inline-pages` + `{LABEL}`)" in taught
     assert created.content.count("recall_skill(") == 2
 
 
@@ -89,8 +88,8 @@ async def test_a_new_widget_names_the_skills_there_are(page_session, host, endin
 
 
 @pytest.mark.parametrize("inline_pages, line", [
-    (True, "For rungs 3-4, recall `inline-pages` and write the offline page yourself."),
-    (False, "For rungs 3-4, write the offline page yourself."),
+    (True, '-> `display="inline"` (recall `inline-pages`).'),
+    (False, '-> `display="inline"`.'),
 ])
 def test_the_in_reply_rules_read_well_without_it(inline_pages, line):
     text = prompts.in_reply_visuals(proactive=True, inline_pages_skill=inline_pages, dashboard_skill=False)
@@ -103,37 +102,25 @@ def test_the_in_reply_rules_read_well_without_it(inline_pages, line):
 ])
 def test_every_output_format_can_drop_the_name(name):
     text = prompts.without_dashboard_skill(getattr(prompts, name))
-    assert LABEL not in text and "output contract (" not in text and "loaded output contract" not in text
-    assert "one self-contained HTML file. " in " ".join(text.split()) and "browser_check_failed" in text
+    assert LABEL not in text
+    assert "one self-contained HTML file" in text and "browser_check_failed" in text
 
 
-@pytest.mark.parametrize("fullstack, direct, change", itertools.product(
-    (True, False), (True, False), ("none", "no display", "no inline-pages"),
-))
-def test_every_create_artifact_variant_can_drop_the_name(fullstack, direct, change):
+@pytest.mark.parametrize("fullstack, direct", itertools.product((True, False), (True, False)))
+def test_no_create_artifact_variant_names_the_skill(fullstack, direct):
     name = ("" if fullstack else "STATIC_") + "CREATE_ARTIFACT_TOOL" + ("" if direct else "_NO_DIRECT_REPORTS")
-    tool = getattr(tool_defs, name)
-    if change != "none":
-        tool = (tool_defs.without_display if change == "no display" else tool_defs.without_inline_pages_skill)(tool)
-    bare = tool_defs.without_dashboard_skill(tool)
-    assert LABEL not in bare.description and bare.input_schema == tool.input_schema
-    by_hand = 'made fullstack app BY HAND, call `recall_skill("build-fullstack-backend")` first.\n'
-    assert (by_hand in bare.description) is fullstack and ("BY HAND" in bare.description) is fullstack
-    assert "write yourself. To MODIFY" in bare.description or change == "no display"
-    assert "\nTypes: " in bare.description and "recall  " not in bare.description
+    assert LABEL not in getattr(tool_defs, name).description
 
 
 @pytest.mark.parametrize("dashboard, launch, ending", [
-    (True, True, " Before hand-editing generator-made code, recall build-html-dashboard or build-fullstack-backend."),
+    (True, True, " Before hand-editing generator code, recall build-html-dashboard or build-fullstack-backend."),
     # A cloud turn offers fullstack apps without `launch_backend`.
-    (True, False, " Before hand-editing generator-made code, recall build-html-dashboard."),
-    (False, True, " Before hand-editing generator-made code, recall build-fullstack-backend."),
-    (False, False, " then build it with generate_artifact."),
+    (True, False, " Before hand-editing generator code, recall build-html-dashboard."),
+    (False, True, " Before hand-editing generator code, recall build-fullstack-backend."),
+    (False, False, " then call generate_artifact."),
 ])
 def test_the_lean_description_names_the_skills_there_are(dashboard, launch, ending):
     tool = tool_defs.CREATE_ARTIFACT_TOOL
-    if not dashboard:
-        tool = tool_defs.without_dashboard_skill(tool)
     dumped = {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
     tools = {"create_artifact": dumped, **({"launch_backend": {}} if launch else {})}
-    assert tool_defs.lean_tool_description(dumped, tools).endswith(ending)
+    assert tool_defs.lean_tool_description(dumped, tools, dashboard_skill=dashboard).endswith(ending)
