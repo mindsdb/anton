@@ -153,6 +153,24 @@ class Element(_Answer):
     #: Its box in viewport coordinates, sent for elements on screen only.
     #: None from a host that doesn't say.
     box: Box | None = None
+    #: Where a plain link goes: an http(s) address of another document, on a
+    #: link the page gives no click handler of its own. None from a host that
+    #: doesn't say, and for every other element.
+    href: str | None = None
+    #: It opens or closes a menu, a dialog or a section in the page. None from
+    #: a host that doesn't say.
+    opens: bool | None = None
+    #: A text field in a form with a submit button, so typing alone sends
+    #: nothing. None from a host that doesn't say.
+    in_form: bool | None = None
+    #: A text field where Enter only searches. None from a host that doesn't
+    #: say.
+    searches: bool | None = None
+    #: The form a control belongs to, when that form has a submit button: two
+    #: controls with one number are in the same form. Numbers count anew on
+    #: each page read, so one says nothing about another read. None from a
+    #: host that doesn't say.
+    form: int | None = None
 
     @property
     def secret(self) -> bool:

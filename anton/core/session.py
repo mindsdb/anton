@@ -4315,7 +4315,9 @@ class ChatSession:
         if self._browser_config is not None:
             from anton.core.browser.tool import build_browser_tool
 
-            self.tool_registry.register_tool(build_browser_tool())
+            self.tool_registry.register_tool(
+                build_browser_tool(ask_every_control=self._browser_config.ask_every_control)
+            )
 
         # The user's computer (a Mac or a Windows PC), through the desktop
         # app's bridge: only when the host gave one.

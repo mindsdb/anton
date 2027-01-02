@@ -197,6 +197,22 @@ def test_the_page_fixture_carries_boxes_on_screen_and_the_open_window():
     assert cart.dialog is None and all(el.box is None for el in cart.elements)
 
 
+def test_the_page_fixture_says_which_controls_change_nothing():
+    pages = _load("page").examples
+    pull = Page.model_validate(pages["a page with a plain link, a menu opener and a form"].body)
+    said = {el.id: (el.href, el.opens, el.in_form, el.searches, el.form) for el in pull.elements}
+    nothing = (None, None, None, None, None)
+    assert said == {
+        1: ("https://code.example.test/ada/shop/pull/7/commits", None, None, None, None),
+        2: nothing, 3: (None, True, None, None, None), 4: (None, None, True, None, None), 5: nothing, 6: nothing,
+        # Enter only searches there, and its form is another than the refund's.
+        7: (None, None, True, True, 1), 8: (None, None, None, None, 2), 9: (None, None, None, None, 2),
+    }
+    # A page without them, from an older host, vouches for nothing.
+    cart = Page.model_validate(pages["a page with no check"].body)
+    assert all((el.href, el.opens, el.in_form, el.searches, el.form) == nothing for el in cart.elements)
+
+
 def test_the_page_fixture_says_when_the_browser_stopped_the_loading():
     pages = _load("page").examples
     stopped = Page.model_validate(pages["a page whose loading was stopped"].body)
@@ -355,6 +371,9 @@ async def _every_client_call(client: BrowserClient) -> None:
 REQUESTS = {
     ("sessions", "open a session"): lambda c: c.open_session(session_id=PROFILE, url="https://shop.example.test/"),
     ("inspect", "inspect an element"): lambda c: c.inspect(session_id=PROFILE, element=57),
+    ("inspect", "inspect an element with more of what is around it"): lambda c: c.inspect(
+        session_id=PROFILE, element=57, levels=browser_tool.BESIDE_LEVELS,
+    ),
     ("inspect", "inspect a point on the screenshot"): lambda c: c.inspect(session_id=PROFILE, x=412, y=230),
     ("control", "hand to the person"): lambda c: c.hand_to_person(session_id=PROFILE, reason="Please sign in to Example Shop"),
     ("control", "hand to the person, waiting for a box they check"): lambda c: c.hand_to_person(

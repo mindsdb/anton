@@ -208,12 +208,17 @@ class BrowserClient:
 
     async def inspect(
         self, *, session_id: str, element: int | None = None, x: float | None = None, y: float | None = None,
+        levels: int | None = None,
     ) -> Fragment:
         """The cleaned HTML of one place: by ``element``, or by a point ``x``, ``y``
-        on the latest screenshot, which the host scales back to the page."""
+        on the latest screenshot, which the host scales back to the page.
+        ``levels`` is how many parents of the element it may hold, where the
+        host's own few are not enough."""
         body: dict = {}
         if element is not None:
             body["element"] = element
+        if levels is not None:
+            body["levels"] = levels
         if x is not None or y is not None:
             body.update({"x": x, "y": y, "coords": "screenshot"})
         return await self._read(Fragment, "POST", f"/sessions/{quote(session_id)}/inspect", json=body)
