@@ -11,8 +11,10 @@ What a process in the container reaches, measured on windows-latest (ENG-4908):
 - read, write and execute in ``project_dir`` and ``private_dir``, and read and
   execute in ``read_only_dirs``, ``attachment_dirs`` and the server's own
   Python. Each is granted to the container's SID once per server
-  (``prepare``/``wrap``). The grant is an inheritable ACE on the folder, and
-  it stays there after the server exits. Each project has a container of its
+  (``prepare``/``wrap``). The grant is an inheritable ACE on the folder. A
+  worktree profile keeps its ACEs and caches across a chat's turns, and
+  revokes them when the chat ends or its worktree is gone or made again
+  (``keep_worktree_profile``). Each project has a container of its
   own, and a private folder of its own below the account's, so the grants one
   project's code holds never reach another project's or another account's;
 - what Windows grants every AppContainer: the system folders, Program Files,
@@ -42,12 +44,17 @@ from __future__ import annotations
 
 import os
 import hashlib
+import shutil
+import stat
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
+from anton.core.backends import appcontainer_profiles
 from anton.core.backends.appcontainer_relay import INNER_RELAY, INNER_RELAY_NAME
 from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable, _inside
 
@@ -67,7 +74,46 @@ FULL, READ = "F", "RX"
 ANTON_PACKAGE = Path(__file__).resolve().parents[2]
 _granted: set[tuple[str, str, str]] = set()
 _grant_lock = threading.Lock()
+_lifecycle_lock = threading.Lock()
+_swept_accounts: set[Path] = set()
 _sids: dict[str, str] = {}
+
+
+def _folder_identity(*, folders: Sequence[Path]) -> tuple[tuple[int, int], ...] | None:
+    """Which folders on disk ``folders`` name now (device and file ID), or None
+    when one is gone or not a folder.
+
+    A folder removed and made again at the same path is another folder: it has
+    none of the old one's ACEs, so a grant remembered for the path no longer holds.
+    """
+    identity = []
+    for folder in folders:
+        try:
+            st = os.stat(folder)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        identity.append((st.st_dev, st.st_ino))
+    return tuple(identity)
+
+
+class _KeptProfile(NamedTuple):
+    lease: appcontainer_profiles.ProfileLease
+    worktree_dirs: tuple[Path, ...]
+    # ``_folder_identity`` of ``worktree_dirs`` when the profile was kept.
+    identity: tuple[tuple[int, int], ...]
+
+    def still_there(self) -> bool:
+        """Whether every worktree is still the folder the profile's grants are on."""
+        return _folder_identity(folders=self.worktree_dirs) == self.identity
+
+
+#: Worktree profiles this server keeps between a chat's turns, by container
+#: name. A host may build a session for each turn; the next turn on the same
+#: folders takes the profile back, with its caches and grants, rather than
+#: retiring it and granting a new one.
+_kept_profiles: dict[str, _KeptProfile] = {}
 
 
 #: Loaded by every Python in the container (``child_env`` puts its folder on
@@ -280,13 +326,31 @@ STARTUP_DIR = "python-startup"
 
 #: Each project's private folder, below the account's.
 PROJECTS_DIR = "projects"
+# Worktree profiles in this namespace always participate in lease tracking.
+# An older sidecar can still be using its untracked SID in PROJECTS_DIR.
+WORKTREE_PROFILES_DIR = "worktree-projects"
 
 #: The hook's name in a venv, where the hook puts a copy of itself.
 VENV_HOOK = "_anton_appcontainer_hook"
 
 
-def _project_key(project_dir: Path) -> str:
-    return hashlib.sha256(os.path.normcase(str(project_dir)).encode("utf-8")).hexdigest()[:16]
+def _container_name(private: Path) -> str:
+    key = os.path.normcase(os.path.abspath(private))
+    return f"{CONTAINER_NAME}.{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _forget_grants(name: str) -> None:
+    with _grant_lock:
+        _granted.difference_update([key for key in _granted if key[2] == name])
+        _sids.pop(name, None)
+
+
+def _project_key(*, project_dir: Path, worktree_dirs: tuple[Path, ...]) -> str:
+    # ACLs stay on a SID. Sessions with different worktrees need different SIDs,
+    # including the ordinary chat whose only grant is the original checkout.
+    paths = [os.path.normcase(str(project_dir))]
+    paths.extend(sorted({os.path.normcase(str(path)) for path in worktree_dirs}))
+    return hashlib.sha256("\0".join(paths).encode("utf-8")).hexdigest()[:16]
 
 
 class AppContainerSandbox(SeatbeltSandbox):
@@ -297,11 +361,123 @@ class AppContainerSandbox(SeatbeltSandbox):
         # Grants stay on a container's SID for good, so one shared by two
         # projects would let each reach the other's folders and attachments.
         # The container and its writable private folder are the project's own.
-        key = _project_key(self.project_dir)
-        if (self.private_dir.name, self.private_dir.parent.name) != (key, PROJECTS_DIR):
-            private = self.private_dir / PROJECTS_DIR / key
-            object.__setattr__(self, "private_dir", private)
-            object.__setattr__(self, "_writable", (self.project_dir, private))
+        key = _project_key(project_dir=self.project_dir, worktree_dirs=self.worktree_dirs)
+        namespace = WORKTREE_PROFILES_DIR if self.worktree_dirs else PROJECTS_DIR
+        account = self.private_dir
+        # Hosts may copy a normalized policy, including one from an earlier
+        # release. Its sandbox-writable private directory cannot own our ledger.
+        if (account.parent.name in (PROJECTS_DIR, WORKTREE_PROFILES_DIR)
+                and len(account.name) == 16 and all(ch in "0123456789abcdef" for ch in account.name)):
+            account = account.parents[1]
+        object.__setattr__(self, "private_dir", account / namespace / key)
+        object.__setattr__(self, "_writable", (self.project_dir, self.private_dir, *self.worktree_dirs))
+
+        if self.worktree_dirs and self.private_dir.resolve() != self.private_dir:
+            raise ValueError("the AppContainer private directory must be canonical")
+        object.__setattr__(self, "_lease", None)
+        managed = (self.ledger_dir, self.account_dir / WORKTREE_PROFILES_DIR)
+        if any(_inside(area, grant) or _inside(grant, area)
+               for area in managed for grant in (self.project_dir, *self.worktree_dirs)):
+            raise ValueError("the checkout overlaps the host's AppContainer profile storage")
+
+    @property
+    def ledger_dir(self) -> Path:
+        return self.account_dir / "worktree-profiles"
+
+    def _remember_grants(self, paths: Sequence[Path]) -> None:
+        with _lifecycle_lock:
+            if self.worktree_dirs and self._lease is None:
+                kept = _kept_profiles.pop(self.container_name, None)
+                if kept is not None and kept.still_there():
+                    # Its open lease kept every other server from retiring it,
+                    # so this server's grants still hold.
+                    object.__setattr__(self, "_lease", kept.lease)
+                elif kept is not None:
+                    # A worktree was removed and made again at its path (an
+                    # agent's branch folder comes back where it was). The new
+                    # folder has none of the profile's ACEs, so the profile
+                    # retires and this session grants afresh on a new lease.
+                    kept.lease.release(cleanup=self._retire_profile)
+            if self.ledger_dir not in _swept_accounts or (self.worktree_dirs and self._lease is None):
+                appcontainer_profiles.sweep(directory=self.ledger_dir, cleanup=self._retire_profile)
+                _swept_accounts.add(self.ledger_dir)
+            if not self.worktree_dirs:
+                return
+            if self._lease is None:
+                lease = appcontainer_profiles.ProfileLease(
+                    directory=self.ledger_dir, name=self.container_name, private_dir=self.private_dir,
+                )
+                object.__setattr__(self, "_lease", lease)
+                # Another sidecar may have retired this SID since our last turn.
+                _forget_grants(self.container_name)
+            self._lease.record(paths)
+
+    def keep_worktree_profile(self) -> None:
+        """End this session's use of its worktree profile, and keep the profile
+        for the next session on the same folders: a host may build a session
+        for each turn of a chat.
+
+        A second lease on the same folders ends here, since the kept one holds
+        the profile. A kept profile whose worktree is gone (its agent ended
+        and the host removed the folder) or is another folder at the same
+        path is retired here. A server that exits closes its leases, and the
+        next server's sweep retires what they held.
+        """
+        with _lifecycle_lock:
+            lease = self._lease
+            object.__setattr__(self, "_lease", None)
+            if lease is not None:
+                identity = _folder_identity(folders=self.worktree_dirs)
+                if self.container_name in _kept_profiles or identity is None:
+                    lease.release(cleanup=self._retire_profile)
+                else:
+                    _kept_profiles[self.container_name] = _KeptProfile(lease, self.worktree_dirs, identity)
+            for name, kept in list(_kept_profiles.items()):
+                if kept.lease.directory == self.ledger_dir and not kept.still_there():
+                    del _kept_profiles[name]
+                    kept.lease.release(cleanup=self._retire_profile)
+
+    def release_worktree_profile(self) -> None:
+        """Retire this session's worktree profile now, at the end of its chat,
+        unless another session still holds it."""
+        with _lifecycle_lock:
+            leases = [self._lease]
+            kept = _kept_profiles.pop(self.container_name, None)
+            if kept is not None:
+                leases.append(kept.lease)
+            try:
+                for lease in leases:
+                    if lease is not None:
+                        lease.release(cleanup=self._retire_profile)
+            finally:
+                object.__setattr__(self, "_lease", None)
+
+    def _retire_profile(self, name: str, private: Path, paths: Sequence[Path]) -> None:
+        if (private.parent != self.account_dir / WORKTREE_PROFILES_DIR or len(private.name) != 16
+                or any(ch not in "0123456789abcdef" for ch in private.name)
+                or name != _container_name(private) or private.resolve() != private):
+            raise SeatbeltUnavailable("invalid private directory for a retired AppContainer")
+        sid = container_sid(name)
+        for path in paths:
+            if not path.anchor or not Path(path.anchor).is_dir():
+                raise SeatbeltUnavailable("an AppContainer grant is on an unavailable drive")
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            result = subprocess.run(
+                ["icacls", str(path), "/remove:g", f"*{sid}", "/L", "/Q"], capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if result.returncode:
+                raise SeatbeltUnavailable(f"could not retire a worktree grant on {path}")
+        if private.exists():
+            shutil.rmtree(private)
+        _, _, _, _, userenv = _api()
+        hr = userenv.DeleteAppContainerProfile(name)
+        if hr != 0 and hr & 0xffffffff not in (0x80070002, 0x80070490):
+            raise SeatbeltUnavailable(f"could not retire AppContainer {name} (0x{hr & 0xffffffff:08x})")
+        _forget_grants(name)
 
     def profile(self) -> str:
         raise NotImplementedError("an AppContainer has no profile text; its grants are ACLs")
@@ -318,8 +494,7 @@ class AppContainerSandbox(SeatbeltSandbox):
     @property
     def container_name(self) -> str:
         """This project's container, in this account: one per project private folder."""
-        key = os.path.normcase(os.path.abspath(self.private_dir))
-        return f"{CONTAINER_NAME}.{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
+        return _container_name(self.private_dir)
 
     def allows_read(self, path: Path | str) -> bool:
         """Only what the container itself can read: a host tool reading for a
@@ -338,6 +513,8 @@ class AppContainerSandbox(SeatbeltSandbox):
         return child
 
     def prepare(self) -> None:
+        if sys.platform == "win32":
+            self._remember_grants([*self._writable, self.startup_dir, *self.read_only_dirs, *self.attachment_dirs])
         super().prepare()
         startup = self.startup_dir
         startup.mkdir(exist_ok=True)
@@ -345,10 +522,11 @@ class AppContainerSandbox(SeatbeltSandbox):
         (startup / INNER_RELAY_NAME).write_text(INNER_RELAY, encoding="utf-8")
         if sys.platform != "win32":
             raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
-        grants = [(self.project_dir, FULL), (self.private_dir, FULL), (startup, READ)]
+        grants = [(path, FULL) for path in self._writable]
+        grants.append((startup, READ))
         grants += [(path, READ) for path in (*self.read_only_dirs, *self.attachment_dirs)]
         for path, rights in grants:
-            _grant(path, rights, self.container_name)
+            _grant(path, rights, self.container_name, **({"lease": self._lease} if self._lease else {}))
 
     def wrap(self, argv: Sequence[str]) -> list[str]:
         """``argv`` started in the container, through this module's launcher.
@@ -360,9 +538,10 @@ class AppContainerSandbox(SeatbeltSandbox):
             raise ValueError("the sandboxed program must be an absolute path")
         if sys.platform != "win32":
             raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
-        writable = (self.project_dir, self.private_dir)
-        for folder in _program_dirs(Path(target[0]), writable):
-            _grant(folder, READ, self.container_name)
+        folders = _program_dirs(Path(target[0]), self._writable)
+        self._remember_grants([*folders, ANTON_PACKAGE.parent])
+        for folder in folders:
+            _grant(folder, READ, self.container_name, **({"lease": self._lease} if self._lease else {}))
         # Importing anton lists the folder that holds the package. In a source
         # install that is the checkout, so the container may list it, this
         # folder only, and read nothing in it beyond the package.
@@ -411,7 +590,7 @@ def _program_dirs(program: Path, writable: Sequence[Path]) -> list[Path]:
     return dirs
 
 
-def _grant(path: Path, rights: str, name: str) -> None:
+def _grant(path: Path, rights: str, name: str, *, lease=None) -> None:
     """Give the container ``rights`` on ``path`` and on the folder a link there leads to.
 
     A grant on a link or junction stays on the link, and uv names each managed
@@ -419,6 +598,8 @@ def _grant(path: Path, rights: str, name: str) -> None:
     """
     real = Path(os.path.realpath(path))
     folders = [Path(path)] if os.path.normcase(str(real)) == os.path.normcase(str(path)) else [Path(path), real]
+    if lease is not None:
+        lease.record(folders)
     for folder in folders:
         _grant_one(folder, f"(OI)(CI){rights}", name)
 
@@ -435,7 +616,7 @@ def _grant_one(path: Path, ace: str, name: str) -> None:
             return
         sid = container_sid(name)
         result = subprocess.run(
-            ["icacls", str(path), "/grant", f"*{sid}:{ace}", "/Q"],
+            ["icacls", str(path), "/grant", f"*{sid}:{ace}", "/L", "/Q"],
             capture_output=True,
             text=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -457,6 +638,7 @@ def _api():
     adv = ctypes.WinDLL("advapi32", use_last_error=True)
     userenv = ctypes.WinDLL("userenv", use_last_error=True)
     k32.CreateJobObjectW.restype = wt.HANDLE
+    k32.OpenProcess.restype = wt.HANDLE
     k32.GetStdHandle.restype = wt.HANDLE
     k32.GetCurrentProcess.restype = wt.HANDLE
     userenv.CreateAppContainerProfile.restype = ctypes.c_long
@@ -478,12 +660,94 @@ def _sid_pointer(name: str):
 def container_sid(name: str) -> str:
     """The SID of the container ``name`` as a string, creating its profile the first time."""
     if name not in _sids:
-        ctypes, wt, _, adv, _ = _api()
+        ctypes, wt, kernel, adv, _ = _api()
         text = wt.LPWSTR()
-        if not adv.ConvertSidToStringSidW(_sid_pointer(name), ctypes.byref(text)):
-            raise SeatbeltUnavailable("could not read the agent code's AppContainer SID")
-        _sids[name] = text.value
+        sid = _sid_pointer(name)
+        try:
+            if not adv.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+                raise SeatbeltUnavailable("could not read the agent code's AppContainer SID")
+            _sids[name] = text.value
+        finally:
+            if text:
+                kernel.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+            adv.FreeSid(sid)
     return _sids[name]
+
+
+def _kill_on_close_job() -> int:
+    """A new job object that ends every process in it when its last handle closes."""
+    ctypes, wt, k32, _, _ = _api()
+
+    class BasicLimit(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wt.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wt.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wt.DWORD), ("SchedulingClass", wt.DWORD)]
+
+    class ExtendedLimit(ctypes.Structure):
+        _fields_ = [("Basic", BasicLimit), ("Io", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error(), "CreateJobObjectW")
+    limit = ExtendedLimit()
+    limit.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not k32.SetInformationJobObject(wt.HANDLE(job), 9, ctypes.byref(limit), ctypes.sizeof(limit)):
+        error = ctypes.get_last_error()
+        k32.CloseHandle(wt.HANDLE(job))
+        raise ctypes.WinError(error, "SetInformationJobObject")
+    return job
+
+
+class KillOnCloseJob:
+    """A kill-on-close job for processes the host starts outside a container,
+    so ending it ends what they started too, a grandchild whose parent already
+    exited included. ``_launch`` holds each container's tree the same way."""
+
+    def __init__(self) -> None:
+        self.handle = _kill_on_close_job()
+
+    def add(self, *, pid: int) -> None:
+        """Put the running process ``pid`` in the job; what it starts from then on joins too."""
+        ctypes, wt, k32, _, _ = _api()
+        process = k32.OpenProcess(0x0101, False, pid)  # PROCESS_TERMINATE | PROCESS_SET_QUOTA
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error(), "OpenProcess")
+        try:
+            if not k32.AssignProcessToJobObject(wt.HANDLE(self.handle), wt.HANDLE(process)):
+                raise ctypes.WinError(ctypes.get_last_error(), "AssignProcessToJobObject")
+        finally:
+            k32.CloseHandle(wt.HANDLE(process))
+
+    def stop(self, *, timeout: float) -> bool:
+        """End every process in the job; whether none is left within ``timeout`` seconds."""
+        ctypes, wt, k32, _, _ = _api()
+
+        class Accounting(ctypes.Structure):
+            _fields_ = [("TotalUserTime", ctypes.c_int64), ("TotalKernelTime", ctypes.c_int64),
+                        ("ThisPeriodTotalUserTime", ctypes.c_int64), ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                        ("TotalPageFaultCount", wt.DWORD), ("TotalProcesses", wt.DWORD),
+                        ("ActiveProcesses", wt.DWORD), ("TotalTerminatedProcesses", wt.DWORD)]
+
+        k32.TerminateJobObject(wt.HANDLE(self.handle), 1)
+        info = Accounting()
+        deadline = time.monotonic() + timeout
+        while True:
+            # JobObjectBasicAccountingInformation
+            if not k32.QueryInformationJobObject(wt.HANDLE(self.handle), 1, ctypes.byref(info),
+                                                 ctypes.sizeof(info), None):
+                raise ctypes.WinError(ctypes.get_last_error(), "QueryInformationJobObject")
+            if info.ActiveProcesses == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    def close(self) -> None:
+        _, wt, k32, _, _ = _api()
+        k32.CloseHandle(wt.HANDLE(self.handle))
 
 
 def _launch(argv: list[str], name: str, serve: tuple[int, int, str] | None = None) -> int:
@@ -520,24 +784,8 @@ def _launch(argv: list[str], name: str, serve: tuple[int, int, str] | None = Non
         _fields_ = [("hProcess", wt.HANDLE), ("hThread", wt.HANDLE), ("dwProcessId", wt.DWORD),
                     ("dwThreadId", wt.DWORD)]
 
-    class BasicLimit(ctypes.Structure):
-        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-                    ("LimitFlags", wt.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wt.DWORD),
-                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wt.DWORD), ("SchedulingClass", wt.DWORD)]
-
-    class ExtendedLimit(ctypes.Structure):
-        _fields_ = [("Basic", BasicLimit), ("Io", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
-                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
-
     # The job first: once the program runs, nothing it starts may get out of it.
-    job = k32.CreateJobObjectW(None, None)
-    check(job, "CreateJobObjectW")
-    limit = ExtendedLimit()
-    limit.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    check(k32.SetInformationJobObject(wt.HANDLE(job), 9, ctypes.byref(limit), ctypes.sizeof(limit)),
-          "SetInformationJobObject")
+    job = _kill_on_close_job()
 
     caps = (SidAndAttributes * len(CAPABILITIES))()
     for i, text in enumerate(CAPABILITIES):

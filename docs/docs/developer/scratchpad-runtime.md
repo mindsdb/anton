@@ -14,7 +14,8 @@ the LLM drives like a notebook. The code lives in `anton/core/backends/`:
 | `local.py` | `LocalScratchpadRuntime` — per-name venv + subprocess (the CLI default) |
 | `remote.py` | `RemoteScratchpadRuntime` — same ABC, delegates execution over REST + SSE |
 | `manager.py` | `ScratchpadManager` — lifecycle of named runtimes |
-| `scratchpad_boot.py` | The boot script that runs *inside* the subprocess: REPL loop, `get_llm()`, `progress()`, `sample()`, `agentic_loop()`, `web_search()`, `generate_image()` |
+| `scratchpad_boot.py` | The boot script that runs *inside* the subprocess: REPL loop, `get_llm()`, `progress()`, `sample()`, `agentic_loop()`, `web_search()`, `generate_image()`, `generate_video()`, `generate_music()`, `generate_sfx()`, `speak()`, `list_voices()`, `print_to_user()` |
+| `user_text.py` | What `print_to_user()` sends, on the host: cleaned, scrubbed, capped, and as a chat message |
 | `wire.py` | Protocol markers (cell delimiter, progress marker, result delimiters) |
 | `sandbox.py` | `CellSandbox`, the per-session Landlock policy, and the launcher call each spawn goes through when a policy is set |
 | `landlock_launcher.py` | The launcher: locks itself with Landlock, then execs the target in place (standard library only) |
@@ -92,6 +93,18 @@ under `<workspace>/.anton/scratchpad-venvs/<name>/` (falling back to
   so are its stderr, logs, error text and any output recovered after a timeout.
   This cut is the only limit on stdout: `format_cell_result` passes it on
   unchanged.
+- **Text for the user**: `print_to_user(text, format)` shows text in the chat
+  without the agent repeating it. `ChatSession` allows it per cell, with
+  `execute_streaming(user_text=True)`, only where the host shows tool messages
+  and the run is not a scheduled one. The pad then sends each text on a
+  `USER_TEXT_MARKER` line under the cell's token, at most 50,000 characters per
+  cell, and `UserTextReader` removes terminal sequences, control characters and
+  secrets. The session sends the texts after the cell's result, as tool
+  messages named `print_to_user`. `merge_user_texts` first joins calls in a row
+  of one format and scrubs the result again, since a loop can show a secret line
+  by line. Under `[shown to user]` the model reads up to 1,000 characters: a
+  longer text's start and end, with a note of how much is left out.
+  Elsewhere the helper prints the text with a note that the user can't see it.
 - **Timeouts**: `compute_timeouts(estimated_seconds)` derives a total timeout
   (roughly 2x the LLM's `estimated_execution_time_seconds`) and an inactivity
   timeout (default 30s, extended by `progress()` calls). On timeout the whole
@@ -532,13 +545,42 @@ absolute path; its model is `ANTON_SCRATCHPAD_IMAGE_MODEL`, which the host sets
 from the session's image model or `ANTON_IMAGE_MODEL`; local runtime only,
 bound only while the turn offers it, and held to the turn's remaining `ANTON_MAX_IMAGES_PER_TURN`,
 which the host sends with each cell),
-`progress(message)` (inactivity-timer reset), and `sample(var)` (type-aware
-variable inspection).
+`generate_video(prompt, *, seconds, ratio, mode, reference_images, reference_videos,
+reference_audios, previous_video, moderation, resolution, path)` (ENG-6075: one clip from the
+MindsHub videos API on the coding endpoint and key, `anton.core.llm.videos`:
+`POST /v1/videos`, polled at `GET /v1/videos/{id}`, downloaded from
+`GET /v1/videos/{id}/content`; references are sent as given, as data URIs or
+URLs; saved to `path` or as a `mixed` artifact of its own, returning the MP4's
+absolute path. Its model is `ANTON_SCRATCHPAD_VIDEO_MODEL` (the session's
+video model or `ANTON_VIDEO_MODEL`, no default); a length, ratio, resolution
+or moderation left out is not sent, so the API's defaults apply (10 s, 16:9,
+720p), and a length left out counts as 10 s against the allowance. Local runtime on a MindsHub
+coding connection only, never under zero data retention, bound only while the
+turn offers it, and held to the turn's remaining clips and seconds
+(`ANTON_MAX_VIDEO_CLIPS_PER_TURN`, `ANTON_MAX_VIDEO_SECONDS_PER_TURN`), sent
+with each cell as `__ANTON_CELL_VIDEOS__ {"clips", "seconds"}`; the pad answers
+one `__ANTON_VIDEO__ {"event": "sent", "seconds"}` line per job the provider
+accepted),
+`generate_music(prompt, seconds, instrumental, path)`, `generate_sfx(prompt, seconds, path)`,
+`speak(text, voice, path, speed)` and `list_voices()` (ENG-6108, `anton.core.llm.audio`:
+synchronous `POST /v1/audio/music`, `/v1/audio/sound-effects`, `/v1/audio/speech` and
+`GET /v1/audio/voices` on the coding endpoint and key; each audio helper bound only with its
+model in `ANTON_SCRATCHPAD_AUDIO_*_MODEL`, gated like `generate_video()`, saving inside the
+project or its artifacts only, `speak()` at most 1000 characters; held to
+`ANTON_MAX_AUDIO_CALLS_PER_TURN`, sent as `__ANTON_CELL_AUDIO__ {"calls", "cell_seconds"}`
+and answered with one `__ANTON_AUDIO__ {"event": "sent", "kind"}` per call spent: one that made audio or may be billed),
+`progress(message)` (inactivity-timer reset), `sample(var)` (type-aware
+variable inspection), and `print_to_user(text, format)` (shows text to the
+user; see "Text for the user" above).
 
 The session's preview policy reaches the pad as JSON in
 `ANTON_SCRATCHPAD_PREVIEW_POLICY`, unset for the default one.
 `report_tools.check()` reads it, so a page a cell checks is held to the hosts
 its preview may load from.
+
+The scratchpad's own description names `generate_video()` with its model, cost
+and per-turn limits wherever it can be offered; the `generate_image` tool's
+prompt names the pad's `generate_image()` the same way.
 
 `last_output` is not a helper: it exists only after a cell whose output was cut.
 

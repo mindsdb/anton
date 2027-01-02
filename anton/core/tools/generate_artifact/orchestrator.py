@@ -38,7 +38,6 @@ from anton.core.artifacts.deck_fit import is_component_page, looks_like_deck, se
 from anton.core.artifacts.presentation_guidance import is_presentation_request
 from anton.core.artifacts.page_checker import app_checker, page_checker_of
 from anton.core.artifacts.preview_policy import preview_policy_of
-from anton.core.artifacts.staging import owned_artifact_roots
 from . import attachments, design, engine, prompts, style, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
@@ -1116,6 +1115,8 @@ async def _gen_verify_frontend(
             user_language=state.user_language,
             project_rules=state.project_rules,
             artifact_skills=state.artifact_skills,
+            recalled_preferences=state.recalled_preferences,
+            stated_preferences=state.user_preferences,
             design=look,
             policy=preview_policy_of(state.session),
         )
@@ -1126,6 +1127,8 @@ async def _gen_verify_frontend(
             user_language=state.user_language,
             project_rules=state.project_rules,
             artifact_skills=state.artifact_skills,
+            recalled_preferences=state.recalled_preferences,
+            stated_preferences=state.user_preferences,
             presentation=is_presentation_request(state.user_request, state.agent_understanding),
             design=look,
             policy=preview_policy_of(state.session),
@@ -1467,6 +1470,8 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
     if not isinstance(tracked, dict):
         tracked = {}
         state.session._tracked_backends = tracked
+    from anton.core.artifacts.backend_launcher import backend_owner_of
+
     problem = ""
     for attempt in range(RUNAPP_MAX_RETRIES + 1):
         state.step_started("run_app", attempt=attempt)
@@ -1482,6 +1487,7 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
             artifact_folder=state.artifact_path,
             scratchpad_pool=state.session._scratchpads,
             tracked_backends=tracked,
+            backend_owner=backend_owner_of(session=state.session),
             ds_env=ds_env,
             health_path="/api/health",
         )
@@ -1779,11 +1785,12 @@ def _stage_attachments(state: GenState) -> None:
     """
     if not state.attachments:
         return
+    roots = attachments.attachment_roots(session=state.session)
     written = attachments.stage_assets(
         state.attachments,
         state.artifact_path,
         static=bool(state.is_fullstack),
-        owned_roots=owned_artifact_roots(state.session),
+        owned_roots=attachments.owned_attachment_roots(roots, state.session),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
         into_assets=multi_file_artifacts_enabled(state.session),
     )

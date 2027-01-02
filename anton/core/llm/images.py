@@ -34,6 +34,7 @@ from typing import Any, NamedTuple
 
 import openai
 
+from .call_usage import valid_count
 from .provider import (
     BudgetExceededError,
     ProviderAuthError,
@@ -385,13 +386,15 @@ def image_call_usage(raw: Any) -> Usage:
     GPT Image writes no text, and ``output_tokens_details`` may be absent.
     """
     if raw is None:
-        return Usage()
-    input_total = _count(_field(raw, "input_tokens"))
+        return Usage(final_usage=False)
+    raw_input = _field(raw, "input_tokens")
+    input_total = _count(raw_input)
     input_details = _field(raw, "input_tokens_details")
     image_in = _count(_field(input_details, "image_tokens"))
     text_in = _field(input_details, "text_tokens")
     text_in = _count(text_in) if text_in is not None else max(0, input_total - image_in)
-    output_total = _count(_field(raw, "output_tokens"))
+    raw_output = _field(raw, "output_tokens")
+    output_total = _count(raw_output)
     output_details = _field(raw, "output_tokens_details")
     text_out = _count(_field(output_details, "text_tokens")) if output_details is not None else 0
     image_out = _field(output_details, "image_tokens") if output_details is not None else None
@@ -403,6 +406,8 @@ def image_call_usage(raw: Any) -> Usage:
         output_tokens=text_out,
         image_input_tokens=image_in,
         image_output_tokens=image_out,
+        final_usage=valid_count(raw_input) and valid_count(raw_output)
+        and text_in + image_in == raw_input and text_out + image_out == raw_output,
     )
 
 
@@ -410,6 +415,10 @@ def parse_image_response(response: Any, model: str) -> GeneratedImage:
     """Decode the first image of an images API reply. Raises ImageGenerationError,
     carrying the reply's usage: the call was billed even when its image is unusable."""
     usage = image_call_usage(_field(response, "usage"))
+    reply_id = _field(response, "id") or _field(response, "_request_id")
+    usage.request_id = reply_id if isinstance(reply_id, str) else None
+    served = _field(response, "model")
+    usage.served_model = served if isinstance(served, str) else None
     data = _field(response, "data") or []
     first = data[0] if data else None
     encoded = _field(first, "b64_json") if first is not None else None

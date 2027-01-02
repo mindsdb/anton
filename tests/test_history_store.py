@@ -320,8 +320,70 @@ def test_compacted_session_that_started_with_an_image_has_no_task(
     assert store.get_session("20260301_100000")["first_message"] == ""
 
 
-def test_typed_json_array_stays_text(store: HistoryStore, episodes_dir: Path) -> None:
+_PNG = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo"}
+
+
+@pytest.mark.parametrize("blocks", [
+    [{"type": "text", "text": "see this"}, {"type": "image", "source": _PNG}],
+    [{"type": "image", "source": _PNG}, {"type": "text", "text": "a small image"}],
+    [{"type": "document", "source": {"type": "base64", "data": "JVBERi0"}}, {"type": "text", "text": "sum it"}],
+    [{"type": "text", "text": "a long paste " * 300}, {"type": "image", "source": _PNG}],
+], ids=["text-first", "small-image", "document", "cut-text-first"])
+def test_compacted_session_from_an_older_log_never_shows_its_blocks(
+    store: HistoryStore, episodes_dir: Path, blocks: list[dict]
+) -> None:
+    from anton.core.session import _COMPACTED_MARKER
+
+    store.save("20260301_100000", [{"role": "user", "content": f"{_COMPACTED_MARKER}\nCompacted record"}])
+    _log_user_inputs(episodes_dir, "20260301_100000", [str(blocks)[:2000]])
+
+    assert store.get_session("20260301_100000")["first_message"] == ""
+
+
+async def test_a_turn_with_block_input_logs_its_text_for_the_session_list(
+    store: HistoryStore, episodes_dir: Path
+) -> None:
+    from unittest.mock import MagicMock
+
+    from tests.test_turn_cost_terminals import _stub_tools, _verdict_llm
+
+    from anton.core.memory.episodes import EpisodicMemory
+    from anton.core.session import _COMPACTED_MARKER, ChatSession, ChatSessionConfig
+
+    episodic = EpisodicMemory(episodes_dir)
+    session_id = episodic.start_session()
+    session = ChatSession(ChatSessionConfig(
+        llm_client=_verdict_llm("COMPLETE"), workspace=MagicMock(base=episodes_dir), episodic=episodic,
+    ))
+    _stub_tools(session)
+    blocks = [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 3000}},
+        {"type": "text", "text": "what is on this chart?"},
+    ]
+    async for _ in session.turn_stream(blocks):
+        pass
+    # Compaction leaves only the log to say what the session started with.
+    store.save(session_id, [{"role": "user", "content": f"{_COMPACTED_MARKER}\nCompacted record"}])
+
+    assert store.get_session(session_id)["first_message"] == "what is on this chart?"
+
+
+def test_compacted_session_from_an_older_log_keeps_a_typed_array(
+    store: HistoryStore, episodes_dir: Path
+) -> None:
+    from anton.core.session import _COMPACTED_MARKER
+
     typed = '[{"id": 1, "name": "a"}]'
+    store.save("20260301_100000", [{"role": "user", "content": f"{_COMPACTED_MARKER}\nCompacted record"}])
+    _log_user_inputs(episodes_dir, "20260301_100000", [typed])
+
+    assert store.get_session("20260301_100000")["first_message"] == typed
+
+
+@pytest.mark.parametrize("typed", [
+    '[{"id": 1, "name": "a"}]', "[{'type': 'text', 'text': 'literal'}]", "[2026-03-01 10:01] typed",
+])
+def test_typed_opening_stays_text(store: HistoryStore, episodes_dir: Path, typed: str) -> None:
     store.save("20260301_100000", [{"role": "user", "content": f"[2026-03-01 10:00] {typed}"}])
     _log_user_inputs(episodes_dir, "20260301_100000", [typed])
 

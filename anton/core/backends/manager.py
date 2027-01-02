@@ -9,7 +9,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, ScratchpadRuntimeFactory
@@ -17,6 +17,9 @@ from anton.core.backends.sandbox import CellSandbox
 from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
 from anton.utils.nofollow import opened_dir_nofollow, read_text_nofollow, replace_text_nofollow
+
+if TYPE_CHECKING:
+    from anton.core.tools.web_tools import ExternalSearch
 
 logger = logging.getLogger(__name__)
 
@@ -90,11 +93,21 @@ class ScratchpadManager:
         classify_enabled: bool = True,
         scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
+        video_model: str | None = None,
+        *,
+        usage_provider: str | None = None,
+        cell_working_directory: Path | None = None,
+        worktree_dirs: tuple[Path, ...] = (),
+        artifacts_dir: Path | None = None,
+        output_dir: Path | None = None,
         artifact_staging_root: Path | None = None,
         preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
+        audio_profile: dict | None = None,
+        external_search: ExternalSearch | None = None,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
         self._runtime_factory = runtime_factory
+        self._usage_provider = usage_provider
         self._coding_provider = coding_provider
         self._coding_model = coding_model
         self._coding_api_key = coding_api_key
@@ -103,6 +116,24 @@ class ScratchpadManager:
         self._coding_flavor = coding_flavor
         self._cells = cells
         self._workspace_path = workspace_path
+        if cell_working_directory is not None:
+            if not cell_working_directory.is_absolute():
+                raise ValueError("cell_working_directory must be an absolute path")
+            if not all(
+                self._factory_names_kwarg(runtime_factory, kwarg)
+                for kwarg in ("cell_working_directory", "artifacts_dir", "output_dir")
+            ):
+                raise TypeError("this scratchpad runtime factory does not support cell_working_directory")
+        self._cell_working_directory = cell_working_directory
+        self._artifacts_dir = artifacts_dir
+        self._output_dir = output_dir
+        if worktree_dirs and cell_working_directory is None:
+            raise ValueError("worktree_dirs requires cell_working_directory")
+        if any(not path.is_absolute() for path in worktree_dirs):
+            raise ValueError("worktree_dirs must contain absolute paths")
+        self._worktree_dirs = (
+            tuple(dict.fromkeys((cell_working_directory, *worktree_dirs))) if cell_working_directory else ()
+        )
         # Conversation id, forwarded to each runtime so its namespace snapshot is
         # scoped per conversation (ENG-1124).
         self._session_id = session_id
@@ -136,14 +167,30 @@ class ScratchpadManager:
         # pad to resolve it itself (`anton.core.llm.images.resolve_image_model`).
         self._image_model = image_model.strip() if isinstance(image_model, str) and image_model.strip() else None
         self._factory_takes_image_model = self._probe_factory_kwarg(runtime_factory, "image_model")
+        # The video model the pads' generate_video() asks for (ENG-6075); None
+        # leaves the helper withheld unless the pad's env names one.
+        self._video_model = video_model.strip() if isinstance(video_model, str) and video_model.strip() else None
+        self._factory_takes_video_model = self._probe_factory_kwarg(runtime_factory, "video_model")
+        # The audio models and default voice (ENG-6108), the pads' generate_music(), generate_sfx() and speak().
+        self._audio_profile = dict(audio_profile or {})
+        self._factory_takes_audio_profile = self._probe_factory_kwarg(runtime_factory, "audio_profile")
         self._artifact_staging_root = artifact_staging_root
         self._factory_takes_artifact_staging_root = self._probe_factory_kwarg(
             runtime_factory, "artifact_staging_root"
         )
         self._preview_policy = preview_policy
         self._factory_takes_preview_policy = self._probe_factory_kwarg(runtime_factory, "preview_policy")
+        # The host's search provider for web_search() without native search (ENG-6076).
+        self._external_search = external_search
+        self._factory_takes_external_search = self._probe_factory_kwarg(runtime_factory, "external_search")
         # Only a runtime that names `image_model` (the local one) speaks the pad's image protocol.
         self.pads_offer_images = self._factory_names_kwarg(runtime_factory, "image_model")
+        # The same runtime is the one whose `execute_streaming` takes `user_text`.
+        self.pads_show_user_text = self.pads_offer_images
+        # Only a runtime that names `video_model` speaks the pad's video protocol.
+        self.pads_offer_videos = self._factory_names_kwarg(runtime_factory, "video_model")
+        # And only one that names `audio_profile` speaks its audio protocol.
+        self.pads_offer_audio = self._factory_names_kwarg(runtime_factory, "audio_profile")
         global _warned_no_internet_research_kwarg
         if (not internet_research_enabled and not self._factory_takes_internet_research
                 and not _warned_no_internet_research_kwarg):
@@ -182,6 +229,14 @@ class ScratchpadManager:
                 "this scratchpad runtime factory does not name a seatbelt_sandbox parameter, so it "
                 "cannot be trusted to run agent code under the desktop sandbox"
             )
+        if cell_working_directory is not None and seatbelt_sandbox is not None:
+            from dataclasses import replace
+            from anton.core.backends.appcontainer import AppContainerSandbox
+
+            if isinstance(seatbelt_sandbox, AppContainerSandbox):
+                # The immutable configuration may be shared by sessions. Each
+                # session holds its own lifetime marker for the shared SID.
+                seatbelt_sandbox = replace(seatbelt_sandbox, private_dir=seatbelt_sandbox.account_dir)
         self._seatbelt_sandbox = seatbelt_sandbox
         self._available_packages: list[str] = self.probe_packages()
 
@@ -215,8 +270,18 @@ class ScratchpadManager:
 
     @property
     def workspace_path(self) -> Path | None:
-        """Project root this manager serves — discovery needs it for listings."""
+        """The project root where Anton keeps scratchpad state."""
         return self._workspace_path
+
+    @property
+    def cell_working_directory(self) -> Path | None:
+        """Where cells resolve relative paths, including after a restart."""
+        return self._cell_working_directory or self._workspace_path
+
+    @property
+    def worktree_dirs(self) -> tuple[Path, ...]:
+        """Every checkout the host assigned, ``cell_working_directory`` first; empty without one."""
+        return self._worktree_dirs
 
     @property
     def cell_sandbox(self) -> CellSandbox | None:
@@ -321,7 +386,8 @@ class ScratchpadManager:
 
         Deliberately NOT derived from `self._pads` or from the snapshot files: both
         include system-created pads (the artifact backend launcher's slug pad), which
-        must never count against the agent. Only names the guard explicitly recorded.
+        must never count against the agent. Only names the guard explicitly recorded,
+        so a pad only `run_command` has used is not here either.
 
         Under a sandbox policy the record is read from the workspace root without
         following a link, as `record_agent_pad` writes it, so a linked folder or
@@ -414,6 +480,9 @@ class ScratchpadManager:
                 coding_api_key=self._coding_api_key,
                 coding_base_url=self._coding_base_url,
                 workspace_path=self._workspace_path,
+                **({"cell_working_directory": self._cell_working_directory, "artifacts_dir": self._artifacts_dir,
+                    "output_dir": self._output_dir}
+                   if self._cell_working_directory is not None else {}),
                 **({"session_id": self._session_id} if self._factory_takes_session_id else {}),
                 **(
                     {"scratchpad_ds_env": self._derive_ds_env()}
@@ -459,6 +528,16 @@ class ScratchpadManager:
                     else {}
                 ),
                 **(
+                    {"video_model": self._video_model}
+                    if self._factory_takes_video_model and self._video_model is not None
+                    else {}
+                ),
+                **(
+                    {"audio_profile": self._audio_profile}
+                    if self._factory_takes_audio_profile and self._audio_profile
+                    else {}
+                ),
+                **(
                     {"artifact_staging_root": self._artifact_staging_root}
                     if self._factory_takes_artifact_staging_root and self._artifact_staging_root is not None
                     else {}
@@ -468,7 +547,15 @@ class ScratchpadManager:
                     if self._factory_takes_preview_policy and self._preview_policy != DEFAULT_PREVIEW_POLICY
                     else {}
                 ),
+                # Passed only when configured, so a factory that predates it keeps working.
+                **(
+                    {"external_search": self._external_search}
+                    if self._factory_takes_external_search and self._external_search is not None
+                    else {}
+                ),
             )
+            if self._usage_provider is not None:
+                pad.usage_provider = self._usage_provider
             if self._seatbelt_sandbox is not None and getattr(pad, "seatbelt_sandbox", None) != self._seatbelt_sandbox:
                 raise TypeError(
                     f"the scratchpad runtime built for {name!r} does not run under the desktop sandbox, "

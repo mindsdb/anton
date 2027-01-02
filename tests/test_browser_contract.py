@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
@@ -28,7 +29,9 @@ from anton.core.browser.models import (
     Control,
     Element,
     ErrorBody,
+    Fragment,
     HeldStep,
+    OpenedSession,
     Page,
     SavedTabAnswer,
     SavedTabsAnswer,
@@ -81,8 +84,8 @@ def _examples(kind: str) -> list[tuple[str, str, ContractExample]]:
 def test_the_contract_is_exactly_these_files():
     names = sorted(p.stem for p in FIXTURES.glob("*.json"))
     assert names == sorted([
-        "action", "browser_config", "commit_steps", "control", "error", "page", "saved_tabs", "session_event",
-        "sessions", "sites", "tabs",
+        "action", "browser_config", "commit_steps", "control", "error", "inspect", "page", "saved_tabs",
+        "session_event", "sessions", "sites", "tabs",
     ])
     for name in names:
         assert _load(name).examples, name
@@ -91,8 +94,8 @@ def test_the_contract_is_exactly_these_files():
 # ── answers ────────────────────────────────────────────────────────────────
 
 class _OpenedSession(BaseModel):
-    """``POST /sessions``'s answer. Anton discards it, so this pins the one
-    shape both hosts give, url always present and null before a page loads."""
+    """``POST /sessions``'s answer. Anton reads only ``resumed``, so this pins
+    the one shape both hosts give, url always present and null before a page loads."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -107,6 +110,7 @@ ANSWER_MODELS: dict[str, type[BaseModel]] = {
     "POST /sessions": _OpenedSession,
     "GET /sessions/{id}/page": Page,
     "POST /sessions/{id}/action": ActionResult,
+    "POST /sessions/{id}/inspect": Fragment,
     "GET /sessions/{id}": SessionInfo,
     "POST /sessions/{id}/control": Control,
     "GET /sessions/{id}/tabs": TabsAnswer,
@@ -130,6 +134,12 @@ def test_every_answer_parses_into_the_model_the_client_reads_it_with(example):
         assert example.body == {"ok": True}
         return
     ANSWER_MODELS[example.where].model_validate(example.body)
+
+
+def test_the_client_tells_a_resumed_session_from_a_new_one():
+    answers = _load("sessions").examples
+    assert OpenedSession.model_validate(answers["the session already open"].body).resumed is True
+    assert OpenedSession.model_validate(answers["a new session"].body).resumed is False
 
 
 def test_the_page_fixture_reads_as_the_model_sees_it():
@@ -194,6 +204,32 @@ def test_the_page_fixture_says_when_the_browser_stopped_the_loading():
     assert not Page.model_validate(pages["a page with no check"].body).stopped
 
 
+def test_the_page_fixture_lists_a_hand_cursor_card_as_clickable():
+    results = Page.model_validate(_load("page").examples["a results page with sections and cards"].body)
+    card = next(el for el in results.elements if el.role == "clickable")
+    assert (card.name, card.card.item) == ("Villa Mare €140 a night", 2)
+    assert '[9] clickable "Villa Mare €140 a night"' in format_page(results)
+
+
+def test_each_fragment_numbers_exactly_the_elements_it_lists():
+    inspect = _load("inspect")
+    assert inspect.limits == {"fragment_chars": 2000, "fragment_levels": 4}
+    answers = {name: e for name, e in inspect.examples.items() if e.kind == "response" and e.status == 200}
+    assert len(answers) == 3
+    for name, example in answers.items():
+        fragment = Fragment.model_validate(example.body)
+        numbers = [int(n) for n in re.findall(r' n="(\d+)"', fragment.html)]
+        assert numbers == [el.id for el in fragment.elements], name
+        assert len(fragment.html) <= inspect.limits["fragment_chars"], name
+        assert "value=" not in fragment.html.split('type="password"')[-1].split(">")[0], name
+    cut = Fragment.model_validate(answers["the fragment under a point, cut"].body)
+    assert cut.truncated and cut.elements[0].role == "clickable"
+    secret = Fragment.model_validate(answers["a secret field in the fragment"].body)
+    assert [el.id for el in secret.elements if el.secret] == [3]
+    gone = inspect.examples["an element that is gone"]
+    assert (gone.status, gone.body["error"]) == (409, "stale_element")
+
+
 def test_the_control_fixture_tells_done_by_the_person_from_any_other_agent_record():
     controls = _load("control").examples
     fresh = SessionInfo.model_validate(controls["a session the agent holds"].body).control
@@ -207,6 +243,10 @@ def test_the_control_fixture_tells_done_by_the_person_from_any_other_agent_recor
     assert Control.model_validate(controls["handed to the person, watching"].body).watching is True
     assert (done.holder, done.by) == ("agent", "person") and done.seq > handed.seq
     assert (fresh.holder, fresh.by) == ("agent", "agent") and fresh.seq < handed.seq
+    # A hand-back the host made because the page changed untouched is still the person's.
+    untouched = SessionInfo.model_validate(controls["handed back after the page changed untouched"].body).control
+    assert (untouched.holder, untouched.by, untouched.untouched) == ("agent", "person", True)
+    assert done.untouched is False and handed.untouched is False
     assert SessionInfo.model_validate(controls["a session before a page loads"].body).url is None
 
 
@@ -272,6 +312,7 @@ class _Recorder:
             ("GET", "/saved-tabs"): _load("saved_tabs").examples["the project's saved tabs"].body,
             ("GET", f"/sessions/{PROFILE}/page"): _load("page").examples["a page with no check"].body,
             ("POST", f"/sessions/{PROFILE}/action"): _load("action").examples["the answer with the page after"].body,
+            ("POST", f"/sessions/{PROFILE}/inspect"): _load("inspect").examples["the fragment around an element"].body,
         }
         answer = answers.get((request.method, path), {"ok": True})
         return httpx.Response(200, json=answer, headers={"x-image-width": "1024", "x-image-height": "640"})
@@ -293,6 +334,8 @@ async def _every_client_call(client: BrowserClient) -> None:
     await client.page(session_id=PROFILE)
     await client.act(session_id=PROFILE, step={"action": "click", "element": 7, "include_page": True})
     await client.screenshot(session_id=PROFILE)
+    await client.inspect(session_id=PROFILE, element=57)
+    await client.inspect(session_id=PROFILE, x=412, y=230)
     await client.sites(session_id=PROFILE)
     await client.note_site(session_id=PROFILE, site="github.com", account_hint="ada")
     await client.control(session_id=PROFILE)
@@ -311,12 +354,17 @@ async def _every_client_call(client: BrowserClient) -> None:
 #: request example. Every request example the hosts accept is here.
 REQUESTS = {
     ("sessions", "open a session"): lambda c: c.open_session(session_id=PROFILE, url="https://shop.example.test/"),
+    ("inspect", "inspect an element"): lambda c: c.inspect(session_id=PROFILE, element=57),
+    ("inspect", "inspect a point on the screenshot"): lambda c: c.inspect(session_id=PROFILE, x=412, y=230),
     ("control", "hand to the person"): lambda c: c.hand_to_person(session_id=PROFILE, reason="Please sign in to Example Shop"),
     ("control", "hand to the person, waiting for a box they check"): lambda c: c.hand_to_person(
         session_id=PROFILE, reason="Check the unaccompanied-minor policy box", wait_for=WaitFor(element=12, state="checked"),
     ),
     ("control", "hand to the person, waiting for the page to change"): lambda c: c.hand_to_person(
         session_id=PROFILE, reason="Please sign in to Example Shop", wait_for=WaitFor(page="changes"),
+    ),
+    ("control", "hand to the person, waiting for the page to change while they do nothing"): lambda c: c.hand_to_person(
+        session_id=PROFILE, reason="Please sign in to Example Shop", wait_for=WaitFor(page="changes_untouched"),
     ),
     ("tabs", "open a tab"): lambda c: c.new_tab(session_id=PROFILE, url="https://docs.example.test/"),
     ("sites", "note a site"): lambda c: c.note_site(session_id=PROFILE, site="github.com", account_hint="ada"),
@@ -362,13 +410,14 @@ def test_every_accepted_request_is_one_the_client_sends():
 
 def test_every_wait_for_the_hosts_take_reads_as_the_model_the_client_sends():
     waits = [e.body["wait_for"] for _, _, e in _examples("request") if "wait_for" in e.body]
-    assert len(waits) == 2
+    assert len(waits) == 3
     for body in waits:
         assert WaitFor.model_validate(body, strict=True).model_dump(exclude_none=True) == body
 
 
 @pytest.mark.parametrize("body", [
     {"element": 12}, {"state": "checked"}, {"element": 12, "state": "checked", "page": "changes"}, {"page": "loads"},
+    {"element": 12, "state": "checked", "page": "changes_untouched"},
     {"element": 12, "state": "checked", "value": "x"}, {},
 ])
 def test_a_wait_for_is_one_element_and_its_state_or_the_page_and_never_a_value(body):
@@ -378,10 +427,15 @@ def test_a_wait_for_is_one_element_and_its_state_or_the_page_and_never_a_value(b
 
 def test_the_client_never_sends_a_refused_request():
     refused = [e.body for _, _, e in _examples("request") if e.refused]
-    assert refused == [{"holder": "agent", "reason": ""}]
+    assert refused == [
+        {"holder": "agent", "reason": ""},
+        {},
+        {"element": 57, "x": 412, "y": 230, "coords": "screenshot"},
+        {"element": 0},
+    ]
     recorder = _Recorder()
     asyncio.run(_every_client_call(_client(recorder)))
-    assert len(recorder.sent) == 16
+    assert len(recorder.sent) == 18
     sent = [body for _, _, body in recorder.sent]
     for body in refused:
         assert body not in sent
@@ -415,6 +469,7 @@ ERROR_REASONS = {
     "too_many_saved_tabs": "browser_error",
     "browser_starting": "browser_unreachable",
     "too_many_requests": "browser_at_capacity",
+    "not_found": "browser_error",
 }
 
 

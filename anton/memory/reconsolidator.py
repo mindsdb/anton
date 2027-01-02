@@ -20,12 +20,21 @@ import json
 from pathlib import Path
 
 from anton.core.memory.hippocampus import Hippocampus
+from anton.utils.private_dir import holds_left_unread, left_unread
 
 
 def needs_reconsolidation(project_dir: Path) -> bool:
     """Check if legacy memory formats exist and need migration.
 
     Returns True if old-format files exist AND new-format files don't.
+
+    False when the check of ``~/.anton``, which is the project's folder
+    from the home folder, passed over one of the legacy folders as root's
+    (`left_unread`), or the memory folder or an entry in it
+    (`holds_left_unread`), such as root's file that its group or others can
+    write: the migration reads what the memory folder holds before it
+    writes there, so it would read such a file. `reconsolidate` leaves out
+    each legacy file the check passed over.
     """
     # Legacy directories
     legacy_context = project_dir / "context"
@@ -33,6 +42,9 @@ def needs_reconsolidation(project_dir: Path) -> bool:
 
     # New memory directory
     new_memory = project_dir / "memory"
+
+    if left_unread(legacy_context) or left_unread(legacy_learnings) or holds_left_unread(new_memory):
+        return False
 
     has_legacy = (
         (legacy_context.is_dir() and any(legacy_context.iterdir()))
@@ -54,6 +66,11 @@ def reconsolidate(project_dir: Path) -> list[str]:
       .anton/context/*.md → project memory/rules.md + memory/lessons.md
       .anton/learnings/*.md → project memory/lessons.md + memory/topics/
 
+    A legacy file the check of ``~/.anton`` passed over (`left_unread`),
+    such as root's file that its group or others can write, as running
+    anton with sudo can leave it, is left out, and so is a learnings index
+    it passed over: another account may have written what it holds.
+
     Returns list of actions taken for logging.
     """
     actions: list[str] = []
@@ -65,7 +82,7 @@ def reconsolidate(project_dir: Path) -> list[str]:
     context_dir = project_dir / "context"
     if context_dir.is_dir():
         for path in sorted(context_dir.iterdir()):
-            if path.name.startswith(".") or path.is_dir():
+            if path.name.startswith(".") or left_unread(path) or path.is_dir():
                 continue
             if not path.suffix == ".md":
                 continue
@@ -106,14 +123,14 @@ def reconsolidate(project_dir: Path) -> list[str]:
         # Read index for topic metadata
         index_path = learnings_dir / "index.json"
         index: dict = {}
-        if index_path.is_file():
+        if not left_unread(index_path) and index_path.is_file():
             try:
                 index = json.loads(index_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
                 pass
 
         for path in sorted(learnings_dir.iterdir()):
-            if path.name.startswith(".") or path.is_dir():
+            if path.name.startswith(".") or left_unread(path) or path.is_dir():
                 continue
             if path.name == "index.json":
                 continue

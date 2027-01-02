@@ -16,6 +16,12 @@ def read(name):
     return yaml.safe_load((WORKFLOWS / name).read_text())
 
 
+def test_prs_to_factory_m0_run_the_suite_too():
+    # The evidence job reuses staging's results only for staging into main, so
+    # a PR to factory-m0 runs the fresh suite, the Windows job included.
+    assert read("pr-tests.yml")[True]["pull_request"]["branches"] == ["main", "staging", "factory-m0"]
+
+
 def test_promotion_inventory_matches_the_staging_publisher_and_runner_matrix():
     pr = read("pr-tests.yml")
     assert pr[True]["pull_request"]["types"] == ["opened", "reopened", "synchronize"]

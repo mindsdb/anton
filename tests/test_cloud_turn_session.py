@@ -161,13 +161,12 @@ def test_legacy_minds_configuration_never_reaches_a_cloud_prompt(tmp_path, monke
     assert "legacy-datasource" not in context
 
 
-def _datasource_request(base_url="https://minds.internal/v1", api_key="mdb_turn.secret"):
-    return TurnRequestV1.from_json(
-        '{"protocol_version":1,"conversation_id":"conv_1","correlation_id":"corr_1",'
-        f'"input":"hello","llm":{{"api_key":"{api_key}","provider":"minds-cloud",'
-        f'"base_url":"{base_url}"}},"datasource":{{"protocol_version":1,'
-        '"connections":[{"connection_id":7,"credential_version":3}]}}'
-    )
+def _datasource_request(base_url="https://minds.internal/v1", turn_llm_key="mdb_turn.placeholder"):
+    return TurnRequestV1.from_json(json.dumps({
+        "protocol_version": 1, "conversation_id": "conv_1", "correlation_id": "corr_1", "input": "hello",
+        "llm": {"api_key": turn_llm_key, "provider": "minds-cloud", "base_url": base_url},
+        "datasource": {"protocol_version": 1, "connections": [{"connection_id": 7, "credential_version": 3}]},
+    }))
 
 
 @pytest.mark.parametrize(
@@ -215,7 +214,7 @@ def test_a_datasource_turn_without_a_turn_key_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTON_OPENAI_BASE_URL", "https://minds.internal/v1")
     monkeypatch.delenv("ANTON_OPENAI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="cannot carry datasource reads"):
-        build_cloud_chat_session(_datasource_request(api_key=""))
+        build_cloud_chat_session(_datasource_request(turn_llm_key=""))
 
 
 def test_scratchpad_uses_local_factory_and_is_workspace_bound(tmp_path, monkeypatch):
@@ -463,6 +462,30 @@ def test_llm_block_image_model_applied(tmp_path, monkeypatch, block, expected):
              "base_url": "https://api.mindshub.ai/v1", **block},
     )
     assert cfg.settings.image_model == expected
+
+
+def test_llm_block_video_model_applied(tmp_path, monkeypatch):
+    # ENG-6075: the host sends the video model (never under ZDR); length and shape are per clip.
+    monkeypatch.delenv("ANTON_VIDEO_MODEL", raising=False)
+    base = {"provider": "minds-cloud", "api_key": "mdb_turnkey", "base_url": "https://api.mindshub.ai/v1"}
+    _, cfg = _build(tmp_path, monkeypatch, llm={**base, "video_model": "muse-video-2.0"})
+    assert cfg.settings.video_model == "muse-video-2.0"
+    _, cfg = _build(tmp_path, monkeypatch, llm=base)
+    assert cfg.settings.video_model is None
+
+
+def test_llm_block_audio_models_and_voice_applied(tmp_path, monkeypatch):
+    # ENG-6108: `audio_models` by role and the remembered voice (both left out under ZDR).
+    for k in ("MUSIC_MODEL", "SOUND_EFFECTS_MODEL", "VOICEOVER_MODEL", "VOICEOVER_VOICE", "VOICEOVER_VOICE_NAME"):
+        monkeypatch.delenv(f"ANTON_{k}", raising=False)
+    base = {"provider": "minds-cloud", "api_key": "mdb_turnkey", "base_url": "https://api.mindshub.ai/v1"}
+    _, cfg = _build(tmp_path, monkeypatch, llm={
+        **base, "audio_models": {"music": "eleven-music-v2-5", "voiceover": "eleven-voiceover"},
+        "voiceover_voice": {"id": "voiceA", "name": "Ava"},
+    })
+    s = cfg.settings
+    assert (s.music_model, s.sound_effects_model, s.voiceover_model, s.voiceover_voice, s.voiceover_voice_name) == (
+        "eleven-music-v2-5", None, "eleven-voiceover", "voiceA", "Ava")
 
 
 def test_cloud_session_without_llm_block_falls_back_to_env(tmp_path, monkeypatch):
@@ -828,7 +851,7 @@ def test_the_tool_list_without_extra_tools_has_one_order_and_the_same_bytes_each
 
     assert first == second
     assert [tool["name"] for tool in json.loads(first)] == [
-        "scratchpad", "read_image", "read_text_file", "run_command", "memorize", "recall_skill",
+        "scratchpad", "read_image", "read_text_file", "run_command", "memorize", "forget", "recall_skill",
         "create_skill_draft",
         "create_artifact", "list_artifacts", "update_artifact", "edit_artifact", "generate_artifact",
         "capture_site_style",
@@ -1046,10 +1069,32 @@ def test_empty_memory_still_allows_a_first_memory(tmp_path, monkeypatch, memory_
 def test_memory_block_builds_cortex_without_background_passes(tmp_path, monkeypatch, memory_dir):
     _, cfg = _build(tmp_path, monkeypatch, memory=_MEMORY)
     assert cfg.cortex is not None
-    # Not "off" — that would make the memorize tool refuse. The passes it unlocks
-    # (identity extraction, vacuum, consolidation) are disabled separately.
+    # Not "off" on a writable turn: that would make the memorize tool refuse.
+    # The passes it unlocks (identity extraction, vacuum, consolidation) are
+    # disabled separately.
     assert cfg.cortex.mode == "autopilot"
     assert cfg.background_memory is False
+    assert (memory_dir / "global" / "profile.md").read_text() == "Name: Zoran"
+    assert (memory_dir / "project" / "lessons.md").is_file()
+
+
+@pytest.mark.parametrize(("field", "mode"), [
+    ({}, "autopilot"),                          # a server or controller that predates the field
+    ({"memory_writable": True}, "autopilot"),
+    ({"memory_writable": False}, "off"),
+])
+def test_memory_writable_from_the_wire_picks_the_cortex_mode(tmp_path, monkeypatch, memory_dir, field, mode):
+    """False is cowork saying it drops every save and removal the turn sends
+    (memory off, or a comparison side). The cortex then runs in "off", as an
+    in-process turn does there, so the memory tools answer read-only."""
+    request = TurnRequestV1.from_json(json.dumps({
+        "protocol_version": 1, "conversation_id": "conv_1", "input": "hi", "memory": _MEMORY, **field,
+    }))
+    _, cfg = _build(tmp_path, monkeypatch, memory=request.memory, memory_writable=request.memory_writable)
+
+    assert cfg.cortex.mode == mode
+    assert cfg.background_memory is False
+    # Staged either way: the mode decides the writes, not what is recalled.
     assert (memory_dir / "global" / "profile.md").read_text() == "Name: Zoran"
     assert (memory_dir / "project" / "lessons.md").is_file()
 
@@ -1144,6 +1189,16 @@ async def test_encode_normalizes_and_drops_blanks(tmp_path, monkeypatch, memory_
     ]
 
 
+async def test_a_read_only_cortex_records_no_save(tmp_path, monkeypatch, memory_dir):
+    """Cortex.encode saves nothing in memory mode "off", and the session's
+    automatic passes rely on that. The cloud cortex keeps the rule, so no
+    caller puts a save on the wire that cowork would drop."""
+    _, cfg = _build(tmp_path, monkeypatch, memory=_MEMORY, memory_writable=False)
+
+    assert await cfg.cortex.encode([_engram()]) == ["Memory encoding is disabled."]
+    assert cfg.cortex.pending_memory == []
+
+
 async def test_drain_is_idempotent(tmp_path, monkeypatch, memory_dir):
     from anton.cloud_turn.session import drain_pending_memory
 
@@ -1192,8 +1247,9 @@ def test_background_memory_passes_are_off_in_cloud(tmp_path, monkeypatch, memory
 
 
 def test_cerebellum_and_acc_do_not_fire_without_background_memory(tmp_path, monkeypatch):
-    """Both flushes guard on cortex.mode, which cloud must set to "autopilot" —
-    so background_memory is the only thing keeping their LLM passes off.
+    """Both flushes guard on cortex.mode, which a writable cloud turn sets to
+    "autopilot", so background_memory is the only thing keeping their LLM
+    passes off there.
     """
     from unittest.mock import MagicMock
 
@@ -1424,7 +1480,7 @@ def test_empty_skills_still_resolve_builtins(tmp_path, monkeypatch, skills_tmp):
     monkeypatch.setattr(skills_mod, "_BUILTIN_SKILLS_ROOT", real_builtins)
 
     session = _real_cloud_session(tmp_path, monkeypatch)
-    skill = session._skill_store.load("build-html-dashboard")
+    skill = session._skill_store.load("build-fullstack-backend")
     assert skill is not None and skill.provenance == "builtin"
 
 
@@ -1893,6 +1949,8 @@ def test_no_pod_tool_can_capture_a_credential(tmp_path, monkeypatch):
         # Takes only a path and returns the picture.
         "read_image",
         "memorize",
+        # Takes only saved memory lines, and removes nothing in the pod.
+        "forget",
         "recall_skill",
         "create_skill_draft",
         # Takes a prompt and image paths: nothing a credential could ride in.

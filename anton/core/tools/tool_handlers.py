@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import json
@@ -7,12 +8,16 @@ import logging
 import os
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, NamedTuple
 
+from pydantic import ValidationError
+
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts import geography_pages
+from anton.core.artifacts.internal_files import INLINE_SNAPSHOT_FILENAME, INLINE_STATE_FILENAME
 from anton.core.artifacts.page_checker import PageChecker, PageCheckRequest, environment_checker, page_checker_of
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, preview_policy_of
 from anton.core.artifacts.store import normalize_artifact_name
@@ -26,6 +31,9 @@ from anton.core.artifacts.page_copies import FULLSTACK_TYPES as _FULLSTACK_TYPES
 from anton.core.artifacts.page_copies import display_name as _display_name
 from anton.core.backends.base import Cell
 from anton.core.backends.sandbox import CellSandbox, ReadPolicy, cell_sandbox_of, read_policy_of
+from anton.core.llm.tracing import SURFACE_CLI
+from anton.core.memory.cortex import ForgetRequest, drop_forgotten_lines
+from anton.core.tools import file_access
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.side_effect import SideEffectResult, now_iso
 from anton.utils.nofollow import read_bytes_nofollow
@@ -46,6 +54,7 @@ from anton.core.utils.scratchpad import (
 )
 
 if TYPE_CHECKING:
+    from anton.core.memory.cortex import MemoryMatch
     from anton.chat_session import ChatSession
     from anton.core.artifacts.live_app_slots import LaunchFailure
     from anton.core.artifacts.page_copies import TurnPages
@@ -1300,14 +1309,11 @@ async def _check_cell_artifacts(
     from anton.core.artifacts.page_copies import turn_pages_of
 
     after = await snapshot_cell_artifacts(session=session, store=store)
-    # A changed folder this turn cannot write was changed by someone else: a
-    # finding about its pages would ask the agent to repair what it may not.
-    read_only = frozenset(
-        slug for slug, files in before.items()
-        if after.get(slug) not in (None, files) and store.is_read_only(slug)
-    )
-    track_edits_since(session, store, before, after=after, read_only=read_only)
-    checked_before = {slug: files for slug, files in before.items() if slug not in read_only}
+    # A finding about a page someone else changed would ask the agent to
+    # repair work that is not its own.
+    others = changed_by_others(session, store, before, after=after)
+    track_edits_since(session, store, before, after=after, others=others)
+    checked_before = {slug: files for slug, files in before.items() if slug not in others}
     turn_pages = turn_pages_of(session)
     spent = getattr(session, "_out_of_repairs", None)
     held_back: frozenset[PageKey] = frozenset()
@@ -1430,13 +1436,70 @@ async def _relaunch_after_metadata(session: "ChatSession", store, slug: str) -> 
         return []
 
 
+def changed_by_others(
+    session: "ChatSession", store, before: dict[str, ArtifactFiles], *, after: dict[str, ArtifactFiles]
+) -> frozenset[str]:
+    """The artifacts that changed between two snapshots around a cell but not, as far as can be told, by the cell.
+
+    * A folder this turn cannot write.
+    * Only the page's saved state changed: the app writes it when the user works in the page.
+    * Another chat's turn overlapped this one, and this chat neither worked on the artifact nor names it in a cell.
+    """
+    already_touched = getattr(session, "_artifacts_touched", None) or ()
+    overlapped = bool(getattr(getattr(session, "_artifact_turn", None), "others", None))
+    code: str | None = None
+    others: set[str] = set()
+    for slug, files_before in before.items():
+        files = after.get(slug)
+        if files is None or files == files_before:
+            continue
+        if store.is_read_only(slug):
+            others.add(slug)
+            continue
+        state_only = all(
+            rel in (INLINE_STATE_FILENAME, INLINE_SNAPSHOT_FILENAME)
+            for rel in files.stamps.keys() | files_before.stamps.keys()
+            if files.edited_since(before=files_before, rel=rel)
+        )
+        if slug in already_touched or not (state_only or overlapped):
+            continue
+        if code is None:
+            code = _cells_code(session)
+        if state_only:
+            if slug not in code or not (INLINE_STATE_FILENAME in code or INLINE_SNAPSHOT_FILENAME in code):
+                others.add(slug)
+        elif slug not in code and not _worked_on(session, store, slug):
+            others.add(slug)
+    return frozenset(others)
+
+
+def _cells_code(session: "ChatSession") -> str:
+    """The code of every cell this chat's scratchpads ran, compacted ones included: their variables live on."""
+    pads = getattr(getattr(session, "_scratchpads", None), "pads", None)
+    if not isinstance(pads, dict):
+        return ""
+    return "\n".join(
+        cell.code for pad in list(pads.values()) for cell in (*getattr(pad, "compacted_cells", ()), *pad.cells)
+    )
+
+
+def _worked_on(session: "ChatSession", store, slug: str) -> bool:
+    """Whether the artifact's provenance names this chat."""
+    conversation = str(getattr(session, "_session_id", "") or "")
+    try:
+        artifact = store.read_metadata(slug)
+    except (OSError, ValueError):
+        return False
+    return artifact is not None and any(entry.conversation == conversation for entry in artifact.provenance)
+
+
 def track_edits_since(
     session: "ChatSession",
     store,
     before: dict[str, ArtifactFiles],
     *,
     after: dict[str, ArtifactFiles],
-    read_only: frozenset[str] | None = None,
+    others: frozenset[str] | None = None,
 ) -> None:
     """Attribute the artifact edits one scratchpad cell made, from the
     snapshots taken right before it ran (`before`) and right after (`after`).
@@ -1446,23 +1509,16 @@ def track_edits_since(
     artifact's provenance. Without it the host could never card the edit, even
     though the file genuinely changed this turn.
 
-    Scoped to THIS cell's own execution window — the snapshot taken right
-    before `pad.execute` vs. right after — rather than the whole turn, to
-    keep the diff-based race (a concurrent sibling conversation happening to
-    bump some other artifact's mtime) as narrow as possible: seconds, not
-    minutes. Not zero — the same trade-off `index_turn_artifacts` already
-    accepts for Hermes's edits.
-
-    `read_only`, when given, names the changed folders this turn cannot
-    write; otherwise each changed folder is asked.
+    Another chat, or the user, can change an artifact while the cell runs.
+    `others` names those (`changed_by_others`, asked when not given), and
+    they are left out.
     """
+    if others is None:
+        others = changed_by_others(session, store, before, after=after)
     already_touched = getattr(session, "_artifacts_touched", None) or ()
     for slug, files_before in before.items():
         files = after.get(slug)
-        if files is not None and files != files_before and slug not in already_touched:
-            if (slug in read_only) if read_only is not None else store.is_read_only(slug):
-                # The cell cannot write this folder: someone else changed it.
-                continue
+        if files is not None and files != files_before and slug not in already_touched and slug not in others:
             _track_artifact(session, store, slug, summary="Edited via scratchpad")
     # Artifacts the cell CREATED, such as the image artifact the pad's
     # `generate_image()` registers. A sibling conversation can create one in
@@ -1553,10 +1609,8 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             f"Created artifact `{artifact.slug}` ({artifact.type}). "
             f"Write output files under: {folder}"
             + (f" (primary: {artifact.primary})" if artifact.primary else "")
-            + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}: "
-               "follow "
-               + ("`recall_skill(\"inline-pages\")` and " if _inline_pages_skill(session) else "")
-               + "`recall_skill(\"build-html-dashboard\")`."
+            + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}"
+               + _page_skills(session)
                if artifact.display else "")
         ),
         resource_id=artifact.slug,
@@ -1573,11 +1627,16 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
     ).to_outcome()
 
 
-def _inline_pages_skill(session: "ChatSession") -> bool:
-    from anton.core.llm.prompt_builder import INLINE_PAGES_SKILL
+def _page_skills(session: "ChatSession") -> str:
+    """Ends the result of registering a page shown in the reply: the skills to follow, of those it can recall."""
+    from anton.core.llm.prompt_builder import DASHBOARD_SKILL, INLINE_PAGES_SKILL
 
     available = getattr(session, "_skill_available", None)
-    return available(INLINE_PAGES_SKILL) if callable(available) else True
+    calls = [
+        f"`recall_skill(\"{label}\")`" for label in (INLINE_PAGES_SKILL, DASHBOARD_SKILL)
+        if not callable(available) or available(label)
+    ]
+    return f": follow {' and '.join(calls)}." if calls else "."
 
 
 def _artifact_display(
@@ -1826,7 +1885,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
     # A subprocess, so its credentials go in its own env — and only for the
     # datasources the artifact declared. Shared with the generator's own launch
     # (generate_artifact/orchestrator.py), which never reaches this handler.
-    from anton.core.artifacts.backend_launcher import build_datasource_env
+    from anton.core.artifacts.backend_launcher import backend_owner_of, build_datasource_env
 
     ds_env = build_datasource_env(
         getattr(session, "_data_vault", None), artifact.datasources, slug=slug
@@ -1843,6 +1902,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         artifact_folder=store.folder_for(slug),
         scratchpad_pool=session._scratchpads,
         tracked_backends=tracked,
+        backend_owner=backend_owner_of(session=session),
         path=rel_path,
         extra_args=extra_args,
         extra_env=extra_env,
@@ -2380,6 +2440,14 @@ _STATUS_INSTRUCTIONS = {
 }
 
 
+def _recalled_preferences(session: "ChatSession") -> str:
+    """The rules and identity this conversation recalled from memory, for the
+    page build to read beside the agent's own `user_preferences`. A session
+    double without `recalled_preferences` recalls nothing."""
+    recall = getattr(session, "recalled_preferences", None)
+    return recall().strip() if callable(recall) else ""
+
+
 def _published_apps_variant(text: str) -> str:
     if _URL_REPORTING not in text:
         raise ValueError("a generated instruction lost the entry-point sentence the published variant replaces")
@@ -2625,7 +2693,9 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     async def _at_artifact_model(coro):
         # Entered inside the task, so the builder's model lives in the task's
         # own context and never reaches the agent loop draining this handler.
-        with model_route(route):
+        from anton.core.llm.call_usage import artifact_usage
+
+        with model_route(route), artifact_usage():
             return await coro
 
     def failure_context(detail):
@@ -2654,6 +2724,7 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
                     agent_understanding=agent_understanding,
                     known_data=(tc_input.get("known_data") or "").strip(),
                     user_preferences=(tc_input.get("user_preferences") or "").strip(),
+                    recalled_preferences=_recalled_preferences(session),
                     user_language=user_language,
                     primary=artifact.primary,
                     progress=queue,
@@ -3028,10 +3099,13 @@ async def handle_list_artifacts(
         by_slug = {artifact.slug: artifact for artifact in artifacts}
         for key in list(unmatched):
             hits, _ = named(store, key)
-            if hits:
-                unmatched.remove(key)
             for hit in hits:
-                by_slug.setdefault(hit.slug, store.open(hit.slug))
+                if hit.slug not in by_slug:
+                    artifact = store.open(hit.slug)
+                    if artifact is not None:
+                        by_slug[hit.slug] = artifact
+            if any(hit.slug in by_slug for hit in hits):
+                unmatched.remove(key)
         artifacts = sorted(by_slug.values(), key=lambda a: a.updatedAt, reverse=True)
     else:
         artifacts, unmatched = store.list(), []
@@ -3111,6 +3185,10 @@ async def handle_recall(session: ChatSession, tc_input: dict) -> str:
     return session._episodic.recall_formatted(query, **kwargs)
 
 
+# The kinds a memorize entry may have; the tool's schema offers the same list.
+MEMORY_ENTRY_KINDS = ("always", "never", "when", "lesson", "profile")
+
+
 async def handle_memorize(
     session: ChatSession, tc_input: dict
 ) -> "str | ToolOutcome":
@@ -3133,7 +3211,12 @@ async def handle_memorize(
         # not a failure — the user turned memory off, and the tool reported that
         # correctly. Marking it ok=False would nudge and then break the tool for
         # every user who has memory disabled on purpose.
-        return "Memory encoding is disabled. Change memory mode via /setup to enable."
+        # /setup is a CLI command. No other host has it, and on some of their
+        # turns (a model comparison side, a cloud turn whose saves the host
+        # drops) no setting would turn saving on, so they get no hint.
+        if getattr(session, "_surface", None) == SURFACE_CLI:
+            return "Memory encoding is disabled. Change memory mode via /setup to enable."
+        return "Saved memory is read-only in this conversation, so nothing was saved."
 
     from anton.core.memory.base import Engram
 
@@ -3146,17 +3229,30 @@ async def handle_memorize(
         )
 
     engrams: list[Engram] = []
+    # Entries whose kind is none of MEMORY_ENTRY_KINDS. They are never saved
+    # under a guessed kind: a "forget" kind saved as a lesson would save again
+    # the line the user asked to drop.
+    wrong_kind: list[str] = []
+    invalid_profiles: list[str] = []
+    invalid_scopes: list[str] = []
     for entry in raw_entries:
         if not isinstance(entry, dict) or "text" not in entry:
             continue
 
-        kind = entry.get("kind", "lesson")
-        if kind not in ("always", "never", "when", "lesson", "profile"):
-            kind = "lesson"
+        kind = entry.get("kind")
+        if kind not in MEMORY_ENTRY_KINDS:
+            wrong_kind.append(f"{entry['text']!r} (kind {kind!r})")
+            continue
 
-        scope = entry.get("scope", "project")
+        # Older callers omitted scope for identity facts, which live in the
+        # personal profile. An explicit project request must stay in its project.
+        scope = entry.get("scope", "global" if kind == "profile" else "project")
+        if kind == "profile" and scope != "global":
+            invalid_profiles.append(f"{entry['text']!r} (scope {scope!r})")
+            continue
         if scope not in ("global", "project"):
-            scope = "project"
+            invalid_scopes.append(f"{entry['text']!r} (scope {scope!r})")
+            continue
 
         # User-sourced memories (via explicit tool call) get high confidence
         engrams.append(
@@ -3170,11 +3266,33 @@ async def handle_memorize(
             )
         )
 
+    refused = ""
+    if wrong_kind:
+        refused = (
+            "Not saved: " + "; ".join(wrong_kind) + ". The kind must be one of "
+            + ", ".join(MEMORY_ENTRY_KINDS) + ". memorize only adds; to remove a "
+            "saved entry, call forget."
+        )
+
+    if invalid_scopes:
+        correction = "Not saved: " + "; ".join(invalid_scopes) + ". Use scope='global' or scope='project'."
+        refused = f"{refused} {correction}".strip()
+
+    if invalid_profiles:
+        correction = (
+            "Not saved: " + "; ".join(invalid_profiles) + ". For a project-only preference, "
+            "retry with kind='always' and scope='project'. For a personal preference "
+            "'for my later chats' or across all projects, retry with kind='always' and "
+            "scope='global' unless limited to this project. Use kind='profile' with "
+            "scope='global' only for personal identity facts."
+        )
+        refused = f"{refused} {correction}".strip()
+
     if not engrams:
         # Tier 2: every entry was rejected by the shape checks above, so the
         # call carried nothing usable.
         return ToolOutcome(
-            content="No valid entries provided.",
+            content=refused or "No valid entries provided.",
             ok=False, reason="invalid_type",
         )
 
@@ -3192,14 +3310,166 @@ async def handle_memorize(
     session._track_memory_write(asyncio.create_task(_encode_bg(session._cortex, engrams)))
 
     descriptions = [f"Encoded {e.kind}: {e.text}" for e in engrams]
+    content = "Memory updated: " + "; ".join(descriptions)
+    if refused:
+        content += "\n" + refused
     # Tier 1: at least one entry was stored.
+    return ToolOutcome(content=content, ok=True)
+
+
+# What each slot's entry is called in the forget tool's reply.
+_FORGET_SLOT_NAMES = {"rule": "rule", "lesson": "lesson", "profile": "profile fact"}
+# The most entries one forget call reads; the tool's description names the
+# same number. The rest are counted as skipped, so a call that names thousands
+# of lines costs no more than one that names this many, and its reply stays
+# short.
+FORGET_MAX_ENTRIES = 100
+
+
+async def handle_forget(
+    session: ChatSession, tc_input: dict
+) -> "str | ToolOutcome":
+    """Process a forget tool call: remove the saved entries it names.
+
+    The reply lists the entries removed (on a cloud turn, the ones whose
+    removal it asked the host for) and the lines that matched nothing, so the
+    model never reports a removal that did not happen.
+    """
+    if session._cortex is None:
+        # Tier 2: no memory system wired, so nothing can be removed.
+        return ToolOutcome(
+            content="Memory system not available.",
+            ok=False, reason="store_unavailable",
+        )
+
+    if session._cortex.mode == "off":
+        # Tier 3, as memorize's: a configured state, not a failure. Mode "off"
+        # leaves saved memory as it is. A host relies on that for a model
+        # comparison side, which reads the person's own memory and must never
+        # change it, and a cloud host drops a removal in this mode too.
+        return (
+            "Saved memory is read-only in this conversation, so nothing was "
+            "removed. The user can remove saved entries where the host's memory "
+            "settings allow it."
+        )
+
+    if session._memory_shared:
+        # One store serves everyone on this deployment, so one person's request
+        # would remove an entry for all of them. The deployment's own memory
+        # page refuses a person that delete too.
+        return ToolOutcome(
+            content=(
+                "Saved memory here is shared by everyone on this deployment, so it "
+                "can't be removed from chat: removing an entry would remove it for "
+                "everyone. Nothing was removed."
+            ),
+            ok=False, reason="access_denied",
+        )
+
+    raw_entries = tc_input.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        # Tier 2: a malformed call.
+        return ToolOutcome(content="No entries provided.", ok=False, reason="missing_name")
+
+    requests: list[ForgetRequest] = []
+    unreadable = 0
+    for entry in raw_entries[:FORGET_MAX_ENTRIES]:
+        try:
+            requests.append(ForgetRequest.model_validate(entry))
+        except ValidationError:
+            unreadable += 1
+    over_cap = len(raw_entries) - len(raw_entries[:FORGET_MAX_ENTRIES])
+
+    # memorize queues its write. Observe every earlier save before matching
+    # this removal, even when both tools run during one model response.
+    await session.settle_memory_writes()
+    try:
+        result = await asyncio.to_thread(session._cortex.forget, requests)
+    except (OSError, UnicodeError):
+        return ToolOutcome(
+            content="Could not remove saved entries because the memory store could not be read.",
+            ok=False, reason="store_unavailable",
+        )
+    for action, entries in (("removed", result.removed), ("requested", result.pending)):
+        for (tier, slot), count in Counter((entry.tier, entry.slot) for entry in entries).items():
+            _log.info(
+                "memory forget %s: %s %s (%d)", action, tier, slot, count,
+                extra={"event": "memory_forget", "action": action, "tier": tier, "slot": slot, "count": count},
+            )
+    if result.removed:
+        # This conversation's prompt is pinned with the removed lines in it;
+        # the next one is built from memory as it now is.
+        session._drop_memory_pin()
+    # A cloud turn's memory and pin keep these until the host removes them,
+    # so a prompt built again later in the turn leaves them out too.
+    session._forget_pending.extend(result.pending)
+    matched = [*result.removed, *result.pending]
+    if matched:
+        # A page this turn builds reads the preferences its prompt recalled, so
+        # the lines the user asked to drop leave them now.
+        session._prompt_preferences = drop_forgotten_lines(session._prompt_preferences, matched)
+
+    def _listed(matches: list[MemoryMatch]) -> str:
+        return "\n".join(
+            f'- "{m.entry.text}" ({m.tier} {_FORGET_SLOT_NAMES[m.slot]})' for m in matches
+        )
+
+    parts: list[str] = []
+    if result.removed:
+        parts.append("Removed from memory:\n" + _listed(result.removed))
+    if result.cancelled:
+        parts.append("Cancelled saves from earlier in this turn:\n" + _listed(result.cancelled))
+    if result.failed:
+        parts.append(
+            "Could not remove these saved entries because the memory store could not be read or updated:\n"
+            + _listed(result.failed)
+        )
+    if result.pending:
+        # A cloud turn: the host decides after the turn whether to remove each
+        # one, so the reply says what was asked for, never what will happen.
+        parts.append(
+            "Asked the host to remove these; it decides after this turn, and none "
+            "is removed now:\n"
+            + _listed(result.pending)
+            + "\nThe host keeps an entry this user may not change, such as a project "
+            "entry another member saved; only that member or an organization admin "
+            "can remove it, on the Memories page. Tell the user you asked for the "
+            "removal, not that it is done."
+        )
+    if result.not_found:
+        parts.append(
+            "Not found, so nothing was removed for these. Copy the line exactly as "
+            "it appears under a Your Memory heading:\n"
+            + "\n".join(f'- "{r.text}" (scope {r.scope})' for r in result.not_found)
+        )
+    if unreadable:
+        parts.append(
+            f"Skipped {unreadable} entr{'y' if unreadable == 1 else 'ies'}: each "
+            "needs a text and a scope of global, project or any."
+        )
+    if over_cap:
+        parts.append(
+            f"Skipped {over_cap} entr{'y' if over_cap == 1 else 'ies'} after the "
+            f"first {FORGET_MAX_ENTRIES}: one call reads at most "
+            f"{FORGET_MAX_ENTRIES}. Call forget again for the rest."
+        )
+    content = "\n\n".join(parts)
+
+    if result.failed:
+        return ToolOutcome(content=content, ok=False, reason="store_unavailable")
+    if matched or result.cancelled:
+        # Tier 1: at least one entry is gone, or its removal is asked for.
+        return ToolOutcome(content=content, ok=True)
+    # Tier 2: the call removed nothing. Its own text or shape was wrong, and
+    # the reply says which.
     return ToolOutcome(
-        content="Memory updated: " + "; ".join(descriptions), ok=True
+        content=content, ok=False,
+        reason="invalid_fields" if result.not_found else "invalid_type",
     )
 
 
 async def handle_scratchpad(
-    session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat"
+    session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat", agent_cell: bool = True
 ) -> str | ToolOutcome:
     """Dispatch a scratchpad tool call by action.
 
@@ -3216,6 +3486,8 @@ async def handle_scratchpad(
     resets nor removes a scratchpad: it works in the chat's scratchpads, and
     a reset would clear the chat's variables and the earlier cells the
     write check reads.
+
+    `agent_cell` is as in `prepare_scratchpad_exec`.
     """
     action = scratchpad_action(tc_input)
     name = tc_input.get("name", "")
@@ -3247,7 +3519,7 @@ async def handle_scratchpad(
         # path (ChatSession.turn_stream) also calls — so they fire on both
         # paths. A str return is a message the call should not run past
         # (missing or empty code, single-scratchpad challenge, or install failure).
-        result = await prepare_scratchpad_exec(session, tc_input, origin=origin)
+        result = await prepare_scratchpad_exec(session, tc_input, origin=origin, agent_cell=agent_cell)
         if isinstance(result, ToolOutcome):
             return result
         pad, code, description, estimated_time, estimated_seconds = result
@@ -3437,21 +3709,16 @@ async def handle_read_image(
     # Set only by a multi-person host (Cowork with the Landlock sandbox).
     # The desktop, the CLI and the cloud pod carry none and read as before.
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    narrowed = _narrowed_host(session, policy)
     try:
+        roots = file_access.read_roots(session=session)
         path = _expand_home(file_path, policy)
         if not path.is_absolute():
-            # Resolve relative paths against the project workspace (where
-            # artifacts/decks live), not the process cwd. Under the desktop
-            # app the agent's cwd is NOT the project, so a project-relative
-            # image path would otherwise land in the wrong directory and
-            # come back "file not found". Mirrors publish_or_preview. Falls
-            # back to cwd for the CLI, where cwd already is the project.
-            base = getattr(getattr(session, "_workspace", None), "base", None)
-            root = Path(base) if base else Path.cwd()
-            path = (root / path).resolve()
-        restricted = policy is None and getattr(session, "_tool_allowlist", None) is not None
-        if policy is not None or restricted:
+            path = _checkout_path(session=session, path=path).resolve()
+        if policy is not None or narrowed or roots.project is not None:
             path = path.resolve()
+    except PermissionError as exc:
+        return ToolOutcome(content=f"Error: access denied: {exc}", ok=False, reason="access_denied")
     except (OSError, RuntimeError, ValueError) as exc:
         # Tier 2: the model supplied a path that will not parse.
         return ToolOutcome(
@@ -3476,21 +3743,23 @@ async def handle_read_image(
             ok=False, reason="access_denied",
         )
 
-    # A host that narrows the tool set (the cloud pod) keeps image reads to what
-    # read_text_file may read there; the desktop passes no allowlist and reads as before.
-    if restricted:
-        from anton.core.tools import file_access
-
-        base, owned_roots = _read_roots(session)
-        if file_access.read_refusal(path, workspace=base, owned_roots=owned_roots) is not None:
-            return ToolOutcome(
-                content=(
-                    f"Error: access denied: {file_path} is outside the project, the "
-                    "artifacts and the conversation's attachments. If the user wants "
-                    "you to see this image, ask them to attach it to the conversation."
-                ),
-                ok=False, reason="access_denied",
-            )
+    reason = _image_refusal(path, roots=roots, reader=reader, narrowed=narrowed)
+    if reason == file_access.REFUSED_CHECKOUT:
+        instead = file_access.checkout_instead(resolved=path, roots=roots)
+        if instead is not None:
+            return ToolOutcome(content=f"Error: {instead}", ok=False, reason="access_denied")
+        reason = roots.outside
+    if reason is not None and narrowed:
+        # The narrowed host's answer names everything it reads, whatever the reason.
+        return ToolOutcome(
+            content=(
+                f"Error: access denied: {file_path} is {roots.outside}. If the user wants "
+                "you to see this image, ask them to attach it to the conversation."
+            ),
+            ok=False, reason="access_denied",
+        )
+    if reason is not None:
+        return ToolOutcome(content=f"Error: access denied: {file_path} is {reason}.", ok=False, reason="access_denied")
 
     if not path.is_file():
         # Tier 2: the file is genuinely absent. Unlike `recall_skill`'s NO
@@ -3680,16 +3949,13 @@ def _image_roots(session: "ChatSession") -> "tuple[Path, Path | None]":
 
 def _image_path(session: "ChatSession", text: str, policy: "CellSandbox | None") -> Path:
     """`text` as an absolute path, unresolved: as given when absolute (or
-    `~`), under the artifacts root when it starts `.anton/artifacts/` (true on
-    a cloud pod, whose artifacts sit outside its workspace) or in the staging
-    folder for a new artifact staged there, else under the workspace."""
+    `~`), else in this turn's checkout (`_checkout_path`), where
+    `.anton/artifacts/<slug>` of a new artifact staged in this turn's
+    staging folder maps into that folder."""
     path = _expand_home(text, policy)
     if path.is_absolute():
         return path
-    base, artifacts = _image_roots(session)
-    return map_pad_path(
-        text, artifacts_root=artifacts, staging_root=artifact_staging_root_of(session), workspace=base,
-    )
+    return _checkout_path(session=session, path=path)
 
 
 def _project_path(session: "ChatSession", saved: Path) -> str:
@@ -3738,19 +4004,30 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
 
     A bare name (or none) makes a new image artifact. A path writes there: in
     an existing artifact's folder (`.anton/artifacts/<slug>/...`, so the
-    artifact can use the image) or elsewhere in the project. Never in a
-    dot-folder otherwise, never outside the project, never through `..`.
+    artifact can use the image) or elsewhere in the project, or in a chat the
+    host gave checkouts of its own, in one of them and never in the Project
+    checkout. Never in a dot-folder otherwise, never outside those, never
+    through `..`.
     """
     if filename is None or ("/" not in filename and "\\" not in filename):
         return _ImageDestination(None, None, None, None)
     if ".." in Path(filename.replace("\\", "/")).parts:
         return f"filename may not climb out of a folder with '..': {filename}"
+    dot_folder = (
+        f"filename may not be a dot-file or in a dot-folder, except an artifact's "
+        f"folder under .anton/artifacts/: {filename}"
+    )
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
     try:
         target = Path(os.path.normpath(_image_path(session, filename, policy)))
+    except PermissionError:
+        # A `.anton` path other than the artifacts, drafts, uploads and output folder.
+        return dot_folder
     except (OSError, RuntimeError, ValueError) as exc:
         return f"invalid filename '{filename}': {exc}"
-    base, artifacts = _image_roots(session)
+    _, artifacts = _image_roots(session)
+    roots = file_access.read_roots(session=session)
+    checkouts = (roots.base,) if roots.project is None else file_access.assigned_worktrees(session=session)
     staging = artifact_staging_root_of(session)
     if staging is not None and artifacts is not None:
         inside = _relative_inside(target, staging)
@@ -3764,7 +4041,7 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
     if not target.name or not target.stem:
         return f"filename must end in a file name: {filename}"
     # Staging first: it lies inside the workspace, whose dot-folders are refused.
-    for root, is_artifacts in ((staging, True), (artifacts, True), (base, False)):
+    for root, is_artifacts in ((staging, True), (artifacts, True), *((checkout, False) for checkout in checkouts)):
         if root is None:
             continue
         rel = _relative_inside(target, root)
@@ -3783,20 +4060,54 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
                 )
             return _ImageDestination(directory, root, target.stem, rel.parts[0])
         if any(part.startswith(".") for part in rel.parts):
-            return (
-                f"filename may not be a dot-file or in a dot-folder, except an artifact's "
-                f"folder under .anton/artifacts/: {filename}"
-            )
+            return dot_folder
         return _ImageDestination(directory, root, target.stem, None)
-    return f"filename must be inside the project: {filename}"
+    if roots.project is None:
+        return f"filename must be inside the project: {filename}"
+    rel = _relative_inside(target, roots.project)
+    if rel is not None and rel.parts:
+        if any(part.startswith(".") for part in rel.parts):
+            return dot_folder
+        instead = file_access.checkout_instead(resolved=roots.project.resolve() / rel, roots=roots, verb="write")
+        if instead is not None:
+            return instead
+    named = ", ".join(str(checkout) for checkout in checkouts)
+    return f"filename must be inside this chat's checkouts ({named}): {filename}"
+
+
+def _narrowed_host(session: "ChatSession", policy: "CellSandbox | None") -> bool:
+    """Whether a host narrowed this session's tool set (the cloud pod), which
+    holds the image tools' reads to what `read_text_file` may read there.
+
+    The desktop passes no allowlist, and under a Landlock policy the person's
+    own grants hold those reads instead.
+    """
+    return policy is None and getattr(session, "_tool_allowlist", None) is not None
+
+
+def _image_refusal(
+    path: Path, *, roots: file_access.ReadRoots, reader: "ReadPolicy | None", narrowed: bool
+) -> "str | None":
+    """Why `read_image` or a reference image may not read `path`, resolved, or None.
+
+    On a narrowed host (`_narrowed_host`), what `read_text_file` refuses.
+    Elsewhere these tools read any file the person's cells may read, as in an
+    ordinary desktop chat, and a chat with checkouts of its own refuses only
+    the Project checkout's files (`file_access.project_refusal`).
+    """
+    if not narrowed:
+        return file_access.project_refusal(path, roots=roots)
+    reason = file_access.read_refusal(path, workspace=roots.base, owned_roots=roots.owned, project=roots.project)
+    return file_access.under_policy(reason, path, reader, outside=roots.outside)
 
 
 def _image_references(session: "ChatSession", raw: object) -> "tuple[list, str | None]":
     """The `reference_images` argument read into `ReferenceImage`s, or an error.
 
-    Resolved like `read_image` resolves its path: relative to the project
-    (`.anton/artifacts/...` under the artifacts root), `~` as the person's
-    cells see it, and under a sandbox policy only what their cells may read.
+    Resolved like `read_image` resolves its path: in this turn's checkout
+    (`_checkout_path`), `~` as the person's cells see it, under a sandbox
+    policy only what their cells may read, and in a chat the host gave
+    checkouts of its own, what `_image_refusal` admits.
     """
     from anton.core.llm.images import MAX_REFERENCE_IMAGES, load_reference_image
 
@@ -3810,18 +4121,31 @@ def _image_references(session: "ChatSession", raw: object) -> "tuple[list, str |
     if len(texts) > MAX_REFERENCE_IMAGES:
         return [], f"at most {MAX_REFERENCE_IMAGES} reference images can be passed, not {len(texts)}."
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    reader = read_policy_of(getattr(session, "_scratchpads", None))
+    narrowed = _narrowed_host(session, policy)
+    roots = file_access.read_roots(session=session)
     refs = []
     for text in texts:
         try:
             path = _image_path(session, text, policy).resolve()
+        except PermissionError as exc:
+            return [], f"access denied: {exc}"
         except (OSError, RuntimeError, ValueError) as exc:
             return [], f"invalid path '{text}': {exc}"
-        reader = read_policy_of(getattr(session, "_scratchpads", None))
         if reader is not None and not reader.allows_read(path):
             return [], (
                 f"access denied: {text} is outside the files this conversation may read. "
                 "If the user wants it edited, ask them to attach it to the conversation."
             )
+        if roots.project is not None:
+            reason = _image_refusal(path, roots=roots, reader=reader, narrowed=narrowed)
+            if reason == file_access.REFUSED_CHECKOUT:
+                instead = file_access.checkout_instead(resolved=path, roots=roots)
+                if instead is not None:
+                    return [], instead
+                reason = roots.outside
+            if reason is not None:
+                return [], f"access denied: {text} is {reason}."
         try:
             refs.append(load_reference_image(path, nofollow=reader is not None))
         except ValueError as exc:
@@ -4005,6 +4329,8 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
             f"Saved in the folder of artifact `{slug}`: reference it from that artifact by its "
             f"path inside the folder ({saved.relative_to(store.folder_for(slug)).as_posix()})."
         )
+    elif file_access.read_roots(session=session).project is not None:
+        where = f"Saved in this chat's checkout, {root}."
     else:
         where = "Saved in the project."
     payload["note"] = (
@@ -4027,29 +4353,49 @@ def _expand_home(file_path: str, policy: "CellSandbox | None") -> Path:
     return Path(file_path).expanduser()
 
 
-def _read_roots(session: "ChatSession") -> "tuple[Path, tuple[Path, ...]]":
-    """The base for relative paths, and the folders anton manages that may be read.
+def _checkout_path(*, session: "ChatSession", path: Path) -> Path:
+    """`path`, a relative path, as an absolute path in this turn's checkout, unresolved.
 
-    Hosts and tests pass partial sessions; anything that is not a real path is
-    ignored rather than trusted.
+    The checkout is the Project, or in a chat the host gave checkouts of its
+    own, the first of them. `.anton/artifacts/...` names the artifacts root
+    wherever it is (a cloud pod mounts it outside its workspace). In a chat
+    with checkouts of its own, `.anton/skill_drafts/...`, `.anton/uploads/...`
+    and, when the cells' output folder is there (`file_access.read_roots`),
+    `.anton/output/...` name the Project's folders too. Any other `.anton`
+    path there, a `..` in one of these, or a link out of its folder raises
+    PermissionError, so other `.anton` data, memory among it, stays private
+    to its own tools.
     """
-    workspace = getattr(session, "_workspace", None)
-    base = getattr(workspace, "base", None)
-    base = Path(base) if isinstance(base, (str, Path)) else Path.cwd()
-    owned: list[Path] = []
-    artifacts_dir = getattr(workspace, "artifacts_dir", None)
-    if isinstance(artifacts_dir, (str, Path)):
-        owned.append(Path(artifacts_dir))
-    staging_root = artifact_staging_root_of(session)
-    if staging_root is not None:
-        owned.append(staging_root)
-    drafts_root = getattr(session, "_skill_drafts_root", None)
-    if isinstance(drafts_root, (str, Path)):
-        owned.append(Path(drafts_root))
-    # Both hosts stage skill drafts here; the desktop host keeps its own draft
-    # tool and does not pass `_skill_drafts_root`.
-    owned.append(base / ".anton" / "skill_drafts")
-    return base, tuple(owned)
+    roots = file_access.read_roots(session=session)
+    _, artifacts = _image_roots(session)
+    parts = Path(str(path).replace("\\", "/")).parts
+    if roots.project is None:
+        if artifacts is not None and parts[: len(_PROJECT_ARTIFACTS)] == _PROJECT_ARTIFACTS:
+            return map_pad_path(
+                str(path), artifacts_root=artifacts, staging_root=artifact_staging_root_of(session),
+                workspace=roots.base,
+            )
+        return roots.base / path
+    if parts[:1] != (".anton",):
+        return roots.base / path
+    project = roots.project
+    output = project / ".anton" / "output"
+    directories = {
+        _PROJECT_ARTIFACTS: artifacts,
+        (".anton", "skill_drafts"): project / ".anton" / "skill_drafts",
+        (".anton", "uploads"): project / ".anton" / "uploads",
+        (".anton", "output"): output if output in roots.owned else None,
+    }
+    target = project.joinpath(*parts)
+    root = directories.get(parts[:2])
+    if root is not None:
+        target = root.joinpath(*parts[2:])
+    elif artifacts is not None and target.is_relative_to(artifacts):
+        root = artifacts
+    if root is not None and ".." not in parts and file_access.project_input_root(project=project, root=root):
+        if target.resolve().is_relative_to(root.resolve()):
+            return target
+    raise PermissionError("This path is outside the Project's readable artifacts, drafts, uploads and output folder.")
 
 
 def _line_arg(value) -> "int | None":
@@ -4114,16 +4460,18 @@ def _read_text_file(
 ) -> ToolOutcome:
     import stat
 
-    from anton.core.tools import file_access, text_file
+    from anton.core.tools import text_file
 
-    base, owned_roots = _read_roots(session)
+    roots = file_access.read_roots(session=session)
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
     reader = read_policy_of(getattr(session, "_scratchpads", None))
     try:
         path = _expand_home(raw, policy)
         if not path.is_absolute():
-            path = base / path
+            path = _checkout_path(session=session, path=path)
         resolved = path.resolve()
+    except PermissionError as exc:
+        return ToolOutcome(content=f"Error: access denied: {exc}", ok=False, reason="access_denied")
     except (ValueError, RuntimeError, OSError) as exc:
         return ToolOutcome(
             content=f"Error: invalid path {raw!r}: {exc}", ok=False, reason="invalid_path"
@@ -4131,9 +4479,15 @@ def _read_text_file(
     shown = _shown_path(path, display_root)
 
     refusal = file_access.under_policy(
-        file_access.read_refusal(resolved, workspace=base, owned_roots=owned_roots),
-        resolved, reader, outside=file_access.REFUSED_OUTSIDE,
+        file_access.read_refusal(resolved, workspace=roots.base, owned_roots=roots.owned, project=roots.project),
+        resolved, reader, outside=roots.outside,
     )
+    if refusal == file_access.REFUSED_CHECKOUT:
+        _log.debug("read_text_file refused %s: %s", resolved, refusal)
+        instead = file_access.checkout_instead(resolved=resolved, roots=roots)
+        if instead is not None:
+            return ToolOutcome(content=f"Error: {instead}", ok=False, reason="access_denied")
+        refusal = roots.outside
     if refusal is not None:
         _log.debug("read_text_file refused %s: %s", resolved, refusal)
         resolved_shown = _shown_path(resolved, display_root)
@@ -4142,7 +4496,7 @@ def _read_text_file(
         same = resolved_shown == shown or policy is not None
         where = shown if same else f"{shown} (it resolves to {resolved_shown})"
         message = f"Error: access denied: {where} is {refusal}."
-        if refusal == file_access.REFUSED_OUTSIDE:
+        if refusal == roots.outside:
             message += (
                 " If the user wants you to use this file, ask them to attach it"
                 " to the conversation."
@@ -4218,9 +4572,8 @@ _SELECTION_SCAN_LIMIT = 5000
 
 
 def _selection_root(session: "ChatSession") -> "Path":
-    """The directory candidates are confined to: the project root (or cwd)."""
-    workspace = getattr(session, "_workspace", None)
-    return (workspace.base if workspace is not None else Path.cwd()).resolve()
+    """The default directory when searching the session's assigned checkouts."""
+    return file_access.read_roots(session=session).base.resolve()
 
 
 def _is_within(root: "Path", candidate: "Path") -> bool:
@@ -4232,7 +4585,7 @@ def _is_within(root: "Path", candidate: "Path") -> bool:
         return False
 
 
-def _collect_selection_candidates(tc_input: dict, root: "Path", kind: str) -> "list[Path]":
+def _collect_selection_candidates(tc_input: dict, root: Path, kind: str, *, other_roots: tuple[Path, ...] = ()) -> list[Path]:
     """Resolve candidate paths: confined to *root*, deduped, kind-filtered, capped.
 
     Prefers the model's explicit ``candidates`` list; otherwise globs
@@ -4241,15 +4594,17 @@ def _collect_selection_candidates(tc_input: dict, root: "Path", kind: str) -> "l
     """
     seen: set[Path] = set()
     found: list[Path] = []
+    allowed_roots = (root, *(p.resolve() for p in other_roots))
 
     def consider(path: Path) -> bool:
         """Add *path* if it qualifies. Returns False once the cap is hit."""
         if len(found) >= _SELECTION_MAX_CANDIDATES:
             return False
         resolved = path.resolve()
-        if resolved in seen or not _is_within(root, resolved) or not resolved.exists():
+        owner = next((r for r in allowed_roots if _is_within(r, resolved)), None)
+        if resolved in seen or owner is None or not resolved.exists():
             return True
-        if ".anton" in resolved.relative_to(root).parts:
+        if ".anton" in resolved.relative_to(owner).parts:
             return True
         if (kind == "file" and not resolved.is_file()) or (kind == "folder" and not resolved.is_dir()):
             return True
@@ -4275,7 +4630,7 @@ def _collect_selection_candidates(tc_input: dict, root: "Path", kind: str) -> "l
             if base_dir:
                 rel = Path(base_dir).expanduser()
                 search_root = (rel if rel.is_absolute() else root / rel).resolve()
-            if _is_within(root, search_root):
+            if any(_is_within(r, search_root) for r in allowed_roots):
                 for scanned, match in enumerate(search_root.glob(pattern)):
                     if scanned >= _SELECTION_SCAN_LIMIT or not consider(match):
                         break
@@ -4549,7 +4904,9 @@ async def handle_select_path(session: "ChatSession", tc_input: dict) -> str:
         return _finalize_browse_choice(_chosen_path(answer), kind, browse_root)
 
     # ── pick — disambiguate concrete candidates within the project ───────
-    candidates = _collect_selection_candidates(tc_input, root, kind)
+    candidates = _collect_selection_candidates(
+        tc_input, root, kind, other_roots=file_access.assigned_worktrees(session=session),
+    )
     if not candidates:
         # The browse suggestion is only honest where browse can actually run —
         # on a host without a path elicitor it leads straight to
@@ -4662,7 +5019,7 @@ def build_ask_request(tc_input: dict, timeout_s: "int | None"):
 
 _ASK_USER_UNAVAILABLE = (
     "Interactive questions are unavailable here, or the question was malformed "
-    "(it needs 2-10 options with unique values). Ask in plain text instead and "
+    "(it needs 2-20 options with unique values). Ask in plain text instead and "
     "end your turn."
 )
 _ASK_USER_LIMIT = (

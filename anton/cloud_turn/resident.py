@@ -46,6 +46,7 @@ PRELOAD_MODULES = (
     # Building the session.
     "anton.cloud_turn.__main__",
     "anton.config.settings",
+    "anton.core.artifacts.backend_launcher",
     "anton.core.backends.local",
     "anton.core.llm.client",
     "anton.core.llm.identity",
@@ -75,6 +76,7 @@ PRELOAD_MODULES = (
     "anton.core.tools.capture_site_style",
     "anton.core.tools.edit_artifact",
     "anton.core.tools.show_style_options",
+    "anton.core.tools.web_tools",
     "anton.minds_client",
     "anton.tools",
     # The provider's first streamed request.

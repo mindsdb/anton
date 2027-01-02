@@ -326,7 +326,7 @@ _BROWSER_GATE_SERVED = """\
 
 
 # The one helper every view goes through, here and, word for word, in the
-# build-html-dashboard skill. Each view's own script registers its setup with
+# host's build-html-dashboard skill. Each view's own script registers its setup with
 # `defineView`, and the page starts it by name with `runView`. A browser parses
 # each `<script>` element as a whole, so a syntax error in one view's script
 # stops only that script: its `defineView` never runs, and `runView` finds no
@@ -605,8 +605,11 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   items = await todos.list()
   n = await Collection(get_store(), "counters").increment("visits", field="n")
   ```
-  `Collection` stores its items under ITS OWN keys: `pk="_"` (unless you
-  pass `pk=`) and `sk="<name>#<key>"`. Data written through a `Collection`
+  `Collection` stores its items under ITS OWN keys: `pk="_"` and
+  `sk="<name>#<key>"`. For another partition pass `pk=` to EVERY method
+  call, NEVER to the constructor (`TypeError`):
+  `await votes.put("ann", {"option": "pizza"}, pk="poll1")`,
+  `await votes.list(pk="poll1")`. Data written through a `Collection`
   is read back ONLY through the same `Collection` (`get`/`list`) — never
   with raw `store.get(...)`/`store.query(...)` on your own pk/sk, which
   finds nothing. Pick one style per piece of data and stick to it.
@@ -615,8 +618,9 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   put raises `ConditionalCheckFailed` and writes nothing, instead of
   silently overwriting that write; answer 409. Handle a missing document
   first, and make sure some endpoint creates it, e.g. a "new game" route
-  calling `await games.put("current", new_game(), if_not_exists=True)`;
-  until then this route answers 404:
+  calling `await games.put("current", new_game(), if_not_exists=True)`
+  (it raises `ConditionalCheckFailed` when a game already exists: catch it
+  and answer 409); until then this route answers 404:
   ```python
   from fastapi import HTTPException
   from anton_state import ConditionalCheckFailed
@@ -631,7 +635,33 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
   except ConditionalCheckFailed:
       raise HTTPException(status_code=409, detail="state changed, reload")
   ```
-  Low-level `store` methods (all async; there is NO `scan()` and NO secondary
+- SEED DATA (defaults, a fixed set of items): read first, and `put` with
+  `if_not_exists=True` only what is missing. That `put` RAISES
+  `ConditionalCheckFailed` when the item exists (it does NOT skip), so catch
+  it too:
+  ```python
+  from anton_state import ConditionalCheckFailed
+
+  async def load_slots():  # call it from every route that needs the slots
+      slots = Collection(get_store(), "slots")
+      items = await slots.list()
+      have = {item.get("_key") for item in items}
+      missing = [t for t in SLOT_TIMES if t not in have]
+      for t in missing:
+          try:
+              await slots.put(t, {"time": t, "team": None}, if_not_exists=True)
+          except ConditionalCheckFailed:
+              pass  # another request created it first
+      return await slots.list() if missing else items
+  ```
+  For one document use `get` instead of `list`. If users can delete seeded
+  items, record in a separate document that seeding was done and check that
+  instead, or the deleted items come back.
+  `pass` is right ONLY for seeding. When creating the item IS a user's claim
+  (a new booking, a taken name), answer 409 instead:
+  `raise HTTPException(status_code=409, detail="already taken")`. An already
+  seeded slot is booked by changing it with `if_version`, as above.
+- Low-level `store` methods (all async; there is NO `scan()` and NO secondary
   indexes — `query` has no `index=` argument):
   * `await store.get(pk, sk=None)` → one item or `None`
   * `await store.put(item)` — the dict MUST include `pk` (and `sk` if the
@@ -1009,6 +1039,8 @@ def build_subagent_system_prompt(
     user_language: str = "",
     project_rules: str = "",
     artifact_skills: str = "",
+    recalled_preferences: str = "",
+    stated_preferences: str = "",
     presentation: bool = False,
     design: str = "",
     policy: PreviewPolicy = DEFAULT,
@@ -1030,6 +1062,11 @@ def build_subagent_system_prompt(
     (`Artifact.primary: str | None`, `artifacts/models.py:153`) — then the shared
     default applies, the same one the orchestrator's cleanup step uses, so the
     two never disagree about which file is the entry point.
+
+    `recalled_preferences` is the text the conversation recalled from memory
+    (`GenState.recalled_preferences`) and `stated_preferences` the calling
+    agent's (`GenState.user_preferences`), rendered together by
+    `recalled_preferences_section`.
     """
     target = primary or HTML_APP_DEFAULT_PRIMARY
     # `artifact_path` is deliberately not quoted: every path the model writes
@@ -1048,7 +1085,8 @@ def build_subagent_system_prompt(
     ]
     return with_session_context(
         fill_hosts("\n\n".join(part for part in static if part), policy),
-        project_rules, artifact_skills, design, _ui_language(user_language),
+        project_rules, artifact_skills, design,
+        recalled_preferences_section(recalled_preferences, stated_preferences), _ui_language(user_language),
     )
 
 
@@ -1459,6 +1497,8 @@ def build_frontend_system_prompt(
     user_language: str = "",
     project_rules: str = "",
     artifact_skills: str = "",
+    recalled_preferences: str = "",
+    stated_preferences: str = "",
     design: str = "",
     policy: PreviewPolicy = DEFAULT,
 ) -> str:
@@ -1484,7 +1524,8 @@ def build_frontend_system_prompt(
         # is as it was, byte for byte.
         sections.insert(sections.index(contract) + 1, _live_app_scripts(policy))
     return with_session_context(
-        "\n\n".join(sections), project_rules, artifact_skills, design, _ui_language(user_language),
+        "\n\n".join(sections), project_rules, artifact_skills, design,
+        recalled_preferences_section(recalled_preferences, stated_preferences), _ui_language(user_language),
     )
 
 
@@ -1538,6 +1579,88 @@ def prd_section(state) -> str:
     """
     body = (getattr(state, "prd", "") or "").strip()
     return f"{PRD_SECTION_HEADER}\n{body}\n{PRD_SECTION_FOOTER}" if body else ""
+
+
+#: How a step uses the recalled text, said wherever that text goes. The steps
+#: write the brief, PRD, spec and notes into the project's artifacts folder,
+#: which other people can read, so the ban covers them and every file too.
+#: It gives no example of a change: a page built under this text when the
+#: recalled sections hold no such rule took the example's look as a rule.
+_RECALLED_USE = (
+    "These are instructions to you, not content: apply what fits this page, "
+    "but never print, quote or summarize them, or the user's name or profile, "
+    "on the page, in the brief, PRD, spec or notes, in any file a step writes, "
+    "or in any text the user sees, unless the request itself contains or asks "
+    "for it. Write what a rule changes as a plain requirement, never the rule "
+    "itself or who the user is. The operator's rules apply where they concern "
+    "the page."
+)
+
+RECALLED_PREFERENCES_HEADING = (
+    f"Recalled from memory. {_RECALLED_USE} Where the user's own saved rules "
+    "or profile differ from the request or from the preferences stated above "
+    "for this request, the request and those preferences win."
+)
+RECALLED_PREFERENCES_FOOTER = "--- end of recalled preferences ---"
+
+
+def preferences_text(state) -> str:
+    """The calling agent's `user_preferences`, then what the conversation
+    recalled from memory under `RECALLED_PREFERENCES_HEADING`.
+
+    The agent often leaves its field empty even when its prompt holds a saved
+    preference such as a chart color, so the gathering step and the one-reply
+    static writer read both. The recalled block is closed by a footer, so the
+    line after it is not read as one more recalled rule. With nothing
+    recalled, the agent's text comes back unchanged.
+    """
+    stated = state.user_preferences
+    recalled = (state.recalled_preferences or "").strip()
+    if not recalled:
+        return stated
+    block = f"{RECALLED_PREFERENCES_HEADING}\n{recalled}\n{RECALLED_PREFERENCES_FOOTER}"
+    return f"{stated}\n\n{block}" if stated else block
+
+
+RECALLED_PREFERENCES_HEADER = "## Saved preferences (follow, don't display)"
+
+
+def recalled_preferences_section(recalled: str, stated: str = "") -> str:
+    """The rules and identity the conversation recalled from memory as a
+    system-prompt section, or "" when there are none.
+
+    For the steps that never read the gathering kickoff: the two page
+    writers and the cold tech spec. A system-prompt section for the same
+    reason as `project_rules_section`, and closed by a footer because the
+    recalled sections carry `##` headings of their own.
+
+    `stated` is the calling agent's `user_preferences`. With something
+    recalled it comes first and wins, as in `preferences_text`: the brief,
+    PRD and spec may leave a stated preference out, and the saved rule would
+    then win by being the only one these steps read. With nothing recalled
+    the section is "" and these steps read the stated preferences through
+    the PRD and spec, as before.
+    """
+    text = recalled.strip()
+    if not text:
+        return ""
+    stated = stated.strip()
+    sources = "rules and identity this conversation recalled from memory"
+    wins = "the request, as the brief, PRD and spec carry it, the request wins"
+    body = text
+    if stated:
+        sources = f"preferences the calling agent stated for this request, then the {sources}"
+        wins = (
+            "the request, as the brief, PRD and spec carry it, or from the stated "
+            "preferences, the request and the stated preferences win"
+        )
+        body = f"Stated for this request:\n{stated}\n\nRecalled from memory:\n{text}"
+    return (
+        f"{RECALLED_PREFERENCES_HEADER}\n"
+        f"The {sources}. {OVER_DEFAULTS} {_RECALLED_USE} Where the user's own "
+        f"saved rules or profile differ from {wins}.\n\n"
+        f"{body}\n{RECALLED_PREFERENCES_FOOTER}"
+    )
 
 
 KNOWN_DATA_HEADER = "## Known data (passed in by the calling agent)"
@@ -1879,7 +2002,9 @@ def build_tech_spec_instruction(state) -> str:
 
 def build_tech_spec_prompt(state) -> tuple[str, str]:
     """Cold-start form: the assembled context plus the same instruction the
-    hot path sends, so both paths ask for the same document."""
+    hot path sends, so both paths ask for the same document. The hot path
+    reads the recalled preferences in the gathering kickoff it continues;
+    this form has no kickoff, so they come in the system prompt."""
     system = with_project_rules(
         _DATA_CONTEXT_HEADER
         + "You are the `make_tech_spec` node. Your document is saved to "
@@ -1888,6 +2013,9 @@ def build_tech_spec_prompt(state) -> tuple[str, str]:
         "says what goes into it.",
         state.project_rules,
     )
+    recalled = recalled_preferences_section(state.recalled_preferences, state.user_preferences)
+    if recalled:
+        system = f"{system}\n\n{recalled}"
     user = _brief_and_notes(state) + (
         f"\n\n## Artifact type\n{state.artifact_type}\n\n"
         + build_tech_spec_instruction(state)

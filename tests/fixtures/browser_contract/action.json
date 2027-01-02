@@ -1,5 +1,5 @@
 {
-  "description": "POST /sessions/{id}/action: one step. x and y with coords \"screenshot\" are pixels on the latest screenshot, which the host scales back to the page. A point wins over an element when a step has both. The answer carries the page after the step when include_page is true.",
+  "description": "POST /sessions/{id}/action: one step. x and y with coords \"screenshot\" are pixels on the latest screenshot, which the host scales back to the page. A point wins over an element when a step has both. The answer carries the page after the step when include_page is true. After a select that left a slider beside the value asked, not on it, the answer may carry other_stop: the stop on the value's other side next to the handle's, with what the slider shows there when the host read it.",
   "examples": {
     "click an element": {
       "where": "POST /sessions/{id}/action",
@@ -104,6 +104,26 @@
       "body": {
         "ok": true,
         "url": "https://shop.example.test/cart"
+      }
+    },
+    "the answer after a select that left a slider beside the time asked": {
+      "where": "POST /sessions/{id}/action",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "ok": true,
+        "url": "https://travel.example.test/flights",
+        "other_stop": {"value": 12, "text": "Fri 10:21 AM"}
+      }
+    },
+    "the answer after a select that left a slider beside the number asked": {
+      "where": "POST /sessions/{id}/action",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "ok": true,
+        "url": "https://travel.example.test/flights",
+        "other_stop": {"value": 200}
       }
     }
   }

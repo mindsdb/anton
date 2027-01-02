@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
+from anton.core.backends.user_text import SHOWN_LABEL
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
@@ -26,6 +27,7 @@ from anton.core.utils.write_check import (
     HttpWrite,
     HttpWriteRule,
     ProjectSnapshot,
+    SnapshotLabel,
     SqlWrite,
     UncheckedCause,
     find_cell_writes,
@@ -252,18 +254,32 @@ class WriteGate:
     async def begin_turn(self, *, manager: ScratchpadManager) -> None:
         self.unanswered = False
         taken_at = time.time()
-        roots: list[tuple[Literal["project", "shared"], Path]] = []
-        if manager.workspace_path is not None:
-            roots.append(("project", manager.workspace_path))
+        roots: list[tuple[SnapshotLabel, Path]] = []
+        if manager.cell_working_directory is not None:
+            roots.append(("project", manager.cell_working_directory))
+        if manager.workspace_path is not None and manager.workspace_path != manager.cell_working_directory:
+            # Only the cell cwd matches a relative filename. The Project
+            # checkout still matters when a cell writes to its absolute path.
+            roots.append(("checkout", manager.workspace_path))
         policy = cell_sandbox_of(manager)
         if policy is not None and policy.shared_dir is not None:
             roots.append(("shared", policy.shared_dir))
-        self.snapshots = tuple([
-            await asyncio.to_thread(
-                snapshot_project_files, root=root, label=label, taken_at=taken_at
+
+        def take_snapshots():
+            # Preserve the Project/shared labels ordinary chats already use.
+            # Extra checkouts come from the host's canonical worktree paths.
+            seen = {root for _, root in roots}
+            for tree in getattr(manager, "worktree_dirs", ()):
+                if tree not in seen:
+                    roots.append(("worktree", tree))
+                    seen.add(tree)
+            return tuple(
+                snapshot_project_files(root=root, label=label, taken_at=taken_at,
+                                       stores_workspace=root == manager.workspace_path)
+                for label, root in roots
             )
-            for label, root in roots
-        ])
+
+        self.snapshots = await asyncio.to_thread(take_snapshots)
 
 
 class WriteApprovalDecision(BaseModel):
@@ -340,6 +356,8 @@ def _wholes(change: FileChange) -> str:
     wholes = []
     if change.whole_project:
         wholes.append("the whole project folder")
+    if change.whole_worktree:
+        wholes.append("this agent's worktree")
     if change.whole_shared:
         wholes.append("the whole shared folder")
     return " and ".join(wholes)
@@ -1078,7 +1096,7 @@ def workspace_discovery_names(manager) -> dict:
         pads = []
     root_names: list[str] = []
     try:
-        root = manager.workspace_path
+        root = manager.cell_working_directory
         if root is not None:
             # Hidden entries are excluded deliberately: this block ships to
             # the model, and filenames hinting at secret locations (.env,
@@ -1201,7 +1219,9 @@ def observe_scratchpad_cell(session, name: str, cell) -> None:
         )
 
 
-async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat"):
+async def prepare_scratchpad_exec(
+    session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat", agent_cell: bool = True
+):
     """Validate and prepare a scratchpad exec call.
 
     Returns (pad, code, description, estimated_time, estimated_seconds) or
@@ -1217,7 +1237,9 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     events live here, not in `handle_scratchpad` (which the streaming path
     bypasses). `origin` says whose step it is: the page builder's loops
     pass "page_builder" through `handle_scratchpad`; every other path,
-    the streaming one included, is the chat's.
+    the streaming one included, is the chat's. `agent_cell` is False for a
+    cell the host wrote (`run_command`): it leaves none of the agent's
+    variables, so it doesn't make the pad one the agent works in.
     """
     name = tc_input.get("name", "")
     code = tc_input.get("code")
@@ -1273,9 +1295,15 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
                 known |= persisted
         except Exception:
             pass
+    # Pads `run_command` used this turn. Its result names the pad and cut output stays
+    # there in `last_output`, so the agent may go to it from its own pad.
+    command_pads = getattr(session, "_command_scratchpad_names", None)
+    if not isinstance(command_pads, set):
+        command_pads = set()
+        session._command_scratchpad_names = command_pads
     confirm_new = bool(tc_input.get("confirm_new_scratchpad", False))
     challenged_before = getattr(session, "_scratchpad_challenged", False) is True
-    if name not in known and known and not confirm_new and not challenged_before:
+    if name not in known | command_pads and known and not confirm_new and not challenged_before:
         session._scratchpad_challenged = True
         existing = "', '".join(sorted(known))
         # ok=True: the challenge is guidance, not a tool failure — it must
@@ -1299,12 +1327,15 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
             # guidance from a cell that ran (`discovery.engine`).
             reason="new_scratchpad_challenged",
         )
-    seen.add(name)
-    if manager is not None and hasattr(manager, "record_agent_pad"):
-        try:
-            manager.record_agent_pad(name)
-        except Exception:
-            pass
+    if agent_cell:
+        seen.add(name)
+        if manager is not None and hasattr(manager, "record_agent_pad"):
+            try:
+                manager.record_agent_pad(name)
+            except Exception:
+                pass
+    else:
+        command_pads.add(name)
 
     pad = await session._scratchpads.get_or_create(name)
 
@@ -1357,14 +1388,16 @@ _LLM_LOGS_MAX = 1_200
 _LLM_STDERR_MAX = 2_500
 
 
-def format_cell_result(cell) -> str:
+def format_cell_result(cell, *, shown_to_user: str = "") -> str:
     """Format a Cell into a tool result string.
 
     Every section is labeled so the LLM can tell what came from where:
     [output] — print() / stdout from the cell code
     [logs]   — library logging (httpx, urllib3, etc.) captured at INFO+
     [stderr] — warnings and stderr writes
-    [error]  — Python traceback if the cell raised an exception
+    [shown to user] — `shown_to_user`, about the text the cell showed the user
+    [error]  — Python traceback if the cell raised an exception; last, because
+               what clips a long result keeps its end
 
     cowork-server's figure sources read these labels and the no-output
     sentence (cowork/harnesses/anton_harness/stream_formatter.py),
@@ -1386,8 +1419,10 @@ def format_cell_result(cell) -> str:
             half = _LLM_STDERR_MAX // 2
             stderr = stderr[:half] + "\n... (stderr truncated)\n" + stderr[-half:]
         parts.append(f"[stderr]\n{stderr}")
+    if not parts and not cell.error:
+        parts.append("Code executed successfully (no output).")
+    if shown_to_user:
+        parts.append(f"{SHOWN_LABEL}\n{shown_to_user}")
     if cell.error:
         parts.append(f"[error]\n{cell.error}")
-    if not parts:
-        return "Code executed successfully (no output)."
     return "\n".join(parts)

@@ -666,7 +666,10 @@ async def test_static_checker_fails_an_edit_that_calls_a_data_service(app):
     ws = ArtifactWorkspace(app, kind="html-app")
     result = await StaticChecker().check(ws, ["index.html"])
     assert result.status == "failed"
-    assert any(f.kind == "data_service" and "api.coingecko.com" in f.line() for f in result.findings)
+    assert any(
+        f.kind == "data_service" and "https://api.coingecko.com/api/v3/simple/price" in f.line()
+        for f in result.findings
+    )
 
 
 async def test_static_checker_passes_a_page_whose_bound_data_names_an_api_source(app):

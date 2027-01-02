@@ -176,6 +176,30 @@ def test_scan_snippet_reads_every_page_through_the_model_and_resumes(tmp_path, m
     assert progress[-1] == "Read 1 of 1 pages"
 
 
+def test_in_a_worktree_chat_the_scan_step_saves_pages_in_the_projects_output_folder(tmp_path, monkeypatch):
+    # The cells run in the agent's own checkout, and the host names the
+    # Project's .anton/output for Anton's files: none of the extracted text
+    # lands in the checkout, where a commit could stage it.
+    from anton.core.backends.wire import OUTPUT_DIR_ENV
+
+    project, tree = tmp_path / "project", tmp_path / "tree"
+    project.mkdir()
+    tree.mkdir()
+    scanned_pdf = tree / "scan.pdf"
+    _scanned_pdf(scanned_pdf, 2)
+    monkeypatch.chdir(tree)
+    monkeypatch.setenv(OUTPUT_DIR_ENV, str(project / ".anton" / "output"))
+    llm = _FakeLLM()
+    ns = {"get_llm": lambda: llm, "progress": lambda message: None, "path": str(scanned_pdf),
+          "print": lambda *a: None}
+
+    exec(_block("read_pages"), ns)
+
+    assert llm.asked == ["Page 1.", "Page 2."]
+    assert sorted(p.name for p in _out_dir(project, "scan").iterdir()) == ["page_0001.txt", "page_0002.txt"]
+    assert not (tree / ".anton").exists()
+
+
 def test_only_scanned_pages_of_a_mixed_pdf_reach_the_model(tmp_path, monkeypatch):
     # Every page sent is a model call against the person's usage, and the
     # ask-above-20 rule counts only scanned pages, so the snippet as written

@@ -8,11 +8,15 @@ import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import httpx2
 
+from .call_usage import (
+    CallStart, ProviderUsageRecord, artifact_agent_id, artifact_usage, current_usage_observer,
+    emit_usage, local_request_id, new_attempt_id, observe_usage, provider_reply_id, usage_role,
+)
 from .tracing import TraceContext, get_call_role, get_trace_context
 
 if TYPE_CHECKING:
@@ -228,6 +232,25 @@ class Usage:
     cache_creation_tokens: int = 0
     image_input_tokens: int = 0
     image_output_tokens: int = 0
+    reasoning_tokens: int = 0
+    web_search_requests: int = 0
+    request_id: str | None = None
+    served_model: str | None = None
+    timestamp: datetime | None = None
+    latency_ms: int = 0
+    gateway_session_id: str | None = None
+    # A provider can accept a call without returning its final usage. Diagnostic logs
+    # can retain observed counts, while a host pricing the call must treat them as partial.
+    final_usage: bool = True
+    attempt_id: str | None = None
+
+    def finish(self, started: CallStart, *, reply_id: object = None, gateway_session_id: str | None = None) -> None:
+        """Record when the attempt began and how long it took to deliver its usage."""
+        self.attempt_id = started.attempt_id
+        self.latency_ms = started.elapsed_ms()
+        self.timestamp = started.timestamp
+        self.request_id = provider_reply_id(reply_id)
+        self.gateway_session_id = gateway_session_id
 
     @property
     def context_tokens(self) -> int:
@@ -247,6 +270,12 @@ class LLMResponse:
     #: resolved id here; local servers echo their own name. None when the
     #: provider omitted it. Feeds the RUNTIME IDENTITY prompt block (ENG-1638).
     model: str | None = None
+    #: Native web tools the MindsHub gateway dropped from this request (`web_search`, `web_fetch`).
+    dropped_web_tools: frozenset[str] = frozenset()
+    #: The web sources the provider's native search reported for this call, as
+    #: `StreamWebSources` events (a streamed call yields them instead). Read by
+    #: the scratchpad's web_search(), which reports them to the host.
+    web_sources: tuple[StreamWebSources, ...] = ()
 
 
 @dataclass
@@ -385,9 +414,13 @@ class StreamBrowserSession:
     event carries the session id only, never a link or a key. Emitted out of
     band through ``session.emit``; ``tool_use_id`` is not known to the
     handler, so hosts correlate by ``session_id``.
+
+    ``show`` asks the host to open its browser pane beside the chat now, even
+    when the user's setting keeps the browser hidden until it is needed.
     """
 
     session_id: str
+    show: bool = False
 
 
 @dataclass
@@ -400,6 +433,40 @@ class StreamServedModels:
     """
 
     calls: tuple[tuple[str, str, str], ...]
+
+
+@dataclass
+class StreamWebToolsDropped:
+    """The gateway dropped these native web tools (``web_search``, ``web_fetch``).
+
+    Sent before any output. The session consumes it; a host that streams a provider itself must handle it.
+    """
+
+    tools: frozenset[str]
+
+
+@dataclass
+class StreamWebSources:
+    """Web pages a search found, for hosts that show them as sources.
+
+    ``tool_use_id`` is the step that searched: the call of the fallback
+    ``web_search`` tool, the scratchpad cell that called ``web_search()``, or
+    the provider's own id for a native search inside a model call (Anthropic's
+    ``server_tool_use`` id, OpenAI's ``web_search_call`` id); None when the
+    provider names no search. Each source is ``{"url", "title", "snippet",
+    "published_date"}``, at most ``MAX_WEB_SOURCES`` per event, snippets at
+    most ``MAX_WEB_SOURCE_SNIPPET`` characters. ``cited_urls`` are the URLs the
+    model's text cited (native citations or annotations), possibly empty.
+
+    Display only: the model never sees it, and a host that doesn't know it
+    ignores it. Build one with ``anton.core.llm.web_sources.web_sources_event``,
+    which normalizes the fields and never raises.
+    """
+
+    tool_use_id: str | None
+    query: str | None
+    sources: list[dict]
+    cited_urls: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -427,6 +494,8 @@ StreamEvent = (
     | StreamReasoningDelta
     | StreamBrowserSession
     | StreamServedModels
+    | StreamWebToolsDropped
+    | StreamWebSources
     | StreamTurnEnded
 )
 
@@ -2792,16 +2861,40 @@ class LLMProvider(ABC):
     # it to send the record to its host.
     usage_sink: Callable[[dict], None] | None = None
 
-    def log_usage(self, *, model: str, usage: Usage, served_model: str | None) -> None:
+    # A host using an OpenAI-compatible transport for another vendor sets
+    # the payer's identity at construction (for example, "gemini").
+    usage_provider: str | None = None
+
+    def log_usage(
+        self, *, model: str, usage: Usage, served_model: str | None, diagnostic: bool = True,
+    ) -> None:
         """Report one call's usage to `usage_sink`, or log it when `ANTON_USAGE_LOG` is on.
 
         Called where the usage is first known, before any check on the reply
         can raise, so a billed call that then fails is still counted.
         """
-        if self.usage_sink is None and not usage_log_enabled():
+        role = get_call_role() or self.trace_role
+        if current_usage_observer() is not None:
+            provider = self.usage_provider or self.name
+            if usage.attempt_id is None:
+                usage.attempt_id = new_attempt_id()
+            if usage.request_id is None:
+                usage.request_id = local_request_id()
+            emit_usage(ProviderUsageRecord(
+                model=model, served_model=served_model, role=usage_role(role), provider=provider,
+                agent_id=artifact_agent_id(role), attempt_id=usage.attempt_id,
+                request_id=usage.request_id, status="ok" if usage.final_usage else "error",
+                timestamp=usage.timestamp or datetime.now(timezone.utc), latency_ms=usage.latency_ms,
+                gateway_session_id=usage.gateway_session_id,
+                input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens, cache_creation_tokens=usage.cache_creation_tokens,
+                image_input_tokens=usage.image_input_tokens, image_output_tokens=usage.image_output_tokens,
+                reasoning_tokens=usage.reasoning_tokens, web_search_requests=usage.web_search_requests,
+            ))
+        if not diagnostic or (self.usage_sink is None and not usage_log_enabled()):
             return
         record = _usage_record(
-            role=get_call_role() or self.trace_role, model=model, served_model=served_model,
+            role=role, model=model, served_model=served_model,
             input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
             cache_read=usage.cache_read_tokens, cache_creation=usage.cache_creation_tokens,
             image_input=usage.image_input_tokens, image_output=usage.image_output_tokens,

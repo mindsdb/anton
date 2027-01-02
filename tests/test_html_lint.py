@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 
@@ -389,8 +390,8 @@ def test_a_static_page_reaching_another_host_is_blocked_like_the_preview(tmp_pat
     )
     findings = lint_html(page, cell_sandbox=None)
     blocked = [f.detail for f in findings if f.kind == "blocked_request"]
-    assert any("query1.finance.yahoo.com" in d for d in blocked)
-    assert any("stream.example.com" in d for d in blocked)
+    hosts = {urlparse(d).hostname for d in blocked}
+    assert {"query1.finance.yahoo.com", "stream.example.com"} <= hosts
     assert not any(d.startswith("data:") for d in blocked)
 
 
@@ -411,7 +412,7 @@ def test_a_static_page_served_over_http_is_held_to_the_same_hosts(tmp_path: Path
     policy = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "denied",))
     findings = lint_html(page, cell_sandbox=policy)
     blocked = [f.detail for f in findings if f.kind == "blocked_request"]
-    assert any("query1.finance.yahoo.com" in d for d in blocked)
+    assert {"query1.finance.yahoo.com"} <= {urlparse(d).hostname for d in blocked}
 
 
 @requires_browser
@@ -425,8 +426,9 @@ def test_a_static_page_reaches_the_hosts_it_is_given_and_no_other(tmp_path: Path
     )
     blocked = [f.detail for f in lint_html(page, cell_sandbox=None, hosts=("allowed.example.test",))
                if f.kind == "blocked_request"]
-    assert not any("allowed.example.test" in d for d in blocked)
-    assert any("cdn.jsdelivr.net" in d for d in blocked)
+    hosts = {urlparse(d).hostname for d in blocked}
+    assert {"cdn.jsdelivr.net"} <= hosts
+    assert not {"allowed.example.test"} & hosts
 
 
 @requires_browser
@@ -438,7 +440,7 @@ def test_a_static_page_given_no_host_reaches_none(tmp_path: Path):
         "</script></body></html>"
     )
     blocked = [f.detail for f in lint_html(page, cell_sandbox=None, hosts=()) if f.kind == "blocked_request"]
-    assert any("cdn.jsdelivr.net" in d for d in blocked)
+    assert {"cdn.jsdelivr.net"} <= {urlparse(d).hostname for d in blocked}
 
 
 def test_overlapping_text_becomes_a_finding():

@@ -16,6 +16,7 @@ from contextlib import aclosing
 
 from openai import AsyncAzureOpenAI
 
+from .call_usage import CallStart, NO_FAILOVER_MODELS, current_usage_observer, valid_count
 from .effort import LONGEST_SILENCE_S
 from .transport import model_http_client
 from .provider import register_provider, safe_parse_tool_input, unregister_provider
@@ -36,6 +37,7 @@ from .provider import (
     StreamToolUseDelta,
     StreamToolUseEnd,
     StreamToolUseStart,
+    StreamWebToolsDropped,
     TokenLimitExceeded,
     ToolCall,
     TransientProviderError,
@@ -55,6 +57,12 @@ from .provider import (
     mindshub_model_restriction,
     raise_on_empty_response,
     ensure_replayable_tool_call,
+)
+from .web_sources import (
+    WebSourcesCollector,
+    chat_annotations_cite,
+    responses_output_sources,
+    responses_search_call,
 )
 
 if TYPE_CHECKING:
@@ -1372,6 +1380,22 @@ def _native_web_entries_for_flavor(
     return []
 
 
+# The gateway's names for a web tool it dropped, and ours.
+_DROPPED_WEB_TOOL_LABELS = {
+    "tools.web_search.unavailable": "web_search",
+    "tools.fetch.unavailable": "web_fetch",
+}
+
+
+def _dropped_web_tools(headers) -> frozenset[str]:
+    """The web tools the gateway's ``X-MindsHub-Dropped-Params`` header says did not run."""
+    value = headers.get("x-mindshub-dropped-params") if headers is not None else None
+    if not isinstance(value, str):
+        return frozenset()
+    labels = (label.strip() for label in value.split(","))
+    return frozenset(_DROPPED_WEB_TOOL_LABELS[label] for label in labels if label in _DROPPED_WEB_TOOL_LABELS)
+
+
 def build_chat_completion_kwargs(
     *,
     model: str,
@@ -1415,27 +1439,48 @@ def _split_cached_input(usage) -> tuple[int, int, int]:
     if usage is None:
         return 0, 0, 0
 
-    def _as_int(value) -> int:
-        # Gateways and test doubles put non-numeric junk in usage fields;
-        # anything that isn't a real number counts as 0, never a crash.
-        return value if isinstance(value, int) else 0
-
-    total = _as_int(getattr(usage, "prompt_tokens", None)) or _as_int(
-        getattr(usage, "input_tokens", None)
-    )
-    details = (
-        getattr(usage, "prompt_tokens_details", None)
-        or getattr(usage, "input_tokens_details", None)
-    )
-    read = _as_int(getattr(details, "cached_tokens", None)) if details is not None else 0
-    write = (
-        _as_int(getattr(details, "cache_write_tokens", None)) if details is not None else 0
-    )
+    total = getattr(usage, "prompt_tokens", None)
+    if valid_count(total):
+        details = getattr(usage, "prompt_tokens_details", None)
+    else:
+        total = getattr(usage, "input_tokens", None)
+        details = getattr(usage, "input_tokens_details", None)
+    read = _reported_count(details, "cached_tokens")
+    write = _reported_count(details, "cache_write_tokens")
+    if not valid_count(total):
+        return 0, read, write
     # Clamp jointly: a malformed payload must never yield negative fresh input.
     if read + write > total:
         read = min(read, total)
         write = max(0, total - read)
     return total - read - write, read, write
+
+
+def _reported_count(obj: object, field: str) -> int:
+    value = getattr(obj, field, None)
+    return value if valid_count(value) else 0
+
+
+def _openai_usage_complete(raw, input_field: str, output_field: str, details_field: str) -> bool:
+    total = getattr(raw, input_field, None)
+    if not valid_count(total) or not valid_count(getattr(raw, output_field, None)):
+        return False
+    details = getattr(raw, details_field, None)
+    buckets = [getattr(details, key, None) for key in ("cached_tokens", "cache_write_tokens")]
+    reported = [n for n in buckets if n is not None]
+    return all(valid_count(n) for n in reported) and sum(reported) <= total
+
+
+def _chat_usage(raw, model: str) -> Usage:
+    fresh, read, write = _split_cached_input(raw)
+    return Usage(
+        input_tokens=fresh, output_tokens=_reported_count(raw, "completion_tokens"),
+        final_usage=_openai_usage_complete(raw, "prompt_tokens", "completion_tokens", "prompt_tokens_details"),
+        cache_read_tokens=read, cache_creation_tokens=write,
+        context_pressure=compute_context_pressure(model, fresh + read + write),
+        reasoning_tokens=_reported_count(getattr(raw, "completion_tokens_details", None), "reasoning_tokens"),
+        web_search_requests=_reported_count(getattr(raw, "server_tool_use", None), "web_search_requests"),
+    )
 
 
 async def _aclose_stream(stream: object) -> None:
@@ -1527,9 +1572,10 @@ class OpenAIProvider(LLMProvider):
         # Power-user opt-in: set `ANTON_LANGFUSE_HEADERS=1` to force-emit
         # the headers regardless of base URL — useful when the user has
         # pointed `base_url` at their own langfuse-instrumented proxy.
-        self._emit_trace_headers = bool(base_url) and (
-            "mindshub.ai" in base_url or "mdb.ai" in base_url
-        )
+        from .endpoints import ENDPOINT_LOCAL, ENDPOINT_MINDSHUB, classify_base_url
+
+        endpoint_class = classify_base_url(base_url or "")
+        self._emit_trace_headers = endpoint_class == ENDPOINT_MINDSHUB
         if os.environ.get("ANTON_LANGFUSE_HEADERS", "").strip().lower() in {
             "1", "true", "yes", "on",
         }:
@@ -1582,13 +1628,17 @@ class OpenAIProvider(LLMProvider):
         # (or explicit `ANTON_SESSION_AFFINITY=1` opt-in) so third-party
         # gateways (Gemini, Mistral, Azure, OpenRouter) never receive unsolicited
         # headers or unknown fields.
-        from .endpoints import ENDPOINT_LOCAL, ENDPOINT_MINDSHUB, classify_base_url
-
-        endpoint_class = classify_base_url(base_url or "")
         self._is_mindshub_endpoint = (
             self._flavor == self.FLAVOR_MINDS_PASSTHROUGH
             or endpoint_class == ENDPOINT_MINDSHUB
         )
+        if self._is_mindshub_endpoint:
+            self.usage_provider = "mindshub"
+        else:
+            from urllib.parse import urlsplit
+
+            endpoint = base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+            self.usage_provider = "openai" if urlsplit(endpoint).hostname == "api.openai.com" else "openai-compatible"
         self._emit_session_affinity = (
             self._flavor == self.FLAVOR_MINDS_PASSTHROUGH
             or endpoint_class in (ENDPOINT_MINDSHUB, ENDPOINT_LOCAL)
@@ -1646,6 +1696,9 @@ class OpenAIProvider(LLMProvider):
         """
         from .images import ImageGenerationError, request_image
 
+        started = CallStart()
+        headers = self._model_headers(model)
+        gateway_session_id = self._starting_gateway_request(headers, started)
         try:
             result = await request_image(
                 self._client,
@@ -1655,14 +1708,16 @@ class OpenAIProvider(LLMProvider):
                 quality=quality,
                 output_format=output_format,
                 reference_images=reference_images,
-                extra_headers=self._build_trace_headers(),
+                extra_headers=headers,
             )
         except ImageGenerationError as exc:
             # A billed reply without a usable image is still counted.
             if exc.usage is not None:
-                self.log_usage(model=model, usage=exc.usage, served_model=None)
+                exc.usage.finish(started, reply_id=exc.usage.request_id, gateway_session_id=gateway_session_id)
+                self.log_usage(model=model, usage=exc.usage, served_model=exc.usage.served_model)
             raise
-        self.log_usage(model=model, usage=result.usage, served_model=None)
+        result.usage.finish(started, reply_id=result.usage.request_id, gateway_session_id=gateway_session_id)
+        self.log_usage(model=model, usage=result.usage, served_model=result.usage.served_model)
         return result
 
     def native_web_tools(self) -> set[str]:
@@ -1731,7 +1786,8 @@ class OpenAIProvider(LLMProvider):
         openai-compatible endpoint via `ANTON_LANGFUSE_HEADERS=1`) AND a
         `TraceContext` has been installed by `ChatSession.turn_stream`.
         """
-        if not self._emit_trace_headers:
+        observing_gateway = current_usage_observer() is not None and self.usage_provider == "mindshub"
+        if not (self._emit_trace_headers or observing_gateway):
             return None
         from .tracing import get_call_role, get_call_subpipeline, get_trace_context, surface_tag
 
@@ -1809,6 +1865,38 @@ class OpenAIProvider(LLMProvider):
 
         return headers or None
 
+    def _model_headers(self, model: str) -> dict[str, str] | None:
+        headers = self._build_trace_headers()
+        observer = current_usage_observer()
+        if (observer is not None and observer.disable_model_failover
+                and self.usage_provider == "mindshub" and model in NO_FAILOVER_MODELS):
+            return {**(headers or {}), "X-MindsHub-Allow-Failover": "false"}
+        return headers
+
+    def _starting_gateway_request(self, headers: dict | None, started: CallStart) -> str | None:
+        if self.usage_provider != "mindshub":
+            return None
+        session_id = (headers or {}).get("Langfuse-Session-Id")
+        observer = current_usage_observer()
+        if session_id and observer is not None:
+            observer.gateway_request(session_id)
+            if observer.on_gateway_attempt is not None:
+                trace_id = None
+                if not any(key.lower() == "langfuse-trace-id" for key in headers):
+                    trace_id = started.attempt_id
+                    headers["Langfuse-Trace-Id"] = trace_id
+                observer.gateway_attempt(session_id, trace_id)
+        return session_id
+
+    def _record_stream_usage(
+        self, *, model: str, served_model: str | None, usage: Usage, usage_seen: bool,
+        stream_started: bool, started: CallStart, reply_id: object, gateway_session_id: str | None,
+    ) -> None:
+        usage.finish(started, reply_id=reply_id, gateway_session_id=gateway_session_id)
+        if stream_started:
+            usage.final_usage = usage_seen and usage.final_usage
+            self.log_usage(model=model, usage=usage, served_model=served_model, diagnostic=usage_seen)
+
     def _marks_claude_cache(self, model: str) -> bool:
         """Whether chat.completions requests carry Claude cache marks (only Claude models get them)."""
         if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
@@ -1839,17 +1927,24 @@ class OpenAIProvider(LLMProvider):
             return {**kwargs, "messages": unmarked_messages}
         return None
 
-    async def _create_chat(self, kwargs: dict, model: str, unmarked_messages: list[dict]):
-        """chat.completions.create, sent again without each field the endpoint refuses."""
+    async def _create_chat(
+        self, kwargs: dict, model: str, unmarked_messages: list[dict], *, raw: bool = False
+    ):
+        """chat.completions.create, sent again without each field the endpoint refuses.
+
+        ``raw`` returns the SDK's raw response, for a caller that reads the headers.
+        """
+        completions = self._client.chat.completions
+        create = completions.with_raw_response.create if raw else completions.create
         for _ in range(2):  # `user` and `cache_control`, in either order
             try:
-                return await self._client.chat.completions.create(**kwargs)
+                return await create(**kwargs)
             except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
                 retry_kwargs = self._chat_retry_kwargs(kwargs, exc, model, unmarked_messages)
                 if retry_kwargs is None:
                     raise
                 kwargs = retry_kwargs
-        return await self._client.chat.completions.create(**kwargs)
+        return await create(**kwargs)
 
     async def complete(
         self,
@@ -1905,12 +2000,16 @@ class OpenAIProvider(LLMProvider):
             merged_tools.extend(_translate_tools(tools))
         # Native server-tool entries (mdb.ai passthrough) are appended *raw* so
         # they aren't routed through the function-shape translation.
-        merged_tools.extend(_native_web_entries_for_flavor(self._flavor, native_web_tools))
+        web_entries = _native_web_entries_for_flavor(self._flavor, native_web_tools)
+        merged_tools.extend(web_entries)
+        # Only the gateway takes these entries here, and only its headers say it dropped one.
+        reads_drops = bool(web_entries)
+        dropped_web_tools: frozenset[str] = frozenset()
         if merged_tools:
             kwargs["tools"] = merged_tools
         if tool_choice:
             kwargs["tool_choice"] = _translate_tool_choice(tool_choice)
-        trace_headers = self._build_trace_headers()
+        trace_headers = self._model_headers(model)
         if self._emit_session_affinity:
             affinity_key = self._session_affinity_key()
             if (self._base_url or "", model) not in _CHAT_USER_REFUSED:
@@ -1922,8 +2021,13 @@ class OpenAIProvider(LLMProvider):
         elif trace_headers:
             kwargs["extra_headers"] = trace_headers
 
+        started = CallStart()
+        gateway_session_id = self._starting_gateway_request(kwargs.get("extra_headers"), started)
         try:
-            response = await self._create_chat(kwargs, model, unmarked_messages)
+            response = await self._create_chat(kwargs, model, unmarked_messages, raw=reads_drops)
+            if reads_drops:
+                dropped_web_tools = _dropped_web_tools(response.headers)
+                response = response.parse()
         except openai.BadRequestError as exc:
             _raise_for_bad_request(exc)
             raise
@@ -1939,11 +2043,21 @@ class OpenAIProvider(LLMProvider):
                 model=model,
             ) from exc
 
+        usage = _chat_usage(response.usage, model)
+        usage.finish(started, reply_id=getattr(response, "id", None), gateway_session_id=gateway_session_id)
+        self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None),
+                       diagnostic=usage.final_usage)
+
         choice = response.choices[0]
         message = choice.message
 
         content_text = message.content or ""
         tool_calls: list[ToolCall] = []
+        # Display only (ENG-6076): the pages the answer cites, which the
+        # MindsHub passthrough reports as `annotations` in the url_citation shape.
+        web_sources = WebSourcesCollector()
+        chat_annotations_cite(web_sources, getattr(message, "annotations", None))
+        web_sources.finish()
 
         if message.tool_calls:
             for tc in message.tool_calls:
@@ -1962,24 +2076,6 @@ class OpenAIProvider(LLMProvider):
                     )
                 ))
 
-        usage_obj = response.usage
-        input_tokens, cache_read_tokens, cache_creation_tokens = _split_cached_input(
-            usage_obj
-        )
-        usage = Usage(
-            input_tokens=input_tokens,
-            output_tokens=usage_obj.completion_tokens if usage_obj else 0,
-            # All prompt-side tokens, exactly as before this split existed
-            # (the OpenAI dialect's prompt_tokens is cache-inclusive).
-            context_pressure=compute_context_pressure(
-                model, input_tokens + cache_read_tokens + cache_creation_tokens
-            ),
-            cache_read_tokens=cache_read_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-        )
-        if usage_obj is not None:
-            self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None))
-
         raise_on_empty_response(
             content=content_text, tool_calls=tool_calls,
             stop_reason=choice.finish_reason, model=model,
@@ -1991,6 +2087,8 @@ class OpenAIProvider(LLMProvider):
             usage=usage,
             stop_reason=choice.finish_reason,
             model=getattr(response, "model", None),
+            dropped_web_tools=dropped_web_tools,
+            web_sources=tuple(web_sources.events),
         )
 
     async def stream(
@@ -2054,10 +2152,11 @@ class OpenAIProvider(LLMProvider):
         merged_tools: list[dict] = []
         if tools:
             merged_tools.extend(_translate_tools(tools))
-        merged_tools.extend(_native_web_entries_for_flavor(self._flavor, native_web_tools))
+        web_entries = _native_web_entries_for_flavor(self._flavor, native_web_tools)
+        merged_tools.extend(web_entries)
         if merged_tools:
             kwargs["tools"] = merged_tools
-        trace_headers = self._build_trace_headers()
+        trace_headers = self._model_headers(model)
         if self._emit_session_affinity:
             affinity_key = self._session_affinity_key()
             if (self._base_url or "", model) not in _CHAT_USER_REFUSED:
@@ -2071,16 +2170,17 @@ class OpenAIProvider(LLMProvider):
 
         content_text = ""
         tool_calls: list[ToolCall] = []
-        input_tokens = 0
-        output_tokens = 0
-        cache_read_tokens = 0
-        cache_creation_tokens = 0
+        usage = Usage()
+        reply_id = None
         stop_reason: str | None = None
         # What the server says it is serving; every chunk carries it (ENG-1638).
         served_model: str | None = None
 
         # Track tool call deltas by index
         tc_state: dict[int, dict] = {}
+        # Display only (ENG-6076): pages the answer cites, from `annotations`
+        # on a delta, yielded once the text is complete.
+        web_sources = WebSourcesCollector()
 
         # True once the 200 stream has been established. Anything that fails
         # AFTER this point is mid-stream: the SDK's retry wrapper already
@@ -2090,19 +2190,26 @@ class OpenAIProvider(LLMProvider):
         usage_seen = False
 
         stream = None
+        started = CallStart()
+        gateway_session_id = self._starting_gateway_request(kwargs.get("extra_headers"), started)
         try:
             stream = await self._create_chat(kwargs, model, unmarked_messages)
             stream_started = True
+            if web_entries:
+                dropped = _dropped_web_tools(getattr(getattr(stream, "response", None), "headers", None))
+                if dropped:
+                    yield StreamWebToolsDropped(tools=dropped)
             async for chunk in stream:
                 served_model = getattr(chunk, "model", None) or served_model
+                reply_id = getattr(chunk, "id", None) or reply_id
                 if chunk.usage:
                     usage_seen = True
-                    (
-                        input_tokens,
-                        cache_read_tokens,
-                        cache_creation_tokens,
-                    ) = _split_cached_input(chunk.usage)
-                    output_tokens = chunk.usage.completion_tokens
+                    usage = _chat_usage(chunk.usage, model)
+                    # OpenAI's final usage-only chunk has no choices. Some providers
+                    # instead attach it to the finish choice. Earlier counters are
+                    # running totals and cannot price a stream that stops here.
+                    terminal_usage = not chunk.choices or any(c.finish_reason is not None for c in chunk.choices)
+                    usage.final_usage = usage.final_usage and terminal_usage
 
                 if not chunk.choices:
                     continue
@@ -2135,6 +2242,8 @@ class OpenAIProvider(LLMProvider):
                 )
                 if isinstance(reasoning_delta, str) and reasoning_delta:
                     yield StreamReasoningDelta(text=reasoning_delta)
+
+                chat_annotations_cite(web_sources, getattr(delta, "annotations", None))
 
                 # Tool call deltas
                 if delta.tool_calls:
@@ -2241,19 +2350,14 @@ class OpenAIProvider(LLMProvider):
             ) from exc
 
         finally:
-            await _aclose_stream(stream)
-
-        usage = Usage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            context_pressure=compute_context_pressure(
-                model, input_tokens + cache_read_tokens + cache_creation_tokens
-            ),
-            cache_read_tokens=cache_read_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-        )
-        if usage_seen:
-            self.log_usage(model=model, usage=usage, served_model=served_model)
+            try:
+                self._record_stream_usage(
+                    model=model, served_model=served_model, usage=usage, usage_seen=usage_seen,
+                    stream_started=stream_started, started=started, reply_id=reply_id,
+                    gateway_session_id=gateway_session_id,
+                )
+            finally:
+                await _aclose_stream(stream)
 
         # Finalize tool calls. Same safe-parse protection as the
         # non-streaming path — a model cut off mid-JSON-arguments
@@ -2305,6 +2409,10 @@ class OpenAIProvider(LLMProvider):
                     provider="The model provider", code="truncated_stream",
                     session_backoff=False, model=model,
                 )
+
+        cited = web_sources.finish()
+        if cited is not None:
+            yield cited
 
         yield StreamComplete(
             response=LLMResponse(
@@ -2410,7 +2518,7 @@ class OpenAIProvider(LLMProvider):
         ):
             kwargs["prompt_cache_key"] = self._session_affinity_key()
         # Same trace headers as the chat.completions path.
-        trace_headers = self._build_trace_headers()
+        trace_headers = self._model_headers(model)
         if trace_headers:
             kwargs["extra_headers"] = trace_headers
         # `store` is left at the provider default on purpose. store=False was
@@ -2481,6 +2589,8 @@ class OpenAIProvider(LLMProvider):
             reasoning_effort=reasoning_effort,
         )
 
+        started = CallStart()
+        gateway_session_id = self._starting_gateway_request(kwargs.get("extra_headers"), started)
         try:
             response = await self._create_response(kwargs)
         except openai.BadRequestError as exc:
@@ -2498,12 +2608,11 @@ class OpenAIProvider(LLMProvider):
                 model=model,
             ) from exc
 
-        if getattr(response, "usage", None) is not None:
-            self.log_usage(
-                model=model, usage=_responses_usage(response, model),
-                served_model=getattr(response, "model", None),
-            )
-        return _parse_response_object(response, model)
+        usage = _responses_usage(response, model)
+        usage.finish(started, reply_id=getattr(response, "id", None), gateway_session_id=gateway_session_id)
+        self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None),
+                       diagnostic=usage.final_usage)
+        return _parse_response_object(response, model, usage)
 
     async def _stream_via_responses(
         self,
@@ -2530,10 +2639,8 @@ class OpenAIProvider(LLMProvider):
 
         content_text = ""
         tool_calls: list[ToolCall] = []
-        input_tokens = 0
-        output_tokens = 0
-        cache_read_tokens = 0
-        cache_creation_tokens = 0
+        usage = Usage()
+        reply_id = None
         stop_reason: str | None = None
         served_model: str | None = None  # from the final Response object (ENG-1638)
         usage_seen = False
@@ -2541,17 +2648,26 @@ class OpenAIProvider(LLMProvider):
         # Map output_index → in-flight function-call state. Responses API uses
         # a per-output_index stable handle for streaming arguments.
         fc_state: dict[int, dict] = {}
+        # Display only (ENG-6076): web_search_call items as they finish, then
+        # the url_citation annotations on the final response.
+        web_sources = WebSourcesCollector()
 
         # See the chat-completions path: True once the 200 stream is established;
         # a failure after this is mid-stream and was never SDK-retried (ENG-673).
         stream_started = False
 
         stream = None
+        started = CallStart()
+        gateway_session_id = self._starting_gateway_request(kwargs.get("extra_headers"), started)
         try:
             stream = await self._create_response(kwargs)
             stream_started = True
             async for event in stream:
                 etype = getattr(event, "type", "")
+                envelope = getattr(event, "response", None)
+                if envelope is not None:
+                    reply_id = getattr(envelope, "id", None) or reply_id
+                    served_model = getattr(envelope, "model", None) or served_model
 
                 # Text deltas
                 if etype == "response.output_text.delta":
@@ -2590,6 +2706,13 @@ class OpenAIProvider(LLMProvider):
                         if call_id and name:
                             fc_state[idx]["started"] = True
                             yield StreamToolUseStart(id=call_id, name=name)
+
+                elif etype == "response.output_item.done":
+                    item = getattr(event, "item", None)
+                    if getattr(item, "type", None) == "web_search_call":
+                        found = responses_search_call(web_sources, item)
+                        if found is not None:
+                            yield found
 
                 # Function-call argument deltas
                 elif etype == "response.function_call_arguments.delta":
@@ -2640,17 +2763,15 @@ class OpenAIProvider(LLMProvider):
                 elif etype in ("response.completed", "response.incomplete"):
                     final_response = getattr(event, "response", None)
                     if final_response is not None:
-                        usage = getattr(final_response, "usage", None)
-                        if usage is not None:
+                        if getattr(final_response, "usage", None) is not None:
                             usage_seen = True
-                            (
-                                input_tokens,
-                                cache_read_tokens,
-                                cache_creation_tokens,
-                            ) = _split_cached_input(usage)
-                            output_tokens = getattr(usage, "output_tokens", 0) or 0
+                            usage = _responses_usage(final_response, model)
                         stop_reason = _responses_stop_reason(final_response)
                         served_model = getattr(final_response, "model", None) or served_model
+                        for found in responses_output_sources(
+                            web_sources, getattr(final_response, "output", None),
+                        ):
+                            yield found
 
                 # A failed response and a stream `error` event both arrive as
                 # ordinary events (the SDK only raises on a top-level `error`
@@ -2662,9 +2783,8 @@ class OpenAIProvider(LLMProvider):
                 elif etype in ("response.failed", "error"):
                     failed = getattr(event, "response", None) if etype == "response.failed" else None
                     if getattr(failed, "usage", None) is not None:
-                        # Billed though it failed, and this raise skips the usage line below.
-                        self.log_usage(model=model, usage=_responses_usage(failed, model),
-                                       served_model=getattr(failed, "model", None))
+                        usage_seen = True
+                        usage = _responses_usage(failed, model)
                     error = (getattr(getattr(event, "response", None), "error", None)
                              if etype == "response.failed" else event)
                     body = _responses_error_body(error)
@@ -2734,7 +2854,14 @@ class OpenAIProvider(LLMProvider):
             ) from exc
 
         finally:
-            await _aclose_stream(stream)
+            try:
+                self._record_stream_usage(
+                    model=model, served_model=served_model, usage=usage, usage_seen=usage_seen,
+                    stream_started=stream_started, started=started, reply_id=reply_id,
+                    gateway_session_id=gateway_session_id,
+                )
+            finally:
+                await _aclose_stream(stream)
 
         # Calls still open here never saw `.done` (the stream was cut at the
         # token budget): finalize them like the chat reader so a cut call
@@ -2751,18 +2878,6 @@ class OpenAIProvider(LLMProvider):
             if info["started"]:
                 yield StreamToolUseEnd(id=info["call_id"])
 
-        usage = Usage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            context_pressure=compute_context_pressure(
-                model, input_tokens + cache_read_tokens + cache_creation_tokens
-            ),
-            cache_read_tokens=cache_read_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-        )
-        if usage_seen:
-            self.log_usage(model=model, usage=usage, served_model=served_model)
-
         # Same rule as the chat.completions reader (ENG-673): a stream that
         # ended with no terminal event and produced nothing was cut, and must
         # fail fast rather than hand back an empty answer.
@@ -2778,6 +2893,10 @@ class OpenAIProvider(LLMProvider):
                     provider="The model provider", code="truncated_stream",
                     session_backoff=False, model=model,
                 )
+
+        cited = web_sources.finish()
+        if cited is not None:
+            yield cited
 
         yield StreamComplete(
             response=LLMResponse(
@@ -2826,7 +2945,7 @@ def _responses_error_body(error) -> dict:
     return {"code": code, "message": message or "The model provider failed the response."}
 
 
-def _parse_response_object(response, model: str) -> LLMResponse:
+def _parse_response_object(response, model: str, usage: Usage | None = None) -> LLMResponse:
     """Convert a Responses API ``Response`` object into our unified ``LLMResponse``.
 
     The response contains an ``output`` array of items: messages (with
@@ -2858,7 +2977,8 @@ def _parse_response_object(response, model: str) -> LLMResponse:
                 parse_error=parse_error, repaired=repaired,
             )))
         # Other item types (web_search_call, reasoning, etc.) are skipped —
-        # the model's output_text already incorporates their effects.
+        # the model's output_text already incorporates their effects. Their
+        # sources are read below for display only (ENG-6076).
 
     if getattr(response, "status", None) == "failed":
         body = _responses_error_body(getattr(response, "error", None))
@@ -2877,12 +2997,16 @@ def _parse_response_object(response, model: str) -> LLMResponse:
         content=content_text, tool_calls=tool_calls, stop_reason=status, model=model,
     )
 
+    web_sources = WebSourcesCollector()
+    responses_output_sources(web_sources, getattr(response, "output", None))
+    web_sources.finish()
     return LLMResponse(
         content=content_text,
         tool_calls=tool_calls,
-        usage=_responses_usage(response, model),
+        usage=usage or _responses_usage(response, model),
         stop_reason=status,
         model=getattr(response, "model", None),
+        web_sources=tuple(web_sources.events),
     )
 
 
@@ -2892,13 +3016,19 @@ def _responses_usage(response, model: str) -> Usage:
     # Responses API returns usage.input_tokens=None on web-search responses,
     # which a bare getattr default does NOT catch. Mirrors the streaming path.
     input_tokens, cache_read_tokens, cache_creation_tokens = _split_cached_input(usage)
-    output_tokens = (getattr(usage, "output_tokens", 0) or 0) if usage else 0
+    output_tokens = _reported_count(usage, "output_tokens")
     return Usage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        final_usage=_openai_usage_complete(usage, "input_tokens", "output_tokens", "input_tokens_details"),
         context_pressure=compute_context_pressure(
             model, input_tokens + cache_read_tokens + cache_creation_tokens
         ),
         cache_read_tokens=cache_read_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        reasoning_tokens=_reported_count(getattr(usage, "output_tokens_details", None), "reasoning_tokens"),
+        web_search_requests=sum(
+            1 for item in (getattr(response, "output", None) or ())
+            if getattr(item, "type", None) == "web_search_call"
+        ),
     )

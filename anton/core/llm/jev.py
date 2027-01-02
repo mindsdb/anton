@@ -14,6 +14,12 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from .call_usage import CallStart, ProviderUsageRecord, current_usage_observer
+
+# The Jev version every anton caller uses: the completion verifier, the browser
+# (run steps and their risk rating, the signed-in check, tab tidy), the
+# quick-edit router and the scratchpad's classify helpers.
+JEV_MODEL = "jev-1.16.0"
 
 STATUSES = ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK")
 
@@ -58,6 +64,29 @@ def _usage(body: object) -> dict:
     return {}
 
 
+def _record_reply(*, body: object, model: str, endpoint: str, usage_provider: str | None,
+                  role: str, started: CallStart) -> None:
+    from .endpoints import ENDPOINT_MINDSHUB, classify_base_url
+
+    observer = current_usage_observer()
+    if observer is None or not isinstance(body, dict):
+        return
+    usage = _usage(body)
+    payer = usage_provider
+    if payer is None:
+        payer = "mindshub" if classify_base_url(endpoint) == ENDPOINT_MINDSHUB else "openai-compatible"
+    mindshub = payer == "mindshub"
+    reply_id = body.get("id")
+    served = body.get("model")
+    observer.record(ProviderUsageRecord(
+        model="jev" if mindshub else model,
+        served_model="jev" if mindshub else served,
+        provider=payer, role=role,
+        request_id=reply_id, attempt_id=started.attempt_id, timestamp=started.timestamp,
+        latency_ms=started.elapsed_ms(), status="ok" if usage else "error", **usage,
+    ))
+
+
 def _probability(value: object) -> float:
     # bool is an int subclass; a JSON true must not pass as probability 1.
     if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
@@ -77,6 +106,7 @@ async def classify(
     timeout_s: float,
     client=None,
     headers: dict[str, str] | None = None,
+    usage_provider: str | None = None,
 ) -> JevVerdict:
     """POST one decision request. Never raises; failures come back in ``error``.
 
@@ -95,6 +125,7 @@ async def classify(
         # A hard wall-clock bound: httpx's own timeout is per phase, so a
         # trickling response could otherwise outlive it.
         async with asyncio.timeout(timeout_s):
+            dispatch = CallStart()
             response = await client.post(
                 f"{base_url.rstrip('/')}/decisions",
                 headers={**(headers or {}), "Authorization": f"Bearer {api_key}"},
@@ -129,6 +160,8 @@ async def classify(
         p_complete = _probability(probabilities["COMPLETE"])
     except Exception:  # any shape problem is one error class
         return JevVerdict(ms=ms, error="malformed", **usage)
+    _record_reply(body=body, model=model, endpoint=base_url, usage_provider=usage_provider,
+                  role="jev_verifier", started=dispatch)
     return JevVerdict(
         status=status, p_status=p_status, p_complete=p_complete, ms=ms, model=str(body.get("model") or ""),
         **usage,
@@ -223,6 +256,7 @@ async def decide(
     url: str = "",
     headers: dict[str, str] | None = None,
     retry_policy_unavailable: bool = False,
+    usage_provider: str | None = None,
 ) -> JevDecision:
     """POST one decision request with any questions. Never raises.
 
@@ -246,6 +280,7 @@ async def decide(
     try:
         async with asyncio.timeout(timeout_s):
             for attempt in range(2):
+                dispatch = CallStart()
                 response = await client.post(
                     url or f"{base_url.rstrip('/')}/decisions",
                     headers={**(headers or {}), "Authorization": f"Bearer {api_key}"},
@@ -276,6 +311,8 @@ async def decide(
             raise ValueError("answers is not an object")
     except Exception:
         return JevDecision(answers={}, ms=ms, error="malformed")
+    _record_reply(body=body, model=model, endpoint=url or base_url, usage_provider=usage_provider,
+                  role="jev_decision", started=dispatch)
     return JevDecision(answers=answers, ms=ms, model=str(body.get("model") or ""))
 
 
@@ -306,7 +343,6 @@ def detach_conversation(headers: dict[str, str]) -> dict[str, str]:
 # they halve the tokens per text, but Jev then gives about 1.5 times as many
 # texts p < 0.9, which the agent re-checks with the chat model.
 
-CLASSIFY_MODEL = "jev-1.13.0"
 # The MindsHub edge refuses an IP address for a minute once it sends about 300
 # non-model requests in a minute, decisions included. Stay below with a margin.
 CLASSIFY_PER_MINUTE = 270
@@ -405,7 +441,8 @@ async def decide_many(
     base_url: str,
     api_key: str,
     pacer: Pacer,
-    model: str = CLASSIFY_MODEL,
+    model: str = JEV_MODEL,
+    usage_provider: str | None = None,
     headers: dict[str, str] | None = None,
     client=None,
     concurrency: int = CLASSIFY_CONCURRENCY,
@@ -456,6 +493,7 @@ async def decide_many(
                 base_url=base_url, api_key=api_key, model=model, state=BATCH_STATE,
                 questions={f"t{i}": questions[i] for i in batch},
                 timeout_s=timeout_s, client=client, headers=headers,
+                usage_provider=usage_provider,
             )
             error = decision.error
             if not error:
@@ -565,7 +603,6 @@ def yes_no_result(decision: JevDecision) -> dict:
 
 # ── which decisions model, if any (ENG-4227) ─────────────────────────
 
-DEFAULT_DECISIONS_MODEL = "jev-1.13.0"
 _DISABLED = ("", "off", "none", "false", "0")
 
 
@@ -638,7 +675,7 @@ def _active_mindshub(settings) -> tuple[str, str] | None:
 
 def default_decisions_model(settings) -> str | None:
     """The decisions model when none is configured: Jev when the LLM provider is MindsHub, otherwise none."""
-    return DEFAULT_DECISIONS_MODEL if _active_mindshub(settings) else None
+    return JEV_MODEL if _active_mindshub(settings) else None
 
 
 def decisions_model(settings) -> str | None:

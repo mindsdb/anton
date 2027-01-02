@@ -206,6 +206,7 @@ _JOB_CASES = {
         "tests/test_write_check.py::test_a_saved_script_run_in_a_folder_spelled_in_another_case_stays_unread",
         "tests/test_write_check.py::test_a_saved_script_whose_own_folder_or_file_is_another_spelling_stays_unread"
         "[in-a-folder-spelled-in-another-case]",
+        "tests/test_seatbelt.py::test_seatbelt_executes_in_the_assigned_worktree_and_denies_its_sibling",
     ),
     "sandbox-packages": (
         "tests/test_reading_files_skill.py",

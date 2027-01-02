@@ -541,6 +541,83 @@ async def test_generate_without_a_workspace_refuses_plain_files(tmp_path: Path, 
     assert seen["attachments"] == []
 
 
+async def test_generate_in_a_worktree_chat_takes_attachments_from_its_checkouts_not_the_project(
+    tmp_path: Path, monkeypatch, decline_fast_path,
+):
+    """Attachments follow the read tools: every checkout the host assigned is
+    in, the Project checkout is not, and the Project's artifacts still are."""
+    project, tree, other = tmp_path / "project", tmp_path / "tree", tmp_path / "other"
+    files = {
+        "report": tree / "data" / "report.csv",
+        "notes": other / "notes.csv",
+        "secret": project / "secret.csv",
+        "chart": project / ".anton" / "artifacts" / "chart" / "chart.png",
+    }
+    for path in files.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("a,b\n1,2\n")
+    art = tmp_path / "art"
+    art.mkdir()
+    seen = {}
+
+    async def fake_run(state, *, entry):
+        seen["attachments"] = list(state.attachments)
+        seen["trace"] = list(state.trace)
+        return {"status": "generated", "files_written": [], "internal_files": [], "trace": []}
+
+    monkeypatch.setattr(orchestrator, "run", fake_run)
+    monkeypatch.setattr(engine, "_scratchpads_context", lambda session: "")
+    monkeypatch.setattr(orchestrator, "_datasource_catalog", lambda session: None)
+    session = SimpleNamespace(
+        act_first=False,
+        _workspace=SimpleNamespace(base=project, artifacts_dir=project / ".anton" / "artifacts"),
+        _scratchpads=SimpleNamespace(worktree_dirs=(tree, other), cell_sandbox=None, seatbelt_sandbox=None),
+    )
+    await engine.generate(
+        session=session, slug="a", artifact_path=art, artifact_type="html-app",
+        user_request="r", agent_understanding="u", attachments=[str(path) for path in files.values()],
+    )
+    assert sorted(a.name for a in seen["attachments"]) == ["chart.png", "notes.csv", "report.csv"]
+    rec = [r for r in seen["trace"] if r.node == "attachments"][0]
+    assert f"{files['secret']}: {att_mod.REFUSED_OUTSIDE}" in rec.detail
+
+
+async def test_generate_in_an_ordinary_chat_takes_a_skill_draft_the_read_tools_read(
+    tmp_path: Path, monkeypatch, decline_fast_path,
+):
+    """Attachments follow the read tools in an ordinary chat too: a staged skill
+    draft's file is in, and the rest of .anton stays out."""
+    draft = tmp_path / ".anton" / "skill_drafts" / "sales" / "data.csv"
+    memory = tmp_path / ".anton" / "memory" / "notes.csv"
+    for path in (draft, memory):
+        path.parent.mkdir(parents=True)
+        path.write_text("a,b\n1,2\n")
+    art = tmp_path / "art"
+    art.mkdir()
+    seen = {}
+
+    async def fake_run(state, *, entry):
+        seen["attachments"] = list(state.attachments)
+        seen["trace"] = list(state.trace)
+        return {"status": "generated", "files_written": [], "internal_files": [], "trace": []}
+
+    monkeypatch.setattr(orchestrator, "run", fake_run)
+    monkeypatch.setattr(engine, "_scratchpads_context", lambda session: "")
+    monkeypatch.setattr(orchestrator, "_datasource_catalog", lambda session: None)
+    session = SimpleNamespace(
+        act_first=False,
+        _workspace=SimpleNamespace(base=tmp_path, artifacts_dir=tmp_path / ".anton" / "artifacts"),
+        _scratchpads=SimpleNamespace(cell_sandbox=None, seatbelt_sandbox=None),
+    )
+    await engine.generate(
+        session=session, slug="a", artifact_path=art, artifact_type="html-app",
+        user_request="r", agent_understanding="u", attachments=[str(draft), str(memory)],
+    )
+    assert [a.path for a in seen["attachments"]] == [str(draft.resolve())]
+    rec = [r for r in seen["trace"] if r.node == "attachments"][0]
+    assert f"{memory}: {att_mod.REFUSED_HIDDEN}" in rec.detail
+
+
 def test_module_constants_are_the_ones_the_docs_quote():
     assert att_mod.ASSET_MAX_BYTES == 15 * 1024 * 1024
     assert ".csv" in att_mod.DATA_SUFFIXES and ".png" not in att_mod.DATA_SUFFIXES

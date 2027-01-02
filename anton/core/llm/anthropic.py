@@ -6,6 +6,7 @@ from typing import NoReturn
 
 import anthropic
 
+from .call_usage import CallStart, valid_count
 from .effort import LONGEST_SILENCE_S
 from .transport import model_http_client
 from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
@@ -41,6 +42,7 @@ from .provider import (
     mindshub_model_restriction,
     raise_on_empty_response,
 )
+from .web_sources import WebSourcesCollector, anthropic_cite, anthropic_search_results, field_of
 
 logger = logging.getLogger(__name__)
 
@@ -305,7 +307,7 @@ def _cached_messages(messages: list[dict]) -> list[dict]:
 def _usage_count(usage: object, field: str) -> int:
     """A cache token count from usage; 0 when absent (older SDKs) or not a number."""
     value = getattr(usage, field, 0)
-    return value if isinstance(value, int) else 0
+    return value if valid_count(value) else 0
 
 
 # The SDK's own 600 s read timeout would end a call that thinks in silence for
@@ -394,6 +396,7 @@ class AnthropicProvider(LLMProvider):
             # Anthropic accepts a comma-separated list of beta features.
             kwargs["extra_headers"] = {"anthropic-beta": ",".join(beta_headers)}
 
+        started = CallStart()
         try:
             response = await self._client.messages.create(**kwargs)
         except anthropic.BadRequestError as exc:
@@ -411,12 +414,43 @@ class AnthropicProvider(LLMProvider):
                 model=model,
             ) from exc
 
+        raw_usage = getattr(response, "usage", None)
+        input_tokens = _usage_count(raw_usage, "input_tokens")
+        # Anthropic reports cache activity as separate fields and its
+        # input_tokens already excludes them — pass through as-is.
+        cache_read_tokens = _usage_count(raw_usage, "cache_read_input_tokens")
+        cache_creation_tokens = _usage_count(raw_usage, "cache_creation_input_tokens")
+        usage = Usage(
+            input_tokens=input_tokens,
+            output_tokens=_usage_count(raw_usage, "output_tokens"),
+            final_usage=valid_count(getattr(raw_usage, "input_tokens", None))
+            and valid_count(getattr(raw_usage, "output_tokens", None)),
+            # Cached tokens still fill the context window.
+            context_pressure=compute_context_pressure(
+                model, (input_tokens or 0) + cache_read_tokens + cache_creation_tokens
+            ),
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+        )
+        usage.web_search_requests = _usage_count(getattr(raw_usage, "server_tool_use", None), "web_search_requests")
+        usage.reasoning_tokens = _usage_count(raw_usage, "reasoning_tokens")
+        usage.finish(started, reply_id=getattr(response, "id", None))
+        self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None),
+                       diagnostic=raw_usage is not None)
+
         content_text = ""
         tool_calls: list[ToolCall] = []
+        # Display only (ENG-6076): the pages a native search found, for the host.
+        web_sources = WebSourcesCollector()
 
         for block in response.content:
             if block.type == "text":
                 content_text += block.text
+                anthropic_cite(web_sources, getattr(block, "citations", None))
+            elif block.type == "server_tool_use" and getattr(block, "name", None) == "web_search":
+                web_sources.query(getattr(block, "id", None), field_of(getattr(block, "input", None), "query"))
+            elif block.type == "web_search_tool_result":
+                web_sources.results(getattr(block, "tool_use_id", None), anthropic_search_results(block))
             elif block.type == "tool_use":
                 # Anthropic's reader has no empty-id BUFFER path — a missing
                 # `content_block_start` appends nothing at all — but `block.id`
@@ -434,34 +468,19 @@ class AnthropicProvider(LLMProvider):
             tool_calls[-1].repaired = True
 
 
-        input_tokens = response.usage.input_tokens
-        # Anthropic reports cache activity as separate fields and its
-        # input_tokens already excludes them — pass through as-is.
-        cache_read_tokens = _usage_count(response.usage, "cache_read_input_tokens")
-        cache_creation_tokens = _usage_count(response.usage, "cache_creation_input_tokens")
-        usage = Usage(
-            input_tokens=input_tokens,
-            output_tokens=response.usage.output_tokens,
-            # Cached tokens still fill the context window.
-            context_pressure=compute_context_pressure(
-                model, (input_tokens or 0) + cache_read_tokens + cache_creation_tokens
-            ),
-            cache_read_tokens=cache_read_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-        )
-        self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None))
-
         raise_on_empty_response(
             content=content_text, tool_calls=tool_calls,
             stop_reason=response.stop_reason, provider="Anthropic", model=model,
         )
 
+        web_sources.finish()
         return LLMResponse(
             content=content_text,
             tool_calls=tool_calls,
             usage=usage,
             stop_reason=response.stop_reason,
             model=getattr(response, "model", None),
+            web_sources=tuple(web_sources.events),
         )
 
     async def stream(
@@ -513,8 +532,16 @@ class AnthropicProvider(LLMProvider):
         stop_reason: str | None = None
         served_model: str | None = None  # from message_start (ENG-1638)
 
+        reply_id = None
+        web_search_requests = 0
+        reasoning_tokens = 0
+        started = CallStart()
+
         # Track content blocks by index for tool correlation
         blocks: dict[int, dict] = {}
+        # Display only (ENG-6076): the pages a native search found, yielded
+        # as StreamWebSources when they arrive, citations once the text ends.
+        web_sources = WebSourcesCollector()
 
         # True once the 200 stream has been established. Anything that fails
         # AFTER this point is mid-stream: the SDK's retry wrapper already
@@ -522,6 +549,8 @@ class AnthropicProvider(LLMProvider):
         # BEFORE this (request establishment) was already SDK-retried → fail fast.
         stream_started = False
         usage_seen = False
+        input_known = False
+        final_usage = False
 
         try:
             # Raw events, not `messages.stream()`: that helper re-parses the
@@ -532,11 +561,15 @@ class AnthropicProvider(LLMProvider):
                 stream_started = True
                 async for event in stream:
                     if event.type == "message_start":
-                        usage_seen = True
                         served_model = getattr(event.message, "model", None) or served_model
-                        usage = event.message.usage
-                        input_tokens = usage.input_tokens
-                        output_tokens = getattr(usage, "output_tokens", 0)
+                        reply_id = getattr(event.message, "id", None)
+                        usage = getattr(event.message, "usage", None)
+                        usage_seen = usage is not None
+                        web_search_requests = _usage_count(getattr(usage, "server_tool_use", None), "web_search_requests")
+                        reasoning_tokens = _usage_count(usage, "reasoning_tokens")
+                        input_known = valid_count(getattr(usage, "input_tokens", None))
+                        input_tokens = _usage_count(usage, "input_tokens")
+                        output_tokens = _usage_count(usage, "output_tokens")
                         cache_read_tokens = _usage_count(usage, "cache_read_input_tokens")
                         cache_creation_tokens = _usage_count(usage, "cache_creation_input_tokens")
 
@@ -570,8 +603,22 @@ class AnthropicProvider(LLMProvider):
                             # set above when the call has an effort)
                             # — the model's own reasoning, not the final answer.
                             blocks[idx] = {"type": "thinking"}
+                        elif block.type == "server_tool_use" and getattr(block, "name", None) == "web_search":
+                            # A native search; its input (the query) streams
+                            # like a tool's. Never a step of its own here. A
+                            # native web_fetch is not a search, and stays text.
+                            blocks[idx] = {"type": "server_tool_use", "id": getattr(block, "id", None),
+                                           "input": getattr(block, "input", None), "json_parts": []}
                         else:
                             blocks[idx] = {"type": "text"}
+                            if block.type == "web_search_tool_result":
+                                found = web_sources.results(
+                                    getattr(block, "tool_use_id", None), anthropic_search_results(block),
+                                )
+                                if found is not None:
+                                    yield found
+                            else:
+                                anthropic_cite(web_sources, getattr(block, "citations", None))
 
                     elif event.type == "content_block_delta":
                         idx = event.index
@@ -586,6 +633,10 @@ class AnthropicProvider(LLMProvider):
                                 yield StreamToolUseDelta(
                                     id=info["id"], json_delta=delta.partial_json
                                 )
+                            elif info.get("type") == "server_tool_use":
+                                info["json_parts"].append(delta.partial_json)
+                        elif delta.type == "citations_delta":
+                            anthropic_cite(web_sources, getattr(delta, "citation", None))
                         elif delta.type == "thinking_delta":
                             yield StreamReasoningDelta(text=delta.thinking)
                         # signature_delta carries only a verification signature
@@ -611,10 +662,31 @@ class AnthropicProvider(LLMProvider):
                             # with no Start is a worse event stream than neither.
                             if info.get("started"):
                                 yield StreamToolUseEnd(id=info["id"])
+                        elif info.get("type") == "server_tool_use":
+                            raw_json = "".join(info["json_parts"])
+                            search_input = safe_parse_tool_input(raw_json)[0] if raw_json else info["input"]
+                            web_sources.query(info["id"], field_of(search_input, "query"))
 
                     elif event.type == "message_delta":
                         stop_reason = event.delta.stop_reason
-                        output_tokens = event.usage.output_tokens
+                        delta_usage = getattr(event, "usage", None)
+                        # Compatible Messages endpoints may publish input and cache counts
+                        # only in the final delta. Do not erase a known start count with
+                        # the placeholder zero used by endpoints reporting output only.
+                        usage_seen = usage_seen or delta_usage is not None
+                        delta_input = getattr(delta_usage, "input_tokens", None)
+                        if valid_count(delta_input) and (delta_input or not input_known):
+                            input_tokens = delta_input
+                            input_known = True
+                        cache_read_tokens = _usage_count(delta_usage, "cache_read_input_tokens") or cache_read_tokens
+                        cache_creation_tokens = _usage_count(delta_usage, "cache_creation_input_tokens") or cache_creation_tokens
+                        if valid_count(getattr(delta_usage, "output_tokens", None)):
+                            output_tokens = delta_usage.output_tokens
+                            final_usage = input_known and stop_reason is not None
+                        web_search_requests = max(web_search_requests, _usage_count(
+                            getattr(delta_usage, "server_tool_use", None), "web_search_requests",
+                        ))
+                        reasoning_tokens = max(reasoning_tokens, _usage_count(delta_usage, "reasoning_tokens"))
         except anthropic.BadRequestError as exc:
             _raise_for_bad_request(exc)
             raise
@@ -636,6 +708,7 @@ class AnthropicProvider(LLMProvider):
             usage = Usage(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                final_usage=final_usage,
                 # Cached tokens still fill the context window.
                 context_pressure=compute_context_pressure(
                     model, (input_tokens or 0) + cache_read_tokens + cache_creation_tokens
@@ -643,10 +716,13 @@ class AnthropicProvider(LLMProvider):
                 cache_read_tokens=cache_read_tokens,
                 cache_creation_tokens=cache_creation_tokens,
             )
+            usage.web_search_requests = web_search_requests
+            usage.reasoning_tokens = reasoning_tokens
+            usage.finish(started, reply_id=reply_id)
             # Billed from message_start on, so a stream that then fails or that its
             # consumer closes still writes its line.
-            if usage_seen:
-                self.log_usage(model=model, usage=usage, served_model=served_model)
+            if stream_started:
+                self.log_usage(model=model, usage=usage, served_model=served_model, diagnostic=usage_seen)
 
         # Missing stop_reason is a genuine truncation only when the stream
         # produced NOTHING. A content/tool-bearing stream that lacks it is almost
@@ -672,6 +748,10 @@ class AnthropicProvider(LLMProvider):
                     provider="Anthropic", code="truncated_stream",
                     session_backoff=False, model=model,
                 )
+
+        cited = web_sources.finish()
+        if cited is not None:
+            yield cited
 
         yield StreamComplete(
             response=LLMResponse(

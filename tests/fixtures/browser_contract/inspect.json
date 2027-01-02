@@ -1,0 +1,170 @@
+{
+  "description": "POST /sessions/{id}/inspect: a cleaned HTML fragment of one place on the page, for a control the page list missed or an element it shows unclearly. The body names one target: element (a number from the page list or an earlier fragment), or x and y with coords \"screenshot\" (pixels on the latest screenshot, which the host scales back to the page). A body with no target, with both, or with an element below 1 answers 400 bad_request, and so does a point off the viewport. The answer carries url, html, elements and truncated. Every numbered node in html carries its number as the attribute n, and elements holds one page list element per numbered node, and only those. Numbers come from the same counter as the page list's and resolve in the next step like any number, for as long as the document lives. By point, the node under the point is numbered with role clickable when nothing around it is listed. An unknown or detached element answers 409 stale_element, the person holding the browser 409 human_in_control, and a host without this route 404 not_found. limits holds the fragment's size: at most fragment_chars characters of html and fragment_levels parents above the target. A root larger than the limit is cut at node boundaries and truncated is true.",
+  "limits": {
+    "fragment_chars": 2000,
+    "fragment_levels": 4
+  },
+  "examples": {
+    "inspect an element": {
+      "where": "POST /sessions/{id}/inspect",
+      "kind": "request",
+      "body": {
+        "element": 57
+      }
+    },
+    "inspect a point on the screenshot": {
+      "where": "POST /sessions/{id}/inspect",
+      "kind": "request",
+      "body": {
+        "x": 412,
+        "y": 230,
+        "coords": "screenshot"
+      }
+    },
+    "no target": {
+      "where": "POST /sessions/{id}/inspect",
+      "kind": "request",
+      "refused": true,
+      "body": {}
+    },
+    "both targets": {
+      "where": "POST /sessions/{id}/inspect",
+      "kind": "request",
+      "refused": true,
+      "body": {
+        "element": 57,
+        "x": 412,
+        "y": 230,
+        "coords": "screenshot"
+      }
+    },
+    "element 0": {
+      "where": "POST /sessions/{id}/inspect",
+      "kind": "request",
+      "refused": true,
+      "body": {
+        "element": 0
+      }
+    },
+    "the fragment around an element": {
+      "where": "POST /sessions/{id}/inspect",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://flights.example.test/search",
+        "html": "<div role=\"group\" aria-label=\"Price\"><span>Max price</span><input n=\"57\" type=\"range\" min=\"0\" max=\"900\" step=\"10\" value=\"420\" aria-label=\"Max price\"><button n=\"58\" aria-label=\"Reset price\">Reset</button></div>",
+        "elements": [
+          {
+            "id": 57,
+            "role": "slider",
+            "name": "Max price",
+            "value": "420",
+            "range": {
+              "now": 420,
+              "min": 0,
+              "max": 900
+            },
+            "box": {
+              "x": 40,
+              "y": 300,
+              "width": 200,
+              "height": 20
+            }
+          },
+          {
+            "id": 58,
+            "role": "button",
+            "name": "Reset price",
+            "box": {
+              "x": 250,
+              "y": 296,
+              "width": 60,
+              "height": 28
+            }
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "the fragment under a point, cut": {
+      "where": "POST /sessions/{id}/inspect",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://mail.example.test/inbox",
+        "html": "<nav aria-label=\"Mail\"><div n=\"212\"><span>Compose</span></div><a n=\"3\" href=\"/inbox\">Inbox</a><a n=\"4\" href=\"/sent\">Sent</a></nav>",
+        "elements": [
+          {
+            "id": 212,
+            "role": "clickable",
+            "name": "Compose",
+            "box": {
+              "x": 16,
+              "y": 80,
+              "width": 120,
+              "height": 40
+            }
+          },
+          {
+            "id": 3,
+            "role": "link",
+            "name": "Inbox",
+            "box": {
+              "x": 16,
+              "y": 140,
+              "width": 120,
+              "height": 32
+            }
+          },
+          {
+            "id": 4,
+            "role": "link",
+            "name": "Sent",
+            "box": {
+              "x": 16,
+              "y": 172,
+              "width": 120,
+              "height": 32
+            }
+          }
+        ],
+        "truncated": true
+      }
+    },
+    "a secret field in the fragment": {
+      "where": "POST /sessions/{id}/inspect",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://shop.example.test/signin",
+        "html": "<form><label>Email<input n=\"2\" type=\"email\" name=\"email\" value=\"ada@example.test\"></label><label>Password<input n=\"3\" type=\"password\" name=\"password\"></label></form>",
+        "elements": [
+          {
+            "id": 2,
+            "role": "textbox",
+            "name": "Email",
+            "value": "ada@example.test",
+            "type": "email"
+          },
+          {
+            "id": 3,
+            "role": "textbox",
+            "name": "Password",
+            "type": "password",
+            "value_hidden": true
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "an element that is gone": {
+      "where": "POST /sessions/{id}/inspect",
+      "kind": "response",
+      "status": 409,
+      "body": {
+        "error": "stale_element",
+        "message": "element 57 is no longer on the page"
+      }
+    }
+  }
+}

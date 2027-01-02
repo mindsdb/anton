@@ -16,6 +16,7 @@ build their own launcher).
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import functools
 import logging
@@ -24,13 +25,16 @@ import re
 import shutil
 import signal
 import socket
+import stat
+import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import weakref
 from collections.abc import AsyncIterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -39,7 +43,7 @@ import psutil
 from anton.core.artifacts import backend_record
 from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
-from anton.core.backends.appcontainer import AppContainerSandbox
+from anton.core.backends.appcontainer import AppContainerSandbox, KillOnCloseJob
 from anton.core.backends.seatbelt import seatbelt_of
 from anton.core.backends.sandbox import (
     BACKENDS_OFF_MESSAGE,
@@ -51,10 +55,23 @@ from anton.core.backends.sandbox import (
     read_policy_of,
 )
 from anton.utils.datasources import scrub_output
+from anton.utils.private_dir import PRIVATE_DIR_MODE, anton_home, require_private_dir
 from anton.utils.nofollow import open_append_nofollow, read_bytes_nofollow, relative_parts
 
 
 _log = logging.getLogger(__name__)
+
+_WINDOWS = sys.platform == "win32"
+
+#: How long a stopping backend has between SIGTERM and SIGKILL, to flush its
+#: state: the grace ``backend_record.stop_process_tree`` and a session's own
+#: reap give it too.
+_TERM_GRACE = 3.0
+
+#: The least time a worktree process group gets between SIGTERM and SIGKILL,
+#: for its members the drain doesn't know: what a backend started after its
+#: own launcher exited.
+_GROUP_TERM_FLOOR = 0.25
 
 # Browsers refuse to open some ports up to 10080, so an app saved on one of those gets a new port.
 _LOWEST_KEPT_PORT = 10081
@@ -149,6 +166,11 @@ def build_datasource_env(vault, datasources, *, slug: str = "") -> dict[str, str
     return ds_env
 
 
+#: This process's own folder for `anton_state`, made when the per-user name is
+#: held by something only another account could have put there.
+_fallback_pythonpath_root: Path | None = None
+
+
 def _anton_state_pythonpath_dir() -> str:
     """A private directory exposing ONLY the `anton_state` package, for PYTHONPATH.
 
@@ -157,14 +179,23 @@ def _anton_state_pythonpath_dir() -> str:
     the scratchpad venv's own deps (fastapi/pydantic) — a local != published
     hazard. Instead we expose anton_state alone via a symlink (copy fallback).
     In the cloud the package is vendored into the bundle instead (see publisher).
+
+    The folder sits in the temp folder, which every account shares on Linux.
+    Python imports any module it finds on PYTHONPATH, and `sitecustomize` at
+    every start, so only the current user may be able to create, fill or
+    replace this folder. See `_anton_state_pythonpath_root` for how it is
+    chosen.
     """
     import anton_state
 
     pkg = Path(anton_state.__file__).resolve().parent
-    root = Path(tempfile.gettempdir()) / "anton_state_pp"
+    root = _anton_state_pythonpath_root()
     link = root / "anton_state"
-    root.mkdir(parents=True, exist_ok=True)
-    # Always reset the entry, then (re)link — keeps it fresh and simple.
+    # Already linked to this package: leave it, so a backend another process
+    # of this user is starting never finds the entry missing.
+    if link.is_symlink() and Path(os.readlink(link)) == pkg:
+        return str(root)
+    # Reset the entry, then (re)link, which keeps it fresh and simple.
     if link.is_symlink() or link.exists():
         if link.is_dir() and not link.is_symlink():
             shutil.rmtree(link)
@@ -175,6 +206,141 @@ def _anton_state_pythonpath_dir() -> str:
     except OSError:
         shutil.copytree(pkg, link)
     return str(root)
+
+
+def _anton_state_pythonpath_root() -> Path:
+    """The folder `_anton_state_pythonpath_dir` fills, one only this user can change.
+
+    On macOS and Linux it is ``<parent>/anton_state_pp-<uid>``, used only when
+    it is a real folder this user owns that no group or other account can
+    write, and pinned to 0700. Anything else at that name (a link, a file,
+    another account's folder, or a folder anyone can write, which may already
+    hold planted modules) is never used, and this process makes its own folder
+    with mkdtemp instead, which it removes when it exits. The per-user folder
+    is kept, because backends another process of this user started from it go
+    on importing from it.
+
+    Windows uses ``~/.anton`` or a fresh private folder in the profile
+    when the legacy home is unavailable, independently of temporary directory overrides. POSIX
+    verifies that every ancestor of the parent protects its entries, including
+    the sticky bit on a shared system tmp (`_trusted_temp_parent`).
+    """
+    if sys.platform == "win32":
+        try:
+            home = anton_home()
+        except OSError:
+            return _windows_fallback_import_root()
+        root = home / "anton_state_pp"
+        require_private_dir(path=root, windows_acl=True)
+        return root
+    temp = _trusted_temp_parent()
+    root = temp / f"anton_state_pp-{os.getuid()}"
+    try:
+        os.mkdir(root, PRIVATE_DIR_MODE)
+    except FileExistsError:
+        pass
+    refusal = _unsafe_folder_reason(path=root)
+    if refusal is None:
+        # A umask can leave a new folder narrower than 0700, and an older
+        # folder of this user's can be wider.
+        require_private_dir(path=root)
+        return root
+    return _own_pythonpath_root(parent=temp, refusal=refusal)
+
+
+def _windows_fallback_import_root() -> Path:
+    """Keep one private import folder in the profile for this run, outside the refused legacy home."""
+    global _fallback_pythonpath_root
+    profile = Path.home()
+    root = _fallback_pythonpath_root
+    if root is None or root.parent != profile:
+        root = Path(tempfile.mkdtemp(prefix=".anton-state-", dir=profile))
+        atexit.register(shutil.rmtree, root, ignore_errors=True)
+    require_private_dir(path=root, windows_acl=True)
+    _fallback_pythonpath_root = root
+    return root
+
+
+def _trusted_temp_parent() -> Path:
+    """Choose a canonical parent where another user cannot rename our import directory.
+
+    On Linux the user's runtime folder (``$XDG_RUNTIME_DIR``, such as
+    ``/run/user/1000``) comes first when it is a real folder this user owns at
+    0700: no other account can reach it, and systemd keeps it for the login
+    session instead of ageing it out as some distributions age ``/tmp``. Then
+    the temp folder, ``/tmp`` and the home folder. Each candidate is built
+    inside the loop, so a process with no home still gets a temp folder.
+    """
+    candidates = (
+        _runtime_dir,
+        lambda: Path(tempfile.gettempdir()),
+        lambda: Path("/tmp"),
+        Path.home,
+    )
+    for candidate in candidates:
+        try:
+            chosen = candidate()
+            if chosen is None:
+                continue
+            directory = chosen.resolve(strict=True)
+            for ancestor in (*reversed(directory.parents), directory):
+                st = ancestor.lstat()
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.getuid()):
+                    break
+                if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+                    break
+            else:
+                if os.access(directory, os.W_OK | os.X_OK):
+                    return directory
+        except (OSError, RuntimeError, KeyError):
+            continue
+    raise PermissionError("Could not find a trusted parent for the backend import directory")
+
+
+def _runtime_dir() -> Path | None:
+    """``$XDG_RUNTIME_DIR`` on Linux when it is a real folder this user owns at 0700, else None."""
+    value = os.environ.get("XDG_RUNTIME_DIR")
+    if not sys.platform.startswith("linux") or not value or not os.path.isabs(value):
+        return None
+    st = os.lstat(value)
+    if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == PRIVATE_DIR_MODE:
+        return Path(value)
+    return None
+
+
+def _own_pythonpath_root(*, parent: Path, refusal: str) -> Path:
+    """This process's mkdtemp folder for `anton_state`, made on first use."""
+    global _fallback_pythonpath_root
+    cached = _fallback_pythonpath_root
+    if cached is not None and cached.parent == parent and _unsafe_folder_reason(path=cached) is None:
+        return cached
+    _log.warning(
+        "Refused the shared anton_state import folder; using a fresh one",
+        extra={"event": "anton_state_folder_refused", "reason": refusal},
+    )
+    cached = Path(tempfile.mkdtemp(dir=parent, prefix=f"anton_state_pp-{os.getuid()}-"))
+    # Only this process uses it, and one more is left behind each time
+    # another account holds the per-user name, so it goes when the process does.
+    atexit.register(shutil.rmtree, cached, ignore_errors=True)
+    _fallback_pythonpath_root = cached
+    return cached
+
+
+def _unsafe_folder_reason(*, path: Path) -> str | None:
+    """Why ``path`` could hold another account's modules, or None when only this user can change it."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "missing"
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink"
+    if not stat.S_ISDIR(st.st_mode):
+        return "not_a_folder"
+    if st.st_uid != os.getuid():
+        return "other_owner"
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return "writable_by_others"
+    return None
 
 
 def _resolve_backend_project_overlay(
@@ -242,7 +408,16 @@ def build_backend_env(
         env = agent_env(env, overlay_keys=overlay, host_basics=True)
     isolated = _anton_state_pythonpath_dir()
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = isolated + (os.pathsep + existing if existing else "")
+    # Never pass the former predictable shared import directory to a child.
+    obsolete = {
+        os.path.normcase(os.path.abspath(Path(root) / "anton_state_pp"))
+        for root in (tempfile.gettempdir(), "/tmp", "/private/tmp")
+    }
+    entries = [
+        entry for entry in existing.split(os.pathsep)
+        if existing and os.path.normcase(os.path.abspath(entry)) not in obsolete
+    ]
+    env["PYTHONPATH"] = os.pathsep.join([isolated, *entries])
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -405,6 +580,241 @@ def _scrubbed_log_tail(log_fd: int, since: int = 0) -> str:
     return scrub_output(data.decode("utf-8", errors="replace"))[-2000:]
 
 
+async def _spawn_backend(*cmd, env: dict[str, str], seatbelt=None, public_port=None, backend_port=None,
+                         **kwargs) -> asyncio.subprocess.Process:
+    if seatbelt is not None:
+        seatbelt.prepare()
+        if isinstance(seatbelt, AppContainerSandbox):
+            cmd = seatbelt.wrap_server(cmd, public_port=public_port, inner_port=backend_port)
+        else:
+            cmd = seatbelt.wrap(cmd)
+        env = seatbelt.child_env(env)
+    return await asyncio.create_subprocess_exec(*cmd, env=env, **kwargs)
+
+
+@dataclass(frozen=True)
+class TrackedBackend:
+    """One backend in a caller's ``tracked_backends`` table, keyed by slug.
+
+    The table holds it as ``as_entry()``'s dict, the shape hosts read:
+    cowork-server reads its own table's entries as its ``LaunchedBackend``.
+    """
+
+    proc: asyncio.subprocess.Process | None
+    port: int | None
+    pid: int | None = None
+    log_path: str = ""
+
+    @classmethod
+    def from_entry(cls, *, entry: object) -> TrackedBackend:
+        # The table is the caller's, so an entry may not be one this module wrote.
+        if not isinstance(entry, dict):
+            return cls(proc=None, port=None)
+        return cls(proc=entry.get("proc"), port=entry.get("port"), pid=entry.get("pid"),
+                   log_path=entry.get("log_path") or "")
+
+    def as_entry(self) -> dict:
+        return {"proc": self.proc, "port": self.port, "pid": self.pid, "log_path": self.log_path}
+
+
+class BackendOwner:
+    """Starts a chat's app backends, and stops them when its host asks.
+
+    This plain owner starts each one with ``_spawn_backend`` and stops none
+    itself: the holder of the ``tracked_backends`` table reaps them (the
+    session's ``close``, or a host's own shutdown).
+    """
+
+    async def spawn(self, *cmd: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        return await _spawn_backend(*cmd, **kwargs)
+
+    async def close(self) -> None:
+        """Stop every backend this owner started."""
+
+
+#: The owner of the backends a caller starts without one of its own.
+PLAIN_BACKEND_OWNER = BackendOwner()
+
+
+def backend_owner_of(*, session: object) -> BackendOwner:
+    """The owner of the backends ``session`` starts (``ChatSession._backend_owner``).
+    A session object without one (a test double, whose attribute may be a
+    mock) gets the plain owner."""
+    owner = getattr(session, "_backend_owner", None)
+    return owner if isinstance(owner, BackendOwner) else PLAIN_BACKEND_OWNER
+
+
+class WorktreeBackendOwner(BackendOwner):
+    """The backends of a chat whose worktree can pass to another agent.
+
+    It keeps each process it spawns apart from the slug table: another session
+    can replace a slug, and a cancelled launch may never finish its readiness
+    check or reach that table. ``close`` stops them all, with what they
+    started, before the host hands the worktree on. On POSIX they share one
+    process group. On Windows with no sandbox they share a kill-on-close job,
+    which holds a grandchild whose parent already exited; under the
+    AppContainer sandbox the launcher's own job holds each one's tree.
+    """
+
+    def __init__(self) -> None:
+        self._starting: set[asyncio.Task] = set()
+        self._owned: dict[asyncio.subprocess.Process, set[psutil.Process]] = {}
+        self._closing = False
+        self._group = None
+        self._job: KillOnCloseJob | None = None
+        self._drain_task: asyncio.Task | None = None
+        self._group_signaled = False
+        self._group_lock = asyncio.Lock()
+
+    async def _group_id(self) -> int:
+        # A live leader reserves its PGID even when a backend's launcher exits.
+        # The pipe closes on host exit. No backend inherits its write end.
+        async with self._group_lock:
+            if self._group is None:
+                # If the host exits without teardown, EOF also stops the group.
+                guardian = "import os, signal, sys; sys.stdin.buffer.read(); os.killpg(0, signal.SIGKILL)"
+                self._group = await asyncio.to_thread(
+                    subprocess.Popen, [sys.executable, "-I", "-S", "-c", guardian],
+                    process_group=0, env={}, cwd="/", stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            # Keep our direct child unreaped (including on an early exit).
+            # That reserves its numeric PID until our last signal to its group.
+            return self._group.pid
+
+    def _stop_group(self, members: list[psutil.Process]) -> None:
+        group = self._group
+        if group is None:
+            return
+        if not self._group_signaled:
+            try:
+                floor = time.monotonic() + _GROUP_TERM_FLOOR
+                os.killpg(group.pid, signal.SIGTERM)
+                # A backend's SIGTERM handler may flush its state; the members
+                # known by now get the grace a tracked backend gets, and the
+                # group's other members at least the floor.
+                backend_record.wait_exited(processes=members, timeout=_TERM_GRACE)
+                time.sleep(max(0.0, floor - time.monotonic()))
+                os.killpg(group.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # Darwin returns EPERM when every member has exited but a
+                # zombie still pins the group. Reap our guardian and require
+                # the kernel to confirm the entire group is gone below.
+                if sys.platform != "darwin":
+                    raise
+            self._group_signaled = True
+            group.stdin.close()
+        group.wait(timeout=3)
+        # Only probe after reaping the leader. Retries never signal a reused
+        # process group. The kernel checks membership without inspecting other
+        # users' processes or scanning the desktop's whole process table.
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                os.killpg(group.pid, 0)
+            except ProcessLookupError:
+                self._group = None
+                return
+            except PermissionError:
+                # A still-unreaped orphan on Darwin also produces EPERM for
+                # signal zero. Keep the lease until ESRCH or proven PID reuse.
+                if sys.platform != "darwin":
+                    raise
+            # The kernel can reuse the leader's PID only after the original
+            # group has disappeared. A busy host may already have reused it.
+            if psutil.pid_exists(group.pid):
+                self._group = None
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("A worktree backend is still running.")
+            time.sleep(0.05)
+
+    def _stop_job(self) -> None:
+        job = self._job
+        if job is None:
+            return
+        if not job.stop(timeout=_TERM_GRACE):
+            raise RuntimeError("A worktree backend is still running.")
+        job.close()
+        self._job = None
+
+    async def spawn(self, *args, **kwargs) -> asyncio.subprocess.Process:
+        if self._closing:
+            raise RuntimeError("The worktree turn is closing.")
+
+        async def start():
+            if not _WINDOWS:
+                kwargs["process_group"] = await self._group_id()
+            proc = await _spawn_backend(*args, **kwargs)
+            self._owned[proc] = set()
+            if _WINDOWS and kwargs.get("seatbelt") is None:
+                # Python starts its interpreter before any backend code runs,
+                # so the backend joins the job before it can start a child.
+                try:
+                    if self._job is None:
+                        self._job = KillOnCloseJob()
+                    self._job.add(pid=proc.pid)
+                except OSError:
+                    proc.kill()
+                    raise
+            return proc
+
+        task = asyncio.create_task(start())
+        self._starting.add(task)
+        # The caller still owns the open log descriptors needed for this spawn.
+        # Finish acquiring the process handle before even a repeated Stop returns.
+        cancelled = None
+        try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as error:
+                    cancelled = error
+            proc = task.result()
+        except Exception as error:
+            # A Stop that came while the spawn failed still stops the caller.
+            if cancelled is not None:
+                raise cancelled from error
+            raise
+        finally:
+            self._starting.discard(task)
+        if cancelled is not None:
+            raise cancelled
+        return proc
+
+    async def close(self) -> None:
+        self._closing = True
+        if self._drain_task is None or self._drain_task.done():
+            self._drain_task = asyncio.create_task(self._drain())
+        await asyncio.shield(self._drain_task)
+
+    async def _drain(self) -> None:
+        if self._starting:
+            await asyncio.wait(tuple(self._starting))
+        for proc, remaining in tuple(self._owned.items()):
+            if proc.returncode is None:
+                try:
+                    process = psutil.Process(proc.pid)
+                    # Keep descendant identities across an incomplete close, even
+                    # when the root has already exited by the time of the retry.
+                    remaining.add(process)
+                    remaining.update(await asyncio.to_thread(process.children, recursive=True))
+                except psutil.NoSuchProcess:
+                    pass
+        members = [process for remaining in self._owned.values() for process in remaining]
+        await asyncio.to_thread(self._stop_group, members)
+        await asyncio.to_thread(self._stop_job)
+        for proc, remaining in tuple(self._owned.items()):
+            for process in tuple(remaining):
+                if process.is_running() and not await asyncio.to_thread(backend_record.stop_process_tree, process):
+                    raise RuntimeError("A worktree backend is still running.")
+                remaining.discard(process)
+            await proc.wait()
+            self._owned.pop(proc)
+
+
 def _folder_lock(folder: Path) -> asyncio.Lock:
     # A lock that was waited on keeps a reference to its loop, so the weak key
     # alone never drops a closed loop's table.
@@ -418,15 +828,14 @@ async def _stop_previous(slug: str, folder: Path, tracked_backends: dict[str, di
     """Stop the folder's previous backend: the one this caller tracks, and the
     one the folder's record names, which another session may have started."""
     # The dict is the caller's, so its entry may not hold a real process.
-    prev = tracked_backends.pop(slug, None)
-    prev = prev if isinstance(prev, dict) else {}
-    prev_proc = prev.get("proc")
+    prev = TrackedBackend.from_entry(entry=tracked_backends.pop(slug, None))
+    prev_proc = prev.proc
     targets: list[tuple[psutil.Process, int | None]] = []
     # asyncio has not reaped a process whose returncode is still None, so its
     # pid cannot belong to anything else yet.
     if prev_proc is not None and getattr(prev_proc, "returncode", 0) is None:
         try:
-            targets.append((psutil.Process(prev_proc.pid), prev.get("port")))
+            targets.append((psutil.Process(prev_proc.pid), prev.port))
         except psutil.NoSuchProcess:
             pass
         except (psutil.Error, TypeError, ValueError) as exc:
@@ -511,6 +920,7 @@ async def launch_artifact_backend(
     health_path: str = "/",
     health_timeout: float = 10.0,
     reuse_running: bool = False,
+    backend_owner: BackendOwner = PLAIN_BACKEND_OWNER,
     preview_directory: BackendPreviewDirectory | None = None,
     preferred_port: int | None = None,
 ) -> dict | str:
@@ -538,7 +948,11 @@ async def launch_artifact_backend(
     previously-tracked process for the same slug before spawning. The
     folder's backend record is checked as well, so a backend started by
     another caller or session is stopped too. The caller is responsible for
-    cleaning the dict on shutdown.
+    cleaning the dict on shutdown. Each entry is a `TrackedBackend.as_entry()`.
+
+    `backend_owner` starts the process. A chat's own owner
+    (`backend_owner_of(session=session)`) can stop what it started before its host
+    hands a worktree on; the plain one leaves stopping to the dict's holder.
 
     `extra_env` is merged over the inherited `os.environ` for the spawned
     process only (e.g. datasource `DS_*` secrets) — it never mutates the
@@ -616,6 +1030,7 @@ async def launch_artifact_backend(
             health_path=health_path,
             health_timeout=health_timeout,
             tracked_backends=tracked_backends,
+            backend_owner=backend_owner,
             scratchpad_pool=scratchpad_pool,
             preview_directory=preview_directory,
             inherit_server_env=inherits_server_env(pad),
@@ -762,6 +1177,7 @@ async def _relaunch_locked(
     health_path: str,
     health_timeout: float,
     tracked_backends: dict[str, dict],
+    backend_owner: BackendOwner,
     scratchpad_pool: ScratchpadPoolLike,
     inherit_server_env: bool,
     workspace_overlay: dict[str, str] | None,
@@ -789,16 +1205,10 @@ async def _relaunch_locked(
         inherit_server_env=inherit_server_env,
         workspace_overlay=workspace_overlay,
     )
-    if seatbelt is not None:
-        # On a desktop the backend runs under the session's sandbox.
-        if preview_directory is not None:
-            seatbelt = replace(seatbelt, read_only_dirs=(*seatbelt.read_only_dirs, preview_directory.root))
-        seatbelt.prepare()
-        if relayed:
-            cmd = seatbelt.wrap_server(cmd, public_port=port, inner_port=backend_port)
-        else:
-            cmd = seatbelt.wrap(cmd)
-        env = seatbelt.child_env(env)
+    # On a desktop the backend runs under the session's sandbox, which
+    # `_spawn_backend` prepares and wraps it in.
+    if seatbelt is not None and preview_directory is not None:
+        seatbelt = replace(seatbelt, read_only_dirs=(*seatbelt.read_only_dirs, preview_directory.root))
     log_path = folder / BACKEND_LOG_FILENAME
     try:
         log_root = preview_directory.root if preview_directory else _trusted_root(scratchpad_pool)
@@ -827,8 +1237,9 @@ async def _relaunch_locked(
             preexec_fn = _set_pdeathsig
 
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await backend_owner.spawn(
                 *cmd,
+                seatbelt=seatbelt, public_port=port, backend_port=backend_port,
                 cwd=str(folder),
                 stdout=log_fd,
                 stderr=log_fd,
@@ -861,8 +1272,7 @@ async def _relaunch_locked(
         last_err: str | None = None
         while loop.time() < deadline:
             if proc.returncode is not None:
-                # Children it started are no longer its children, so nothing here
-                # can find or stop them.
+                # Worktree teardown retains ownership of the backend's process group.
                 backend_record.remove_record(folder)
                 tail = ""
                 try:
@@ -912,12 +1322,9 @@ async def _relaunch_locked(
                 f"{health_timeout}s (last error: {last_err}).\nLog tail:\n{tail}"
             )
 
-        tracked_backends[slug] = {
-            "proc": proc,
-            "port": port,
-            "pid": proc.pid,
-            "log_path": str(log_path),
-        }
+        tracked_backends[slug] = TrackedBackend(
+            proc=proc, port=port, pid=proc.pid, log_path=str(log_path),
+        ).as_entry()
 
         return {
             "slug": slug,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from anton.core.mcp.access import TOOL_ACCESS, TOOL_OUTPUT, allowed_for_mode, returns_records
 
 
@@ -141,8 +143,27 @@ def test_linear_and_github_read_mode_exposes_reads_and_hides_writes_and_unknowns
         assert allowed_for_mode(engine, read_tool, "read") is True
         assert allowed_for_mode(engine, write_tool, "read") is False
         assert allowed_for_mode(engine, "a_tool_added_later", "read") is False
-    # Unclassified until its purpose is known.
-    assert allowed_for_mode("github", "ui_get", "read") is False
+
+
+@pytest.mark.parametrize(("engine", "tool"), [
+    ("github", "ui_get"),
+    ("linear", "list_home_resources"),
+    ("linear", "list_review_criteria"),
+])
+def test_reads_that_list_picker_data_homes_and_review_criteria_are_reads(engine, tool):
+    """Their servers mark them read-only and they change nothing, so a read
+    connection offers them; their output is metadata, never records."""
+    assert allowed_for_mode(engine, tool, "read") is True
+    assert returns_records(engine=engine, tool=tool) is False
+
+
+@pytest.mark.parametrize("tool", [
+    "delete_home_resource", "delete_review_criterion", "request_linear_review", "save_home_pin",
+    "save_home_section", "save_review_criterion", "share_document", "unshare_document", "update_diff_finding",
+])
+def test_linears_home_review_and_sharing_writes_stay_writes(tool):
+    assert TOOL_ACCESS["linear"][tool] == "write"
+    assert allowed_for_mode("linear", tool, "read") is False
 
 
 def test_a_read_tool_with_no_output_classification_does_not_return_records(monkeypatch):

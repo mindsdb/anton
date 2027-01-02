@@ -24,6 +24,7 @@ from pydantic import BaseModel
 import anton.core.tools.generate_artifact as gen_pkg
 from anton.core.artifacts import ArtifactStore
 from anton.core.llm.anthropic import AnthropicProvider
+from anton.core.llm.call_usage import observe_usage
 from anton.core.llm.client import LLMClient, ModelRoute, model_route
 from anton.core.llm.openai import OpenAIProvider
 from anton.core.llm.provider import LLMProvider, LLMResponse, StreamComplete, ToolCall, Usage
@@ -61,6 +62,7 @@ class _RecordingProvider(LLMProvider):
     def _record(self, kw: dict) -> None:
         # The key's absence means the provider's own effort; "" means none at all.
         self.calls.append((kw["model"], kw.get("reasoning_effort", "own")))
+        self.log_usage(model=kw["model"], served_model=kw["model"], usage=Usage(output_tokens=1))
 
     async def complete(self, **kw):
         self._record(kw)
@@ -273,9 +275,13 @@ async def test_generation_sends_every_call_to_the_builders_model_and_the_agent_k
         return "Backend verification failed after retry: stop here"
 
     monkeypatch.setattr(gen_pkg, "generate", fake_generate)
-    await _generate(session, slug)
-    await llm.plan(system="s", messages=[])
+    records = []
+    with observe_usage(records.append):
+        await _generate(session, slug)
+        await llm.plan(system="s", messages=[])
 
+    assert sorted(r.role for r in records[:-1]) == ["artifact_coding"] + ["artifact_planning"] * 3
+    assert records[-1].role == "planning"
     assert provider.calls == [(BUILDER, sent)] * 4 + [("agent-model", "own")]
 
 

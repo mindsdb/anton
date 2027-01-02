@@ -1,7 +1,7 @@
 name: PR tests
 on:
   pull_request:
-    branches: [main, staging]
+    branches: [main, staging, factory-m0]
     types: [opened, reopened, synchronize]
 
 permissions:
