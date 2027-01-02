@@ -44,6 +44,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from anton.cloud_turn.contract import TurnRequestV1, TurnSkillEntry, parse_turn_skills
 from anton.cloud_turn.host_tools import CloudHostTools, proxy_tool_defs
 from anton.cloud_turn.scheduled_connectors import blocked_connector_tool
+from anton.cloud_turn.site_lessons import ReportedLessonStorage
+from anton.core.browser.config import SiteLessonsConfig
 from anton.core.llm.tracing import HARNESS_ANTON
 from anton.core.memory.always_on_skills import AlwaysOnSkill, render_always_on_skills
 from anton.core.tools.connector_draft import ConnectorDraftBox, connector_draft_tool
@@ -219,6 +221,8 @@ _MEMORY_SLOT_FILES = {"profile": "profile.md", "rules": "rules.md", "lessons": "
 #: per-turn snapshot. Writes still go out as `turn_memory` events regardless;
 #: cowork-server remains the trust boundary for what gets persisted.
 _MEMORY_GLOBAL_ROOT_ENV = "ANTON_CLOUD_MEMORY_GLOBAL_ROOT"
+#: The user's site lessons folder, mounted read only for the turn.
+_SITE_LESSONS_ROOT_ENV = "ANTON_CLOUD_SITE_LESSONS_ROOT"
 
 #: Per-turn skills staging: a FRESH mkdtemp each turn (unlike _MEMORY_DIR).
 #: Skills carry no cross-turn state, and the unpredictable path stops prior-turn
@@ -805,6 +809,28 @@ def drain_pending_memory(session) -> list[dict]:
     drained = list(pending)
     pending.clear()
     return drained
+
+
+def _site_lessons_config(request: TurnRequestV1) -> SiteLessonsConfig | None:
+    """Lessons for a browser turn whose host sent the field and mounted the
+    user's folder. Writes go to a recording storage, never to the mount."""
+    if request.browser is None or request.site_lessons is None:
+        return None
+    mounted = os.environ.get(_SITE_LESSONS_ROOT_ENV, "").strip()
+    if not mounted or not Path(mounted).is_dir():
+        return None
+    root = Path(mounted)
+    return SiteLessonsConfig(dir=root, write=request.site_lessons["write"], storage=ReportedLessonStorage(root))
+
+
+def drain_pending_site_lessons(session) -> list[dict]:
+    """The lesson files this turn's writer changed, as ``[{"site", "text",
+    "base"}]``. Clears as it reads. Empty for a turn that may not write."""
+    config = getattr(session, "_site_lessons_config", None)
+    storage = getattr(config, "storage", None)
+    if not isinstance(storage, ReportedLessonStorage) or not config.write:
+        return []
+    return storage.drain()
 
 
 def drain_pending_forget(session) -> list[dict]:
@@ -1794,6 +1820,7 @@ def build_cloud_chat_session(
         # The user's browser cannot reach a backend in this pod.
         app_backends_reachable=False,
         browser=request.browser,
+        site_lessons=_site_lessons_config(request),
     )
 
     try:

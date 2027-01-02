@@ -96,13 +96,13 @@ async def test_a_turn_stopped_at_the_round_cap_is_not_tidied(workspace, tidied, 
 # ── the site lessons job ───────────────────────────────────────────────────
 
 
-def _learning_session(workspace, mock_llm, tmp_path) -> ChatSession:
+def _learning_session(workspace, mock_llm, tmp_path, storage=None) -> ChatSession:
     from anton.core.browser.config import SiteLessonsConfig
     from anton.core.browser.step_log import StepRecord
 
     session = ChatSession(ChatSessionConfig(llm_client=mock_llm, workspace=workspace))
     session._browser_state = SimpleNamespace(
-        used=True, aclose=AsyncMock(), site_lessons=SiteLessonsConfig(dir=tmp_path),
+        used=True, aclose=AsyncMock(), site_lessons=SiteLessonsConfig(dir=tmp_path, storage=storage),
         step_log=[StepRecord(action="click", url_before="https://a.example/", url_after="https://a.example/b")],
         lesson_sites_shown={"a.example"}, run_inputs=[("city", "Rome")],
     )
@@ -158,3 +158,68 @@ async def test_a_stopped_turn_still_learns(workspace, tidied, tmp_path, monkeypa
     await asyncio.sleep(0)
     assert [s.url_after for job in jobs for s in job.steps] == ["https://a.example/b"]
     assert session._site_lessons_job is None and session._browser_state.step_log == []
+
+
+async def test_the_writer_gets_the_hosts_own_storage_else_files(workspace, tidied, tmp_path, monkeypatch):
+    import anton.core.session as session_module
+    from anton.core.browser.lesson_store import FileLessonStorage
+
+    storages = []
+
+    async def writer(job, storage, llm):
+        storages.append(storage)
+
+    monkeypatch.setattr(session_module, "write_site_lessons", writer)
+    own = object()
+    await _turn(_learning_session(workspace, make_mock_llm(), tmp_path, storage=own))
+    await _turn(_learning_session(workspace, make_mock_llm(), tmp_path))
+    await asyncio.sleep(0)
+    assert storages[0] is own and isinstance(storages[1], FileLessonStorage)
+
+
+async def test_settle_waits_for_the_lessons_writer(workspace, tidied, tmp_path, monkeypatch):
+    import anton.core.session as session_module
+
+    done = []
+
+    async def writer(job, storage, llm):
+        await asyncio.sleep(0.01)
+        done.append(job)
+
+    monkeypatch.setattr(session_module, "write_site_lessons", writer)
+    session = _learning_session(workspace, make_mock_llm(), tmp_path)
+    await _turn(session)
+    assert done == []
+    await session.settle_site_lessons(5)
+    assert len(done) == 1
+    await session.settle_site_lessons(5)  # nothing left to wait for
+
+
+async def test_settle_cancels_a_writer_past_its_timeout(workspace, tidied, tmp_path, monkeypatch):
+    import anton.core.session as session_module
+
+    cancelled = []
+
+    async def writer(job, storage, llm):
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    monkeypatch.setattr(session_module, "write_site_lessons", writer)
+    session = _learning_session(workspace, make_mock_llm(), tmp_path)
+    await _turn(session)
+    await session.settle_site_lessons(0.01)
+    assert cancelled == [True]
+
+
+def test_lesson_user_texts_leave_out_notes_and_keep_a_summarys_goal():
+    from anton.core.session import _COMPACTED_MARKER, _NOTE_PREFIXES, lesson_user_texts
+
+    history = [
+        {"role": "user", "content": f"{_COMPACTED_MARKER}\n## Goal\nFind a cheap hotel.\n## Completed\n- Opened the Filters panel."},
+        {"role": "user", "content": f"{_NOTE_PREFIXES[0]} keep going"},
+        {"role": "user", "content": "next week please"},
+    ]
+    assert lesson_user_texts(history) == ["Find a cheap hotel.", "next week please"]

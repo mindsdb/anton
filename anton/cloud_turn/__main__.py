@@ -47,6 +47,7 @@ from anton.cloud_turn.session import (
     drain_pending_connectors,
     drain_pending_forget,
     drain_pending_memory,
+    drain_pending_site_lessons,
     resolve_trusted_workspace_path,
     drain_pending_skills,
     remove_staged_skills,
@@ -80,6 +81,10 @@ PROGRESS_WIRE_INTERVAL = 0.25
 #: cowork-server's figure sources split a cut cell result at this marker
 #: (cowork/harnesses/anton_harness/figure_sources.py).
 _TRUNCATION_MARKER = "\n[… truncated …]\n"
+
+#: The longest a turn waits for its site lessons writer. The pod does not
+#: know the controller's turn deadline, so this stays well below it.
+SITE_LESSONS_TIMEOUT_S = 30.0
 
 
 def _clip_result_content(content: str, cap: int = MAX_STEP_CHARS) -> str:
@@ -249,6 +254,15 @@ async def _close(session) -> None:
             await result
     except Exception:
         logger.warning("cloud session close failed (non-fatal)", exc_info=True)
+
+
+async def _settle_site_lessons(session) -> None:
+    """Wait for the site lessons writer: the pod exits and the turn key is
+    revoked right after the terminal event. Optional like ``close``."""
+    settle = getattr(session, "settle_site_lessons", None)
+    if settle is None:
+        return
+    await settle(SITE_LESSONS_TIMEOUT_S)
 
 
 async def _settle_memory(session) -> None:
@@ -558,6 +572,13 @@ async def _stream_turn(
             logger.info("emitting %d connector draft(s): %s",
                         len(connectors), ", ".join(c["connector_id"] for c in connectors))
             wire({"kind": "connector", "entries": connectors})
+        await _settle_site_lessons(session)
+        lessons = drain_pending_site_lessons(session)
+        if lessons:
+            # Pre-terminal like memory. Site keys only in the log.
+            logger.info("emitting site lessons for %d site(s): %s",
+                        len(lessons), ", ".join(e["site"] for e in lessons))
+            wire({"kind": "site_lessons", "entries": lessons})
         # Pre-terminal like memory and skills. Without this the pod compacts
         # every turn and throws the result away: the host owns history, so it
         # must be told which seeded messages the summary now covers.

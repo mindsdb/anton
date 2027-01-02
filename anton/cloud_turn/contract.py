@@ -62,6 +62,13 @@ Events written back on stdout (JSONL):
       the agent built this turn with `create_connector_draft`, at most 3, each
       as `ConnectorDraft.to_dict()`. Sent only when the request set
       `connector_drafts`. Staged only: cowork shows a card the user saves.
+  {"kind": "site_lessons", "entries": [{"site", "text", "base"}]}  -
+      pre-terminal; the site lessons files this turn's writer changed, one
+      entry per site with the whole new text. `base` is the sha256 hex of the
+      stored text the writer built from, null when there was no file. Sent
+      only when the request set `site_lessons` with `write` true and the pod
+      has the lessons mount. cowork checks every new line again and stores a
+      file only while its stored text still has that hash.
   {"kind": "history", "rows": [...]}  - pre-terminal; this turn's tool
       block-rows as [{"role", "content"}], where content holds only tool_use
       (assistant) or tool_result (user) blocks. For a turn that did not
@@ -1176,6 +1183,12 @@ class TurnRequestV1:
     #: to the organization's own decision model, which the pod calls with the
     #: same `llm` key.
     browser: BrowserConfig | None = None
+    #: The user's per-site lessons for the browser tool: {"write": bool}, sent
+    #: when the user has "Learn from sites" on. The pod reads them from the
+    #: read only mount at ANTON_CLOUD_SITE_LESSONS_ROOT and, with `write`
+    #: true, reports changes on the `site_lessons` event. Anything but a dict
+    #: with a bool `write` reads as None: no lessons this turn.
+    site_lessons: dict | None = None
     #: The tenant's per-task limits cowork-server resolved: any of
     #: ``max_tool_rounds``, ``max_continuations``, ``max_turn_tokens``,
     #: ``max_turn_seconds``. Each one
@@ -1244,11 +1257,18 @@ class TurnRequestV1:
             connector_drafts=d.get("connector_drafts") is True,
             reasoning_effort=reasoning_effort.strip() or None,
             browser=BrowserConfig.from_dict(d.get("browser")),
+            site_lessons=_parse_site_lessons(d.get("site_lessons")),
             limits=_parse_limits(d.get("limits"), str(d["conversation_id"])),
             host_tools=parse_host_tools(d.get("host_tools"), str(d["conversation_id"])),
             scheduled=d.get("scheduled") is True,
             scheduled_excluded_connectors=_parse_scheduled_exclusions(d.get("scheduled_excluded_connectors")),
         )
+
+
+def _parse_site_lessons(value: object) -> dict | None:
+    if not isinstance(value, dict) or not isinstance(value.get("write"), bool):
+        return None
+    return {"write": value["write"]}
 
 
 def _parse_scheduled_exclusions(value: object) -> tuple[tuple[str, str], ...]:
